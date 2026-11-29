@@ -61,7 +61,7 @@ Prefer:
 
 - domain-specific variants with structured fields
 - preserving typed errors where callers may pattern-match
-- wrapping only when the wrapper adds meaningful context
+- wrapping when the outer type supplies a useful caller-visible category or additional context
 
 ### 2. Missing variants
 
@@ -127,6 +127,18 @@ Flag:
 
 Review `From`, `map_err`, and `?` paths.
 
+Use `#[error(transparent)]` when a typed variant identifies the failure for
+callers and the inner error already explains it. For example, a transparent
+`Geometry(#[from] GeometryError)` displays the geometry error's message and
+delegates `source()` to `inner.source()`. Callers can match `Geometry(inner)`
+directly. The separate `#[from]` attribute generates the conversion used by `?`.
+
+Use a contextual variant with a typed `#[source]` field when callers need the
+inner error itself as the immediate cause or need information known at this
+layer, such as a measurement step or file path. Changing an existing wrapper
+to transparent can change both its display text and which types a caller can
+find by walking the source chain. [thiserror documentation](https://docs.rs/thiserror/#details)
+
 Check that:
 
 - `From<SubError>` mappings preserve the important context
@@ -173,6 +185,7 @@ Prefer tests that:
 - pattern-match the exact variant
 - assert structured fields
 - assert key Display text only for user-facing clarity
+- check the immediate `source()` and its type when callers rely on source-chain traversal or downcasting
 - cover each new distinct failure path
 
 Avoid tests that only check `is_err()` for logic that depends on variant correctness.

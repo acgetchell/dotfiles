@@ -133,6 +133,7 @@ jobs:
       # The installer itself has no privilege or package-manager requirement.
       - name: Provide base Linux executor tools
         run: |
+          { echo; cat tests/rebuild/ubuntu-fallback-mirrors.txt; } | sudo tee -a /etc/apt/apt-mirrors.txt >/dev/null
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y bash curl git tar unzip zsh stow
 

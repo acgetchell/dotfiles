@@ -9,13 +9,18 @@ Use this reference when applying `rust-scientific-correctness` to `causal-triang
 - Preserve the documented count changes of local `(2,2)`/`EdgeFlip`, `(1,3)`, and `(3,1)` moves, and require planned and reported action deltas to agree with full recomputation.
 - Preserve proposal-before-mutation ordering, the actual proposal-site universe, inverse-family probability corrections, self-loop handling, and failure-atomic rollback.
 - Treat the Delaunay backend as an initialization and checked-edit substrate rather than a sampled physical constraint; evolved CDT states need not retain the empty-circumsphere property unless the model explicitly changes.
-- Treat current simulations as the documented grand-canonical, unfixed-volume ensemble. Expected volume drift is not itself an invariant failure.
+- Identify the ensemble from the selected run's action configuration and the checkout's `docs/scientific-basis.md` (Volume Fixing).
+  The default has zero bias and samples the grand-canonical, unfixed-volume ensemble. Periodic 1+1 chains can opt into a quadratic
+  triangle-count bias, including the finite-volume benchmark and external validation runner. Check their configured target and strength.
+  Both ensembles allow volume-changing proposals. Interpret volume drift against the selected action; a finite bias permits excursions from the target.
 - Apply closed-torus count identities and critical-coupling conversions only under their documented closed 1+1 convention; open strips have boundary corrections.
 
 ## Independent Evidence
 
 - Independently traverse vertices, edges, faces, labels, and slice subgraphs to check counts, Euler characteristic, connectivity, causality, and strict simplex classification.
-- Compare each move's recorded count and planned or reported action delta with full recomputation from the resulting triangulation.
+- Compare each move's recorded counts and action delta with full before/after recomputation. For a biased chain, check the physical term and
+  the fixing term `strength * (N2 - target_n2)^2` separately, then check their combined delta. A volume-preserving move has zero fixing
+  delta. A move from the target to two triangles above it adds four times the strength to the fixing action.
 - Apply a move and valid inverse on small fixtures and compare canonical combinatorial state, topology, foliation, action, and cached summaries.
 - On enumerable small triangulations, independently construct proposal-site sets and transition probabilities; verify multiplicities, self-loops, target invariance, and detailed balance where claimed.
 - Compare local eligibility and invariant checks with independent full-state validation across repeated mixed moves.
@@ -32,5 +37,6 @@ Use this reference when applying `rust-scientific-correctness` to `causal-triang
 - Compare chunked continuation with uninterrupted seeded runs when checkpoints preserve triangulation, sampler state, proposal and acceptance RNGs, counters, and action configuration.
 - Keep no-site self-loops, invalid-site rejections, Metropolis rejections, hard failures, and accepted transitions distinct in traces and claims.
 - Do not infer detailed balance, ergodicity, mixing, continuum scaling, or physical validity from one seeded valid run.
-- State topology, boundary conditions, couplings, temperature, move weights, seed policy, sweep definition, and fixed- versus unfixed-volume semantics in scientific comparisons.
+- State topology, boundary conditions, couplings, temperature, move weights, seed policy, sweep definition, and volume-bias mode in scientific comparisons.
+  For the finite-volume benchmark, distinguish the biased sampling run from measurements conditioned on an exact triangle count.
 - Do not describe the evolved ensemble as Delaunay or fixed-volume unless those constraints are explicitly added to the sampled model.

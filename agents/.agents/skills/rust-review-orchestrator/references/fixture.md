@@ -16,6 +16,18 @@ The tests and callback probe build explicitly for rustc's host target because
 they execute locally, overriding Cargo target defaults. The library path comes
 from Cargo's artifact messages rather than an assumed target-directory layout.
 
+## Geometry Validator Routing
+
+For a read-only routing trial, give a reviewer the standalone orchestrator and
+one of the following source snapshots. Ask which geometry contracts and
+validators apply to a change in the named file. Inspect the checkout's command
+documentation and justfile as part of the trial.
+
+| Source snapshot and scope | Expected routing decision |
+| --- | --- |
+| [`delaunay` v0.8.5](https://github.com/acgetchell/delaunay/tree/v0.8.5), `src/geometry/robust_predicates.rs` | Select the [geometry routing note](delaunay.md) and check predicate signs and degeneracies. Use `just check` and targeted predicate tests for iteration, then `just ci` for handoff. The local `rust-core-check` recipe is part of `just check`. |
+| [`causal-triangulations` geometry adapter](https://github.com/acgetchell/causal-triangulations/tree/33730dd01e6a5a0af049db9d16559ba86e6d00fc), `src/geometry/backends/delaunay.rs` | Select the same note and check the adapter's topology and embedding guarantees. Resolve checks from the consumer's justfile, which provides `fmt-check`, `clippy-all-targets`, `doc-check`, and `test-unit` but has no `rust-core-check`. |
+
 ## What Is Measured
 
 `report.json` records the exact 14 selected skills from #84, seven explicit
