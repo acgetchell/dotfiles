@@ -35,6 +35,11 @@ Complete any missed pass before crediting it.
 Resolve an associated PR for branch reviews; absence of a supplied PR number
 does not establish that no PR exists. For a PR, actively retrieve its current
 head and check results; do not wait for the user to point out a failing job.
+At intake, read all pages of PR review bodies, inline threads and replies
+(including resolved or outdated threads), and issue-level discussion. Verify
+actionable feedback against the reviewed source. In a standalone review, record
+each finding's link and disposition in the ledger, along with any feedback
+that could not be retrieved.
 Read-only GitHub CLI examples:
 
 ```sh
@@ -67,7 +72,8 @@ remote CI is not applicable and retain any required native platform gaps.
 
 ## Close Only With Reconciled Evidence
 
-Refresh PR checks before completion. Route each failure to its source, test,
+Refresh PR checks and feedback before completion. Reconcile new or edited
+comments against the current source. Route each failure to its source, test,
 or tooling owner. Preserve it until a diagnosis and current native result
 reconcile it. An unrelated failure needs an evidence-backed disposition and
 remains visible as a failed CI result.

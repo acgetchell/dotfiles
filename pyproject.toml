@@ -254,7 +254,7 @@ dev = [
   "pytest-xdist==3.8.0",
   "research-repo-tools[semgrep]==0.3.3",
   "ruff==0.17.6",
-  "ty==0.0.111",
+  "ty==0.0.113",
   "yamllint==1.38.0",
   "zizmor==1.33.1",
 ]
