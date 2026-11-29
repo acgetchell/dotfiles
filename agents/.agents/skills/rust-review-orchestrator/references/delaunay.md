@@ -5,14 +5,15 @@ crate or closely related computational-geometry code.
 
 ## Repository Guidance
 
-- Read local repository instructions before editing, especially `AGENTS.md` and
-  `docs/dev/commands.md` when present.
-- Prefer the repository's `just` recipes from `docs/dev/commands.md` over generic
-  Cargo fallbacks.
-- Use `just rust-core-check` while iterating on Rust library source that affects
-  core behavior.
-- Escalate to `just ci` when public API and core invariant behavior changed
-  together, when mutation/topology/numerical behavior changed broadly, or when
+- Read the checkout's `AGENTS.md` and command documentation. Confirm recipe
+  names and what they cover in its justfile.
+- In the `delaunay` repository, `docs/dev/commands.md` documents
+  `just rust-core-check` for iteration on core library behavior. In a geometry
+  consumer, select its documented checks and affected tests. Use the
+  [focused validator fallbacks](check-routing.md#focused-validators) for any
+  uncovered behavior.
+- Run the checkout's full gate (`just ci` in `delaunay`) when public API and core
+  invariants change together, mutation/topology/numerical changes are broad, or
   repository guidance requires it.
 
 ## Review Emphasis

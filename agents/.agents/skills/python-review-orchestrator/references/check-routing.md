@@ -47,10 +47,13 @@ Run selected rows in contract-dependency order. Establish build and platform con
 
 Select `project-tooling-review` outside this skill when recipes, workflows, validation configuration, installers, or tool versions are in scope. Select documentation review for suite-wide docs consistency. Shared ownership does not justify loading unrelated Python specialists.
 
-For PRs or platform-sensitive changes, apply
+For PRs or platform-sensitive changes, the coordinator applies
 [platform coverage and native CI](../../review-graph/references/platform-ci-review.md)
-before selecting validators and again before completion. Read unchanged CI
-workflows to discover where changed scripts/tests run. Windows execution makes
+before selecting validators and again before completion. The standalone
+coordinator uses the cross-skill ledger for platform coverage, PR checks, and
+open native validation requirements. In graph mode, the Python router supplies
+applicable owners, references, and target requirements to the graph coordinator.
+Read unchanged CI workflows to discover where changed scripts/tests run. Windows execution makes
 path, shell, subprocess, and fixture assumptions relevant even when changed
 files contain no `sys.platform` branch. Consult the portability owner and the
 applicable support/test platform references; record actual reads, not only

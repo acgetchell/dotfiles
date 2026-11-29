@@ -30,7 +30,10 @@ orchestration outside `review-graph` routing mode.
 2. Read every untracked file completely with a file-appropriate reader before
    selecting skills; a status entry or filename is not evidence.
 3. Use the [specialist routing table](check-routing.md#individual-skill-routing)
-   to select and order passes for the scoped behavior.
+   to select and order passes for the scoped behavior. For PRs or
+   platform-sensitive changes, apply the shared
+   [native CI checks](../../review-graph/references/platform-ci-review.md)
+   when choosing validators and refresh the ledger before final reporting.
 4. State selected and not-selected skills with reasons before loading
    specialist bodies.
 5. Load a repository-specific reference only when both the repository and its

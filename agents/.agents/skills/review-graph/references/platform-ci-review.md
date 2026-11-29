@@ -1,9 +1,10 @@
 # Platform Coverage And Native CI
 
-Apply this gate to PR reviews and to changes whose behavior depends on a
-supported operating system. The coordinator owns discovery and closure;
-specialists own diagnosis; validators own execution. Do not infer platform
-coverage from a skill name.
+Apply the discovery, CI inspection, and closure checks below to PR reviews and
+changes whose behavior depends on a supported operating system. In a standalone
+Python review, the coordinator records them in the existing cross-skill
+validation ledger. An active graph run also follows
+[graph dispatch and delivery](#graph-dispatch-and-delivery).
 
 ## Discover Before Routing
 
@@ -23,26 +24,17 @@ or workflow edits:
 | `python-test-quality` | Changed tests/fixtures or a native regression; read its `references/platform-regression-evidence.md` |
 | `project-tooling-review` | Workflow, shell, environment, or command wiring when those contracts are implicated |
 
-Use semantic routing overrides for relevant paths outside catalog patterns.
 An unchanged workflow may supply context without broadening the change scope.
-Preserve shared ownership: running pytest does not replace source portability
-review, and a packaging audit does not replace fixture review.
-
-Put applicable reference paths in routing records' `static_references` so they
-reach the materialized dispatch. Workers must read their `SKILL.md` and those
-references before inspecting the boundary,
-and record actual reads in `nearby_contract_owners`. Before accepting their
-reports, check for those reads and concrete boundary evidence in findings or
-the reviewed files/coverage units. Missing reads require completing that pass;
-do not retroactively claim a reference informed a review.
+For each applicable owner, read the skill and relevant platform references
+before inspecting the boundary. Record the paths actually read and what the
+review established about source portability, fixtures, or command wiring.
+Complete any missed pass before crediting it.
 
 ## Inspect Native CI At Start And Before Closure
 
 Resolve an associated PR for branch reviews; absence of a supplied PR number
 does not establish that no PR exists. For a PR, actively retrieve its current
 head and check results; do not wait for the user to point out a failing job.
-Collect [existing PR feedback](pr-feedback.md) at the same time, before the
-first `begin-repair`, and refresh it at delivery.
 Read-only GitHub CLI examples:
 
 ```sh
@@ -57,25 +49,16 @@ does not explain the failure. Include required jobs and jobs exercising the
 changed surfaces, even if branch protection does not require them. Check
 legacy status contexts through their provider when they are not Actions jobs.
 
-Keep the raw results/logs in the external proof store. Record retrieval time,
-PR head, tested SHA (and head/merge-ref relationship), run attempt, job URL,
-actual runner OS/shell, conclusion, failed step, and owning review disposition.
-For failed or missing cells, preserve an explicit native validation requirement
-and `validation_limits` entry; do not substitute the current host's platform.
+Record retrieval time, PR URL and head, tested SHA (and head/merge-ref
+relationship), run attempt, job URL, actual runner OS/shell, conclusion, failed
+step, and the owning reviewer's disposition. For a failed or missing matrix
+cell, record which native check is still required and on which source.
 Refreshing status is not permission to push, rerun CI, or modify workflow policy.
 
 Uncommitted fixes have no remote result for their exact bytes. Older CI is
 diagnostic history, not validation of those fixes. Likewise, when the PR head
 changes, reconcile the new source and refresh evidence before closure. A PR
 merge-ref run must be related to the reviewed head and base before reuse.
-
-`report-delivery` retains hosted observations, tested target cells, observed head
-SHAs, immutable commit-tree identities, and worker limitations separately from
-`observer_platform`. `status` describes the accepted observation;
-`delivered_source_status` describes coverage of the current captured bytes.
-Green baseline CI with a dirty repair remains in `outstanding_hosted_ci`, and
-required pending coverage blocks readiness. Follow the authorized commit
-handoff and obtain matching hosted results; reporting never commits or pushes.
 
 If authentication, network, missing runs, pending jobs, cancelled jobs, or
 unavailable logs prevent inspection, retain a concrete gap. Do not call an
@@ -84,27 +67,47 @@ remote CI is not applicable and retain any required native platform gaps.
 
 ## Close Only With Reconciled Evidence
 
-Supply the CI observations through accepted owning review/validation records
-before repository synthesis. Validators must receive exact commands and
-target obligations; syntheses must not discover CI on their own. Route each
-failure to its source, test, or tooling owner. Preserve failures until a
-diagnosis and current native result reconcile them; local or emulated success
-cannot resolve a Windows failure. An unrelated failure needs an evidence-backed
-disposition and remains visible as a failed CI result.
+Refresh PR checks before completion. Route each failure to its source, test,
+or tooling owner. Preserve it until a diagnosis and current native result
+reconcile it. An unrelated failure needs an evidence-backed disposition and
+remains visible as a failed CI result.
 
-Before saying the review is complete, verify:
+In a standalone ledger, identify the reviewed commit and any staged, unstaged,
+or untracked contents covered by the local results. Record each command, the
+host that ran it, its target and result. A Windows-targeted type check on macOS
+supplies static evidence. Credit native Windows execution only to the tests
+that actually ran there on matching source. Carry failed, stale, pending,
+unavailable, and unexecuted cells and their dispositions into the final report.
 
-- Applicable skills and platform references were actually read and applied.
-- Current PR checks were inspected, every failure has an owning disposition,
-  and required native validation is represented in the evidence ledger.
-- Final synthesis preserves failed, stale, pending, unavailable, and unexecuted
-  cells in `validation_reconciliation` when accepted validator evidence exists,
-  and in `cross_surface_risks`/`verdict_reasons` for remaining gaps. Never invent
-  validator evidence IDs for a status observation.
+A review-only report may finish with diagnosed findings and a `not-ready`
+verdict. Missing inspection or required evidence means `blocked`. In
+review-and-fix work, keep a locally corrected native failure open until native
+CI passes on the corrected source.
 
-A review-only report may finish with diagnosed findings and `not-ready`;
-that does not mean CI passed. Missing inspection or required evidence means
-`blocked`, even if a narrower graph proof is structurally complete. In
-review-and-fix work, a locally corrected native failure remains unverified
-until current native CI passes. Report that distinction explicitly; do not
-claim all fixes verified or the PR ready while that obligation remains open.
+## Graph Dispatch And Delivery
+
+These additional obligations apply within an active `review-graph` run.
+
+- **Routing.** Use semantic overrides for relevant paths outside catalog patterns.
+  Put platform reference paths in routing records' `static_references` so they
+  reach the materialized dispatch. Workers record actual reads in
+  `nearby_contract_owners`. Before accepting reports, verify those reads and
+  concrete boundary evidence in findings or reviewed files/coverage units.
+- **Intake.** Collect [existing PR feedback](pr-feedback.md) alongside initial CI
+  inspection before the first `begin-repair` and refresh it at delivery.
+  Keep raw results and logs in the external proof store. Record failed or
+  missing cells in `validation_limits` with explicit native validation requirements.
+- **Reconciliation.** Supply CI observations through accepted owning review
+  and validation records before repository synthesis. Dispatch exact commands
+  and target obligations to validators. Preserve failed, stale, pending,
+  unavailable, and unexecuted cells in `validation_reconciliation` when accepted
+  validator evidence exists. Keep remaining gaps in `cross_surface_risks` and
+  `verdict_reasons`. A status observation cannot supply a validator evidence ID.
+- **Delivery.** Use `report-delivery` to retain hosted observations, tested target
+  cells, observed head SHAs, immutable commit-tree identities, and worker
+  limitations separately from `observer_platform`. `status` describes the accepted
+  observation. `delivered_source_status` describes coverage of the captured
+  bytes. Green baseline CI with a dirty repair remains in `outstanding_hosted_ci`.
+  Required pending coverage blocks readiness even when a narrower graph proof
+  is structurally complete. Follow the authorized commit handoff and obtain
+  matching hosted results.

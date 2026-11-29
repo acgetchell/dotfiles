@@ -2,8 +2,18 @@
 
 Use the consumer's named Just recipes when present. Published
 `research-repo-tools==0.3.3` supplies inspection, advice, validation, native lint,
-cleanup, and execution. Only the CLI and `research_repo_tools.cli.main` are
-supported notebook interfaces; do not import internal loaders or copy helpers.
+cleanup, and execution. For read-only inventory, use `notebooks inspect` from
+the CLI or through `research_repo_tools.cli.main`. For policy, lint, launch, and
+reset, consult the [v0.3.3 Python workflow API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.3/docs/notebooks-api.md#python-notebook-policy-and-workflow-api).
+
+For a regression that exercises checked-in cells, use the context manager
+`research_repo_tools.notebook_testing.isolated_project` with the selected input
+files and the consumer's synchronized notebook environment. It yields a
+`NotebookProject` in a temporary workspace. Call `project.execute(...)` and
+check the returned `NotebookExecution` object's `returncode`, `report`, or
+artifacts against the consumer's expected behavior. Use the factory and public attributes. Internal
+loaders, private attributes, and direct construction of result objects are
+outside the [v0.3.3 integration-test API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.3/docs/notebooks-api.md#python-notebook-integration-test-api).
 
 ## Locked Consumer Environment
 
