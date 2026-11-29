@@ -1,6 +1,6 @@
 # Shared tooling adoption
 
-Dotfiles pins version 0.3.3 of the published [research-repo-tools](https://pypi.org/project/research-repo-tools/)
+Dotfiles pins version 0.3.4 of the published [research-repo-tools](https://pypi.org/project/research-repo-tools/)
 package for shared tooling. This repo owns policy, machine provisioning, fixtures,
 and skill protocols. See the [upstream repository](https://github.com/acgetchell/research-repo-tools).
 
@@ -20,10 +20,12 @@ PyPI version before adoption. Retain consumer integration and native-platform
 checks when replacing an adapter.
 
 The JIT benchmark uses `evidence.fingerprint_files` for its selected regular
-files. Linux environment evidence needs file kinds, executable modes, symlink
-targets and missing tracked paths; its local framing remains pending a separately
-scoped migration to the API delivered by
-[research-repo-tools #239](https://github.com/acgetchell/research-repo-tools/issues/239) in v0.2.9.
+files. The cloud startup launcher also fingerprints source while restoring a
+missing project environment. It runs on the base interpreter, so the shared
+Linux and cloud fingerprint implementation uses the standard library. It binds
+the parent index's gitlinks and the contents of checked-out submodules. The
+[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.4/docs/files-api.md#native-path-observations)
+requires an installed package and leaves Git and submodule selection to the caller.
 The review graph's native Git-object identities and
 reuse policy remain its own protocol contract.
 
@@ -43,7 +45,7 @@ reuse policy remain its own protocol contract.
 | Notebooks | Published inspection/advice/lint/cleanup/execution in the Jupyter skill; its consumer template prohibits dependency installs inside cells |
 | Reviews | Shared opt-in CodeRabbit wrapper defaults to verified `origin/main`; no review is sent merely by running CI |
 | Review-graph helpers | Public exact-byte hashing, subprocess, and index-preserving status/diff APIs; graph serialization and immutable publication retain their protocol contracts |
-| Dependabot | SHA-pinned v0.3.3 reusable workflow, byte-identical to the previously reviewed workflow. See [the rollout guide](../.github/DEPENDABOT.md). |
+| Dependabot | SHA-pinned v0.3.4 reusable workflow, byte-identical to the previously reviewed workflow. See [the rollout guide](../.github/DEPENDABOT.md). |
 
 ## Python authority and upgrades
 
@@ -100,8 +102,9 @@ environment. The root dev group requests `research-repo-tools[semgrep]`
 and carries the published compatibility constraints, including Windows pywin32,
 patched MCP, and the consistent OpenTelemetry family. The tooling-only group
 keeps the base package. The scanner installation requires a wheel because the
-source distribution lacks the native engine. The root also retains the
-`rust-just==1.59.0` override, aligned with `just_version`.
+source distribution lacks the native engine. The shared package pins
+`rust-just` to the version in `just_version`. A consumer test checks both
+the installed distribution and the executable.
 
 `just update-python-dependencies` selects Homebrew uv and invokes the published
 `deps update-python --all-projects --adopt-supplier tooling` command from an
@@ -111,7 +114,7 @@ Python range.
 An eligible release updates the supplier policy, both exact requirements (including
 the Semgrep extra), the root lock and the installed environment together.
 The same command updates root development pins. Dotfiles owns its Ruff, ty and
-pytest pins, which are newer than the v0.3.3 optional `python-tools` profile.
+pytest pins, which are newer than the v0.3.4 optional `python-tools` profile.
 New managed review helpers use the locked versions in a fresh directory. Notebook skill
 assets are consumer templates and are never synchronized as projects.
 `just python-sync` restores the locked environment. Native scan recipes and shared
@@ -127,13 +130,9 @@ The obsolete override-detection preflight has been removed. Each successful
 project update remains applied if a later project fails; inspect the diff and
 retry the same recipe after resolving the failure.
 
-If supplier adoption stops with `source transitions require an unlinked
-candidate checkout`, the updater found a symlink or junction while collecting
-source files. Its inventory can include Git-ignored caches such as
-`.uv-cache/` and `.research-repo-tools/`. For an exact published version,
-use the preview and apply recipes above, update the source-policy version,
-and verify it with `just release-dependencies`. Those recipes select tracked
-and nonignored inputs.
+The v0.3.4 updater skips the generated `.uv-cache/` and
+`.research-repo-tools/` directories during supplier adoption. Ordinary
+updates can use `just update-python-dependencies` with those caches in place.
 
 Skill validation uses PyYAML's C safe loader when installed, with the Python
 safe loader as a supported fallback. Explicit Python 3.15 lazy imports defer
@@ -161,7 +160,7 @@ blanket `persist-credentials: false` policy, which remains in Semgrep. The share
 allowlist command covers reusable-workflow calls independently of zizmor's
 `forbidden-uses` audit.
 
-`just actions-check` invokes the installed v0.3.3 checker with no environment sync,
+`just actions-check` invokes the installed v0.3.4 checker with no environment sync,
 Python download, or network access. `.github/action-updates.toml` requires the
 `astral-sh/setup-uv` full SHAs and version comments in CI and zizmor to match.
 Both shared Actions checks scan `actions_inputs = .github/workflows`, matching
@@ -172,7 +171,7 @@ composite metadata paths to the checker scope and approval policy together.
 
 The macOS update includes the supplier check. Linux profile updates restore the
 checked-in lock. The reusable approval
-workflow is an independent SHA-pinned dependency. Its v0.3.3 workflow blob
+workflow is an independent SHA-pinned dependency. Its v0.3.4 workflow blob
 `23a810c620d0692b28c9bc535e3be699364ffcdb` matches the v0.3.1 blob, preserving
 the approval behavior on this upgrade. Required checks and reviews still gate
 merge; local validation does not establish hosted acceptance for the new pin.

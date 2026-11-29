@@ -1,6 +1,5 @@
 """Exercise the published pin checker through dotfiles' actual offline recipe."""
 
-import json
 import os
 import shutil
 import subprocess
@@ -10,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from research_repo_tools.just_inspect import inspect_justfile
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -80,13 +80,9 @@ def test_partial_workflow_bump_fails_with_locations(tmp_path: Path, workflow: st
 def test_pin_gate_reaches_ci_and_matches_dependabot_scope() -> None:
     just = shutil.which("just")
     assert just is not None
-    graph = json.loads(
-        subprocess.run(  # noqa: S603 - inspect real recipe dependencies without running the full validation gate.
-            [just, "--dump", "--dump-format", "json"], cwd=REPOSITORY, capture_output=True, text=True, check=True, timeout=30
-        ).stdout
-    )
+    recipes = inspect_justfile(REPOSITORY).recipes
     for parent, child in (("ci", "check"), ("check", "_check-policy"), ("_check-policy", "github-actions-check"), ("github-actions-check", "actions-check")):
-        assert any(dependency["recipe"] == child for dependency in graph["recipes"][parent]["dependencies"])
+        assert any(dependency["recipe"] == child for dependency in recipes[parent]["dependencies"])
     scope = subprocess.run(  # noqa: S603
         [just, "--evaluate", "actions_inputs"], cwd=REPOSITORY, capture_output=True, text=True, check=True, timeout=30
     ).stdout.strip()

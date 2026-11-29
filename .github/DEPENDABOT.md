@@ -1,6 +1,6 @@
 # Dependabot approval rollout
 
-Dotfiles calls the shared [v0.3.3 approval workflow](https://github.com/acgetchell/research-repo-tools/blob/a3819a71c482daa9b75c1abd00f97f840e2e8629/.github/workflows/dependabot-approve.yml).
+Dotfiles calls the shared [v0.3.4 approval workflow](https://github.com/acgetchell/research-repo-tools/blob/677dac37933eacaf809fa9c53d78cd6bc542f300/.github/workflows/dependabot-approve.yml).
 Its workflow bytes match the previously reviewed v0.3.1 pin.
 The initial rollout included shared-tools PR #54; its prerequisite pilot
 [PR #52](https://github.com/acgetchell/research-repo-tools/pull/52) merged on
