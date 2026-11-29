@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: acgetchell/research-repo-tools/.github/workflows/dependabot-approve.yml@a3819a71c482daa9b75c1abd00f97f840e2e8629 # v0.3.3
+    uses: acgetchell/research-repo-tools/.github/workflows/dependabot-approve.yml@677dac37933eacaf809fa9c53d78cd6bc542f300 # v0.3.4
     with:
       repository: acgetchell/dotfiles
       policy: >-

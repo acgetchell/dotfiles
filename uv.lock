@@ -12,7 +12,6 @@ overrides = [
     { name = "opentelemetry-instrumentation-threading", specifier = "==0.66b2" },
     { name = "opentelemetry-sdk", specifier = "==1.45.2" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = "==312" },
-    { name = "rust-just", specifier = "==1.59.0" },
     { name = "tomli", specifier = "==2.5.0" },
     { name = "wcmatch", specifier = "==11.2" },
 ]
@@ -331,8 +330,8 @@ dev = [
     { name = "pytest", marker = "python_full_version >= '3.15'", specifier = "==9.2.0" },
     { name = "pytest-xdist", marker = "python_full_version >= '3.15'", specifier = "==3.8.0" },
     { name = "pyyaml", marker = "python_full_version >= '3.15'", specifier = ">=6.0" },
-    { name = "research-repo-tools", marker = "python_full_version >= '3.15'", specifier = "==0.3.3" },
-    { name = "research-repo-tools", extras = ["semgrep"], marker = "python_full_version >= '3.15'", specifier = "==0.3.3" },
+    { name = "research-repo-tools", marker = "python_full_version >= '3.15'", specifier = "==0.3.4" },
+    { name = "research-repo-tools", extras = ["semgrep"], marker = "python_full_version >= '3.15'", specifier = "==0.3.4" },
     { name = "ruff", marker = "python_full_version >= '3.15'", specifier = "==0.17.6" },
     { name = "ty", marker = "python_full_version >= '3.15'", specifier = "==0.0.113" },
     { name = "yamllint", marker = "python_full_version >= '3.15'", specifier = "==1.38.0" },
@@ -340,7 +339,7 @@ dev = [
 ]
 tooling = [
     { name = "markdown-it-py", marker = "python_full_version >= '3.15'", specifier = "==4.3.0" },
-    { name = "research-repo-tools", marker = "python_full_version >= '3.15'", specifier = "==0.3.3" },
+    { name = "research-repo-tools", marker = "python_full_version >= '3.15'", specifier = "==0.3.4" },
 ]
 
 [[package]]
@@ -1032,7 +1031,7 @@ wheels = [
 
 [[package]]
 name = "research-repo-tools"
-version = "0.3.3"
+version = "0.3.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "markdown-it-py" },
@@ -1041,9 +1040,9 @@ dependencies = [
     { name = "rust-just" },
     { name = "tomli-w" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9e/cd/99ab8e4317416af1c4890ae55368da7c57689a1322c53d8082e408f65c46/research_repo_tools-0.3.3.tar.gz", hash = "sha256:02629bdbe8a0d45109b101f47ee328f4b8b4ec66787d9a52ef80cd99d42faf75", size = 1704661, upload-time = "2026-11-26T03:45:45.031Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9e/94/ad9fade1dc177da6556ed54b35a9309969e5a21566dc4e9d9e364ee79777/research_repo_tools-0.3.4.tar.gz", hash = "sha256:a94bc4bf9842be4fd963d6977f5641494a76e17fd5c5da78aa56b88f7d6015f0", size = 1805280, upload-time = "2026-11-29T21:55:36.265Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cd/72/50d91cf6075f65b462cddd911ad67abbbf34ef637db43fef84be2936b5b0/research_repo_tools-0.3.3-py3-none-any.whl", hash = "sha256:ff99c5f6151167fb90d292b31665f80957d26f496a8bf48a5be36a98d11682e0", size = 725105, upload-time = "2026-11-26T03:45:43.716Z" },
+    { url = "https://files.pythonhosted.org/packages/33/52/d777b73a5dea6412dec0120d5c2a9ebc6d5c39bc91f59addf35d69244bd0/research_repo_tools-0.3.4-py3-none-any.whl", hash = "sha256:455d62140441bb206a768a915ace7e2ea6b152058ea955127eabc6ec5f85479f", size = 769674, upload-time = "2026-11-29T21:55:34.545Z" },
 ]
 
 [package.optional-dependencies]

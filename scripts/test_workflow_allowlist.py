@@ -2,13 +2,13 @@
 
 import json
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import yaml
+from research_repo_tools.just_inspect import dry_run, inspect_justfile
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 POLICY = REPOSITORY / ".github/settings/actions-selected.json"
@@ -83,11 +83,7 @@ def test_committed_policy_is_authoritative_for_approved_integrations(tmp_path: P
 
 
 def test_recipe_and_ci_keep_the_shared_allowlist_gate() -> None:
-    just = shutil.which("just")
-    assert just is not None
-    result = subprocess.run(  # noqa: S603 - inspect the real recipe without executing validators.
-        [just, "--dry-run", "github-actions-check"], cwd=REPOSITORY, check=True, capture_output=True, text=True, timeout=30
-    )
+    result = dry_run(REPOSITORY, "github-actions-check")
     commands = [shlex.split(line) for line in result.stderr.splitlines() if "research-repo-tools actions allowlist" in line]
     assert commands == [
         [
@@ -105,13 +101,9 @@ def test_recipe_and_ci_keep_the_shared_allowlist_gate() -> None:
         ]
     ]
     assert "scripts/check_workflow_allowlist.py" not in result.stderr
-    recipe_graph = json.loads(
-        subprocess.run(  # noqa: S603
-            [just, "--dump", "--dump-format", "json"], cwd=REPOSITORY, check=True, capture_output=True, text=True, timeout=30
-        ).stdout
-    )
-    assert any(dependency["recipe"] == "check" for dependency in recipe_graph["recipes"]["ci"]["dependencies"])
-    assert any(dependency["recipe"] == "_check-policy" for dependency in recipe_graph["recipes"]["check"]["dependencies"])
-    assert any(dependency["recipe"] == "github-actions-check" for dependency in recipe_graph["recipes"]["_check-policy"]["dependencies"])
+    recipes = inspect_justfile(REPOSITORY).recipes
+    assert any(dependency["recipe"] == "check" for dependency in recipes["ci"]["dependencies"])
+    assert any(dependency["recipe"] == "_check-policy" for dependency in recipes["check"]["dependencies"])
+    assert any(dependency["recipe"] == "github-actions-check" for dependency in recipes["_check-policy"]["dependencies"])
     ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
     assert any("just ci" in step.get("run", "") for step in ci["jobs"]["verify"]["steps"])
