@@ -216,7 +216,38 @@ def test_escaped_punctuation_in_doi_label_matches_the_visible_identifier(*, refe
     assert MODULE.validate_entry(entries[0], 1, 0.45, lambda *_: raw).status == MODULE.AuditStatus.OK
 
 
-@pytest.mark.parametrize(("label", "displayed"), [(r"10.1234/other\_paper", "10.1234/other_paper"), (r"`10.1234/foo\_bar`", r"10.1234/foo\_bar")])
+@pytest.mark.parametrize(
+    ("label", "doi"),
+    [
+        (r"10.1234/foo\*bar\*", "10.1234/foo*bar*"),
+        (r"**10.1234/foo\*bar\***", "10.1234/foo*bar*"),
+        ("10.1234/a&#95;b", "10.1234/a_b"),
+        ("10.1234/&ast;bar&ast;", "10.1234/*bar*"),
+        ("`10.1234/*bar*`", "10.1234/*bar*"),
+    ],
+)
+def test_literal_punctuation_in_formatted_doi_labels(label: str, doi: str) -> None:
+    (entry,) = MODULE.extract_entries(f"DOI: [{label}](https://doi.org/{doi})")
+    assert entry.doi.value == doi
+    assert not entry.label_conflicts
+
+
+@pytest.mark.parametrize("target", ["(https://doi.org/10.1234/a&#95;b)", "[id]\n\n[id]: https://doi.org/10.1234/a&#95;b"])
+def test_character_references_in_link_destinations_match_visible_doi(target: str) -> None:
+    entries = MODULE.extract_entries("[10.1234/a_b]" + target)
+    assert {entry.doi.value for entry in entries} == {"10.1234/a_b"}
+    assert all(not entry.label_conflicts for entry in entries)
+
+
+@pytest.mark.parametrize(
+    ("label", "displayed"),
+    [
+        (r"10.1234/other\_paper", "10.1234/other_paper"),
+        (r"`10.1234/foo\_bar`", r"10.1234/foo\_bar"),
+        ("`10.1234/foo&#95;bar`", "10.1234/foo&#95;bar"),
+        (r"10.1234/foo\&#95;bar", "10.1234/foo&#95;bar"),
+    ],
+)
 def test_doi_conflict_reports_rendered_escapes_and_literal_code(label: str, displayed: str) -> None:
     (entry,) = MODULE.extract_entries(f"[{label}](https://doi.org/10.1234/foo_bar)")
     assert entry.label_conflicts == (f"displayed DOI {displayed} on line 1 differs from linked DOI 10.1234/foo_bar",)

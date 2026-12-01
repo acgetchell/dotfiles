@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -342,6 +343,15 @@ def select_uv(profile: RepositoryProfile, mode: Mode, pin: str, results: list[di
 def prepare_rust(profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], uv: Path) -> str:
     """Provision the checkout's toolchain before native builds, or verify it offline."""
     version = pinned_rust_version(profile.path)
+    try:
+        overrides = execute(["rustup", "override", "list"], profile, "doctor", results, uv=uv)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{profile.name}: cannot inspect rustup overrides for Rust {version}; check that rustup is installed") from error
+    # With a toolchain file at the checkout root only an override there takes precedence.
+    checkout = profile.path.resolve()
+    if any(row.rsplit(None, 1)[:1] == [os.fsencode(checkout)] for row in overrides.splitlines()):
+        recovery = shlex.join(["rustup", "override", "unset", "--path", str(checkout)])
+        raise ValueError(f"{profile.name}: directory override masks rust-toolchain.toml for Rust {version}; run {recovery} then connected cloud-provision")
     if mode == "provision":
         # With no toolchain argument rustup applies this checkout's channel, components and targets.
         execute(["rustup", "toolchain", "install", "--no-self-update"], profile, mode, results, uv=uv)

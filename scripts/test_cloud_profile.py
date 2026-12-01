@@ -106,7 +106,9 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
             "assert 'RUSTUP_TOOLCHAIN' not in os.environ\n"
             "state = Path(os.environ['RETAINED_RUST'])\n"
             "tool = Path(sys.argv[0]).name\n"
-            "if tool == 'rustup' and sys.argv[1:2] == ['run']:\n"
+            "if tool == 'rustup' and sys.argv[1:] == ['override', 'list']:\n"
+            "    print(os.environ.get('OVERRIDE_PATH', Path.cwd().parent), 'stable', sep='\\t')\n"
+            "elif tool == 'rustup' and sys.argv[1:2] == ['run']:\n"
             "    assert sys.argv[2:] == [state.read_text(), 'cargo', '--version']\n"
             "    assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'\n"
             "    print('cargo 1.99.0 (fixture)')\n"
@@ -128,7 +130,7 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
         cloud_profile.run_repository(profile, mode, report)
         assert report["rust_required_version"] == pin
         commands = [item["argv"][0] for item in report["commands"]]
-        prefix = ["rustup", "rustc", "cargo", "rustup"] if mode == "provision" else ["rustc", "cargo", "rustup"]
+        prefix = ["rustup", "rustup", "rustc", "cargo", "rustup"] if mode == "provision" else ["rustup", "rustc", "cargo", "rustup"]
         assert commands[: len(prefix)] == prefix
         assert Path(commands[len(prefix)]).name == "uv"
 
@@ -137,6 +139,13 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
     with pytest.raises(ValueError, match="run connected cloud-provision"):
         cloud_profile.run_repository(profile, "startup", {})
     assert before == (tmp_path / "observations.jsonl").read_bytes()
+    assert not retained.exists()
+
+    monkeypatch.setenv("OVERRIDE_PATH", str(checkout.resolve()))
+    with pytest.raises(ValueError, match="rustup override unset --path") as caught:
+        cloud_profile.run_repository(profile, "provision", {})
+    assert str(checkout.resolve()) in str(caught.value)
+    assert pin in str(caught.value)
     assert not retained.exists()
 
 

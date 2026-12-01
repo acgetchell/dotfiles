@@ -34,7 +34,7 @@ from bibliography_context import (
     reference_definition,
     reference_definitions,
     reference_uses,
-    unescape_label,
+    visible_label,
 )
 
 if TYPE_CHECKING:
@@ -373,10 +373,7 @@ def _definition_content(parsed: tuple[ReferenceDefinition, ...]) -> dict[int, li
 def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple[ReferenceDefinition, ...]) -> list[str]:
     """Keep disagreements attached to their link, including repeated targets on one line."""
     conflicts = []
-    visible = mask_images(label, parsed)
-    # Strip paired Markdown emphasis around an identifier, keeping suffix underscores.
-    visible = re.sub(r"(?<!\w)(\*\*|__|\*|_)(\S(?:.*?\S)?)\1(?!\w)", r"\2", visible)
-    visible = unescape_label(visible)
+    visible = visible_label(mask_images(label, parsed))
     visible = _DOI_AUTOLINK.sub(r"https://doi.org/\1", visible)
     linked = Doi(destination).identity
     for match in re.finditer(r"(?<![\w/])(?:" + _DOI_RESOLVER + r")?(10\.\d{4,9}(?:/|%2f)[^\s`]+)", visible, re.IGNORECASE):
@@ -465,7 +462,7 @@ def _structured_doi_matches(line: str) -> list[tuple[re.Match[str], str]]:
     """Pair source spans with displayed DOI labels or literal resolver autolinks."""
     labels = re.finditer(r"DOI:\s*\[((?:\\.|[^\\\]])+)\]", line, flags=re.IGNORECASE)
     autolinks = re.finditer(r"DOI:\s*<" + _DOI_RESOLVER + r"([^>]+)>", line, flags=re.IGNORECASE)
-    return [(match, unescape_label(match[1])) for match in labels] + [(match, match[1]) for match in autolinks]
+    return [(match, visible_label(match[1])) for match in labels] + [(match, match[1]) for match in autolinks]
 
 
 def doi_candidates_from_line(line: str) -> list[str]:

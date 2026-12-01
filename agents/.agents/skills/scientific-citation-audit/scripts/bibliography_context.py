@@ -2,6 +2,8 @@
 
 import re
 from dataclasses import dataclass
+from html import unescape
+from html.entities import html5
 from string import punctuation
 from typing import TYPE_CHECKING
 
@@ -11,7 +13,9 @@ if TYPE_CHECKING:
 _BOUNDARY = re.compile(r"^(?:\s*$| {0,3}#{1,6}(?:[ \t]|$))")
 _LIST_ITEM = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+")
 _LINK_LABEL = re.compile(r"^ {0,3}\[(?!\^)((?:\\.|[^\[\]\\]){1,999})\]:[ \t]*(?:\n[ \t]*)?")
-_BACKSLASH_ESCAPE = re.compile(r"\\([" + re.escape(punctuation) + r"])")
+_MARKDOWN_ESCAPE = re.compile(r"\\[" + re.escape(punctuation) + r"]|&(?:#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6})|[a-zA-Z][a-zA-Z0-9]*);")
+_EMPHASIS = re.compile(r"(?<!\w)(\*\*|__|\*|_)(\S(?:.*?\S)?)\1(?!\w)")
+_MASK_DELIMITERS = str.maketrans({"*": "+", "_": "x"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +133,14 @@ def _title_end(text: str, start: int) -> int | None:
     return None
 
 
+def _decode_escape(match: re.Match[str]) -> str:
+    """Decode a single punctuation escape or complete CommonMark character reference."""
+    raw = match.group()
+    if raw.startswith("\\"):
+        return raw[1:]
+    return unescape(raw) if raw.startswith("&#") else html5.get(raw[1:], raw)
+
+
 def reference_definition_at(lines: Sequence[str], index: int) -> ReferenceDefinition | None:
     """Parse a complete definition, preserving multiline labels and titles."""
     if not re.match(r"^ {0,3}\[", lines[index]):
@@ -163,7 +175,7 @@ def reference_definition_at(lines: Sequence[str], index: int) -> ReferenceDefini
             return None  # Same-line prose or an invalid title is ordinary text.
     return ReferenceDefinition(
         label=" ".join(match[1].casefold().split()),
-        destination=destination[1:-1] if destination.startswith("<") else destination,
+        destination=_MARKDOWN_ESCAPE.sub(_decode_escape, destination[1:-1] if destination.startswith("<") else destination),
         title=title,
         start=index,
         end=index + text.count("\n", 0, end) + 1,
@@ -238,24 +250,35 @@ def _code_span_end(text: str, start: int) -> int:
     return opening_end
 
 
-def unescape_label(text: str) -> str:
-    """Decode Markdown punctuation escapes in link text, preserving literal code spans."""
-    if "\\" not in text:
-        return text
+def visible_label(text: str) -> str:
+    """Decode label text and strip paired emphasis only at Markdown delimiters."""
     parts = []
+    syntax = []
     cursor = 0
     while cursor < len(text):
         if text[cursor] == "`":
             end = _code_span_end(text, cursor)
-            parts.append(text[cursor:end])
-            cursor = end
-        elif escape := _BACKSLASH_ESCAPE.match(text, cursor):
-            parts.append(escape[1])
-            cursor = escape.end()
+            literal = text[cursor:end]
+        elif escape := _MARKDOWN_ESCAPE.match(text, cursor):
+            # Physical newlines anchor diagnostics to the original Markdown.
+            end, literal = escape.end(), _decode_escape(escape).replace("\n", " ")
         else:
             parts.append(text[cursor])
+            syntax.append(text[cursor])
             cursor += 1
-    return "".join(parts)
+            continue
+        parts.append(literal)
+        syntax.append(literal.translate(_MASK_DELIMITERS))
+        cursor = end
+
+    rendered = "".join(parts)
+    cursor = 0
+    spans = []
+    for emphasis in _EMPHASIS.finditer("".join(syntax)):
+        spans.extend((rendered[cursor : emphasis.start()], rendered[emphasis.start(2) : emphasis.end(2)]))
+        cursor = emphasis.end()
+    spans.append(rendered[cursor:])
+    return "".join(spans)
 
 
 def _label_end(text: str, start: int) -> int | None:
@@ -392,7 +415,7 @@ def inline_links(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tup
         destination = text[start:end] if end is not None else ""
         if destination.startswith("<"):
             destination = destination[1:-1]
-        destination = _BACKSLASH_ESCAPE.sub(r"\1", destination)
+        destination = _MARKDOWN_ESCAPE.sub(_decode_escape, destination)
         links.append(
             InlineLink(
                 destination,
@@ -443,7 +466,7 @@ def reference_uses(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]
     definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
     text = "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(lines))
     return tuple(
-        ReferenceUse(_BACKSLASH_ESCAPE.sub(r"\1", definitions[match.label]), text.count("\n", 0, match.start), match.text)
+        ReferenceUse(definitions[match.label], text.count("\n", 0, match.start), match.text)
         for match in _reference_matches(text, definitions)
         if match.label is not None
     )
