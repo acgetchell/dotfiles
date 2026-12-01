@@ -1,11 +1,12 @@
 """Shared Markdown citation context and explicit publication-year claims."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
-from html import unescape
 from html.entities import html5
 from string import punctuation
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -14,8 +15,7 @@ _BOUNDARY = re.compile(r"^(?:\s*$| {0,3}#{1,6}(?:[ \t]|$))")
 _LIST_ITEM = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+")
 _LINK_LABEL = re.compile(r"^ {0,3}\[(?!\^)((?:\\.|[^\[\]\\]){1,999})\]:[ \t]*(?:\n[ \t]*)?")
 _MARKDOWN_ESCAPE = re.compile(r"\\[" + re.escape(punctuation) + r"]|&(?:#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6})|[a-zA-Z][a-zA-Z0-9]*);")
-_EMPHASIS = re.compile(r"(?<!\w)(\*\*|__|\*|_)(\S(?:.*?\S)?)\1(?!\w)")
-_MASK_DELIMITERS = str.maketrans({"*": "+", "_": "x"})
+_DELIMITER_RUN = re.compile(r"\*+|_+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +138,17 @@ def _decode_escape(match: re.Match[str]) -> str:
     raw = match.group()
     if raw.startswith("\\"):
         return raw[1:]
-    return unescape(raw) if raw.startswith("&#") else html5.get(raw[1:], raw)
+    if not raw.startswith("&#"):
+        return html5.get(raw[1:], raw)
+    codepoint = int(raw[3:-1], 16) if raw[2] in "xX" else int(raw[2:-1])
+    return chr(codepoint) if 0 < codepoint <= 0x10FFFF and not 0xD800 <= codepoint <= 0xDFFF else "\N{REPLACEMENT CHARACTER}"
+
+
+def _link_destination(raw: str) -> str:
+    """Encode spaces, controls, and non-ASCII text without quoting existing percent escapes."""
+    raw = raw[1:-1] if raw.startswith("<") else raw
+    decoded = _MARKDOWN_ESCAPE.sub(_decode_escape, raw)
+    return re.sub(r"[^\x21-\x7e]+", lambda match: quote(match.group(), safe=""), decoded)
 
 
 def reference_definition_at(lines: Sequence[str], index: int) -> ReferenceDefinition | None:
@@ -175,7 +185,7 @@ def reference_definition_at(lines: Sequence[str], index: int) -> ReferenceDefini
             return None  # Same-line prose or an invalid title is ordinary text.
     return ReferenceDefinition(
         label=" ".join(match[1].casefold().split()),
-        destination=_MARKDOWN_ESCAPE.sub(_decode_escape, destination[1:-1] if destination.startswith("<") else destination),
+        destination=_link_destination(destination),
         title=title,
         start=index,
         end=index + text.count("\n", 0, end) + 1,
@@ -250,35 +260,70 @@ def _code_span_end(text: str, start: int) -> int:
     return opening_end
 
 
+@dataclass(frozen=True, slots=True)
+class _EmphasisOpener:
+    part: int
+    marker: str
+    length: int
+    can_close: bool
+
+
+def _append_delimiters(run: re.Match[str], parts: list[str], openers: list[_EmphasisOpener]) -> None:
+    """Pair CommonMark delimiter runs using their source flanks and original lengths."""
+    marker = run.group()[0]
+    length = len(run.group())
+    before = run.string[run.start() - 1] if run.start() else " "
+    after = run.string[run.end() : run.end() + 1] or " "
+    before_punct = before in punctuation or unicodedata.category(before)[0] in "PS"
+    after_punct = after in punctuation or unicodedata.category(after)[0] in "PS"
+    left = not after.isspace() and (not after_punct or before.isspace() or before_punct)
+    right = not before.isspace() and (not before_punct or after.isspace() or after_punct)
+    can_open = left and (marker == "*" or not right or before_punct)
+    can_close = right and (marker == "*" or not left or after_punct)
+
+    remaining = length
+    if can_close:
+        for index in reversed(range(len(openers))):
+            opener = openers[index]
+            if opener.marker != marker:
+                continue
+            if (opener.can_close or can_open) and (opener.length + length) % 3 == 0 and length % 3:
+                continue
+            used = min(len(parts[opener.part]), remaining)
+            parts[opener.part] = parts[opener.part][:-used]
+            remaining -= used
+            # Inner unmatched runs cannot cross this newly closed emphasis span.
+            del openers[index + 1 :]
+            if not parts[opener.part]:
+                openers.pop()
+            if not remaining:
+                break
+    if can_open and remaining:
+        openers.append(_EmphasisOpener(len(parts), marker, length, can_close))
+    parts.append(marker * remaining)
+
+
 def visible_label(text: str) -> str:
     """Decode label text and strip paired emphasis only at Markdown delimiters."""
     parts = []
-    syntax = []
+    openers: list[_EmphasisOpener] = []
     cursor = 0
     while cursor < len(text):
         if text[cursor] == "`":
             end = _code_span_end(text, cursor)
-            literal = text[cursor:end]
+            parts.append(text[cursor:end])
+            cursor = end
         elif escape := _MARKDOWN_ESCAPE.match(text, cursor):
             # Physical newlines anchor diagnostics to the original Markdown.
-            end, literal = escape.end(), _decode_escape(escape).replace("\n", " ")
+            parts.append(_decode_escape(escape).replace("\n", " "))
+            cursor = escape.end()
+        elif run := _DELIMITER_RUN.match(text, cursor):
+            _append_delimiters(run, parts, openers)
+            cursor = run.end()
         else:
             parts.append(text[cursor])
-            syntax.append(text[cursor])
             cursor += 1
-            continue
-        parts.append(literal)
-        syntax.append(literal.translate(_MASK_DELIMITERS))
-        cursor = end
-
-    rendered = "".join(parts)
-    cursor = 0
-    spans = []
-    for emphasis in _EMPHASIS.finditer("".join(syntax)):
-        spans.extend((rendered[cursor : emphasis.start()], rendered[emphasis.start(2) : emphasis.end(2)]))
-        cursor = emphasis.end()
-    spans.append(rendered[cursor:])
-    return "".join(spans)
+    return "".join(parts)
 
 
 def _label_end(text: str, start: int) -> int | None:
@@ -413,9 +458,7 @@ def inline_links(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tup
             start += 1
         end = _destination_end(text, start, inline=True)
         destination = text[start:end] if end is not None else ""
-        if destination.startswith("<"):
-            destination = destination[1:-1]
-        destination = _MARKDOWN_ESCAPE.sub(_decode_escape, destination)
+        destination = _link_destination(destination)
         links.append(
             InlineLink(
                 destination,
