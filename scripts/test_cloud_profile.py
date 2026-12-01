@@ -144,6 +144,13 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
     assert before == (tmp_path / "observations.jsonl").read_bytes()
     assert not retained.exists()
 
+    (tmp_path / "bin" / "rustc").write_text('#!/bin/sh\necho "rustc 1.60.0 (shadowed)"\n')
+    with pytest.raises(ValueError, match="correct PATH or unload the conflicting site module"):
+        cloud_profile.run_repository(profile, "provision", {})
+    assert retained.read_text() == pin
+    assert before == (tmp_path / "observations.jsonl").read_bytes()
+    retained.unlink()
+
     monkeypatch.setenv("OVERRIDE_PATH", str(checkout.resolve()))
     with pytest.raises(ValueError, match="rustup override unset --path") as caught:
         cloud_profile.run_repository(profile, "provision", {})

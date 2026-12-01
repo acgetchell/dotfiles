@@ -379,7 +379,7 @@ def prepare_rust(profile: RepositoryProfile, mode: Mode, results: list[dict[str,
     except (OSError, ValueError) as error:
         raise ValueError(f"{profile.name}: Rust {version} unavailable; {recovery}") from error
     if compiler.split()[:2] != [b"rustc", version.encode("ascii")] or not re.match(rb"cargo [0-9]", bundled) or cargo != bundled:
-        raise ValueError(f"{profile.name}: expected rustc {version} and its bundled Cargo; {recovery}")
+        raise ValueError(f"{profile.name}: expected rustc {version} and its bundled Cargo; correct PATH or unload the conflicting site module, then retry")
     return version
 
 
