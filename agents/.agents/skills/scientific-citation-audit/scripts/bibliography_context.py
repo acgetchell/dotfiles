@@ -256,6 +256,18 @@ def _block_boundary_at(text: str, newline: int) -> bool:
     return bool(_BOUNDARY.match(line) or _LIST_ITEM.match(line))
 
 
+def _inline_html_at(text: str, start: int) -> re.Match[str] | None:
+    """Limit inline HTML to one Markdown block so later links remain visible."""
+    token = _INLINE_HTML.match(text, start)
+    if token is not None:
+        newline = text.find("\n", start, token.end())
+        while newline >= 0:
+            if _block_boundary_at(text, newline):
+                return None
+            newline = text.find("\n", newline + 1, token.end())
+    return token
+
+
 def _code_span_end(text: str, start: int) -> int:
     """Consume matching backtick runs, or just an unmatched opening run."""
     opening_end = start + 1
@@ -348,7 +360,7 @@ def visible_label(text: str) -> VisibleLabel:
         elif autolink := _URI_AUTOLINK.match(text, cursor):
             parts.append(autolink.group()[1:-1])
             cursor = autolink.end()
-        elif tag := _INLINE_HTML.match(text, cursor):
+        elif tag := _inline_html_at(text, cursor):
             parts.append("")
             cursor = tag.end()
         else:
@@ -452,7 +464,7 @@ def _literal_inline_end(text: str, start: int) -> int | None:
     """Skip tokens whose contents cannot open or close a Markdown link label."""
     if text[start] == "`":
         return _code_span_end(text, start)
-    token = _MARKDOWN_ESCAPE.match(text, start) or _URI_AUTOLINK.match(text, start) or _INLINE_HTML.match(text, start)
+    token = _MARKDOWN_ESCAPE.match(text, start) or _URI_AUTOLINK.match(text, start) or _inline_html_at(text, start)
     return token.end() if token else None
 
 

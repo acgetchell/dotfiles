@@ -229,6 +229,15 @@ def test_quoted_html_bracket_preserves_outer_doi_link(target: str) -> None:
     assert entries[0].label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)
 
 
+def test_unclosed_inline_html_cannot_consume_the_next_paragraph() -> None:
+    document = "[10.1234/a <!--\n\n[10.1234/other](https://doi.org/10.1234/paper)\n-->](https://doi.org/10.1234/b)"
+    entries = MODULE.extract_entries(document)
+    assert [(entry.line, entry.doi.value, entry.label_conflicts) for entry in entries] == [
+        (3, "10.1234/paper", ("displayed DOI 10.1234/other on line 3 differs from linked DOI 10.1234/paper",)),
+        (4, "10.1234/b", ()),
+    ]
+
+
 @pytest.mark.parametrize("url_path", ["10.%31%32%33%34/other", "%31%30%2E1234%2Fother"])
 def test_resolver_registration_digits_are_decoded_before_comparing_names(url_path: str) -> None:
     (conflict,) = MODULE.extract_entries(f"[https://doi.org/{url_path}](https://doi.org/10.1234/paper)")
