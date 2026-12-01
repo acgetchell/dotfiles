@@ -53,6 +53,8 @@ _DOI_RESOLVER = r"(?ai:https?://(?:dx\.)?doi\.org/)"
 _DOI_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
 _DOI_URL = re.compile(_DOI_RESOLVER + r"([^\s?#]+)(?:[?#]\S*)?", re.IGNORECASE)
 _DOI_AUTOLINK = re.compile(r"<" + _DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
+_DOI_NAME = re.compile(r"10\.[0-9]{4,9}/.+")
+_DISPLAYED_DOI = re.compile(r"(?<![\w/])(?:" + _DOI_RESOLVER + r"(?P<path>\S+)|(?P<bare>10\.[0-9]{4,9}/\S+))")
 
 
 class AuditStatus(StrEnum):
@@ -94,10 +96,11 @@ class Doi:
         if any(char.isspace() for char in value):
             msg = f"DOI label contains whitespace: {raw!r}"
             raise ValueError(msg)
-        if not value.lower().startswith("10."):
+        doi = cls(value)
+        if not doi.name.startswith("10."):
             msg = f"DOI label must start with '10.': {raw!r}"
             raise ValueError(msg)
-        return cls(value=value)
+        return doi
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,13 +393,16 @@ def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple
     conflicts = []
     visible = visible_label(mask_images(label, parsed))
     linked = Doi(destination).identity
-    for match in re.finditer(r"(?<![\w/])(?:" + _DOI_RESOLVER + r")?(10\.\d{4,9}(?:/|%2f)\S+)", visible.text, re.IGNORECASE):
-        displayed = match[1]
-        if Doi.parse(match.group()).identity == linked:
+    for match in _DISPLAYED_DOI.finditer(visible.text):
+        try:
+            claim = Doi.parse(match.group())
+        except ValueError:
+            continue
+        if not _DOI_NAME.match(claim.name) or claim.identity == linked:
             continue
         if Doi.parse(trim_prose_doi(match.group())).identity != linked:
-            displayed = trim_prose_doi(displayed)
-            referring_line = text_line + visible.lines[match.start(1)] + 1
+            displayed = trim_prose_doi(match["path"] or match["bare"])
+            referring_line = text_line + visible.lines[match.start()] + 1
             conflicts.append(f"displayed DOI {displayed} on line {referring_line} differs from linked DOI {destination}")
 
     return conflicts

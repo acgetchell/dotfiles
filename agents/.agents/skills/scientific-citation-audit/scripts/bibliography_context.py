@@ -448,6 +448,14 @@ def _deactivate_outer_links(stack: list[_OpenBracket]) -> None:
         opening.active = False
 
 
+def _literal_inline_end(text: str, start: int) -> int | None:
+    """Skip tokens whose contents cannot open or close a Markdown link label."""
+    if text[start] == "`":
+        return _code_span_end(text, start)
+    token = _MARKDOWN_ESCAPE.match(text, start) or _URI_AUTOLINK.match(text, start) or _INLINE_HTML.match(text, start)
+    return token.end() if token else None
+
+
 def _link_matches(text: str, definitions: dict[str, str]) -> list[_LinkMatch]:
     """Parse inline structure in source order, skipping consumed code and targets."""
     matches = []
@@ -455,11 +463,8 @@ def _link_matches(text: str, definitions: dict[str, str]) -> list[_LinkMatch]:
     cursor = 0
     while cursor < len(text):
         char = text[cursor]
-        if char == "\\" and text[cursor + 1 : cursor + 2] in "\\`[]!" and cursor + 1 < len(text):
-            cursor += 2
-            continue
-        if char == "`":
-            cursor = _code_span_end(text, cursor)
+        if (end := _literal_inline_end(text, cursor)) is not None:
+            cursor = end
             continue
         if text[cursor : cursor + 2] == "![":
             stack.append(_OpenBracket(cursor + 1, image=True))

@@ -223,6 +223,21 @@ def test_unicode_lookalike_host_does_not_interrupt_destination_checks() -> None:
     assert not entry.label_conflicts
 
 
+@pytest.mark.parametrize("target", ["(https://doi.org/10.1234/paper)", "[id]\n\n[id]: https://doi.org/10.1234/paper"])
+def test_quoted_html_bracket_preserves_outer_doi_link(target: str) -> None:
+    entries = MODULE.extract_entries('[<span title="]">10.1234/other</span>]' + target)
+    assert entries[0].label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)
+
+
+@pytest.mark.parametrize("url_path", ["10.%31%32%33%34/other", "%31%30%2E1234%2Fother"])
+def test_resolver_registration_digits_are_decoded_before_comparing_names(url_path: str) -> None:
+    (conflict,) = MODULE.extract_entries(f"[https://doi.org/{url_path}](https://doi.org/10.1234/paper)")
+    assert conflict.label_conflicts == (f"displayed DOI {url_path} on line 1 differs from linked DOI 10.1234/paper",)
+    (matching,) = MODULE.extract_entries(f"[10.1234/other](https://doi.org/{url_path})")
+    assert matching.doi.name == "10.1234/other"
+    assert not matching.label_conflicts
+
+
 @pytest.mark.parametrize("reference_style", [False, True])
 def test_escaped_punctuation_in_doi_label_matches_the_visible_identifier(*, reference_style: bool) -> None:
     doi = "10.1234/foo_bar"
