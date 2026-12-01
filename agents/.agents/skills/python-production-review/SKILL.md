@@ -5,28 +5,33 @@ description: "Perform a broad Python production audit, or reconcile specialist e
 
 # Python Production Review
 
-Perform a production-readiness review without repeating focused specialist passes. Use orchestrated mode for final residual synthesis and standalone mode when this skill is invoked directly for a broad Python review.
+Synthesize specialist findings or perform a standalone Python production review.
 
 ## Choose The Mode
 
 ### Orchestrated Mode
 
-Use when `review-graph` or `python-review-orchestrator` supplies accepted focused
-review evidence.
+Use the handoff from the invoking coordinator.
 
 - Do not load the standalone checklist in orchestrated mode.
-- In a `review-graph` synthesis node, use this skill, the supplied handoff,
-  and accepted evidence only. Report missing integration evidence to the
-  coordinator; do not start a new source review.
 - Treat specialist findings and validation as established evidence.
 - Inspect cross-cutting integration and concerns that remain genuinely unowned.
 - Do not repeat API design, parsing, CLI, scientific, notebook, support-tooling, packaging, or test checklists.
-- In a `review-graph` synthesis node, remain read-only and evidence-only. Do not
-  edit, run validators, route work, load another review skill, or create
-  subagents. Return missing or stale validation as an exact blocker for the
-  coordinator.
-- Consume the compiler-produced compact `SynthesisBundle`; do not request or
-  load complete predecessor artifacts.
+
+#### Direct Python coordinator
+
+When `python-review-orchestrator` runs directly, use its per-specialist review
+trace and shared validation ledger as the synthesis handoff. Reconcile the
+recorded findings, fixes, and remaining integration risks. Follow the parent's
+validation workflow for any uncovered integration path.
+
+#### Review graph synthesis node
+
+When `review-graph` dispatches this node, consume the compiler-produced compact
+`SynthesisBundle` and only the accepted evidence it supplies. Remain read-only.
+Return missing integration evidence or stale validation as an exact blocker for
+the coordinator. Do not request full predecessor artifacts, inspect fresh source,
+edit, run validators, route work, load another review skill, or create subagents.
 
 ### Standalone Mode
 
@@ -115,12 +120,11 @@ synthesis mode, consume the accepted parent ledger without running or adding
 validators; return uncovered integration requirements to the coordinator as
 blockers. In standalone mode, create the ledger, reuse matching evidence, and
 add validation only for an uncovered integration path. In non-graph
-orchestrated mode, consume the parent ledger and follow its validation workflow
-for uncovered evidence. Rerun only after a relevant change invalidates the
-result, for a materially different configuration, or for explicit
-nondeterminism diagnosis. Do not run full CI solely because this is the final
-pass; follow repository requirements and escalate only when narrower
-non-overlapping coverage is insufficient.
+orchestrated mode, use the parent ledger and its
+[full CI rules](../python-review-orchestrator/references/check-routing.md#escalate-to-full-ci).
+Complete a user- or repository-required gate even after focused tests pass.
+Record their overlap once. Repeat optional validation for changed inputs,
+different configurations, or nondeterminism diagnosis.
 
 Key platform entries by the actual executor and distinguish native runs from
 focused emulation. Emulated boundary coverage cannot satisfy a native platform

@@ -75,6 +75,18 @@ def _word_count(paths: tuple[Path, ...]) -> int:
     return sum(len(path.read_text(encoding="utf-8").split()) for path in paths)
 
 
+def test_python_production_handoffs_match_the_invoking_coordinator() -> None:
+    skill = (SKILL_ROOT / "python-production-review/SKILL.md").read_text(encoding="utf-8")
+    before_graph, graph = skill.split("#### Review graph synthesis node")
+    direct = before_graph.split("#### Direct Python coordinator")[1]
+    workflow = (SKILL_ROOT / "python-review-orchestrator/references/standalone-workflow.md").read_text(encoding="utf-8")
+    for handoff in (direct, workflow):
+        assert "per-specialist review trace" in " ".join(handoff.split())
+        assert "shared validation ledger" in handoff
+    assert "SynthesisBundle" not in before_graph
+    assert "SynthesisBundle" in graph.split("### Standalone Mode")[0]
+
+
 @pytest.mark.parametrize(
     ("path", "router"),
     [

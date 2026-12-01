@@ -86,12 +86,22 @@ def read_view(root: Path, paths: list[str]) -> dict[str, bytes]:
     return contents
 
 
-def start_pass(skill_id: str, signature: str, files: list[InstructionFile], loaded: dict[str, str], *, invalidated: bool) -> PassState:
-    """Reuse previously acknowledged files unless the required view changed."""
+def view_signature(files: list[InstructionFile]) -> str:
+    """Bind the receipt to the ordered canonical paths and their complete contents."""
+    return digest(json.dumps([(file["path"], file["sha256"]) for file in files]).encode("ascii"))
+
+
+def start_pass(skill_id: str, signature: str, files: list[InstructionFile], loaded: dict[str, str], previous: PassState | None) -> PassState:
+    """Allow discovery to extend a completed, byte-identical ordered prefix."""
+    invalidated = previous is not None and previous["receipt"]["signature"] != signature
+    reload_all = invalidated
+    if previous is not None and invalidated and previous["token"] is None:
+        prefix_length = len(previous["receipt"]["files"])
+        reload_all = prefix_length >= len(files) or view_signature(files[:prefix_length]) != previous["receipt"]["signature"]
     for file in files:
         cached = loaded.get(file["path"]) == file["sha256"]
-        file["reread"] = cached and invalidated
-        if cached and not invalidated:
+        file["reread"] = cached and reload_all
+        if cached and not reload_all:
             file["status"] = "reused"
     return {"receipt": {"skill_id": skill_id, "signature": signature, "invalidated": invalidated, "files": files}, "offset": 0, "offered_end": 0, "token": None}
 
@@ -137,7 +147,12 @@ def restore_pass(raw: object, skill_id: str, signature: str, files: list[Instruc
             pending = (path, size)
         elif status == "loaded" and pending is not None:
             raise ValueError("Invalid instruction ledger delivery order")  # noqa: EM101
-    if saved_signature == signature and identities != [(file["path"], file["sha256"], file["bytes"]) for file in files]:
+    # A newly discovered reference changes the requested signature. The saved
+    # inventory must still agree with its own signature before prefix reuse.
+    current_sizes = {(file["path"], file["sha256"]): file["bytes"] for file in files}
+    if saved_signature != view_signature(cast("list[InstructionFile]", rows)) or any(
+        current_sizes.get((path, sha), size) != size for path, sha, size in identities
+    ):
         raise ValueError("Invalid instruction ledger file inventory")  # noqa: EM101
     if pending is None:
         valid = token is None and offset == 0 and end >= 0
@@ -203,7 +218,7 @@ def deliver_instructions(  # noqa: PLR0913 - explicit receipt identities and del
     files: list[InstructionFile] = [
         {"path": name, "sha256": digest(content), "bytes": len(content), "status": "pending", "reread": False} for name, content in contents.items()
     ]
-    signature = digest(json.dumps([(file["path"], file["sha256"]) for file in files]).encode("ascii"))
+    signature = view_signature(files)
     passes = ledger.get("passes")
     loaded = ledger.get("loaded")
     if not isinstance(passes, dict) or not isinstance(loaded, dict) or not all(isinstance(path, str) and isinstance(sha, str) for path, sha in loaded.items()):
@@ -216,7 +231,7 @@ def deliver_instructions(  # noqa: PLR0913 - explicit receipt identities and del
     else:
         changed = state is not None and state["receipt"]["signature"] != signature
         if state is None or changed or state["token"] is None:
-            state = start_pass(skill_id, signature, files, loaded, invalidated=changed)
+            state = start_pass(skill_id, signature, files, loaded, state)
             passes[skill_id] = state
     return offer_chunk(state, contents, chunk_bytes), ledger, state["receipt"]
 

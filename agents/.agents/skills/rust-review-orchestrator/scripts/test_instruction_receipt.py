@@ -45,7 +45,51 @@ def test_unchanged_pass_reuses_bodies_and_shared_references(tmp_path: Path) -> N
     assert [row["status"] for row in shared["files"]] == ["reused"]
 
 
-@pytest.mark.parametrize("change", ["body", "reference", "selection", "order", "scope", "context"])
+def test_nested_discovery_extends_completed_view_without_replay(tmp_path: Path) -> None:
+    paths = ["parser/SKILL.md", "parser/modeling.md", "shared/numeric.md"]
+    contents = [b"Read modeling.md", b"Read ../shared/numeric.md", b"numeric rules\n" * 1000]
+    for name, content in zip(paths, contents, strict=True):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(content)
+    ledger = {}
+    for count, content in enumerate(contents, start=1):
+        delivered, ledger, receipt = receive(tmp_path, paths[:count], ledger)
+        assert delivered == content
+        assert [row["status"] for row in receipt["files"]] == ["reused"] * (count - 1) + ["loaded"]
+        assert receipt["invalidated"] == (count > 1)
+        _, _, complete = receive(tmp_path, paths[:count], {})
+        assert receipt["signature"] == complete["signature"]
+
+
+def test_unacknowledged_chunk_cannot_complete_an_expanded_view(tmp_path: Path) -> None:
+    paths = ["body.md", "extra.md"]
+    for name in paths:
+        (tmp_path / name).write_bytes(name.encode())
+    step = partial(deliver_instructions, tmp_path, context="live", scope=SCOPE, skill_id="api", chunk_bytes=4)
+    first, ledger, _ = step(paths[:1], {})
+    assert first is not None
+    interrupted, ledger, _ = step(paths[:1], ledger, ack=first.token)
+    assert interrupted is not None
+    with pytest.raises(ValueError, match="does not match"):
+        step(paths, ledger, ack=interrupted.token)
+    delivered, _, receipt = receive(tmp_path, paths, ledger)
+    assert delivered == b"body.mdextra.md"
+    assert receipt["invalidated"]
+
+
+@pytest.mark.parametrize(("field", "invalid"), [("path", "other.md"), ("sha256", "0" * 64), ("bytes", 20)])
+def test_expansion_rejects_an_inconsistent_saved_prefix(tmp_path: Path, field: str, invalid: str | int) -> None:
+    paths = ["body.md", "extra.md"]
+    for name in paths:
+        (tmp_path / name).write_bytes(name.encode())
+    _, ledger, _ = receive(tmp_path, paths[:1], {})
+    ledger["passes"]["api"]["receipt"]["files"][0][field] = invalid
+    with pytest.raises(ValueError, match="Invalid instruction ledger file inventory"):
+        receive(tmp_path, paths, ledger)
+
+
+@pytest.mark.parametrize("change", ["body", "reference", "replacement", "removal", "order", "scope", "context"])
 def test_required_changes_force_complete_pass_reload(tmp_path: Path, change: str) -> None:
     paths = ["body.md", "reference.md"]
     for name in paths:
@@ -54,9 +98,11 @@ def test_required_changes_force_complete_pass_reload(tmp_path: Path, change: str
     context, scope = "live", SCOPE
     if change in {"body", "reference"}:
         (tmp_path / f"{change}.md").write_bytes(b"changed contract")
-    elif change == "selection":
+    elif change == "replacement":
         (tmp_path / "extra.md").write_bytes(b"new required reference")
-        paths.append("extra.md")
+        paths[-1] = "extra.md"
+    elif change == "removal":
+        paths.pop()
     elif change == "order":
         paths.reverse()
     elif change == "scope":

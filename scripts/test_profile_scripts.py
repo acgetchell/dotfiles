@@ -60,35 +60,71 @@ def test_shell_selects_only_a_usable_private_rust_toolchain(tmp_path: Path, shel
         assert result.stdout.splitlines() == [inherited_path, str(site_cargo), str(site_rust), "1"]
 
 
-@pytest.mark.parametrize("failed_probe", [None, "rustc", "cargo"])
-def test_rust_probe_failure_enters_repair_without_touching_host_tools(tmp_path: Path, failed_probe: str | None) -> None:
+@pytest.mark.parametrize(
+    ("pin", "site_versions", "failed_probe", "needs_install"),
+    [
+        ("1.85.0", ("1.85.0", "1.85.0"), None, False),
+        ("1.85.0", ("1.85.0", "1.85.0"), "rustc", True),
+        ("1.85.0", ("1.85.0", "1.85.0"), "cargo", True),
+        ("1.85.1", ("1.85.0", "1.85.1"), None, True),
+        ("1.85.1", ("1.85.1", "1.85.0"), None, False),
+        ("1.85.1", ("1.85.1", "1.85.1"), None, True),
+        ("1.85.0", ("1.85.0", "1.85.1"), None, True),
+    ],
+)
+def test_managed_rust_reuses_or_installs_checkout_pin(
+    tmp_path: Path, pin: str, site_versions: tuple[str, str], failed_probe: str | None, *, needs_install: bool
+) -> None:
+    compiler, cargo_version = site_versions
     checkout = tmp_path / "checkout with spaces"
     scripts, profiles, binaries = checkout / "bin", checkout / "profiles", tmp_path / "tools"
-    for directory in (scripts, profiles, binaries):
+    for directory in (scripts, profiles, binaries, checkout / "scripts"):
         directory.mkdir(parents=True)
     shutil.copy2(ROOT / "bin/linux-rust.sh", scripts)
     shutil.copy2(ROOT / "profiles/linux-cloud.env", profiles)
-    (scripts / "platform-profile.sh").write_text("select_profile() { :; }\n")
+    shutil.copy2(ROOT / "scripts/profile_rust.py", checkout / "scripts")
+    (checkout / "rust-toolchain.toml").write_text(f"[toolchain]\nchannel = '{pin}' # test checkout\n", encoding="utf-8")
+    uname = binaries / "uname"
+    uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n', encoding="utf-8")
+    uname.chmod(0o700)
+    installer = """#!/bin/sh
+set -eu
+printf '%s\\n' "$@" > "$REPAIR_MARKER"
+test "$CARGO_HOME" = "$DOTFILES_REVIEW_PREFIX/cargo"
+test "$RUSTUP_HOME" = "$DOTFILES_REVIEW_PREFIX/rustup"
+mkdir -p "$CARGO_HOME/bin"
+for tool in rustc cargo rustup; do
+    version="$6"
+    if [ "$tool" = rustup ]; then name=cargo; else name="$tool"; fi
+    if [ "$name" = cargo ] && [ "$version" = 1.85.1 ]; then version=1.85.0; fi
+    printf '#!/bin/sh\\necho "%s %s (fixture)"\\n' "$name" "$version" > "$CARGO_HOME/bin/$tool"
+    chmod +x "$CARGO_HOME/bin/$tool"
+done
+"""
     body = rf"""#!{sys.executable}
 import hashlib, os, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
+if name in ("rustc", "cargo") and os.environ.get("RUSTUP_AUTO_INSTALL") != "0":
+    sys.exit(99)
 if name == "rustc":
-    print("rustc 1.85.0 (fixture)")
+    print("rustc {compiler} (fixture)")
     sys.exit({3 if failed_probe == "rustc" else 0})
 if name == "cargo":
-    print("cargo 1.85.0 (fixture)")
+    print("cargo {cargo_version} (fixture)")
     sys.exit({3 if failed_probe == "cargo" else 0})
+if name == "rustup" and sys.argv[1:] == ["run", "{pin}", "cargo", "--version"]:
+    print("cargo 1.85.0 (fixture)")
 if name == "curl":
     output = Path(sys.argv[sys.argv.index("-o") + 1])
     if sys.argv[-3].endswith(".sha256"):
         output.write_text(hashlib.sha256((output.parent / "rustup-init").read_bytes()).hexdigest())
     else:
-        output.write_text('#!/bin/sh\nprintf repaired > "$REPAIR_MARKER"\n')
+        output.write_text({installer!r})
 elif name == "sha256sum":
     print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() + "  " + sys.argv[1])
 """
-    for name in ("rustc", "cargo", "curl", "sha256sum"):
+    for name in ("rustc", "cargo", "rustup", "curl", "sha256sum"):
         tool = binaries / name
         tool.write_text(body)
         tool.chmod(0o700)
@@ -109,9 +145,9 @@ elif name == "sha256sum":
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert marker.exists() is (failed_probe is not None)
-    if failed_probe is not None:
-        assert marker.read_text() == "repaired"
+    assert marker.exists() is needs_install
+    if needs_install:
+        assert marker.read_text().splitlines() == ["-y", "--no-modify-path", "--profile", "minimal", "--default-toolchain", pin]
 
 
 def test_doctor_checks_interactive_bash_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

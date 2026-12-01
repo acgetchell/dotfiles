@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from linux_review import source_identity
+from profile_rust import RustToolchain, checkout_toolchain
 from skills_install import SELECTORS
 
 if TYPE_CHECKING:
@@ -163,7 +165,9 @@ def environment_for(profile: RepositoryProfile, uv: Path, *, offline: bool) -> d
     environment["UV_PROJECT_ENVIRONMENT"] = str(profile.environment)
     environment["PATH"] = str(uv.parent) + os.pathsep + environment.get("PATH", os.defpath)
     if offline:
-        environment.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+        environment.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never", RUSTUP_AUTO_INSTALL="0")
+    if (profile.path / "rust-toolchain.toml").is_file():
+        environment.pop("RUSTUP_TOOLCHAIN", None)
     if profile.review_environment:
         cache = Path(os.environ.get("DOTFILES_REVIEW_CACHE", Path.home() / ".cache/dotfiles-review"))
         environment["UV_CACHE_DIR"] = str(cache / "uv")
@@ -223,7 +227,7 @@ def environment_lock(environment: Path) -> Generator[None]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], *, uv: Path) -> None:
+def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], *, uv: Path) -> bytes:
     """Retain command outcomes without leaking child output or credentials into receipts."""
     if os.name != "posix":
         msg = "Cloud lifecycle requires macOS or Linux"
@@ -256,6 +260,7 @@ def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: li
         elif mode != "provision" and ("offline" in diagnostic or "cache" in diagnostic):
             cause = "offline restoration needs missing cache/build inputs; run connected provisioning"
         raise ValueError(f"{profile.name}: {cause} (exit {child.returncode})")
+    return stdout
 
 
 def uv_pin(path: Path, name: str) -> str:
@@ -335,6 +340,49 @@ def select_uv(profile: RepositoryProfile, mode: Mode, pin: str, results: list[di
     return uv, install_uv(uv, pin, profile, results)
 
 
+def prepare_rustup(profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], uv: Path, toolchain: RustToolchain) -> None:
+    """Apply the checkout configuration with an explicit channel on every rustup version."""
+    version = toolchain.channel
+    try:
+        overrides = execute(["rustup", "override", "list"], profile, "doctor", results, uv=uv)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{profile.name}: cannot inspect rustup overrides for Rust {version}; check that rustup is installed") from error
+    # With a toolchain file at the checkout root only an override there takes precedence.
+    checkout = profile.path.resolve()
+    if any(row.rsplit(None, 1)[:1] == [os.fsencode(checkout)] for row in overrides.splitlines()):
+        recovery = shlex.join(["rustup", "override", "unset", "--path", str(checkout)])
+        raise ValueError(f"{profile.name}: directory override masks rust-toolchain.toml for Rust {version}; run {recovery} then connected cloud-provision")
+    if mode == "provision":
+        execute(["rustup", "toolchain", "install", "--no-self-update", version, *toolchain.install_options], profile, mode, results, uv=uv)
+
+
+def prepare_rust(profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], uv: Path) -> str:
+    """Provision the checkout's toolchain before native builds, or verify its site module."""
+    toolchain = checkout_toolchain(profile.path)
+    version = toolchain.channel
+    has_rustup = shutil.which("rustup", path=environment_for(profile, uv, offline=True)["PATH"]) is not None
+    if has_rustup:
+        prepare_rustup(profile, mode, results, uv, toolchain)
+    recovery = "run connected cloud-provision" if has_rustup else f"load the Rust {version} site module or install rustup and run connected cloud-provision"
+    try:
+        compiler = execute(["rustc", "--version"], profile, "doctor", results, uv=uv)
+        cargo = execute(["cargo", "--version"], profile, "doctor", results, uv=uv).strip()
+        if has_rustup:
+            cargo_probe = ["rustup", "run", version, "cargo", "--version"]
+        else:
+            sysroot = Path(os.fsdecode(execute(["rustc", "--print", "sysroot"], profile, "doctor", results, uv=uv).rstrip(b"\r\n")))
+            if not sysroot.is_absolute():
+                msg = "site compiler did not report an absolute sysroot"
+                raise ValueError(msg)
+            cargo_probe = [str(sysroot / "bin/cargo"), "--version"]
+        bundled = execute(cargo_probe, profile, "doctor", results, uv=uv).strip()
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{profile.name}: Rust {version} unavailable; {recovery}") from error
+    if compiler.split()[:2] != [b"rustc", version.encode("ascii")] or not re.match(rb"cargo [0-9]", bundled) or cargo != bundled:
+        raise ValueError(f"{profile.name}: expected rustc {version} and its bundled Cargo; correct PATH or unload the conflicting site module, then retry")
+    return version
+
+
 def run_repository(profile: RepositoryProfile, mode: Mode, report: dict[str, object]) -> None:
     """Check pins and preserve checkout identity across synchronization and tool probes."""
     just = shutil.which("just")
@@ -356,6 +404,8 @@ def run_repository(profile: RepositoryProfile, mode: Mode, report: dict[str, obj
         try:
             uv, version = select_uv(profile, mode, pin, results)
             report.update(uv=version, uv_executable=str(uv))
+            if (profile.path / "rust-toolchain.toml").is_file():
+                report["rust_required_version"] = prepare_rust(profile, mode, results, uv)
             arguments = sync_arguments(profile, mode)
             execute([str(uv), *arguments], profile, mode, results, uv=uv)
             if mode == "startup" and "--reinstall-package" in arguments:

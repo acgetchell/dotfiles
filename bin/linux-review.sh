@@ -58,17 +58,9 @@ if [[ "$stack_hard_kib" == unlimited ]] || (( stack_hard_kib > stack_limit_kib )
   ulimit -H -s "$stack_limit_kib"
 fi
 
-for tool in git bash zsh stow rustc cargo; do
+for tool in git bash zsh stow; do
   command -v "$tool" >/dev/null || fail "Required tool '$tool' unavailable. Load a site module or ask the environment owner to provide it; no checks were skipped."
 done
-# The full suite compiles edition-2024 Rust fixtures, even though bootstrap
-# installs prebuilt tooling binaries. Check before downloading or running tests.
-rust_identity="$(rustc --version 2>/dev/null)" \
-  || fail "Rust >= 1.85 required for offline review fixtures. Load a compatible site toolchain."
-[[ "$rust_identity" =~ ^rustc\ ([0-9]+)\.([0-9]+)\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?([[:space:]]|$) ]] \
-  || fail "Rust >= 1.85 required for offline review fixtures. Load a compatible site toolchain."
-(( 10#${BASH_REMATCH[1]} > 1 || (10#${BASH_REMATCH[1]} == 1 && 10#${BASH_REMATCH[2]} >= 85) )) \
-  || fail "Rust >= 1.85 required for offline review fixtures. Load a compatible site toolchain."
 
 tool_version() {
   local version_pattern='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
@@ -124,6 +116,15 @@ uv_version="$(sed -nE 's/^required-version = "==([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p'
 [[ "$uv_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid uv pin in pyproject.toml."
 uv_asset="uv-$architecture-unknown-linux-gnu.tar.gz"
 install_release uv "$uv_version" "https://github.com/astral-sh/uv/releases/download/$uv_version" "$uv_asset" "$uv_asset.sha256"
+rust_mode=check
+if [[ "$mode" == setup ]]; then rust_mode=setup; fi
+unset RUSTUP_TOOLCHAIN
+bash "$repository/bin/linux-rust.sh" "$rust_mode"
+if [[ -d "$DOTFILES_REVIEW_PREFIX/cargo/bin" ]]; then
+  export RUSTUP_HOME="$DOTFILES_REVIEW_PREFIX/rustup" CARGO_HOME="$DOTFILES_REVIEW_PREFIX/cargo"
+  export PATH="$CARGO_HOME/bin:$PATH"
+fi
+export RUSTUP_AUTO_INSTALL=0
 just_version="$(bash bin/resolve-just-version.sh justfile)"
 install_release just "$just_version" "https://github.com/casey/just/releases/download/$just_version" \
   "just-$just_version-$architecture-unknown-linux-musl.tar.gz" SHA256SUMS

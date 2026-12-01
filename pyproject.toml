@@ -28,6 +28,7 @@ override-dependencies = [
 
 [tool.research-repo-tools.toolchain]
 inherit-python = true
+inherit-rust = true
 
 [tool.research-repo-tools.toolchain.binaries]
 gitleaks = "8.30.1"
@@ -249,15 +250,15 @@ dev = [
   "PyYAML>=6.0",
   "pytest==9.2.0",
   "pytest-xdist==3.8.0",
-  "research-repo-tools[semgrep]==0.3.4",
+  "research-repo-tools[semgrep]==0.3.5",
   "ruff==0.17.6",
-  "ty==0.0.113",
+  "ty==0.0.115",
   "yamllint==1.38.0",
   "zizmor==1.33.1",
 ]
 tooling = [
     "markdown-it-py==4.3.0",
-    "research-repo-tools==0.3.4",
+    "research-repo-tools==0.3.5",
 ]
 
 [tool.uv.dependency-groups]

@@ -14,6 +14,10 @@ if [[ ! -d "$DOTFILES_DIR" ]]; then
   exit 1
 fi
 
+# Run rustup proxies from the checkout so they select its rust-toolchain.toml.
+cd "$DOTFILES_DIR"
+DOTFILES_DIR="$PWD"
+unset RUSTUP_TOOLCHAIN
 JUST_VERSION="$(bash "$DOTFILES_DIR/bin/resolve-just-version.sh" "$DOTFILES_DIR/justfile")"
 
 # 1. Homebrew
@@ -69,6 +73,7 @@ done
 
 # 5. Cargo-installed tools
 if command -v cargo >/dev/null 2>&1; then
+  cargo --version
   cargo_version_pattern='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
   install_cargo_tool() {
     local tool="$1"

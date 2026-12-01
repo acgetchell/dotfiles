@@ -1,6 +1,6 @@
 # Shared tooling adoption
 
-Dotfiles pins version 0.3.4 of the published [research-repo-tools](https://pypi.org/project/research-repo-tools/)
+Dotfiles pins version 0.3.5 of the published [research-repo-tools](https://pypi.org/project/research-repo-tools/)
 package for shared tooling. This repo owns policy, machine provisioning, fixtures,
 and skill protocols. See the [upstream repository](https://github.com/acgetchell/research-repo-tools).
 
@@ -24,7 +24,7 @@ files. The cloud startup launcher also fingerprints source while restoring a
 missing project environment. It runs on the base interpreter, so the shared
 Linux and cloud fingerprint implementation uses the standard library. It binds
 the parent index's gitlinks and the contents of checked-out submodules. The
-[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.4/docs/files-api.md#native-path-observations)
+[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.5/docs/files-api.md#native-path-observations)
 requires an installed package and leaves Git and submodule selection to the caller.
 The review graph's native Git-object identities and
 reuse policy remain its own protocol contract.
@@ -34,6 +34,7 @@ reuse policy remain its own protocol contract.
 | Capability | Dotfiles adoption |
 | --- | --- |
 | Python baseline | `inherit-python = true`; shared `python check` validates the mirrors as part of CI; `python-baseline-check` remains available separately |
+| Rust compiler | `inherit-rust = true` syncs the channel in the root `rust-toolchain.toml`. macOS bootstrap and Linux provisioning read that file. |
 | Python migration | `shared-python-plan VERSION` and `shared-python-update VERSION` run the target release through isolated uvx |
 | File selection | Shared inventory and bounded batches for Python, Markdown, YAML, actionlint, and Semgrep |
 | Python lint/type policy | Complete configured Ruff and ty checks over tracked/nonignored `.py` and `.pyi`, including fixtures; fixers retain the narrower safe scope |
@@ -45,7 +46,7 @@ reuse policy remain its own protocol contract.
 | Notebooks | Published inspection/advice/lint/cleanup/execution in the Jupyter skill; its consumer template prohibits dependency installs inside cells |
 | Reviews | Shared opt-in CodeRabbit wrapper defaults to verified `origin/main`; no review is sent merely by running CI |
 | Review-graph helpers | Public exact-byte hashing, subprocess, and index-preserving status/diff APIs; graph serialization and immutable publication retain their protocol contracts |
-| Dependabot | SHA-pinned v0.3.4 reusable workflow, byte-identical to the previously reviewed workflow. See [the rollout guide](../.github/DEPENDABOT.md). |
+| Dependabot | SHA-pinned v0.3.5 reusable workflow, byte-identical to the previously reviewed workflow. See [the rollout guide](../.github/DEPENDABOT.md). |
 
 ## Python authority and upgrades
 
@@ -75,7 +76,7 @@ The installed release supplies its Python requirement and development minor.
 Ruff and ty have no duplicated Python target pins. CI reads the selector; the
 host's unversioned Homebrew Python is independent of the uv project environment.
 
-When upstream publishes the desired Python baseline, run:
+Run these commands to adopt a specific RRT release and its Python and Rust pins.
 
 ```sh
 just shared-python-plan VERSION
@@ -86,8 +87,8 @@ just security
 ```
 
 Preview resolves a temporary candidate and may download packages or Python.
-Apply updates all direct shared-package pins, both Python mirrors, the lockfile,
-and the environment with upstream's recovery protocol. It runs outside the old
+Apply updates all direct shared-package pins, both Python mirrors, the Rust
+channel, the lockfile, and the environment with upstream's recovery protocol. It runs outside the old
 environment, so upgrading to Python 3.15 does not require editing dotfiles'
 Python literals by hand. Review the resulting diff.
 
@@ -106,15 +107,25 @@ source distribution lacks the native engine. The shared package pins
 `rust-just` to the version in `just_version`. A consumer test checks both
 the installed distribution and the executable.
 
-`just update-python-dependencies` selects Homebrew uv and invokes the published
+`just update-python-dependencies` provisions the currently declared tools before
+supplier discovery, so the updater can start with the committed compiler on a
+fresh machine. It selects Homebrew uv and invokes the published
 `deps update-python --all-projects --adopt-supplier tooling` command from an
 isolated environment built from the locked tooling group. It checks PyPI for a
 newer stable, non-yanked research-repo-tools release compatible with the declared
 Python range.
 An eligible release updates the supplier policy, both exact requirements (including
 the Semgrep extra), the root lock and the installed environment together.
-The same command updates root development pins. Dotfiles owns its Ruff, ty and
-pytest pins, which are newer than the v0.3.4 optional `python-tools` profile.
+With Rust inheritance enabled, the update also reconciles the channel in
+`rust-toolchain.toml` with the selected RRT release, even when RRT and Python
+are already current. Review the compiler change alongside the dependency diff.
+For an explicit target, `just shared-python-plan VERSION` previews the channel
+and `just shared-python-update VERSION` applies it. Linux `just update`
+provisions the committed compiler after pulling these changes. Dotfiles owns
+the Rust profile and any requested components or targets.
+
+The same dependency update advances root development pins. Dotfiles owns its Ruff, ty and
+pytest pins, which are newer than the v0.3.5 optional `python-tools` profile.
 New managed review helpers use the locked versions in a fresh directory. Notebook skill
 assets are consumer templates and are never synchronized as projects.
 `just python-sync` restores the locked environment. Native scan recipes and shared
@@ -130,7 +141,7 @@ The obsolete override-detection preflight has been removed. Each successful
 project update remains applied if a later project fails; inspect the diff and
 retry the same recipe after resolving the failure.
 
-The v0.3.4 updater skips the generated `.uv-cache/` and
+The v0.3.5 updater skips the generated `.uv-cache/` and
 `.research-repo-tools/` directories during supplier adoption. Ordinary
 updates can use `just update-python-dependencies` with those caches in place.
 
@@ -160,7 +171,7 @@ blanket `persist-credentials: false` policy, which remains in Semgrep. The share
 allowlist command covers reusable-workflow calls independently of zizmor's
 `forbidden-uses` audit.
 
-`just actions-check` invokes the installed v0.3.4 checker with no environment sync,
+`just actions-check` invokes the installed v0.3.5 checker with no environment sync,
 Python download, or network access. `.github/action-updates.toml` requires the
 `astral-sh/setup-uv` full SHAs and version comments in CI and zizmor to match.
 Both shared Actions checks scan `actions_inputs = .github/workflows`, matching
@@ -171,7 +182,7 @@ composite metadata paths to the checker scope and approval policy together.
 
 The macOS update includes the supplier check. Linux profile updates restore the
 checked-in lock. The reusable approval
-workflow is an independent SHA-pinned dependency. Its v0.3.4 workflow blob
+workflow is an independent SHA-pinned dependency. Its v0.3.5 workflow blob
 `23a810c620d0692b28c9bc535e3be699364ffcdb` matches the v0.3.1 blob, preserving
 the approval behavior on this upgrade. Required checks and reviews still gate
 merge; local validation does not establish hosted acceptance for the new pin.

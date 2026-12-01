@@ -11,15 +11,11 @@ import sys
 import time
 import tomllib
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
 import cloud_profile
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 PROFILE_UV_PIN = tomllib.loads((cloud_profile.ROOT / "pyproject.toml").read_text())["tool"]["uv"]["required-version"].removeprefix("==")
 
@@ -94,6 +90,99 @@ def mixed_inventory(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     prefix = tmp_path / "persistent tools"
     monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", str(prefix))
     return inventory, second, prefix / "uv/0.13.7/uv"
+
+
+def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pin = "1.99.1"
+    (checkout / "rust-toolchain.toml").write_text(
+        f'[toolchain]\nchannel = "{pin}"\nprofile = "minimal"\ncomponents = ["clippy", "rustfmt"]\ntargets = ["wasm32-wasip1"]\n', encoding="utf-8"
+    )
+    retained = tmp_path / "retained-rust"
+    monkeypatch.setenv("RETAINED_RUST", str(retained))
+    monkeypatch.setenv("RUSTUP_TOOLCHAIN", "stable")
+    for tool in ("rustup", "rustc", "cargo"):
+        binary = tmp_path / "bin" / tool
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, tomllib\nfrom pathlib import Path\n"
+            "assert 'RUSTUP_TOOLCHAIN' not in os.environ\n"
+            "state = Path(os.environ['RETAINED_RUST'])\n"
+            "tool = Path(sys.argv[0]).name\n"
+            "if tool == 'rustup' and sys.argv[1:] == ['override', 'list']:\n"
+            "    print(os.environ.get('OVERRIDE_PATH', Path.cwd().parent), 'stable', sep='\\t')\n"
+            "elif tool == 'rustup' and sys.argv[1:2] == ['run']:\n"
+            "    assert sys.argv[2:] == [state.read_text(), 'cargo', '--version']\n"
+            "    assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'\n"
+            "    print('cargo 1.99.0 (fixture)')\n"
+            "elif tool == 'rustup':\n"
+            f"    assert sys.argv[1:] == ['toolchain', 'install', '--no-self-update', '{pin}', '--profile=minimal', "
+            "'--component=clippy', '--component=rustfmt', '--target=wasm32-wasip1']\n"
+            "    assert 'UV_OFFLINE' not in os.environ\n"
+            "    config = tomllib.loads(Path('rust-toolchain.toml').read_text())['toolchain']\n"
+            "    state.write_text(config['channel'])\n"
+            "else:\n"
+            "    assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'\n"
+            "    print('cargo 1.99.0 (fixture)' if tool == 'cargo' else f'rustc {state.read_text()}')\n",
+            encoding="utf-8",
+        )
+        binary.chmod(0o700)
+
+    profile = cloud_profile.RepositoryProfile("fixture", checkout)
+    for mode in ("provision", "startup", "doctor"):
+        report = {}
+        cloud_profile.run_repository(profile, mode, report)
+        assert report["rust_required_version"] == pin
+        commands = [item["argv"][0] for item in report["commands"]]
+        prefix = ["rustup", "rustup", "rustc", "cargo", "rustup"] if mode == "provision" else ["rustup", "rustc", "cargo", "rustup"]
+        assert commands[: len(prefix)] == prefix
+        assert Path(commands[len(prefix)]).name == "uv"
+
+    retained.unlink()
+    before = (tmp_path / "observations.jsonl").read_bytes()
+    with pytest.raises(ValueError, match="run connected cloud-provision"):
+        cloud_profile.run_repository(profile, "startup", {})
+    assert before == (tmp_path / "observations.jsonl").read_bytes()
+    assert not retained.exists()
+
+    (tmp_path / "bin" / "rustc").write_text('#!/bin/sh\necho "rustc 1.60.0 (shadowed)"\n')
+    with pytest.raises(ValueError, match="correct PATH or unload the conflicting site module"):
+        cloud_profile.run_repository(profile, "provision", {})
+    assert retained.read_text() == pin
+    assert before == (tmp_path / "observations.jsonl").read_bytes()
+    retained.unlink()
+
+    monkeypatch.setenv("OVERRIDE_PATH", str(checkout.resolve()))
+    with pytest.raises(ValueError, match="rustup override unset --path") as caught:
+        cloud_profile.run_repository(profile, "provision", {})
+    assert str(checkout.resolve()) in str(caught.value)
+    assert pin in str(caught.value)
+    assert not retained.exists()
+
+
+def test_cloud_checkout_reuses_pinned_site_module_without_rustup(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    binaries = tmp_path / "bin"
+    git = shutil.which("git")
+    assert git is not None
+    (binaries / "git").symlink_to(git)
+    monkeypatch.setenv("PATH", str(binaries))
+    (checkout / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n', encoding="utf-8")
+    sysroot = tmp_path / "site rust"
+    (sysroot / "bin").mkdir(parents=True)
+    (binaries / "rustc").write_text(f'#!/bin/sh\nif [ "$1" = "--print" ]; then echo {shlex.quote(str(sysroot))}; else echo "rustc 1.99.1 (site)"; fi\n')
+    (binaries / "cargo").write_text('#!/bin/sh\necho "cargo 1.99.0 (site)"\n')
+    for tool in ("rustc", "cargo"):
+        (binaries / tool).chmod(0o700)
+    shutil.copy2(binaries / "cargo", sysroot / "bin/cargo")
+    profile = cloud_profile.RepositoryProfile("fixture", checkout)
+    for mode in ("provision", "startup", "doctor"):
+        report = {}
+        cloud_profile.run_repository(profile, mode, report)
+        assert report["rust_required_version"] == "1.99.1"
+    (binaries / "cargo").write_text('#!/bin/sh\necho "cargo 1.50.0 (unrelated)"\n')
+    before = (tmp_path / "observations.jsonl").read_bytes()
+    with pytest.raises(ValueError, match=r"expected rustc 1\.99\.1 and its bundled Cargo"):
+        cloud_profile.run_repository(profile, "provision", {})
+    assert before == (tmp_path / "observations.jsonl").read_bytes()
 
 
 def test_mixed_uv_pins_provision_and_restore_offline(

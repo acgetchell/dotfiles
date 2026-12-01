@@ -168,6 +168,210 @@ def test_extracts_markdown_link_destination_with_balanced_parentheses() -> None:
     assert entries[0].doi.value == "10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H"
 
 
+@pytest.mark.parametrize("reference_style", [False, True])
+def test_displayed_doi_disagreement_fails_cli_with_destination_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, reference_style: bool
+) -> None:
+    displayed, linked = "10.1016/S0550-3213(98)00692-0", "10.1093/biomet/57.1.97"
+    target = f"[paper]\n\n[paper]: https://doi.org/{linked}" if reference_style else f"(https://doi.org/{linked})"
+    title = "Monte Carlo sampling methods using Markov chains and their applications"
+    paper = tmp_path / "references.md"
+    paper.write_text(f"W. K. Hastings (1970). {title}. *Biometrika*, 57(1), 97\N{EN DASH}109.\n[doi:{displayed}]{target}\n", encoding="utf-8")
+    raw = {**metadata(title, family="Hastings", year=1970), "DOI": linked}
+    validate = MODULE.validate_entries
+    monkeypatch.setattr(MODULE, "validate_entries", lambda entries, timeout, score, **kwargs: validate(entries, timeout, score, lambda *_: raw, **kwargs))
+    assert MODULE.run([str(paper), "--json"]) == 1
+    row = json.loads(capsys.readouterr().out)["results"][0]
+    assert row["status"] == "MISMATCH"
+    assert row["line"] == 2
+    assert row["doi"] == linked
+    assert displayed in row["message"]
+    assert linked in row["message"]
+    assert row["title_score"] == row["author_score"] == 1
+    assert row["mismatched_fields"] == ["doi"]
+
+
+@pytest.mark.parametrize(
+    "label", ["Publisher article", "doi:10.1016/Part(98)", "https://doi.org/10.1016/part%2898%29", "**10.1016/part(98)**", "See **10.1016/part(98)**."]
+)
+def test_equivalent_and_descriptive_labels_preserve_bibliographic_checks(label: str) -> None:
+    (entry,) = MODULE.extract_entries(f"Shewchuk (1997). Robust predicates. [{label}](https://doi.org/10.1016/PART%2898%29)")
+    raw = {**metadata("Robust predicates"), "DOI": "10.1016/part(98)"}
+    assert MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw).status == MODULE.AuditStatus.OK
+
+
+def test_equivalent_structured_label_resolves_the_destination_spelling() -> None:
+    (entry,) = MODULE.extract_entries("DOI: [10.1234/Part(2)](https://doi.org/10.1234/part%282%29)")
+    assert entry.doi.value == "10.1234/part%282%29"
+    assert not entry.label_conflicts
+
+
+@pytest.mark.parametrize("target", ["(https://doi.org/10.1234/paper%3B)", "[id]\n\n[id]: https://doi.org/10.1234/paper%3B"])
+def test_resolved_formatted_label_is_checked_once_alongside_standalone_doi(target: str) -> None:
+    entries = MODULE.extract_entries(f"DOI: [**10.1234/paper;**]{target}\n\nDOI: [10.1234/standalone]")
+    assert [(entry.line, entry.doi.value) for entry in entries] == (
+        [(1, "10.1234/paper%3B"), (3, "10.1234/paper%3B"), (5, "10.1234/standalone")]
+        if target.startswith("[")
+        else [(1, "10.1234/paper%3B"), (3, "10.1234/standalone")]
+    )
+    assert not entries[0].label_conflicts
+
+
+def test_unicode_lookalike_host_does_not_interrupt_destination_checks() -> None:
+    (entry,) = MODULE.extract_entries("[https://do\u0130.org/10.1234/other](https://doi.org/10.1234/caf%C3%A9)")
+    assert entry.doi.name == "10.1234/caf\u00e9"
+    assert not entry.label_conflicts
+
+
+@pytest.mark.parametrize("target", ["(https://doi.org/10.1234/paper)", "[id]\n\n[id]: https://doi.org/10.1234/paper"])
+def test_quoted_html_bracket_preserves_outer_doi_link(target: str) -> None:
+    entries = MODULE.extract_entries('[<span title="]">10.1234/other</span>]' + target)
+    assert entries[0].label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)
+
+
+def test_unclosed_inline_html_cannot_consume_the_next_paragraph() -> None:
+    document = "[10.1234/a <!--\n\n[10.1234/other](https://doi.org/10.1234/paper)\n-->](https://doi.org/10.1234/b)"
+    entries = MODULE.extract_entries(document)
+    assert [(entry.line, entry.doi.value, entry.label_conflicts) for entry in entries] == [
+        (3, "10.1234/paper", ("displayed DOI 10.1234/other on line 3 differs from linked DOI 10.1234/paper",)),
+        (4, "10.1234/b", ()),
+    ]
+
+
+@pytest.mark.parametrize("boundary", ["---", " === ", "* * *", "_ _ _", "- - -"])
+def test_markdown_block_markers_end_inline_html_before_following_doi(boundary: str) -> None:
+    document = f"prefix <!--\n{boundary}\n[10.1234/other](https://doi.org/10.1234/paper)\n-->"
+    (entry,) = MODULE.extract_entries(document)
+    assert entry.label_conflicts == ("displayed DOI 10.1234/other on line 3 differs from linked DOI 10.1234/paper",)
+
+
+@pytest.mark.parametrize("line_break", ["<br>", "<BR />", '<br class="small">'])
+def test_html_break_separates_identifiers_on_the_same_source_line(line_break: str) -> None:
+    (entry,) = MODULE.extract_entries(f"[10.1234/paper{line_break}10.1234/other](https://doi.org/10.1234/paper)")
+    assert entry.label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)
+
+
+@pytest.mark.parametrize("url_path", ["10.%31%32%33%34/other", "%31%30%2E1234%2Fother"])
+def test_resolver_registration_digits_are_decoded_before_comparing_names(url_path: str) -> None:
+    (conflict,) = MODULE.extract_entries(f"[https://doi.org/{url_path}](https://doi.org/10.1234/paper)")
+    assert conflict.label_conflicts == (f"displayed DOI {url_path} on line 1 differs from linked DOI 10.1234/paper",)
+    (matching,) = MODULE.extract_entries(f"[10.1234/other](https://doi.org/{url_path})")
+    assert matching.doi.name == "10.1234/other"
+    assert not matching.label_conflicts
+
+
+@pytest.mark.parametrize("reference_style", [False, True])
+def test_escaped_punctuation_in_doi_label_matches_the_visible_identifier(*, reference_style: bool) -> None:
+    doi = "10.1234/foo_bar"
+    target = f"[paper]\n\n[paper]: https://doi.org/{doi}" if reference_style else f"(https://doi.org/{doi})"
+    entries = MODULE.extract_entries(r"Shewchuk (1997). Robust predicates. DOI: [10.1234/foo\_bar]" + target)
+    assert [(entry.line, entry.doi.value) for entry in entries] == ([(1, doi), (3, doi)] if reference_style else [(1, doi)])
+    raw = {**metadata("Robust predicates"), "DOI": doi}
+    assert MODULE.validate_entry(entries[0], 1, 0.45, lambda *_: raw).status == MODULE.AuditStatus.OK
+
+
+@pytest.mark.parametrize(
+    ("label", "doi"),
+    [
+        (r"10.1234/foo\*bar\*", "10.1234/foo*bar*"),
+        (r"**10.1234/foo\*bar\***", "10.1234/foo*bar*"),
+        ("10.1234/a&#95;b", "10.1234/a_b"),
+        ("10.1234/foo*bar*", "10.1234/foobar"),
+        ("10.1234/foo_bar_baz", "10.1234/foo_bar_baz"),
+        ("**10.1234/foo*bar*baz**", "10.1234/foobarbaz"),
+        ("10.1234/&ast;bar&ast;", "10.1234/*bar*"),
+        ("`10.1234/*bar*`", "10.1234/*bar*"),
+    ],
+)
+def test_literal_punctuation_in_formatted_doi_labels(label: str, doi: str) -> None:
+    (entry,) = MODULE.extract_entries(f"DOI: [{label}](https://doi.org/{doi})")
+    assert entry.doi.value == doi
+    assert not entry.label_conflicts
+
+
+@pytest.mark.parametrize("target", ["(https://doi.org/10.1234/a&#95;b)", "[id]\n\n[id]: https://doi.org/10.1234/a&#95;b"])
+def test_character_references_in_link_destinations_match_visible_doi(target: str) -> None:
+    entries = MODULE.extract_entries("[10.1234/a_b]" + target)
+    assert {entry.doi.value for entry in entries} == {"10.1234/a_b"}
+    assert all(not entry.label_conflicts for entry in entries)
+
+
+@pytest.mark.parametrize("target", ["(https://doi.org/10.1234/paper&#32;tail)", "[id]\n\n[id]: https://doi.org/10.1234/paper&#32;tail"])
+def test_decoded_destination_preserves_the_full_doi_when_reporting_a_conflict(target: str) -> None:
+    entries = MODULE.extract_entries("[10.1234/other]" + target)
+    assert {entry.doi.value for entry in entries} == {"10.1234/paper%20tail"}
+    assert entries[0].label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper%20tail",)
+
+
+def test_character_reference_in_destination_preserves_existing_url_escapes() -> None:
+    (entry,) = MODULE.extract_entries("[10.1234/caf&eacute;(2)](https://doi.org/10.1234/caf&eacute;%282%29)")
+    assert entry.doi.value == "10.1234/caf%C3%A9%282%29"
+    assert not entry.label_conflicts
+
+
+@pytest.mark.parametrize(
+    ("label", "displayed", "line"),
+    [
+        ("10.1234/foo`bar`", "10.1234/foobar", 1),
+        ("10.1234/foo` bar `", "10.1234/foobar", 1),
+        ("10.1234/foo`unclosed", "10.1234/foo`unclosed", 1),
+        ("10.1234/foo``a`b``", "10.1234/fooa`b", 1),
+        ('<em\n title="a > b">10.1234/other</em>', "10.1234/other", 2),
+        ("10.1234/foo&lt;em&gt;", "10.1234/foo<em>", 1),
+        ("10.1234/foo`<em>`", "10.1234/foo<em>", 1),
+    ],
+)
+def test_rendered_doi_reports_visible_text_and_physical_line(label: str, displayed: str, line: int) -> None:
+    (entry,) = MODULE.extract_entries(f"[{label}](https://doi.org/10.1234/foo)")
+    assert entry.label_conflicts == (f"displayed DOI {displayed} on line {line} differs from linked DOI 10.1234/foo",)
+
+
+def test_inline_html_in_label_preserves_matching_doi() -> None:
+    (entry,) = MODULE.extract_entries("[<em>10.1234/foo</em>](https://doi.org/10.1234/foo)")
+    assert not entry.label_conflicts
+
+
+@pytest.mark.parametrize(
+    ("label", "displayed"),
+    [
+        (r"10.1234/other\_paper", "10.1234/other_paper"),
+        (r"`10.1234/foo\_bar`", r"10.1234/foo\_bar"),
+        ("`10.1234/foo&#95;bar`", "10.1234/foo&#95;bar"),
+        (r"10.1234/foo\&#95;bar", "10.1234/foo&#95;bar"),
+    ],
+)
+def test_doi_conflict_reports_rendered_escapes_and_literal_code(label: str, displayed: str) -> None:
+    (entry,) = MODULE.extract_entries(f"[{label}](https://doi.org/10.1234/foo_bar)")
+    assert entry.label_conflicts == (f"displayed DOI {displayed} on line 1 differs from linked DOI 10.1234/foo_bar",)
+
+
+def test_legacy_resolver_in_visible_label_reports_wrong_doi() -> None:
+    (entry,) = MODULE.extract_entries("[http://dx.doi.org/10.1234/other](https://doi.org/10.1234/paper)")
+    assert entry.label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)
+
+
+@pytest.mark.parametrize("link", ["[10.1234/paper](https://doi.org/10.1234/paper{})", "[10.1234/paper][ref]\n\n[ref]: https://doi.org/10.1234/paper{}"])
+def test_doi_labels_respect_prose_and_encoded_punctuation(link: str) -> None:
+    prose = MODULE.extract_entries(link.format(";"))
+    assert {entry.doi.value for entry in prose} == {"10.1234/paper"}
+    assert not prose[0].label_conflicts
+    encoded = MODULE.extract_entries(link.format("%3B"))
+    assert {entry.doi.value for entry in encoded} == {"10.1234/paper%3B"}
+    assert encoded[0].label_conflicts == ("displayed DOI 10.1234/paper on line 1 differs from linked DOI 10.1234/paper%3B",)
+
+
+def test_encoded_destination_matches_literal_punctuation_in_label_and_metadata() -> None:
+    (entry,) = MODULE.extract_entries("Shewchuk (1997). Robust predicates. [10.1234/paper;](https://doi.org/10.1234/paper%3B)")
+    raw = {**metadata("Robust predicates"), "DOI": "10.1234/paper;"}
+    assert MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw).status == MODULE.AuditStatus.OK
+
+
+def test_hidden_image_description_makes_no_displayed_doi_claim() -> None:
+    doc = "Shewchuk. Robust predicates. (1997). ![See [doi:10.1234/other](https://doi.org/10.1234/paper)](figure.png)"
+    (entry,) = MODULE.extract_entries(doc)
+    assert MODULE.validate_entry(entry, 1, 0.45, lambda *_: metadata("Robust predicates")).status == MODULE.AuditStatus.OK
+
+
 def test_extracts_raw_url_with_trailing_period() -> None:
     """Raw DOI URLs tolerate prose trailing punctuation."""
     markdown = "- Shewchuk. https://doi.org/10.1007/PL00009321."
@@ -176,6 +380,28 @@ def test_extracts_raw_url_with_trailing_period() -> None:
 
     assert len(entries) == 1
     assert entries[0].doi.value == "10.1007/PL00009321"
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("See (https://doi.org/10.1234/example).", "10.1234/example"),
+        ("See [(https://doi.org/10.1234/example(part)).].", "10.1234/example(part)"),
+        ("See <https://doi.org/10.1234/example)>.", "10.1234/example)"),
+        ("[paper]: <https://doi.org/10.1234/example)>", "10.1234/example)"),
+    ],
+)
+def test_prose_delimiters_preserve_balanced_and_explicit_doi_suffixes(markdown: str, expected: str) -> None:
+    (entry,) = MODULE.extract_entries(markdown)
+    assert entry.doi.value == expected
+
+
+def test_doi_identity_only_folds_ascii_letters() -> None:
+    first, second = MODULE.extract_entries("[10.1234/STRASSE](https://doi.org/10.1234/stra%C3%9Fe) [article](https://doi.org/10.1234/strasse)")
+    assert first.doi.identity == "10.1234/stra\u00dfe"
+    assert second.doi.identity == "10.1234/strasse"
+    assert first.label_conflicts == ("displayed DOI 10.1234/STRASSE on line 1 differs from linked DOI 10.1234/stra%C3%9Fe",)
+    assert not second.label_conflicts
 
 
 def test_validation_flags_author_mismatch() -> None:
@@ -1146,6 +1372,33 @@ def test_direct_software_reconciliation_uses_the_supplied_doi_claim(tmp_path: Pa
     result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.45, lambda *_: raw)
     assert MODULE.reconcile_software(result, metadata, raw, citation).status == MODULE.AuditStatus.OK
     assert MODULE.reconcile_software(result, metadata, {**raw, "DOI": "10.1234/other"}, citation).status == MODULE.AuditStatus.MISMATCH
+
+
+@pytest.mark.parametrize(
+    ("destination", "claim", "expected"), [("a%2562", "a%62", "OK"), ("a%62", "ab", "MISMATCH"), ("ab", "ab", "MISMATCH"), ("a%2562", "ab", "MISMATCH")]
+)
+def test_cff_doi_is_a_literal_name_and_resolver_paths_decode_once(tmp_path: Path, destination: str, claim: str, expected: str) -> None:
+    cff = tmp_path / "CITATION.cff"
+    cff.write_text(CFF.replace(SOFTWARE_DOI, "10.1234/a%62"), encoding="utf-8")
+    citation = MODULE.SoftwareCitation.load(cff)
+    (entry,) = MODULE.extract_entries(f"[DOI](https://doi.org/10.1234/{destination})")
+    raw = {**software_metadata(), "DOI": f"10.1234/{claim}"}
+    result = MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw, citation=citation)
+    assert result.status.value == expected
+    assert citation.to_json_object()["doi"] == "10.1234/a%62"
+
+
+def test_bare_displayed_doi_keeps_literal_percent_sequences() -> None:
+    matching, conflicting = MODULE.extract_entries("[10.1234/a%62](https://doi.org/10.1234/a%2562) [10.1234/a%62](https://doi.org/10.1234/ab)")
+    assert matching.doi.name == "10.1234/a%62"
+    assert not matching.label_conflicts
+    assert conflicting.label_conflicts == ("displayed DOI 10.1234/a%62 on line 1 differs from linked DOI 10.1234/ab",)
+
+
+def test_resolver_query_and_fragment_are_separate_from_literal_doi_punctuation() -> None:
+    (entry,) = MODULE.extract_entries("[10.1234/a?b#c](https://doi.org/10.1234/a%3Fb%23c?download=1#page)")
+    assert entry.doi.name == "10.1234/a?b#c"
+    assert not entry.label_conflicts
 
 
 @pytest.mark.parametrize("link", SOFTWARE_LINKS)

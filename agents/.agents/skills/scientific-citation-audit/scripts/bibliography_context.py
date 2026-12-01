@@ -1,17 +1,33 @@
 """Shared Markdown citation context and explicit publication-year claims."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
+from html.entities import html5
 from string import punctuation
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-_BOUNDARY = re.compile(r"^(?:\s*$| {0,3}#{1,6}(?:[ \t]|$))")
+_BOUNDARY = re.compile(
+    r"^\s*$|^ {0,3}(?:#{1,6}(?:[ \t]|$)"  # Blank lines and ATX headings.
+    r"|(?:=+|-+)[ \t]*$"  # Setext underlines.
+    r"|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$)"  # Thematic breaks.
+)
 _LIST_ITEM = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+")
 _LINK_LABEL = re.compile(r"^ {0,3}\[(?!\^)((?:\\.|[^\[\]\\]){1,999})\]:[ \t]*(?:\n[ \t]*)?")
-_BACKSLASH_ESCAPE = re.compile(r"\\([" + re.escape(punctuation) + r"])")
+_MARKDOWN_ESCAPE = re.compile(r"\\[" + re.escape(punctuation) + r"]|&(?:#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6})|[a-zA-Z][a-zA-Z0-9]*);")
+_DELIMITER_RUN = re.compile(r"\*+|_+")
+_URI_AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>")
+_HTML_TAG_NAME = r"[a-zA-Z][a-zA-Z0-9-]*"
+_HTML_ATTRIBUTE = r"""[ \t\n]+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:[ \t\n]*=[ \t\n]*(?:'[^']*'|"[^"]*"|[^\s"'=<>`]+))?"""
+_INLINE_HTML = re.compile(
+    rf"<{_HTML_TAG_NAME}(?:{_HTML_ATTRIBUTE})*[ \t\n]*/?>|</{_HTML_TAG_NAME}[ \t\n]*>"
+    r"|<!--(?:>|->|[\s\S]*?-->)|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<![A-Z]+(?:[ \t\n]+[^>]*)?>"
+)
+_HTML_BREAK = re.compile(r"<br(?=[ \t\n/>])", re.ASCII | re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +49,9 @@ class ReferenceUse:
 
     destination: str
     line: int
+    text: str
+    start: int
+    end: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +64,7 @@ class InlineLink:
     end: int
     line: int
     text_line: int
+    visible_label: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +147,24 @@ def _title_end(text: str, start: int) -> int | None:
     return None
 
 
+def _decode_escape(match: re.Match[str]) -> str:
+    """Decode a single punctuation escape or complete CommonMark character reference."""
+    raw = match.group()
+    if raw.startswith("\\"):
+        return raw[1:]
+    if not raw.startswith("&#"):
+        return html5.get(raw[1:], raw)
+    codepoint = int(raw[3:-1], 16) if raw[2] in "xX" else int(raw[2:-1])
+    return chr(codepoint) if 0 < codepoint <= 0x10FFFF and not 0xD800 <= codepoint <= 0xDFFF else "\N{REPLACEMENT CHARACTER}"
+
+
+def _link_destination(raw: str) -> str:
+    """Encode spaces, controls, and non-ASCII text without quoting existing percent escapes."""
+    raw = raw[1:-1] if raw.startswith("<") else raw
+    decoded = _MARKDOWN_ESCAPE.sub(_decode_escape, raw)
+    return re.sub(r"[^\x21-\x7e]+", lambda match: quote(match.group(), safe=""), decoded)
+
+
 def reference_definition_at(lines: Sequence[str], index: int) -> ReferenceDefinition | None:
     """Parse a complete definition, preserving multiline labels and titles."""
     if not re.match(r"^ {0,3}\[", lines[index]):
@@ -161,7 +199,7 @@ def reference_definition_at(lines: Sequence[str], index: int) -> ReferenceDefini
             return None  # Same-line prose or an invalid title is ordinary text.
     return ReferenceDefinition(
         label=" ".join(match[1].casefold().split()),
-        destination=destination[1:-1] if destination.startswith("<") else destination,
+        destination=_link_destination(destination),
         title=title,
         start=index,
         end=index + text.count("\n", 0, end) + 1,
@@ -223,6 +261,18 @@ def _block_boundary_at(text: str, newline: int) -> bool:
     return bool(_BOUNDARY.match(line) or _LIST_ITEM.match(line))
 
 
+def _inline_html_at(text: str, start: int) -> re.Match[str] | None:
+    """Limit inline HTML to one Markdown block so later links remain visible."""
+    token = _INLINE_HTML.match(text, start)
+    if token is not None:
+        newline = text.find("\n", start, token.end())
+        while newline >= 0:
+            if _block_boundary_at(text, newline):
+                return None
+            newline = text.find("\n", newline + 1, token.end())
+    return token
+
+
 def _code_span_end(text: str, start: int) -> int:
     """Consume matching backtick runs, or just an unmatched opening run."""
     opening_end = start + 1
@@ -234,6 +284,101 @@ def _code_span_end(text: str, start: int) -> int:
         if len(closing.group()) == opening_end - start:
             return opening_end + closing.end()
     return opening_end
+
+
+@dataclass(frozen=True, slots=True)
+class _EmphasisOpener:
+    part: int
+    marker: str
+    length: int
+    can_close: bool
+
+
+def _append_delimiters(run: re.Match[str], parts: list[str], openers: list[_EmphasisOpener]) -> None:
+    """Pair CommonMark delimiter runs using their source flanks and original lengths."""
+    marker = run.group()[0]
+    length = len(run.group())
+    before = run.string[run.start() - 1] if run.start() else " "
+    after = run.string[run.end() : run.end() + 1] or " "
+    before_punct = before in punctuation or unicodedata.category(before)[0] in "PS"
+    after_punct = after in punctuation or unicodedata.category(after)[0] in "PS"
+    left = not after.isspace() and (not after_punct or before.isspace() or before_punct)
+    right = not before.isspace() and (not before_punct or after.isspace() or after_punct)
+    can_open = left and (marker == "*" or not right or before_punct)
+    can_close = right and (marker == "*" or not left or after_punct)
+
+    remaining = length
+    if can_close:
+        for index in reversed(range(len(openers))):
+            opener = openers[index]
+            if opener.marker != marker:
+                continue
+            if (opener.can_close or can_open) and (opener.length + length) % 3 == 0 and length % 3:
+                continue
+            used = min(len(parts[opener.part]), remaining)
+            parts[opener.part] = parts[opener.part][:-used]
+            remaining -= used
+            # Inner unmatched runs cannot cross this newly closed emphasis span.
+            del openers[index + 1 :]
+            if not parts[opener.part]:
+                openers.pop()
+            if not remaining:
+                break
+    if can_open and remaining:
+        openers.append(_EmphasisOpener(len(parts), marker, length, can_close))
+    parts.append(marker * remaining)
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleLabel:
+    """Rendered label and the zero-based physical source line of each character."""
+
+    text: str
+    lines: tuple[int, ...]
+
+
+def visible_label(text: str) -> VisibleLabel:
+    """Render inline label text while retaining source lines for DOI diagnostics."""
+    parts = []
+    first_lines = []
+    openers: list[_EmphasisOpener] = []
+    cursor = source_line = 0
+    while cursor < len(text):
+        start = cursor
+        first_line = source_line
+        if text[cursor] == "`":
+            end = _code_span_end(text, cursor)
+            span = text[cursor:end]
+            content = span.strip("`") or span
+            if content[:1] in (" ", "\n") and content[-1:] in (" ", "\n") and content.strip(" \n"):
+                first_line += int(content.startswith("\n"))
+                content = content[1:-1]
+            parts.append(content)
+            cursor = end
+        elif escape := _MARKDOWN_ESCAPE.match(text, cursor):
+            # Physical newlines anchor diagnostics to the original Markdown.
+            parts.append(_decode_escape(escape).replace("\n", " "))
+            cursor = escape.end()
+        elif run := _DELIMITER_RUN.match(text, cursor):
+            _append_delimiters(run, parts, openers)
+            cursor = run.end()
+        elif autolink := _URI_AUTOLINK.match(text, cursor):
+            parts.append(autolink.group()[1:-1])
+            cursor = autolink.end()
+        elif tag := _inline_html_at(text, cursor):
+            parts.append(" " if _HTML_BREAK.match(text, cursor) else "")
+            cursor = tag.end()
+        else:
+            parts.append(text[cursor])
+            cursor += 1
+        first_lines.append(first_line)
+        source_line += text.count("\n", start, cursor)
+    lines = []
+    for part, line in zip(parts, first_lines, strict=True):
+        for char in part:
+            lines.append(line)
+            line += int(char == "\n")
+    return VisibleLabel("".join(parts).replace("\n", " "), tuple(lines))
 
 
 def _label_end(text: str, start: int) -> int | None:
@@ -320,6 +465,14 @@ def _deactivate_outer_links(stack: list[_OpenBracket]) -> None:
         opening.active = False
 
 
+def _literal_inline_end(text: str, start: int) -> int | None:
+    """Skip tokens whose contents cannot open or close a Markdown link label."""
+    if text[start] == "`":
+        return _code_span_end(text, start)
+    token = _MARKDOWN_ESCAPE.match(text, start) or _URI_AUTOLINK.match(text, start) or _inline_html_at(text, start)
+    return token.end() if token else None
+
+
 def _link_matches(text: str, definitions: dict[str, str]) -> list[_LinkMatch]:
     """Parse inline structure in source order, skipping consumed code and targets."""
     matches = []
@@ -327,11 +480,8 @@ def _link_matches(text: str, definitions: dict[str, str]) -> list[_LinkMatch]:
     cursor = 0
     while cursor < len(text):
         char = text[cursor]
-        if char == "\\" and text[cursor + 1 : cursor + 2] in "\\`[]!" and cursor + 1 < len(text):
-            cursor += 2
-            continue
-        if char == "`":
-            cursor = _code_span_end(text, cursor)
+        if (end := _literal_inline_end(text, cursor)) is not None:
+            cursor = end
             continue
         if text[cursor : cursor + 2] == "![":
             stack.append(_OpenBracket(cursor + 1, image=True))
@@ -358,17 +508,27 @@ def inline_links(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tup
     definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
     text = "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(text.split("\n")))
     links = []
-    for match in _link_matches(text, {}):
+    matches = _link_matches(text, _definition_destinations(parsed))
+    images = [match for match in matches if match.image]
+    for match in matches:
+        if match.label is not None:
+            continue
         start = match.start + int(match.image) + len(match.text) + len("[](")
         while start < len(text) and text[start].isspace():
             start += 1
         end = _destination_end(text, start, inline=True)
         destination = text[start:end] if end is not None else ""
-        if destination.startswith("<"):
-            destination = destination[1:-1]
-        destination = _BACKSLASH_ESCAPE.sub(r"\1", destination)
+        destination = _link_destination(destination)
         links.append(
-            InlineLink(destination, match.text, match.start, match.end, text.count("\n", 0, start), text.count("\n", 0, match.start + int(match.image) + 1))
+            InlineLink(
+                destination,
+                match.text,
+                match.start,
+                match.end,
+                text.count("\n", 0, start),
+                text.count("\n", 0, match.start + int(match.image) + 1),
+                not match.image and not any(image.start < match.start < image.end for image in images),
+            )
         )
     return tuple(links)
 
@@ -409,7 +569,9 @@ def reference_uses(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]
     definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
     text = "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(lines))
     return tuple(
-        ReferenceUse(definitions[match.label], text.count("\n", 0, match.start)) for match in _reference_matches(text, definitions) if match.label is not None
+        ReferenceUse(definitions[match.label], text.count("\n", 0, match.start), match.text, match.start, match.end)
+        for match in _reference_matches(text, definitions)
+        if match.label is not None
     )
 
 

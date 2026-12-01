@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from linux_review import inventory, verify_rust_version
+from linux_review import inventory
 from skills_install import SKILLS, check_helper, default_helper_directory, inspect_links
 from stow_verify import Report, check_stowed_file
 
@@ -45,7 +45,6 @@ def check_profile() -> dict[str, object]:
     invalid.extend(name for name in ("python", "semgrep") if not report["scanner"][name]["pin_matches"])
     if invalid:
         raise ValueError(f"Missing or incorrectly pinned tools: {', '.join(invalid)}; rerun connected profile setup")
-    verify_rust_version(report["tools"]["rustc"]["identity"])
     expected = {name: report["tools"][name]["identity"] for name in ("uv", "just", "rustc", "cargo")}
     expected.update(git="", gh="")
     for shell in ("bash", "zsh"):

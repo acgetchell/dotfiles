@@ -1,6 +1,6 @@
 """Record a portable review environment and run explicit, credential-free checks."""
 
-__lazy_modules__ = ("argparse", "hashlib", "platform", "re", "shutil", "skills_install", "subprocess", "tempfile", "time", "tomllib")
+__lazy_modules__ = ("argparse", "hashlib", "platform", "profile_rust", "re", "shutil", "skills_install", "subprocess", "tempfile", "time", "tomllib")
 
 import argparse
 import hashlib
@@ -17,6 +17,7 @@ import tomllib
 from pathlib import Path
 from typing import TypedDict
 
+from profile_rust import pinned_rust_version
 from skills_install import inspect_links, link_skills
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -231,6 +232,14 @@ def inventory() -> EnvironmentInventory:
     """Record allowlisted host/tool fields, never the environment or credentials."""
     versions = tomllib.loads((REPOSITORY / "pyproject.toml").read_text())
     expected = {"uv": versions["tool"]["uv"]["required-version"].removeprefix("==")}
+    rust_version = pinned_rust_version(REPOSITORY)
+    bundled = command_output(["rustup", "run", rust_version, "cargo", "--version"])
+    if bundled == "unavailable":
+        sysroot = Path(command_output(["rustc", "--print", "sysroot"]))
+        if sysroot.is_absolute():
+            bundled = command_output([str(sysroot / "bin/cargo"), "--version"])
+    cargo = bundled.split()
+    expected.update(rustc=rust_version, cargo=cargo[1] if len(cargo) >= 2 and cargo[0] == "cargo" else "unavailable")
     just = shutil.which("just")
     for name in ("just", "dprint", "rumdl"):
         expected[name] = command_output([just, "--evaluate", f"{name}_version"]) if just is not None else "unavailable"
@@ -240,12 +249,17 @@ def inventory() -> EnvironmentInventory:
         lines = command_output([executable, "--version"]).splitlines() if executable is not None else []
         identity = next(iter(lines), "unavailable")
         match = re.search(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", identity)
+        pin_matches = name not in expected or bool(match and match.group() == expected[name])
+        if name == "rustc":
+            pin_matches = identity.split()[:2] == [name, rust_version]
+        elif name == "cargo":
+            pin_matches = expected[name] != "unavailable" and match is not None and identity == bundled
         tools[name] = {
             "executable": executable,
             "identity": identity,
             "expected_version": expected.get(name),
             "available": executable is not None and identity != "unavailable",
-            "pin_matches": name not in expected or bool(match and match.group() == expected[name]),
+            "pin_matches": pin_matches,
         }
     return {
         "schema_version": 1,
@@ -260,14 +274,6 @@ def inventory() -> EnvironmentInventory:
         "scanner": scanner_inventory(),
         "verification_scope": "this host only; cloud and HPC require separate native runs",
     }
-
-
-def verify_rust_version(identity: str) -> None:
-    """Require the minimum compiler version used by the offline Rust fixtures."""
-    version = re.match(r"rustc ([0-9]+)\.([0-9]+)\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\s|$)", identity)
-    if version is None or (int(version.group(1)), int(version.group(2))) < (1, 85):
-        msg = "Rust >= 1.85 required for offline review fixtures. Load a compatible site toolchain."
-        raise ValueError(msg)
 
 
 def install_skills(destination: Path) -> None:
@@ -316,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("setup", "check", "smoke", "probe"))
     args = parser.parse_args(argv)
+    os.environ["RUSTUP_AUTO_INSTALL"] = "0"
     # uv prepends the Python environment, whose transitive tools can shadow our pins.
     if prefix := os.environ.get("DOTFILES_REVIEW_PREFIX", ""):
         existing_path = os.environ.get("PATH", "")
@@ -341,7 +348,6 @@ def main(argv: list[str] | None = None) -> int:
         if missing:
             msg = f"Required tools unavailable or incorrectly pinned: {', '.join(missing)}. Load site modules or rerun connected setup."
             raise ValueError(msg)
-        verify_rust_version(tools["rustc"]["identity"])
         destination = Path(os.environ.get("DOTFILES_REVIEW_SKILLS_DIR", SKILLS))
         if args.mode == "setup":
             install_skills(destination)

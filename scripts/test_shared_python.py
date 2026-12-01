@@ -5,12 +5,35 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from importlib.metadata import metadata
 from pathlib import Path
 
 import pytest
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+
+
+def test_published_supplier_detects_rust_drift_against_the_dotfiles_pin(tmp_path: Path) -> None:
+    """The release itself reports the authoritative channel without downloading or repairing tools."""
+    for name in ("pyproject.toml", ".python-version", "rust-toolchain.toml"):
+        shutil.copy2(REPOSITORY / name, tmp_path)
+    pin = tmp_path / "rust-toolchain.toml"
+    expected = tomllib.loads(pin.read_text(encoding="utf-8"))["toolchain"]["channel"]
+    pin.write_text('[toolchain]\nchannel = "1.0.0"\n', encoding="utf-8")
+    command = shutil.which("research-repo-tools")
+    assert command is not None
+    result = subprocess.run(  # noqa: S603 - installed release and isolated consumer files.
+        [command, "--root", str(tmp_path), "toolchain", "check", "--tool", "cargo", "--json"],
+        env={**os.environ, "RESEARCH_REPO_TOOLS_HOME": str(tmp_path / "cache")},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 1, result.stderr
+    (drift,) = [row for row in json.loads(result.stdout) if row["name"] == "rust-toolchain.toml"]
+    assert (drift["actual"], drift["required"], drift["ok"]) == ("1.0.0", expected, False)
 
 
 @pytest.mark.parametrize("drift", [None, "selector", "requirement"])
