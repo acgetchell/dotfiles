@@ -238,6 +238,26 @@ def _code_span_end(text: str, start: int) -> int:
     return opening_end
 
 
+def unescape_label(text: str) -> str:
+    """Decode Markdown punctuation escapes in link text, preserving literal code spans."""
+    if "\\" not in text:
+        return text
+    parts = []
+    cursor = 0
+    while cursor < len(text):
+        if text[cursor] == "`":
+            end = _code_span_end(text, cursor)
+            parts.append(text[cursor:end])
+            cursor = end
+        elif escape := _BACKSLASH_ESCAPE.match(text, cursor):
+            parts.append(escape[1])
+            cursor = escape.end()
+        else:
+            parts.append(text[cursor])
+            cursor += 1
+    return "".join(parts)
+
+
 def _label_end(text: str, start: int) -> int | None:
     """A reference label ends at its first unescaped closing bracket."""
     for index in range(start + 1, len(text)):

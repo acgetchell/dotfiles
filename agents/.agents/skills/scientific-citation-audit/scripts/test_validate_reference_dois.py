@@ -206,6 +206,22 @@ def test_equivalent_structured_label_resolves_the_destination_spelling() -> None
     assert not entry.label_conflicts
 
 
+@pytest.mark.parametrize("reference_style", [False, True])
+def test_escaped_punctuation_in_doi_label_matches_the_visible_identifier(*, reference_style: bool) -> None:
+    doi = "10.1234/foo_bar"
+    target = f"[paper]\n\n[paper]: https://doi.org/{doi}" if reference_style else f"(https://doi.org/{doi})"
+    entries = MODULE.extract_entries(r"Shewchuk (1997). Robust predicates. DOI: [10.1234/foo\_bar]" + target)
+    assert [(entry.line, entry.doi.value) for entry in entries] == ([(1, doi), (3, doi)] if reference_style else [(1, doi)])
+    raw = {**metadata("Robust predicates"), "DOI": doi}
+    assert MODULE.validate_entry(entries[0], 1, 0.45, lambda *_: raw).status == MODULE.AuditStatus.OK
+
+
+@pytest.mark.parametrize(("label", "displayed"), [(r"10.1234/other\_paper", "10.1234/other_paper"), (r"`10.1234/foo\_bar`", r"10.1234/foo\_bar")])
+def test_doi_conflict_reports_rendered_escapes_and_literal_code(label: str, displayed: str) -> None:
+    (entry,) = MODULE.extract_entries(f"[{label}](https://doi.org/10.1234/foo_bar)")
+    assert entry.label_conflicts == (f"displayed DOI {displayed} on line 1 differs from linked DOI 10.1234/foo_bar",)
+
+
 def test_legacy_resolver_in_visible_label_reports_wrong_doi() -> None:
     (entry,) = MODULE.extract_entries("[http://dx.doi.org/10.1234/other](https://doi.org/10.1234/paper)")
     assert entry.label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)

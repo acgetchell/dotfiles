@@ -34,6 +34,7 @@ from bibliography_context import (
     reference_definition,
     reference_definitions,
     reference_uses,
+    unescape_label,
 )
 
 if TYPE_CHECKING:
@@ -375,10 +376,11 @@ def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple
     visible = mask_images(label, parsed)
     # Strip paired Markdown emphasis around an identifier, keeping suffix underscores.
     visible = re.sub(r"(?<!\w)(\*\*|__|\*|_)(\S(?:.*?\S)?)\1(?!\w)", r"\2", visible)
+    visible = unescape_label(visible)
     visible = _DOI_AUTOLINK.sub(r"https://doi.org/\1", visible)
     linked = Doi(destination).identity
     for match in re.finditer(r"(?<![\w/])(?:" + _DOI_RESOLVER + r")?(10\.\d{4,9}(?:/|%2f)[^\s`]+)", visible, re.IGNORECASE):
-        displayed = re.sub(r"\\([()])", r"\1", match[1])
+        displayed = match[1]
         if Doi(displayed).identity == linked:
             continue
         displayed = trim_raw_url_doi(displayed)
@@ -431,7 +433,7 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
         if idx in definition_content:
             candidates = [raw for text in definition_content[idx] for raw in doi_candidates_from_line(text)]
         else:
-            candidates = [*link_content.get(idx, []), *(match[1] for match in _structured_doi_matches(line)), *doi_candidates_from_line(residual_lines[idx])]
+            candidates = [*link_content.get(idx, []), *(doi for _, doi in _structured_doi_matches(line)), *doi_candidates_from_line(residual_lines[idx])]
         for raw in candidates:
             try:
                 doi = Doi.parse(trim_raw_url_doi(raw))
@@ -459,18 +461,20 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
     return entries
 
 
-def _structured_doi_matches(line: str) -> list[re.Match[str]]:
-    """Retain explicit DOI labels even when their inline links are consumed."""
-    return [*re.finditer(r"DOI:\s*\[([^\]]+)\]", line, flags=re.IGNORECASE), *re.finditer(r"DOI:\s*<https://doi\.org/([^>]+)>", line, flags=re.IGNORECASE)]
+def _structured_doi_matches(line: str) -> list[tuple[re.Match[str], str]]:
+    """Pair source spans with displayed DOI labels or literal resolver autolinks."""
+    labels = re.finditer(r"DOI:\s*\[((?:\\.|[^\\\]])+)\]", line, flags=re.IGNORECASE)
+    autolinks = re.finditer(r"DOI:\s*<" + _DOI_RESOLVER + r"([^>]+)>", line, flags=re.IGNORECASE)
+    return [(match, unescape_label(match[1])) for match in labels] + [(match, match[1]) for match in autolinks]
 
 
 def doi_candidates_from_line(line: str) -> list[str]:
     """Extract raw DOI candidates from one Markdown line."""
     structured = _structured_doi_matches(line)
-    candidates: list[str] = [match[1] for match in structured]
+    candidates = [doi for _, doi in structured]
     inline, line = extract_inline_dois(line)
     candidates.extend(raw for values in inline.values() for raw in values)
-    for match in sorted(structured, key=lambda match: match.start(), reverse=True):
+    for match, _ in sorted(structured, key=lambda item: item[0].start(), reverse=True):
         line = line[: match.start()] + " " * (match.end() - match.start()) + line[match.end() :]
     if "doi.org/" in line.casefold():
         candidates.extend(raw_doi_urls(line))

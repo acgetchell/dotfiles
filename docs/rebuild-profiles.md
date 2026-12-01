@@ -108,11 +108,12 @@ select its existing private review environment with `review-environment = true`.
 Optional tool recipes must already exist in the owning repository and honor the
 chosen lifecycle: provisioning may install tools, checks must only inspect them.
 
-For each checkout with a `rust-toolchain.toml`, connected provisioning runs
-rustup in that checkout before the first dependency build. This installs its
-selected channel, components, and targets. Repositories that adopt the same
-RRT Rust pin share the installed compiler. Startup and doctor verify the
-selected compiler and Cargo with automatic downloads disabled.
+For a cloud checkout with a `rust-toolchain.toml`, set `toolchain.channel` to
+an exact stable Rust release in `X.Y.Z` form. Connected provisioning installs
+that release and the checkout's requested components and targets before the
+first dependency build. Repositories that inherit the same RRT pin share the
+installed compiler. The exact version lets startup and doctor verify the same
+compiler and its bundled Cargo with downloads disabled.
 
 ```sh
 just cloud-provision target/cloud-inventory.toml
