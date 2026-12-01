@@ -238,6 +238,19 @@ def test_unclosed_inline_html_cannot_consume_the_next_paragraph() -> None:
     ]
 
 
+@pytest.mark.parametrize("boundary", ["---", " === ", "* * *", "_ _ _", "- - -"])
+def test_markdown_block_markers_end_inline_html_before_following_doi(boundary: str) -> None:
+    document = f"prefix <!--\n{boundary}\n[10.1234/other](https://doi.org/10.1234/paper)\n-->"
+    (entry,) = MODULE.extract_entries(document)
+    assert entry.label_conflicts == ("displayed DOI 10.1234/other on line 3 differs from linked DOI 10.1234/paper",)
+
+
+@pytest.mark.parametrize("line_break", ["<br>", "<BR />", '<br class="small">'])
+def test_html_break_separates_identifiers_on_the_same_source_line(line_break: str) -> None:
+    (entry,) = MODULE.extract_entries(f"[10.1234/paper{line_break}10.1234/other](https://doi.org/10.1234/paper)")
+    assert entry.label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)
+
+
 @pytest.mark.parametrize("url_path", ["10.%31%32%33%34/other", "%31%30%2E1234%2Fother"])
 def test_resolver_registration_digits_are_decoded_before_comparing_names(url_path: str) -> None:
     (conflict,) = MODULE.extract_entries(f"[https://doi.org/{url_path}](https://doi.org/10.1234/paper)")
