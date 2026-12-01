@@ -17,11 +17,13 @@ profiles.
 
 The host must provide Bash, Git, Zsh, GNU Stow, and a native linker. Zsh runs
 the native timing suite and Stow runs the isolated link integration tests.
-Connected setup reads `rust-toolchain.toml` and reuses an available rustup
-installation if the active compiler matches the pin and Cargo matches the
-binary shipped with that toolchain. Otherwise it installs
-the toolchain under `DOTFILES_REVIEW_PREFIX`. Offline checks require the
-pinned versions before launching the suite. Connected provisioning also
+Connected setup reads `rust-toolchain.toml` and reuses an active compiler
+that matches the exact pin and its bundled Cargo. For a site module without
+rustup, it checks Cargo against the binary in `$(rustc --print sysroot)/bin`.
+When the pair is missing or mismatched, setup installs the checkout's toolchain
+under `DOTFILES_REVIEW_PREFIX`. The review fixture declares Rust 1.85 as its
+minimum. Repo builds and offline checks use the checkout pin even when that
+minimum is lower. Connected provisioning also
 needs curl, tar, unzip, sha256sum, getconf, standard Unix utilities, and HTTPS CA
 certificates. Load approved modules or ask the environment owner to supply base
 tools. The installer does not run sudo, install system packages, or install a

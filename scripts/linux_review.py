@@ -234,6 +234,10 @@ def inventory() -> EnvironmentInventory:
     expected = {"uv": versions["tool"]["uv"]["required-version"].removeprefix("==")}
     rust_version = pinned_rust_version(REPOSITORY)
     bundled = command_output(["rustup", "run", rust_version, "cargo", "--version"])
+    if bundled == "unavailable":
+        sysroot = Path(command_output(["rustc", "--print", "sysroot"]))
+        if sysroot.is_absolute():
+            bundled = command_output([str(sysroot / "bin/cargo"), "--version"])
     cargo = bundled.split()
     expected.update(rustc=rust_version, cargo=cargo[1] if len(cargo) >= 2 and cargo[0] == "cargo" else "unavailable")
     just = shutil.which("just")

@@ -256,6 +256,28 @@ def test_character_reference_in_destination_preserves_existing_url_escapes() -> 
 
 
 @pytest.mark.parametrize(
+    ("label", "displayed", "line"),
+    [
+        ("10.1234/foo`bar`", "10.1234/foobar", 1),
+        ("10.1234/foo` bar `", "10.1234/foobar", 1),
+        ("10.1234/foo`unclosed", "10.1234/foo`unclosed", 1),
+        ("10.1234/foo``a`b``", "10.1234/fooa`b", 1),
+        ('<em\n title="a > b">10.1234/other</em>', "10.1234/other", 2),
+        ("10.1234/foo&lt;em&gt;", "10.1234/foo<em>", 1),
+        ("10.1234/foo`<em>`", "10.1234/foo<em>", 1),
+    ],
+)
+def test_rendered_doi_reports_visible_text_and_physical_line(label: str, displayed: str, line: int) -> None:
+    (entry,) = MODULE.extract_entries(f"[{label}](https://doi.org/10.1234/foo)")
+    assert entry.label_conflicts == (f"displayed DOI {displayed} on line {line} differs from linked DOI 10.1234/foo",)
+
+
+def test_inline_html_in_label_preserves_matching_doi() -> None:
+    (entry,) = MODULE.extract_entries("[<em>10.1234/foo</em>](https://doi.org/10.1234/foo)")
+    assert not entry.label_conflicts
+
+
+@pytest.mark.parametrize(
     ("label", "displayed"),
     [
         (r"10.1234/other\_paper", "10.1234/other_paper"),

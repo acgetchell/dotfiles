@@ -37,8 +37,9 @@ optional. Cargo and GitHub CLI lookup work without Homebrew. No credential or
 global agent instruction file is created.
 
 Linux setup reads the Rust compiler version from the checkout's
-`rust-toolchain.toml`. It reuses an available rustup installation when
-`rustc` matches that version and Cargo matches the toolchain's bundled Cargo.
+`rust-toolchain.toml`. It reuses a rustup installation or an administrator's
+module when `rustc` matches that version and Cargo matches the toolchain's
+bundled Cargo. A module can provide the pair in the compiler's sysroot.
 Otherwise it provisions the toolchain
 under `DOTFILES_REVIEW_PREFIX`. The profile doctor checks both versions.
 

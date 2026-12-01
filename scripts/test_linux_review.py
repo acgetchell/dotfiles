@@ -197,6 +197,26 @@ def test_root_python_selector_is_shared_by_tooling_and_scanner(linux_boundary: d
     assert all(selector == root_python for selector, _ in observations)
 
 
+def test_pinned_site_module_without_rustup(linux_boundary: dict[str, str], tmp_path: Path) -> None:
+    """A site compiler and its bundled Cargo work for setup and offline inventory."""
+    tools = Path(linux_boundary["PATH"])
+    (tools / "rustup").unlink()
+    sysroot = tmp_path / "site module"
+    (sysroot / "bin").mkdir(parents=True)
+    shutil.copy2(tools / "cargo", sysroot / "bin/cargo")
+    executable(tools / "rustc", f'if [[ "$*" == "--print sysroot" ]]; then echo {shlex.quote(str(sysroot))}; else echo "rustc {RUST_PIN} (site)"; fi')
+    setup = run_installer(linux_boundary)
+    assert setup.returncode == 0, setup.stderr
+    assert "rustup-init" not in Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
+    linux_boundary["BLOCK_NETWORK"] = "1"
+    check = run_installer(linux_boundary, "check")
+    assert check.returncode == 0, check.stderr
+    report = next(Path(linux_boundary["DOTFILES_REVIEW_ARTIFACTS"]).glob("check-*/environment.json"))
+    assert json.loads(report.read_text())["tools"]["cargo"]["pin_matches"]
+    executable(tools / "cargo", 'echo "cargo 1.60.0 (unrelated)"')
+    assert run_installer(linux_boundary, "check").returncode == 2
+
+
 @pytest.mark.parametrize("tool", ["rustc", "cargo"])
 @pytest.mark.parametrize("mode", ["setup", "check"])
 def test_missing_rust_tool_is_installed_only_during_setup(linux_boundary: dict[str, str], tool: str, mode: str) -> None:

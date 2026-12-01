@@ -16,6 +16,13 @@ _LIST_ITEM = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+")
 _LINK_LABEL = re.compile(r"^ {0,3}\[(?!\^)((?:\\.|[^\[\]\\]){1,999})\]:[ \t]*(?:\n[ \t]*)?")
 _MARKDOWN_ESCAPE = re.compile(r"\\[" + re.escape(punctuation) + r"]|&(?:#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6})|[a-zA-Z][a-zA-Z0-9]*);")
 _DELIMITER_RUN = re.compile(r"\*+|_+")
+_URI_AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>")
+_HTML_TAG_NAME = r"[a-zA-Z][a-zA-Z0-9-]*"
+_HTML_ATTRIBUTE = r"""[ \t\n]+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:[ \t\n]*=[ \t\n]*(?:'[^']*'|"[^"]*"|[^\s"'=<>`]+))?"""
+_INLINE_HTML = re.compile(
+    rf"<{_HTML_TAG_NAME}(?:{_HTML_ATTRIBUTE})*[ \t\n]*/?>|</{_HTML_TAG_NAME}[ \t\n]*>"
+    r"|<!--(?:>|->|[\s\S]*?-->)|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<![A-Z]+(?:[ \t\n]+[^>]*)?>"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,15 +310,31 @@ def _append_delimiters(run: re.Match[str], parts: list[str], openers: list[_Emph
     parts.append(marker * remaining)
 
 
-def visible_label(text: str) -> str:
-    """Decode label text and strip paired emphasis only at Markdown delimiters."""
+@dataclass(frozen=True, slots=True)
+class VisibleLabel:
+    """Rendered label and the zero-based physical source line of each character."""
+
+    text: str
+    lines: tuple[int, ...]
+
+
+def visible_label(text: str) -> VisibleLabel:
+    """Render inline label text while retaining source lines for DOI diagnostics."""
     parts = []
+    first_lines = []
     openers: list[_EmphasisOpener] = []
-    cursor = 0
+    cursor = source_line = 0
     while cursor < len(text):
+        start = cursor
+        first_line = source_line
         if text[cursor] == "`":
             end = _code_span_end(text, cursor)
-            parts.append(text[cursor:end])
+            span = text[cursor:end]
+            content = span.strip("`") or span
+            if content[:1] in (" ", "\n") and content[-1:] in (" ", "\n") and content.strip(" \n"):
+                first_line += int(content.startswith("\n"))
+                content = content[1:-1]
+            parts.append(content)
             cursor = end
         elif escape := _MARKDOWN_ESCAPE.match(text, cursor):
             # Physical newlines anchor diagnostics to the original Markdown.
@@ -320,10 +343,23 @@ def visible_label(text: str) -> str:
         elif run := _DELIMITER_RUN.match(text, cursor):
             _append_delimiters(run, parts, openers)
             cursor = run.end()
+        elif autolink := _URI_AUTOLINK.match(text, cursor):
+            parts.append(autolink.group()[1:-1])
+            cursor = autolink.end()
+        elif tag := _INLINE_HTML.match(text, cursor):
+            parts.append("")
+            cursor = tag.end()
         else:
             parts.append(text[cursor])
             cursor += 1
-    return "".join(parts)
+        first_lines.append(first_line)
+        source_line += text.count("\n", start, cursor)
+    lines = []
+    for part, line in zip(parts, first_lines, strict=True):
+        for char in part:
+            lines.append(line)
+            line += int(char == "\n")
+    return VisibleLabel("".join(parts).replace("\n", " "), tuple(lines))
 
 
 def _label_end(text: str, start: int) -> int | None:

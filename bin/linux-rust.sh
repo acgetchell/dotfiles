@@ -23,7 +23,13 @@ if [[ -d "$prefix/cargo/bin" ]]; then
   export PATH="$CARGO_HOME/bin:$PATH"
 fi
 bundled_cargo() {
-  RUSTUP_AUTO_INSTALL=0 rustup run "$rust_version" cargo --version 2>/dev/null
+  if command -v rustup >/dev/null; then
+    RUSTUP_AUTO_INSTALL=0 rustup run "$rust_version" cargo --version 2>/dev/null && return
+  fi
+  local sysroot
+  sysroot="$(RUSTUP_AUTO_INSTALL=0 rustc --print sysroot 2>/dev/null)" || return 1
+  [[ "$sysroot" == /* && -x "$sysroot/bin/cargo" ]] || return 1
+  RUSTUP_AUTO_INSTALL=0 "$sysroot/bin/cargo" --version 2>/dev/null
 }
 has_checkout_toolchain() {
   local bundled="$1" compiler cargo
@@ -38,7 +44,7 @@ if has_checkout_toolchain "$expected_cargo"; then
   exit 0
 fi
 if [[ "$mode" == check ]]; then
-  echo "Expected rustc $rust_version and ${expected_cargo:-cargo from the pinned rustup toolchain}; rerun connected Linux setup." >&2
+  echo "Expected rustc $rust_version and ${expected_cargo:-Cargo bundled with the pinned compiler}; load the matching site module or rerun connected Linux setup." >&2
   exit 2
 fi
 export RUSTUP_HOME="$prefix/rustup" CARGO_HOME="$prefix/cargo"
