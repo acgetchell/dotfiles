@@ -94,7 +94,9 @@ def mixed_inventory(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pin = "1.99.1"
-    (checkout / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{pin}"\ncomponents = ["clippy"]\n', encoding="utf-8")
+    (checkout / "rust-toolchain.toml").write_text(
+        f'[toolchain]\nchannel = "{pin}"\nprofile = "minimal"\ncomponents = ["clippy", "rustfmt"]\ntargets = ["wasm32-wasip1"]\n', encoding="utf-8"
+    )
     retained = tmp_path / "retained-rust"
     monkeypatch.setenv("RETAINED_RUST", str(retained))
     monkeypatch.setenv("RUSTUP_TOOLCHAIN", "stable")
@@ -113,7 +115,8 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
             "    assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'\n"
             "    print('cargo 1.99.0 (fixture)')\n"
             "elif tool == 'rustup':\n"
-            "    assert sys.argv[1:] == ['toolchain', 'install', '--no-self-update']\n"
+            f"    assert sys.argv[1:] == ['toolchain', 'install', '--no-self-update', '{pin}', '--profile=minimal', "
+            "'--component=clippy', '--component=rustfmt', '--target=wasm32-wasip1']\n"
             "    assert 'UV_OFFLINE' not in os.environ\n"
             "    config = tomllib.loads(Path('rust-toolchain.toml').read_text())['toolchain']\n"
             "    state.write_text(config['channel'])\n"
@@ -147,6 +150,32 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
     assert str(checkout.resolve()) in str(caught.value)
     assert pin in str(caught.value)
     assert not retained.exists()
+
+
+def test_cloud_checkout_reuses_pinned_site_module_without_rustup(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    binaries = tmp_path / "bin"
+    git = shutil.which("git")
+    assert git is not None
+    (binaries / "git").symlink_to(git)
+    monkeypatch.setenv("PATH", str(binaries))
+    (checkout / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n', encoding="utf-8")
+    sysroot = tmp_path / "site rust"
+    (sysroot / "bin").mkdir(parents=True)
+    (binaries / "rustc").write_text(f'#!/bin/sh\nif [ "$1" = "--print" ]; then echo {shlex.quote(str(sysroot))}; else echo "rustc 1.99.1 (site)"; fi\n')
+    (binaries / "cargo").write_text('#!/bin/sh\necho "cargo 1.99.0 (site)"\n')
+    for tool in ("rustc", "cargo"):
+        (binaries / tool).chmod(0o700)
+    shutil.copy2(binaries / "cargo", sysroot / "bin/cargo")
+    profile = cloud_profile.RepositoryProfile("fixture", checkout)
+    for mode in ("provision", "startup", "doctor"):
+        report = {}
+        cloud_profile.run_repository(profile, mode, report)
+        assert report["rust_required_version"] == "1.99.1"
+    (binaries / "cargo").write_text('#!/bin/sh\necho "cargo 1.50.0 (unrelated)"\n')
+    before = (tmp_path / "observations.jsonl").read_bytes()
+    with pytest.raises(ValueError, match=r"expected rustc 1\.99\.1 and its bundled Cargo"):
+        cloud_profile.run_repository(profile, "provision", {})
+    assert before == (tmp_path / "observations.jsonl").read_bytes()
 
 
 def test_mixed_uv_pins_provision_and_restore_offline(

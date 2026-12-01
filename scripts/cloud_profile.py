@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from linux_review import source_identity
-from profile_rust import pinned_rust_version
+from profile_rust import RustToolchain, checkout_toolchain
 from skills_install import SELECTORS
 
 if TYPE_CHECKING:
@@ -340,9 +340,9 @@ def select_uv(profile: RepositoryProfile, mode: Mode, pin: str, results: list[di
     return uv, install_uv(uv, pin, profile, results)
 
 
-def prepare_rust(profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], uv: Path) -> str:
-    """Provision the checkout's toolchain before native builds, or verify it offline."""
-    version = pinned_rust_version(profile.path)
+def prepare_rustup(profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], uv: Path, toolchain: RustToolchain) -> None:
+    """Apply the checkout configuration with an explicit channel on every rustup version."""
+    version = toolchain.channel
     try:
         overrides = execute(["rustup", "override", "list"], profile, "doctor", results, uv=uv)
     except (OSError, ValueError) as error:
@@ -353,16 +353,33 @@ def prepare_rust(profile: RepositoryProfile, mode: Mode, results: list[dict[str,
         recovery = shlex.join(["rustup", "override", "unset", "--path", str(checkout)])
         raise ValueError(f"{profile.name}: directory override masks rust-toolchain.toml for Rust {version}; run {recovery} then connected cloud-provision")
     if mode == "provision":
-        # With no toolchain argument rustup applies this checkout's channel, components and targets.
-        execute(["rustup", "toolchain", "install", "--no-self-update"], profile, mode, results, uv=uv)
+        execute(["rustup", "toolchain", "install", "--no-self-update", version, *toolchain.install_options], profile, mode, results, uv=uv)
+
+
+def prepare_rust(profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], uv: Path) -> str:
+    """Provision the checkout's toolchain before native builds, or verify its site module."""
+    toolchain = checkout_toolchain(profile.path)
+    version = toolchain.channel
+    has_rustup = shutil.which("rustup", path=environment_for(profile, uv, offline=True)["PATH"]) is not None
+    if has_rustup:
+        prepare_rustup(profile, mode, results, uv, toolchain)
+    recovery = "run connected cloud-provision" if has_rustup else f"load the Rust {version} site module or install rustup and run connected cloud-provision"
     try:
         compiler = execute(["rustc", "--version"], profile, "doctor", results, uv=uv)
         cargo = execute(["cargo", "--version"], profile, "doctor", results, uv=uv).strip()
-        bundled = execute(["rustup", "run", version, "cargo", "--version"], profile, "doctor", results, uv=uv).strip()
+        if has_rustup:
+            cargo_probe = ["rustup", "run", version, "cargo", "--version"]
+        else:
+            sysroot = Path(os.fsdecode(execute(["rustc", "--print", "sysroot"], profile, "doctor", results, uv=uv).rstrip(b"\r\n")))
+            if not sysroot.is_absolute():
+                msg = "site compiler did not report an absolute sysroot"
+                raise ValueError(msg)
+            cargo_probe = [str(sysroot / "bin/cargo"), "--version"]
+        bundled = execute(cargo_probe, profile, "doctor", results, uv=uv).strip()
     except (OSError, ValueError) as error:
-        raise ValueError(f"{profile.name}: Rust {version} unavailable; run connected cloud-provision") from error
+        raise ValueError(f"{profile.name}: Rust {version} unavailable; {recovery}") from error
     if compiler.split()[:2] != [b"rustc", version.encode("ascii")] or not re.match(rb"cargo [0-9]", bundled) or cargo != bundled:
-        raise ValueError(f"{profile.name}: expected rustc {version} and its bundled Cargo; run connected cloud-provision")
+        raise ValueError(f"{profile.name}: expected rustc {version} and its bundled Cargo; {recovery}")
     return version
 
 

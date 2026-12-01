@@ -110,9 +110,11 @@ Optional tool recipes must already exist in the owning repository and honor the
 chosen lifecycle: provisioning may install tools, checks must only inspect them.
 
 For a cloud checkout with a `rust-toolchain.toml`, set `toolchain.channel` to
-an exact stable Rust release in `X.Y.Z` form. Connected provisioning installs
-that release and the checkout's requested components and targets before the
-first dependency build. Repositories that inherit the same RRT pin share the
+an exact stable Rust release in `X.Y.Z` form. With rustup, connected provisioning
+installs that release with the checkout's profile, components, and targets
+before the first dependency build. At sites without rustup, load a module
+that supplies the pinned compiler, its bundled Cargo, and any requested
+components and targets. Repositories that inherit the same RRT pin share the
 installed compiler. The exact version lets startup and doctor verify the same
 compiler and its bundled Cargo with downloads disabled.
 
