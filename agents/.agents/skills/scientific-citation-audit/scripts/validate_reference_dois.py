@@ -22,6 +22,7 @@ from enum import StrEnum
 from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
+from string import ascii_lowercase, ascii_uppercase
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
@@ -49,6 +50,7 @@ _CONTRIBUTOR_ROLE = re.compile(
     re.IGNORECASE,
 )
 _DOI_RESOLVER = r"https?://(?:dx\.)?doi\.org/"
+_DOI_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
 _DOI_URL = re.compile(_DOI_RESOLVER + r"(\S+)", re.IGNORECASE)
 _DOI_AUTOLINK = re.compile(r"<" + _DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
 
@@ -71,7 +73,7 @@ class Doi:
     @property
     def identity(self) -> str:
         """Compare DOI spellings across case and URL percent encoding."""
-        return unquote(self.value, errors="surrogateescape").casefold()
+        return unquote(self.value, errors="surrogateescape").translate(_DOI_CASE)
 
     @classmethod
     def parse(cls, raw: str) -> Doi:
@@ -122,7 +124,7 @@ class DoiEntry:
             text = re.sub(r"\[([^\]]*)\]\([^\s]+\)", r"\1", text)
         else:
             text = entry
-        text = re.sub(r"(?:" + _DOI_RESOLVER + r")?" + re.escape(self.doi.identity), "", unquote(text).casefold())
+        text = re.sub(r"(?:" + _DOI_RESOLVER + r")?" + re.escape(self.doi.identity), "", unquote(text, errors="surrogateescape").translate(_DOI_CASE))
         text = re.sub(r"CITATION\.cff", "", text, flags=re.IGNORECASE)
         # A deliberately small vocabulary: unknown names, dates, and titles must
         # go through the ordinary bibliography checks, never a canonical bypass.
@@ -358,15 +360,18 @@ def parse_unit_interval(raw: str) -> float:
     return value
 
 
-def _definition_content(parsed: tuple[ReferenceDefinition, ...]) -> dict[int, list[str]]:
-    """Keep destination and title fragments on their physical source lines."""
+def _definition_dois(parsed: tuple[ReferenceDefinition, ...]) -> dict[int, list[str]]:
+    """Extract complete link destinations and scan the title prose on its source lines."""
     definition_content: dict[int, list[str]] = {}
     for definition in parsed:
         for idx in range(definition.start, definition.end):
             definition_content[idx] = []
-        definition_content[definition.destination_line].append(definition.destination)
+        if match := _DOI_URL.fullmatch(definition.destination):
+            definition_content[definition.destination_line].append(match[1])
+        else:
+            definition_content[definition.destination_line].extend(doi_candidates_from_line(definition.destination))
         for offset, title_line in enumerate(definition.title.splitlines()):
-            definition_content[definition.title_line + offset].append(title_line)
+            definition_content[definition.title_line + offset].extend(doi_candidates_from_line(title_line))
     return definition_content
 
 
@@ -379,10 +384,7 @@ def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple
         displayed = match[1]
         if Doi(displayed).identity == linked:
             continue
-        displayed = trim_raw_url_doi(displayed)
-        extra_closing = min(len(displayed) - len(displayed.rstrip(")")), displayed.count(")") - displayed.count("("))
-        if extra_closing > 0:
-            displayed = displayed[:-extra_closing]
+        displayed = trim_prose_doi(displayed)
         if Doi(displayed).identity != linked:
             referring_line = text_line + visible.lines[match.start(1)] + 1
             conflicts.append(f"displayed DOI {displayed} on line {referring_line} differs from linked DOI {destination}")
@@ -422,12 +424,12 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
     entries: list[DoiEntry] = []
     seen: set[tuple[str, int]] = set()
     parsed = reference_definitions(lines)
-    definition_content = _definition_content(parsed)
+    definition_content = _definition_dois(parsed)
     link_content, residual_lines, conflicts = _linked_dois(lines, parsed)
 
     for idx, line in enumerate(lines):
         if idx in definition_content:
-            candidates = [raw for text in definition_content[idx] for raw in doi_candidates_from_line(text)]
+            candidates = definition_content[idx]
         else:
             candidates = [*link_content.get(idx, []), *(doi for _, doi in _structured_doi_matches(line)), *doi_candidates_from_line(residual_lines[idx])]
         for raw in candidates:
@@ -500,16 +502,30 @@ def raw_doi_urls(line: str) -> list[str]:
     values: list[str] = []
     cursor = 0
     for autolink in _DOI_AUTOLINK.finditer(line):
-        values.extend(trim_raw_url_doi(match[1]) for match in _DOI_URL.finditer(line, cursor, autolink.start()))
+        values.extend(trim_prose_doi(match[1]) for match in _DOI_URL.finditer(line, cursor, autolink.start()))
         values.append(autolink[1])
         cursor = autolink.end()
-    values.extend(trim_raw_url_doi(match[1]) for match in _DOI_URL.finditer(line, cursor))
+    values.extend(trim_prose_doi(match[1]) for match in _DOI_URL.finditer(line, cursor))
     return values
 
 
 def trim_raw_url_doi(value: str) -> str:
     """Trim punctuation that commonly follows a raw DOI URL in prose."""
     return value.rstrip(".,;")
+
+
+def trim_prose_doi(value: str) -> str:
+    """Discard sentence punctuation and only surplus trailing closing delimiters."""
+    surplus = {right: value.count(right) - value.count(left) for left, right in ("()", "[]", "{}", "<>")}
+    end = len(value)
+    while end:
+        char = value[end - 1]
+        if surplus.get(char, 0) > 0:
+            surplus[char] -= 1
+        elif char not in ".,;":
+            break
+        end -= 1
+    return value[:end]
 
 
 def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:

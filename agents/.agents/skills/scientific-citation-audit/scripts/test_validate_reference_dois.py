@@ -328,6 +328,28 @@ def test_extracts_raw_url_with_trailing_period() -> None:
     assert entries[0].doi.value == "10.1007/PL00009321"
 
 
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("See (https://doi.org/10.1234/example).", "10.1234/example"),
+        ("See [(https://doi.org/10.1234/example(part)).].", "10.1234/example(part)"),
+        ("See <https://doi.org/10.1234/example)>.", "10.1234/example)"),
+        ("[paper]: <https://doi.org/10.1234/example)>", "10.1234/example)"),
+    ],
+)
+def test_prose_delimiters_preserve_balanced_and_explicit_doi_suffixes(markdown: str, expected: str) -> None:
+    (entry,) = MODULE.extract_entries(markdown)
+    assert entry.doi.value == expected
+
+
+def test_doi_identity_only_folds_ascii_letters() -> None:
+    first, second = MODULE.extract_entries("[10.1234/STRASSE](https://doi.org/10.1234/stra%C3%9Fe) [article](https://doi.org/10.1234/strasse)")
+    assert first.doi.identity == "10.1234/stra\u00dfe"
+    assert second.doi.identity == "10.1234/strasse"
+    assert first.label_conflicts == ("displayed DOI 10.1234/STRASSE on line 1 differs from linked DOI 10.1234/stra%C3%9Fe",)
+    assert not second.label_conflicts
+
+
 def test_validation_flags_author_mismatch() -> None:
     """A matching title with unrelated local author text is still a mismatch."""
     entry = MODULE.DoiEntry(
