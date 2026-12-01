@@ -24,7 +24,7 @@ from http.client import HTTPException
 from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from bibliography_context import (
     collect_claims,
@@ -51,7 +51,7 @@ _CONTRIBUTOR_ROLE = re.compile(
 )
 _DOI_RESOLVER = r"https?://(?:dx\.)?doi\.org/"
 _DOI_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
-_DOI_URL = re.compile(_DOI_RESOLVER + r"(\S+)", re.IGNORECASE)
+_DOI_URL = re.compile(_DOI_RESOLVER + r"([^\s?#]+)(?:[?#]\S*)?", re.IGNORECASE)
 _DOI_AUTOLINK = re.compile(r"<" + _DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
 
 
@@ -66,19 +66,28 @@ class AuditStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Doi:
-    """A syntactically plausible DOI label parsed from Markdown."""
+    """A resolver-path spelling of a DOI. Bare names enter through parse()."""
 
     value: str
 
     @property
+    def name(self) -> str:
+        """Return the literal DOI name, decoding the resolver path exactly once."""
+        return unquote(self.value, errors="surrogateescape")
+
+    @property
     def identity(self) -> str:
         """Compare DOI spellings across case and URL percent encoding."""
-        return unquote(self.value, errors="surrogateescape").translate(_DOI_CASE)
+        return self.name.translate(_DOI_CASE)
 
     @classmethod
-    def parse(cls, raw: str) -> Doi:
+    def parse(cls, raw: str, *, trim_punctuation: bool = False) -> Doi:
         """Parse a raw DOI-ish string into a non-empty DOI label."""
-        value = re.sub("^" + _DOI_RESOLVER, "", raw.strip(), flags=re.ASCII | re.IGNORECASE)
+        value = raw.strip()
+        resolver = re.match(_DOI_RESOLVER, value, flags=re.ASCII | re.IGNORECASE)
+        value = value[resolver.end() :].partition("#")[0].partition("?")[0] if resolver else value.replace("%", "%25")
+        if trim_punctuation:
+            value = trim_raw_url_doi(value)
         if not value:
             msg = "DOI label was empty"
             raise ValueError(msg)
@@ -124,7 +133,8 @@ class DoiEntry:
             text = re.sub(r"\[([^\]]*)\]\([^\s]+\)", r"\1", text)
         else:
             text = entry
-        text = re.sub(r"(?:" + _DOI_RESOLVER + r")?" + re.escape(self.doi.identity), "", unquote(text, errors="surrogateescape").translate(_DOI_CASE))
+        text = _DOI_URL.sub(lambda match: Doi(match[1]).name, text)
+        text = text.translate(_DOI_CASE).replace(self.doi.identity, "")
         text = re.sub(r"CITATION\.cff", "", text, flags=re.IGNORECASE)
         # A deliberately small vocabulary: unknown names, dates, and titles must
         # go through the ordinary bibliography checks, never a canonical bypass.
@@ -237,7 +247,7 @@ class SoftwareCitation:
 
     def to_json_object(self) -> dict[str, object]:
         """Expose the checked identity alongside its file digest."""
-        return {"path": self.path, "digest": self.digest, "doi": self.doi.value, "title": self.title, "authors": list(self.authors), "year": self.year}
+        return {"path": self.path, "digest": self.digest, "doi": self.doi.name, "title": self.title, "authors": list(self.authors), "year": self.year}
 
 
 def _reported_doi(raw: dict[str, Any]) -> str | None:
@@ -367,7 +377,7 @@ def _definition_dois(parsed: tuple[ReferenceDefinition, ...]) -> dict[int, list[
         for idx in range(definition.start, definition.end):
             definition_content[idx] = []
         if match := _DOI_URL.fullmatch(definition.destination):
-            definition_content[definition.destination_line].append(match[1])
+            definition_content[definition.destination_line].append(match.group())
         else:
             definition_content[definition.destination_line].extend(doi_candidates_from_line(definition.destination))
         for offset, title_line in enumerate(definition.title.splitlines()):
@@ -382,10 +392,10 @@ def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple
     linked = Doi(destination).identity
     for match in re.finditer(r"(?<![\w/])(?:" + _DOI_RESOLVER + r")?(10\.\d{4,9}(?:/|%2f)\S+)", visible.text, re.IGNORECASE):
         displayed = match[1]
-        if Doi(displayed).identity == linked:
+        if Doi.parse(match.group()).identity == linked:
             continue
-        displayed = trim_prose_doi(displayed)
-        if Doi(displayed).identity != linked:
+        if Doi.parse(trim_prose_doi(match.group())).identity != linked:
+            displayed = trim_prose_doi(displayed)
             referring_line = text_line + visible.lines[match.start(1)] + 1
             conflicts.append(f"displayed DOI {displayed} on line {referring_line} differs from linked DOI {destination}")
 
@@ -408,7 +418,7 @@ def _linked_dois(lines: list[str], parsed: tuple[ReferenceDefinition, ...]) -> t
     for use in reference_uses(lines, parsed):
         if match := _DOI_URL.match(use.destination):
             destination = trim_raw_url_doi(match[1])
-            inline_content.setdefault(use.line, []).append(destination)
+            inline_content.setdefault(use.line, []).append(match.group())
             key = (Doi(destination).identity, use.line)
             conflicts.setdefault(key, []).extend(_label_conflicts(destination, use.text, use.line, parsed))
     return inline_content, remainder.split("\n"), conflicts
@@ -434,7 +444,7 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
             candidates = [*link_content.get(idx, []), *(doi for _, doi in _structured_doi_matches(line)), *doi_candidates_from_line(residual_lines[idx])]
         for raw in candidates:
             try:
-                doi = Doi.parse(trim_raw_url_doi(raw))
+                doi = Doi.parse(raw, trim_punctuation=True)
             except ValueError:
                 continue
             key = (doi.identity, idx)
@@ -462,7 +472,7 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
 def _structured_doi_matches(line: str) -> list[tuple[re.Match[str], str]]:
     """Pair source spans with displayed DOI labels or literal resolver autolinks."""
     labels = re.finditer(r"DOI:\s*\[((?:\\.|[^\\\]])+)\]", line, flags=re.IGNORECASE)
-    autolinks = re.finditer(r"DOI:\s*<" + _DOI_RESOLVER + r"([^>]+)>", line, flags=re.IGNORECASE)
+    autolinks = re.finditer(r"DOI:\s*<(" + _DOI_RESOLVER + r"[^>]+)>", line, flags=re.IGNORECASE)
     return [(match, visible_label(match[1]).text) for match in labels] + [(match, match[1]) for match in autolinks]
 
 
@@ -488,7 +498,7 @@ def extract_inline_dois(
         links = inline_links(text, parsed)
     for link in links:
         if match := _DOI_URL.match(link.destination):
-            destinations.setdefault(link.line, []).append(match[1])
+            destinations.setdefault(link.line, []).append(match.group())
         elif link.visible_label:
             for offset, label_line in enumerate(mask_images(link.text, parsed).split("\n")):
                 destinations.setdefault(link.text_line + offset, []).extend(raw_doi_urls(label_line))
@@ -502,10 +512,10 @@ def raw_doi_urls(line: str) -> list[str]:
     values: list[str] = []
     cursor = 0
     for autolink in _DOI_AUTOLINK.finditer(line):
-        values.extend(trim_prose_doi(match[1]) for match in _DOI_URL.finditer(line, cursor, autolink.start()))
-        values.append(autolink[1])
+        values.extend(trim_prose_doi(match.group()) for match in _DOI_URL.finditer(line, cursor, autolink.start()))
+        values.append(autolink.group()[1:-1])
         cursor = autolink.end()
-    values.extend(trim_prose_doi(match[1]) for match in _DOI_URL.finditer(line, cursor))
+    values.extend(trim_prose_doi(match.group()) for match in _DOI_URL.finditer(line, cursor))
     return values
 
 
@@ -531,7 +541,8 @@ def trim_prose_doi(value: str) -> str:
 def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:
     """Resolve one DOI through content negotiation."""
     request = urllib.request.Request(
-        f"https://doi.org/{doi.value}", headers={"Accept": "application/vnd.citationstyles.csl+json", "User-Agent": "scientific-citation-audit/1.0"}
+        f"https://doi.org/{quote(doi.name, safe='/', errors='surrogateescape')}",
+        headers={"Accept": "application/vnd.citationstyles.csl+json", "User-Agent": "scientific-citation-audit/1.0"},
     )
     context = ssl.create_default_context()
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:  # noqa: S310

@@ -1320,6 +1320,33 @@ def test_direct_software_reconciliation_uses_the_supplied_doi_claim(tmp_path: Pa
     assert MODULE.reconcile_software(result, metadata, {**raw, "DOI": "10.1234/other"}, citation).status == MODULE.AuditStatus.MISMATCH
 
 
+@pytest.mark.parametrize(
+    ("destination", "claim", "expected"), [("a%2562", "a%62", "OK"), ("a%62", "ab", "MISMATCH"), ("ab", "ab", "MISMATCH"), ("a%2562", "ab", "MISMATCH")]
+)
+def test_cff_doi_is_a_literal_name_and_resolver_paths_decode_once(tmp_path: Path, destination: str, claim: str, expected: str) -> None:
+    cff = tmp_path / "CITATION.cff"
+    cff.write_text(CFF.replace(SOFTWARE_DOI, "10.1234/a%62"), encoding="utf-8")
+    citation = MODULE.SoftwareCitation.load(cff)
+    (entry,) = MODULE.extract_entries(f"[DOI](https://doi.org/10.1234/{destination})")
+    raw = {**software_metadata(), "DOI": f"10.1234/{claim}"}
+    result = MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw, citation=citation)
+    assert result.status.value == expected
+    assert citation.to_json_object()["doi"] == "10.1234/a%62"
+
+
+def test_bare_displayed_doi_keeps_literal_percent_sequences() -> None:
+    matching, conflicting = MODULE.extract_entries("[10.1234/a%62](https://doi.org/10.1234/a%2562) [10.1234/a%62](https://doi.org/10.1234/ab)")
+    assert matching.doi.name == "10.1234/a%62"
+    assert not matching.label_conflicts
+    assert conflicting.label_conflicts == ("displayed DOI 10.1234/a%62 on line 1 differs from linked DOI 10.1234/ab",)
+
+
+def test_resolver_query_and_fragment_are_separate_from_literal_doi_punctuation() -> None:
+    (entry,) = MODULE.extract_entries("[10.1234/a?b#c](https://doi.org/10.1234/a%3Fb%23c?download=1#page)")
+    assert entry.doi.name == "10.1234/a?b#c"
+    assert not entry.label_conflicts
+
+
 @pytest.mark.parametrize("link", SOFTWARE_LINKS)
 def test_software_link_requires_context_then_matches_explicit_cff(tmp_path: Path, link: str) -> None:
     cff = tmp_path / "CITATION.cff"
