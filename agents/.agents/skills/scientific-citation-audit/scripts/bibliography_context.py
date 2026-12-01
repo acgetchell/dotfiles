@@ -45,6 +45,8 @@ class ReferenceUse:
     destination: str
     line: int
     text: str
+    start: int
+    end: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,7 +547,7 @@ def reference_uses(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]
     definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
     text = "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(lines))
     return tuple(
-        ReferenceUse(definitions[match.label], text.count("\n", 0, match.start), match.text)
+        ReferenceUse(definitions[match.label], text.count("\n", 0, match.start), match.text, match.start, match.end)
         for match in _reference_matches(text, definitions)
         if match.label is not None
     )

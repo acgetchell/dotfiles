@@ -206,6 +206,23 @@ def test_equivalent_structured_label_resolves_the_destination_spelling() -> None
     assert not entry.label_conflicts
 
 
+@pytest.mark.parametrize("target", ["(https://doi.org/10.1234/paper%3B)", "[id]\n\n[id]: https://doi.org/10.1234/paper%3B"])
+def test_resolved_formatted_label_is_checked_once_alongside_standalone_doi(target: str) -> None:
+    entries = MODULE.extract_entries(f"DOI: [**10.1234/paper;**]{target}\n\nDOI: [10.1234/standalone]")
+    assert [(entry.line, entry.doi.value) for entry in entries] == (
+        [(1, "10.1234/paper%3B"), (3, "10.1234/paper%3B"), (5, "10.1234/standalone")]
+        if target.startswith("[")
+        else [(1, "10.1234/paper%3B"), (3, "10.1234/standalone")]
+    )
+    assert not entries[0].label_conflicts
+
+
+def test_unicode_lookalike_host_does_not_interrupt_destination_checks() -> None:
+    (entry,) = MODULE.extract_entries("[https://do\u0130.org/10.1234/other](https://doi.org/10.1234/caf%C3%A9)")
+    assert entry.doi.name == "10.1234/caf\u00e9"
+    assert not entry.label_conflicts
+
+
 @pytest.mark.parametrize("reference_style", [False, True])
 def test_escaped_punctuation_in_doi_label_matches_the_visible_identifier(*, reference_style: bool) -> None:
     doi = "10.1234/foo_bar"

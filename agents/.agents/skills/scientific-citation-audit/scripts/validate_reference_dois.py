@@ -49,7 +49,7 @@ _CONTRIBUTOR_ROLE = re.compile(
     r"|\(\s*(?:translators?|editors?|compilers?|illustrators?|trans\.?|eds?\.?)\s*\)",
     re.IGNORECASE,
 )
-_DOI_RESOLVER = r"https?://(?:dx\.)?doi\.org/"
+_DOI_RESOLVER = r"(?ai:https?://(?:dx\.)?doi\.org/)"
 _DOI_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
 _DOI_URL = re.compile(_DOI_RESOLVER + r"([^\s?#]+)(?:[?#]\S*)?", re.IGNORECASE)
 _DOI_AUTOLINK = re.compile(r"<" + _DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
@@ -421,6 +421,9 @@ def _linked_dois(lines: list[str], parsed: tuple[ReferenceDefinition, ...]) -> t
             inline_content.setdefault(use.line, []).append(match.group())
             key = (Doi(destination).identity, use.line)
             conflicts.setdefault(key, []).extend(_label_conflicts(destination, use.text, use.line, parsed))
+            if (explicit := _explicit_doi_label(text, use.start, use.text, parsed, destination)) is not None:
+                inline_content[use.line].append(explicit)
+            remainder = remainder[: use.start] + re.sub(r"[^\n]", " ", remainder[use.start : use.end]) + remainder[use.end :]
     return inline_content, remainder.split("\n"), conflicts
 
 
@@ -437,11 +440,8 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
     definition_content = _definition_dois(parsed)
     link_content, residual_lines, conflicts = _linked_dois(lines, parsed)
 
-    for idx, line in enumerate(lines):
-        if idx in definition_content:
-            candidates = definition_content[idx]
-        else:
-            candidates = [*link_content.get(idx, []), *(doi for _, doi in _structured_doi_matches(line)), *doi_candidates_from_line(residual_lines[idx])]
+    for idx, residual in enumerate(residual_lines):
+        candidates = definition_content[idx] if idx in definition_content else [*link_content.get(idx, []), *doi_candidates_from_line(residual)]
         for raw in candidates:
             try:
                 doi = Doi.parse(raw, trim_punctuation=True)
@@ -478,15 +478,28 @@ def _structured_doi_matches(line: str) -> list[tuple[re.Match[str], str]]:
 
 def doi_candidates_from_line(line: str) -> list[str]:
     """Extract raw DOI candidates from one Markdown line."""
-    structured = _structured_doi_matches(line)
-    candidates = [doi for _, doi in structured]
     inline, line = extract_inline_dois(line)
-    candidates.extend(raw for values in inline.values() for raw in values)
+    structured = _structured_doi_matches(line)
+    candidates = [*(raw for values in inline.values() for raw in values), *(doi for _, doi in structured)]
     for match, _ in sorted(structured, key=lambda item: item[0].start(), reverse=True):
         line = line[: match.start()] + " " * (match.end() - match.start()) + line[match.end() :]
     if "doi.org/" in line.casefold():
         candidates.extend(raw_doi_urls(line))
     return candidates
+
+
+def _explicit_doi_label(text: str, start: int, label: str, parsed: tuple[ReferenceDefinition, ...], destination: str | None) -> str | None:
+    """Retain explicitly declared DOI names when they identify a separate work."""
+    if not re.search(r"\bDOI:[ \t]*$", text[text.rfind("\n", 0, start) + 1 : start], re.IGNORECASE):
+        return None
+    visible = visible_label(mask_images(label, parsed)).text
+    try:
+        claim = Doi.parse(visible)
+    except ValueError:
+        return None
+    if destination is not None and claim.identity == Doi(destination).identity:
+        return None
+    return visible
 
 
 def extract_inline_dois(
@@ -497,11 +510,16 @@ def extract_inline_dois(
     if links is None:
         links = inline_links(text, parsed)
     for link in links:
-        if match := _DOI_URL.match(link.destination):
+        match = _DOI_URL.match(link.destination)
+        if match:
             destinations.setdefault(link.line, []).append(match.group())
         elif link.visible_label:
             for offset, label_line in enumerate(mask_images(link.text, parsed).split("\n")):
                 destinations.setdefault(link.text_line + offset, []).extend(raw_doi_urls(label_line))
+        if link.visible_label:
+            destination = trim_raw_url_doi(match[1]) if match else None
+            if (explicit := _explicit_doi_label(text, link.start, link.text, parsed, destination)) is not None:
+                destinations.setdefault(link.text_line, []).append(explicit)
     for link in sorted(links, key=lambda link: link.start, reverse=True):
         text = text[: link.start] + re.sub(r"[^\n]", " ", text[link.start : link.end]) + text[link.end :]
     return destinations, text
