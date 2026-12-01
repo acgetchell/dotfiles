@@ -33,6 +33,7 @@ class ReferenceUse:
 
     destination: str
     line: int
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +46,7 @@ class InlineLink:
     end: int
     line: int
     text_line: int
+    visible_label: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,7 +360,11 @@ def inline_links(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tup
     definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
     text = "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(text.split("\n")))
     links = []
-    for match in _link_matches(text, {}):
+    matches = _link_matches(text, _definition_destinations(parsed))
+    images = [match for match in matches if match.image]
+    for match in matches:
+        if match.label is not None:
+            continue
         start = match.start + int(match.image) + len(match.text) + len("[](")
         while start < len(text) and text[start].isspace():
             start += 1
@@ -368,7 +374,15 @@ def inline_links(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tup
             destination = destination[1:-1]
         destination = _BACKSLASH_ESCAPE.sub(r"\1", destination)
         links.append(
-            InlineLink(destination, match.text, match.start, match.end, text.count("\n", 0, start), text.count("\n", 0, match.start + int(match.image) + 1))
+            InlineLink(
+                destination,
+                match.text,
+                match.start,
+                match.end,
+                text.count("\n", 0, start),
+                text.count("\n", 0, match.start + int(match.image) + 1),
+                not match.image and not any(image.start < match.start < image.end for image in images),
+            )
         )
     return tuple(links)
 
@@ -409,7 +423,9 @@ def reference_uses(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]
     definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
     text = "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(lines))
     return tuple(
-        ReferenceUse(definitions[match.label], text.count("\n", 0, match.start)) for match in _reference_matches(text, definitions) if match.label is not None
+        ReferenceUse(_BACKSLASH_ESCAPE.sub(r"\1", definitions[match.label]), text.count("\n", 0, match.start), match.text)
+        for match in _reference_matches(text, definitions)
+        if match.label is not None
     )
 
 

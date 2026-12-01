@@ -49,8 +49,16 @@ Previously acknowledged text may be reused while it is still available in the li
 After compaction or loss of that text, use a fresh context ID and reload.
 
 Change the scope ID when the authorized review boundary changes. Resupply the
-complete ordered paths when source inspection reveals another required reference.
-A changed required file or selection invalidates the affected view. An in-scope
+complete ordered paths when a skill, reference, or source inspection reveals
+another required reference. Finish acknowledging the current view, then append
+the newly discovered paths in discovery order. The helper reuses the completed
+prefix and delivers outstanding files. Resolve each Markdown link relative to
+the file that contains it, then pass its path relative to the skills root.
+Repeat for nested references. Use the
+final completion signature for the full ordered view. Reconsider the pass
+conclusion and the applicability of earlier validation under the new instructions.
+A changed file, reordered or removed path, or expansion during an incomplete
+delivery requires a full reload of that pass. An in-scope
 source repair keeps the scope ID and can reuse an unchanged instruction view.
 Record instruction identity using the ordered view signature and its context and
 scope IDs. Track source-read bytes separately from instruction bytes.

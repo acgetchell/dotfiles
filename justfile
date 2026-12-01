@@ -17,7 +17,7 @@ actions_inputs := quote(".github/workflows")
 supplier_update := "tooling"
 cargo_update_version := "22.1.5"
 cargo_version_pattern := '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
-dprint_version := "0.65.0"
+dprint_version := "0.66.0"
 just_version := "1.59.0"
 rumdl_version := "0.3.10"
 # Bootstrap without Python; pyproject.toml is the single uv pin authority.
@@ -401,6 +401,7 @@ _shared-deps action: _ensure-brew
     fi
     export PATH="$(dirname "$uv_executable"):$PATH"
     if [[ {{ quote(action) }} == update-python ]]; then
+        "$uv_executable" run --locked --no-config --only-group tooling --inexact research-repo-tools toolchain sync
         exec "$uv_executable" run --locked --no-config --isolated --only-group tooling research-repo-tools deps update-python --all-projects --adopt-supplier {{ quote(supplier_update) }}
     fi
     exec "$uv_executable" run --locked --no-config --only-group tooling --inexact research-repo-tools deps {{ quote(action) }}
@@ -415,6 +416,7 @@ update-macos: update-dependencies update-cargo-tools
 update-cargo-tools: _preflight-stable-uv
     #!/usr/bin/env bash
     set -euo pipefail
+    unset RUSTUP_TOOLCHAIN
 
     if ! command -v cargo-install-update >/dev/null 2>&1 || ! cargo-install-update --version >/dev/null 2>&1; then
         echo "Rebuilding missing or unusable cargo-update with bundled OpenSSL."

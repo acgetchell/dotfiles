@@ -59,6 +59,9 @@ For each selected specialist:
 
 1. Announce the skill and why it applies.
 2. Read its `SKILL.md` completely and only directly relevant references.
+   Keep reads within the tool's output budget. If output is truncated, read
+   the missing lines in bounded ranges before crediting the pass. Restart a
+   file if its contents changed or the earlier text is unavailable.
 3. Inspect the files and contracts assigned to the specialist. In a baseline,
    include unchanged files within that assignment.
 4. Record findings or an explicit no-finding result.
@@ -76,6 +79,9 @@ Do not claim orchestration from one undifferentiated pass. Preserve ownership
 and evidence per selected skill.
 
 ## Final Summary
+
+Pass the per-specialist review trace and shared validation ledger to
+`python-production-review` for final synthesis.
 
 Lead with unresolved blockers. Include files changed, selected skills and
 references, meaningful skips, fixes and reconciliations, the validation ledger

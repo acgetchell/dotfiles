@@ -92,9 +92,8 @@ def test_bootstrap_installs_updater_by_package_and_checks_its_executable(tmp_pat
     binaries = tmp_path / "bin"
     binaries.mkdir()
     (checkout / "bin").mkdir(parents=True)
-    shutil.copy2(repository / "bin" / "resolve-just-version.sh", checkout / "bin")
-    shutil.copy2(repository / "bin" / "restow-agents.sh", checkout / "bin")
-    shutil.copy2(repository / "pyproject.toml", checkout)
+    for name in ("bin/resolve-just-version.sh", "bin/restow-agents.sh", "pyproject.toml", "rust-toolchain.toml"):
+        shutil.copy2(repository / name, checkout / name)
     just = shutil.which("just")
     assert just is not None
     write_bootstrap_justfile(repository, checkout, just)
@@ -120,6 +119,8 @@ def test_bootstrap_installs_updater_by_package_and_checks_its_executable(tmp_pat
     write_executable(
         binaries,
         "cargo",
+        '[[ -z "${RUSTUP_TOOLCHAIN+x}" && "$PWD/rust-toolchain.toml" -ef "$DOTFILES_DIR/rust-toolchain.toml" ]]\n'
+        'if [[ "$*" == --version ]]; then touch "$HOME/cargo-probed"; exit 0; fi\n'
         'printf "%s\\n" "$*" >> "$INSTALL_LOG"\n'
         '[[ "$*" == "install --locked --force cargo-update --version 22.1.1 --features vendored-openssl" ]]\n'
         "printf '#!/bin/bash\\necho cargo-install-update 22.1.1\\n' > \"$FAKE_PREFIX/bin/cargo-install-update\"\n"
@@ -139,6 +140,7 @@ def test_bootstrap_installs_updater_by_package_and_checks_its_executable(tmp_pat
         "DOTFILES_DIR": str(checkout),
         "FAKE_PREFIX": str(tmp_path),
         "INSTALL_LOG": str(install_log),
+        "RUSTUP_TOOLCHAIN": "stable",
     }
 
     if omz_state == "incomplete":
@@ -156,6 +158,7 @@ def test_bootstrap_installs_updater_by_package_and_checks_its_executable(tmp_pat
             ["/bin/bash", str(repository / "bin" / "bootstrap.sh")], check=True, capture_output=True, text=True, env=environment
         )
 
+    assert (tmp_path / "cargo-probed").is_file()
     if installed_version == "22.1.1":
         assert not install_log.exists()
     else:

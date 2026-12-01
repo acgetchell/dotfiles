@@ -16,7 +16,9 @@ interpreter.
 
 The script extracts DOI labels from Markdown, queries DOI content negotiation
 for CSL JSON metadata, and compares the resolved title with the surrounding
-bibliography entry. Use `--json` for machine-readable output.
+bibliography entry. An explicit DOI in the link text must agree with its
+destination. A disagreement reports both identifiers and the referring line,
+alongside the destination's metadata checks. Use `--json` for machine-readable output.
 
 Ordinary bibliography entries require usable names for every resolved author
 record and a publication year in both the entry and metadata before the checker

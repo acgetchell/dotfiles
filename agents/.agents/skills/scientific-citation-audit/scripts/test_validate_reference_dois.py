@@ -168,6 +168,71 @@ def test_extracts_markdown_link_destination_with_balanced_parentheses() -> None:
     assert entries[0].doi.value == "10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H"
 
 
+@pytest.mark.parametrize("reference_style", [False, True])
+def test_displayed_doi_disagreement_fails_cli_with_destination_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, reference_style: bool
+) -> None:
+    displayed, linked = "10.1016/S0550-3213(98)00692-0", "10.1093/biomet/57.1.97"
+    target = f"[paper]\n\n[paper]: https://doi.org/{linked}" if reference_style else f"(https://doi.org/{linked})"
+    title = "Monte Carlo sampling methods using Markov chains and their applications"
+    paper = tmp_path / "references.md"
+    paper.write_text(f"W. K. Hastings (1970). {title}. *Biometrika*, 57(1), 97\N{EN DASH}109.\n[doi:{displayed}]{target}\n", encoding="utf-8")
+    raw = {**metadata(title, family="Hastings", year=1970), "DOI": linked}
+    validate = MODULE.validate_entries
+    monkeypatch.setattr(MODULE, "validate_entries", lambda entries, timeout, score, **kwargs: validate(entries, timeout, score, lambda *_: raw, **kwargs))
+    assert MODULE.run([str(paper), "--json"]) == 1
+    row = json.loads(capsys.readouterr().out)["results"][0]
+    assert row["status"] == "MISMATCH"
+    assert row["line"] == 2
+    assert row["doi"] == linked
+    assert displayed in row["message"]
+    assert linked in row["message"]
+    assert row["title_score"] == row["author_score"] == 1
+    assert row["mismatched_fields"] == ["doi"]
+
+
+@pytest.mark.parametrize(
+    "label", ["Publisher article", "doi:10.1016/Part(98)", "https://doi.org/10.1016/part%2898%29", "**10.1016/part(98)**", "See **10.1016/part(98)**."]
+)
+def test_equivalent_and_descriptive_labels_preserve_bibliographic_checks(label: str) -> None:
+    (entry,) = MODULE.extract_entries(f"Shewchuk (1997). Robust predicates. [{label}](https://doi.org/10.1016/PART%2898%29)")
+    raw = {**metadata("Robust predicates"), "DOI": "10.1016/part(98)"}
+    assert MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw).status == MODULE.AuditStatus.OK
+
+
+def test_equivalent_structured_label_resolves_the_destination_spelling() -> None:
+    (entry,) = MODULE.extract_entries("DOI: [10.1234/Part(2)](https://doi.org/10.1234/part%282%29)")
+    assert entry.doi.value == "10.1234/part%282%29"
+    assert not entry.label_conflicts
+
+
+def test_legacy_resolver_in_visible_label_reports_wrong_doi() -> None:
+    (entry,) = MODULE.extract_entries("[http://dx.doi.org/10.1234/other](https://doi.org/10.1234/paper)")
+    assert entry.label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)
+
+
+@pytest.mark.parametrize("link", ["[10.1234/paper](https://doi.org/10.1234/paper{})", "[10.1234/paper][ref]\n\n[ref]: https://doi.org/10.1234/paper{}"])
+def test_doi_labels_respect_prose_and_encoded_punctuation(link: str) -> None:
+    prose = MODULE.extract_entries(link.format(";"))
+    assert {entry.doi.value for entry in prose} == {"10.1234/paper"}
+    assert not prose[0].label_conflicts
+    encoded = MODULE.extract_entries(link.format("%3B"))
+    assert {entry.doi.value for entry in encoded} == {"10.1234/paper%3B"}
+    assert encoded[0].label_conflicts == ("displayed DOI 10.1234/paper on line 1 differs from linked DOI 10.1234/paper%3B",)
+
+
+def test_encoded_destination_matches_literal_punctuation_in_label_and_metadata() -> None:
+    (entry,) = MODULE.extract_entries("Shewchuk (1997). Robust predicates. [10.1234/paper;](https://doi.org/10.1234/paper%3B)")
+    raw = {**metadata("Robust predicates"), "DOI": "10.1234/paper;"}
+    assert MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw).status == MODULE.AuditStatus.OK
+
+
+def test_hidden_image_description_makes_no_displayed_doi_claim() -> None:
+    doc = "Shewchuk. Robust predicates. (1997). ![See [doi:10.1234/other](https://doi.org/10.1234/paper)](figure.png)"
+    (entry,) = MODULE.extract_entries(doc)
+    assert MODULE.validate_entry(entry, 1, 0.45, lambda *_: metadata("Robust predicates")).status == MODULE.AuditStatus.OK
+
+
 def test_extracts_raw_url_with_trailing_period() -> None:
     """Raw DOI URLs tolerate prose trailing punctuation."""
     markdown = "- Shewchuk. https://doi.org/10.1007/PL00009321."

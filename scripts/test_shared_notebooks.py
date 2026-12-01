@@ -1,12 +1,19 @@
 """Exercise the Jupyter skill's consumer policy through the published CLI."""
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 POLICY = Path(__file__).resolve().parents[1] / "agents/.agents/skills/jupyter-notebook-review/assets/pyproject.toml"
+
+
+def test_entry_defers_the_default_release_to_the_shared_workflow() -> None:
+    entry = (POLICY.parents[1] / "SKILL.md").read_text(encoding="utf-8")
+    assert "(references/shared-notebooks.md)" in entry
+    assert not re.search(r"\bv?\d+\.\d+\.\d+\b", entry, re.IGNORECASE)
 
 
 def code(source: str, cell_id: str = "calculate-value") -> dict[str, Any]:

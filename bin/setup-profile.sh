@@ -32,12 +32,11 @@ if [[ "$mode" == doctor ]]; then
 fi
 # Refuse shell/Git collisions before downloading or changing links.
 stow --simulate --no-folding -d "$repository" -t "$HOME" -S git zsh bash
-bash bin/linux-rust.sh
+bash bin/linux-review.sh setup
 if [[ -d "$DOTFILES_REVIEW_PREFIX/cargo/bin" ]]; then
   export RUSTUP_HOME="$DOTFILES_REVIEW_PREFIX/rustup" CARGO_HOME="$DOTFILES_REVIEW_PREFIX/cargo"
   export PATH="$CARGO_HOME/bin:$PATH"
 fi
-bash bin/linux-review.sh setup
 export PATH="$DOTFILES_REVIEW_PREFIX/bin:$PATH"
 export UV_CACHE_DIR="$DOTFILES_REVIEW_CACHE/uv"
 export UV_PYTHON_INSTALL_DIR="$DOTFILES_REVIEW_PREFIX/python"

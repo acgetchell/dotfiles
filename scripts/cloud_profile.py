@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from linux_review import source_identity
+from profile_rust import pinned_rust_version
 from skills_install import SELECTORS
 
 if TYPE_CHECKING:
@@ -163,7 +164,9 @@ def environment_for(profile: RepositoryProfile, uv: Path, *, offline: bool) -> d
     environment["UV_PROJECT_ENVIRONMENT"] = str(profile.environment)
     environment["PATH"] = str(uv.parent) + os.pathsep + environment.get("PATH", os.defpath)
     if offline:
-        environment.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+        environment.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never", RUSTUP_AUTO_INSTALL="0")
+    if (profile.path / "rust-toolchain.toml").is_file():
+        environment.pop("RUSTUP_TOOLCHAIN", None)
     if profile.review_environment:
         cache = Path(os.environ.get("DOTFILES_REVIEW_CACHE", Path.home() / ".cache/dotfiles-review"))
         environment["UV_CACHE_DIR"] = str(cache / "uv")
@@ -223,7 +226,7 @@ def environment_lock(environment: Path) -> Generator[None]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], *, uv: Path) -> None:
+def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], *, uv: Path) -> bytes:
     """Retain command outcomes without leaking child output or credentials into receipts."""
     if os.name != "posix":
         msg = "Cloud lifecycle requires macOS or Linux"
@@ -256,6 +259,7 @@ def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: li
         elif mode != "provision" and ("offline" in diagnostic or "cache" in diagnostic):
             cause = "offline restoration needs missing cache/build inputs; run connected provisioning"
         raise ValueError(f"{profile.name}: {cause} (exit {child.returncode})")
+    return stdout
 
 
 def uv_pin(path: Path, name: str) -> str:
@@ -335,6 +339,23 @@ def select_uv(profile: RepositoryProfile, mode: Mode, pin: str, results: list[di
     return uv, install_uv(uv, pin, profile, results)
 
 
+def prepare_rust(profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], uv: Path) -> str:
+    """Provision the checkout's toolchain before native builds, or verify it offline."""
+    version = pinned_rust_version(profile.path)
+    if mode == "provision":
+        # With no toolchain argument rustup applies this checkout's channel, components and targets.
+        execute(["rustup", "toolchain", "install", "--no-self-update"], profile, mode, results, uv=uv)
+    try:
+        compiler = execute(["rustc", "--version"], profile, "doctor", results, uv=uv)
+        cargo = execute(["cargo", "--version"], profile, "doctor", results, uv=uv).strip()
+        bundled = execute(["rustup", "run", version, "cargo", "--version"], profile, "doctor", results, uv=uv).strip()
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{profile.name}: Rust {version} unavailable; run connected cloud-provision") from error
+    if compiler.split()[:2] != [b"rustc", version.encode("ascii")] or not re.match(rb"cargo [0-9]", bundled) or cargo != bundled:
+        raise ValueError(f"{profile.name}: expected rustc {version} and its bundled Cargo; run connected cloud-provision")
+    return version
+
+
 def run_repository(profile: RepositoryProfile, mode: Mode, report: dict[str, object]) -> None:
     """Check pins and preserve checkout identity across synchronization and tool probes."""
     just = shutil.which("just")
@@ -356,6 +377,8 @@ def run_repository(profile: RepositoryProfile, mode: Mode, report: dict[str, obj
         try:
             uv, version = select_uv(profile, mode, pin, results)
             report.update(uv=version, uv_executable=str(uv))
+            if (profile.path / "rust-toolchain.toml").is_file():
+                report["rust_required_version"] = prepare_rust(profile, mode, results, uv)
             arguments = sync_arguments(profile, mode)
             execute([str(uv), *arguments], profile, mode, results, uv=uv)
             if mode == "startup" and "--reinstall-package" in arguments:

@@ -60,7 +60,7 @@ def test_shared_updater_reconciles_dotfiles_mapping(tmp_path: Path, monkeypatch:
 
 
 @pytest.mark.parametrize(
-    ("overrides", "failure"), [(overrides, failure) for overrides in (False, True) for failure in (None, "check-uv", "update-python", "install-update")]
+    ("overrides", "failure"), [(overrides, failure) for overrides in (False, True) for failure in (None, "check-uv", "sync", "update-python", "install-update")]
 )
 def test_update_orders_managers_and_stops_after_failures(tmp_path: Path, *, overrides: bool, failure: str | None) -> None:
     checkout = tmp_path / "checkout"
@@ -94,6 +94,7 @@ if name == "uname":
 elif name == "uv" and args == ["--version"]:
     print("uv " + tomllib.loads(manifest.read_text())["tool"]["uv"]["required-version"].removeprefix("=="))
 elif name == "cargo-install-update" and args == ["--version"]:
+    assert "RUSTUP_TOOLCHAIN" not in os.environ
     print("cargo-install-update 22.1.1")
 elif name == "brew" and args in (["--prefix", "uv"], ["--prefix", "icu4c"]):
     print({str(tmp_path)!r})
@@ -111,7 +112,7 @@ else:
         executable.chmod(0o755)
     just = shutil.which("just")
     assert just is not None
-    environment = {**os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}"}
+    environment = {**os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}", "RUSTUP_TOOLCHAIN": "stable"}
     result = subprocess.run([just, "update"], cwd=checkout, env=environment, check=False, capture_output=True, text=True, timeout=30)  # noqa: S603
     assert log.is_file(), result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
@@ -119,7 +120,7 @@ else:
         call[call.index("deps") + 1] if "deps" in call else call[-1] if "research-repo-tools" in call else "brew" if call[0] == "brew" else call[1]
         for call in calls
     ]
-    expected = ["check-uv", "brew", "update-uv", "check-uv", "update-python", "install-update", "update-tools", "upgrade"]
+    expected = ["check-uv", "brew", "update-uv", "check-uv", "sync", "update-python", "install-update", "update-tools", "upgrade"]
     if failure is not None:
         expected = expected[: expected.index(failure) + 1]
     assert (result.returncode == 0) == (failure is None), result.stderr
@@ -128,6 +129,10 @@ else:
     if "update-uv" in stages:
         expected_manifest = expected_manifest.replace(f'required-version = "=={uv_version}"', f'required-version = "=={upgraded_uv}"')
     assert manifest.read_text() == expected_manifest
+    if "sync" in stages:
+        call = next(call for call in calls if call[-2:] == ["toolchain", "sync"])
+        assert call[call.index("--only-group") + 1] == "tooling"
+        assert {"--locked", "--inexact"} <= set(call)
     if "update-python" in stages:
         call = next(call for call in calls if "update-python" in call)
         assert call[call.index("deps") :] == ["deps", "update-python", "--all-projects", "--adopt-supplier", "tooling"]

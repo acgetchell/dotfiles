@@ -1,6 +1,6 @@
 # Dependabot approval rollout
 
-Dotfiles calls the shared [v0.3.4 approval workflow](https://github.com/acgetchell/research-repo-tools/blob/677dac37933eacaf809fa9c53d78cd6bc542f300/.github/workflows/dependabot-approve.yml).
+Dotfiles calls the shared [v0.3.5 approval workflow](https://github.com/acgetchell/research-repo-tools/blob/55a6bb47a650e1c179dba46be73d4ad93a3e1ff3/.github/workflows/dependabot-approve.yml).
 Its workflow bytes match the previously reviewed v0.3.1 pin.
 The initial rollout included shared-tools PR #54; its prerequisite pilot
 [PR #52](https://github.com/acgetchell/research-repo-tools/pull/52) merged on
@@ -28,9 +28,9 @@ limitation; the required OSV audit remains available. Manual Python updates use
 published `deps update-python --all-projects --adopt-supplier tooling` command.
 It updates root development pins, checks for a newer compatible
 [research-repo-tools](https://pypi.org/project/research-repo-tools/) release,
-and synchronizes the root lock and shared Python 3.15 environment.
+and synchronizes the root lock, shared Python 3.15 environment, and Rust channel.
 Semgrep and its compatibility overrides belong to the root manifest and lock;
-the obsolete separate Python 3.14 scanner project has been removed. Review the manifest, source policy and lock,
+the obsolete separate Python 3.14 scanner project has been removed. Review the manifest, source policy, lock, and `rust-toolchain.toml`,
 then run `just ci` and `just security`.
 Restore the uv limit to 10 after a hosted update resolves the committed 3.15
 lockfile successfully. GitHub Actions updates continue on Mondays with their

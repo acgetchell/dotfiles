@@ -23,6 +23,7 @@ from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 from bibliography_context import (
     collect_claims,
@@ -38,7 +39,7 @@ from bibliography_context import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
-    from bibliography_context import CitationClaims, ReferenceDefinition
+    from bibliography_context import CitationClaims, InlineLink, ReferenceDefinition
 
 STOPWORDS = {"a", "an", "and", "are", "as", "by", "for", "from", "in", "into", "is", "it", "of", "on", "or", "the", "to", "using", "with"}
 _CONTRIBUTOR_ROLE = re.compile(
@@ -46,8 +47,9 @@ _CONTRIBUTOR_ROLE = re.compile(
     r"|\(\s*(?:translators?|editors?|compilers?|illustrators?|trans\.?|eds?\.?)\s*\)",
     re.IGNORECASE,
 )
-_DOI_URL = re.compile(r"https://doi\.org/(\S+)", re.IGNORECASE)
-_DOI_AUTOLINK = re.compile(r"<https://doi\.org/([^<>\x00-\x20]+)>", re.IGNORECASE)
+_DOI_RESOLVER = r"https?://(?:dx\.)?doi\.org/"
+_DOI_URL = re.compile(_DOI_RESOLVER + r"(\S+)", re.IGNORECASE)
+_DOI_AUTOLINK = re.compile(r"<" + _DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
 
 
 class AuditStatus(StrEnum):
@@ -65,11 +67,15 @@ class Doi:
 
     value: str
 
+    @property
+    def identity(self) -> str:
+        """Compare DOI spellings across case and URL percent encoding."""
+        return unquote(self.value, errors="surrogateescape").casefold()
+
     @classmethod
     def parse(cls, raw: str) -> Doi:
         """Parse a raw DOI-ish string into a non-empty DOI label."""
-        value = raw.strip().strip(".,;")
-        value = re.sub(r"^https?://doi\.org/", "", value, flags=re.ASCII | re.IGNORECASE)
+        value = re.sub("^" + _DOI_RESOLVER, "", raw.strip(), flags=re.ASCII | re.IGNORECASE)
         if not value:
             msg = "DOI label was empty"
             raise ValueError(msg)
@@ -91,6 +97,7 @@ class DoiEntry:
     entry: str
     badge_only: bool = False
     claims: CitationClaims | None = None
+    label_conflicts: tuple[str, ...] = ()
 
     @property
     def bibliographic_claims(self) -> str:
@@ -114,7 +121,7 @@ class DoiEntry:
             text = re.sub(r"\[([^\]]*)\]\([^\s]+\)", r"\1", text)
         else:
             text = entry
-        text = re.sub(r"(?i:https://doi\.org/)" + re.escape(self.doi.value), "", text).replace(self.doi.value, "")
+        text = re.sub(r"(?:" + _DOI_RESOLVER + r")?" + re.escape(self.doi.identity), "", unquote(text).casefold())
         text = re.sub(r"CITATION\.cff", "", text, flags=re.IGNORECASE)
         # A deliberately small vocabulary: unknown names, dates, and titles must
         # go through the ordinary bibliography checks, never a canonical bypass.
@@ -261,7 +268,7 @@ class CslMetadata:
             resolved = Doi.parse(self.reported_doi)
         except ValueError:
             return True
-        return resolved.value.casefold() != expected.value.casefold()
+        return resolved.identity != expected.identity
 
     @classmethod
     def parse(cls, raw: dict[str, Any]) -> CslMetadata:
@@ -362,6 +369,51 @@ def _definition_content(parsed: tuple[ReferenceDefinition, ...]) -> dict[int, li
     return definition_content
 
 
+def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple[ReferenceDefinition, ...]) -> list[str]:
+    """Keep disagreements attached to their link, including repeated targets on one line."""
+    conflicts = []
+    visible = mask_images(label, parsed)
+    # Strip paired Markdown emphasis around an identifier, keeping suffix underscores.
+    visible = re.sub(r"(?<!\w)(\*\*|__|\*|_)(\S(?:.*?\S)?)\1(?!\w)", r"\2", visible)
+    visible = _DOI_AUTOLINK.sub(r"https://doi.org/\1", visible)
+    linked = Doi(destination).identity
+    for match in re.finditer(r"(?<![\w/])(?:" + _DOI_RESOLVER + r")?(10\.\d{4,9}(?:/|%2f)[^\s`]+)", visible, re.IGNORECASE):
+        displayed = re.sub(r"\\([()])", r"\1", match[1])
+        if Doi(displayed).identity == linked:
+            continue
+        displayed = trim_raw_url_doi(displayed)
+        extra_closing = min(len(displayed) - len(displayed.rstrip(")")), displayed.count(")") - displayed.count("("))
+        if extra_closing > 0:
+            displayed = displayed[:-extra_closing]
+        if Doi(displayed).identity != linked:
+            referring_line = text_line + visible.count("\n", 0, match.start()) + 1
+            conflicts.append(f"displayed DOI {displayed} on line {referring_line} differs from linked DOI {destination}")
+
+    return conflicts
+
+
+def _linked_dois(lines: list[str], parsed: tuple[ReferenceDefinition, ...]) -> tuple[dict[int, list[str]], list[str], dict[tuple[str, int], list[str]]]:
+    """Index destinations and displayed claims before masking links from the raw URL scan."""
+    text = "\n".join(lines)
+    links = inline_links(text, parsed)
+    inline_content, remainder = extract_inline_dois(text, parsed, links=links)
+
+    conflicts: dict[tuple[str, int], list[str]] = {}
+
+    for link in links:
+        if link.visible_label and (match := _DOI_URL.fullmatch(link.destination)):
+            destination = trim_raw_url_doi(match[1])
+            key = (Doi(destination).identity, link.line)
+            conflicts.setdefault(key, []).extend(_label_conflicts(destination, link.text, link.text_line, parsed))
+    for use in reference_uses(lines, parsed):
+        if match := _DOI_URL.match(use.destination):
+            destination = trim_raw_url_doi(match[1])
+            inline_content.setdefault(use.line, []).append(destination)
+            key = (Doi(destination).identity, use.line)
+            conflicts.setdefault(key, []).extend(_label_conflicts(destination, use.text, use.line, parsed))
+    return inline_content, remainder.split("\n"), conflicts
+
+
 def extract_entries(markdown: str) -> list[DoiEntry]:
     """Return bibliography occurrences in source-line order, with one-based line numbers.
 
@@ -373,30 +425,19 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
     seen: set[tuple[str, int]] = set()
     parsed = reference_definitions(lines)
     definition_content = _definition_content(parsed)
-    inline_content, remainder = extract_inline_dois("\n".join(lines), parsed)
-    residual_lines = remainder.split("\n")
-
-    reference_content: dict[int, list[str]] = {}
-    for use in reference_uses(lines, parsed):
-        if match := _DOI_URL.match(use.destination):
-            reference_content.setdefault(use.line, []).append(match[1])
+    link_content, residual_lines, conflicts = _linked_dois(lines, parsed)
 
     for idx, line in enumerate(lines):
         if idx in definition_content:
             candidates = [raw for text in definition_content[idx] for raw in doi_candidates_from_line(text)]
         else:
-            candidates = [
-                *(match[1] for match in _structured_doi_matches(line)),
-                *doi_candidates_from_line(residual_lines[idx]),
-                *inline_content.get(idx, []),
-                *reference_content.get(idx, []),
-            ]
+            candidates = [*link_content.get(idx, []), *(match[1] for match in _structured_doi_matches(line)), *doi_candidates_from_line(residual_lines[idx])]
         for raw in candidates:
             try:
-                doi = Doi.parse(raw)
+                doi = Doi.parse(trim_raw_url_doi(raw))
             except ValueError:
                 continue
-            key = (doi.value.lower(), idx + 1)
+            key = (doi.identity, idx)
             if key in seen:
                 continue
             seen.add(key)
@@ -404,7 +445,16 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
             # Identify image-only badges while preserving ordinary citation text.
             without_badges = mask_images(paragraph, parsed, include_links=True)
             badge_only = without_badges != paragraph and not re.search(r"\w", without_badges)
-            entries.append(DoiEntry(doi=doi, line=idx + 1, entry=paragraph, badge_only=badge_only, claims=collect_claims(lines, idx, parsed)))
+            entries.append(
+                DoiEntry(
+                    doi=doi,
+                    line=idx + 1,
+                    entry=paragraph,
+                    badge_only=badge_only,
+                    claims=collect_claims(lines, idx, parsed),
+                    label_conflicts=tuple(conflicts.get(key, ())),
+                )
+            )
 
     return entries
 
@@ -427,14 +477,17 @@ def doi_candidates_from_line(line: str) -> list[str]:
     return candidates
 
 
-def extract_inline_dois(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tuple[dict[int, list[str]], str]:
+def extract_inline_dois(
+    text: str, parsed: tuple[ReferenceDefinition, ...] = (), *, links: tuple[InlineLink, ...] | None = None
+) -> tuple[dict[int, list[str]], str]:
     """Bind inline DOI occurrences to physical lines before masking consumed links."""
     destinations: dict[int, list[str]] = {}
-    links = inline_links(text, parsed)
+    if links is None:
+        links = inline_links(text, parsed)
     for link in links:
         if match := _DOI_URL.match(link.destination):
             destinations.setdefault(link.line, []).append(match[1])
-        else:
+        elif link.visible_label:
             for offset, label_line in enumerate(mask_images(link.text, parsed).split("\n")):
                 destinations.setdefault(link.text_line + offset, []).extend(raw_doi_urls(label_line))
     for link in sorted(links, key=lambda link: link.start, reverse=True):
@@ -456,9 +509,7 @@ def raw_doi_urls(line: str) -> list[str]:
 
 def trim_raw_url_doi(value: str) -> str:
     """Trim punctuation that commonly follows a raw DOI URL in prose."""
-    while value.endswith((".", ",", ";")):
-        value = value[:-1]
-    return value
+    return value.rstrip(".,;")
 
 
 def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:
@@ -572,6 +623,22 @@ def validate_entry(
     citation: SoftwareCitation | None = None,
 ) -> DoiResult:
     """Validate one DOI and compare metadata with the bibliography entry."""
+    result = _validate_destination(entry, timeout, min_title_score, fetcher, citation)
+    if not entry.label_conflicts:
+        return result
+    details = (*entry.label_conflicts, result.message) if result.status != AuditStatus.OK else entry.label_conflicts
+    return replace(
+        result,
+        status=AuditStatus.FAIL if result.status == AuditStatus.FAIL else AuditStatus.MISMATCH,
+        message="; ".join(details),
+        mismatched_fields=tuple(dict.fromkeys((*result.mismatched_fields, "doi"))),
+    )
+
+
+def _validate_destination(
+    entry: DoiEntry, timeout: float, min_title_score: float, fetcher: Callable[[Doi, float], dict[str, Any]], citation: SoftwareCitation | None
+) -> DoiResult:
+    """Resolve the destination independently of the displayed link identifier."""
     try:
         raw = fetcher(entry.doi, timeout)
         metadata = CslMetadata.parse(raw)
@@ -661,7 +728,7 @@ def reconcile_software(result: DoiResult, metadata: CslMetadata, raw: dict[str, 
 def _reconcile_software(result: DoiResult, metadata: CslMetadata, citation: SoftwareCitation) -> DoiResult:
     """Check canonical identity only for entries without bibliographic claims."""
     problems = [result.message] if result.status == AuditStatus.MISMATCH else []
-    if result.doi.casefold() != citation.doi.value.casefold():
+    if Doi(result.doi).identity != citation.doi.identity:
         problems.append("linked DOI differs from canonical software DOI")
     if metadata.contradicts_doi(citation.doi):
         problems.append("resolved DOI differs from canonical software DOI")

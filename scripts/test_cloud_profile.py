@@ -11,15 +11,11 @@ import sys
 import time
 import tomllib
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
 import cloud_profile
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 PROFILE_UV_PIN = tomllib.loads((cloud_profile.ROOT / "pyproject.toml").read_text())["tool"]["uv"]["required-version"].removeprefix("==")
 
@@ -94,6 +90,54 @@ def mixed_inventory(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     prefix = tmp_path / "persistent tools"
     monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", str(prefix))
     return inventory, second, prefix / "uv/0.13.7/uv"
+
+
+def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pin = "1.99.1"
+    (checkout / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{pin}"\ncomponents = ["clippy"]\n', encoding="utf-8")
+    retained = tmp_path / "retained-rust"
+    monkeypatch.setenv("RETAINED_RUST", str(retained))
+    monkeypatch.setenv("RUSTUP_TOOLCHAIN", "stable")
+    for tool in ("rustup", "rustc", "cargo"):
+        binary = tmp_path / "bin" / tool
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, tomllib\nfrom pathlib import Path\n"
+            "assert 'RUSTUP_TOOLCHAIN' not in os.environ\n"
+            "state = Path(os.environ['RETAINED_RUST'])\n"
+            "tool = Path(sys.argv[0]).name\n"
+            "if tool == 'rustup' and sys.argv[1:2] == ['run']:\n"
+            "    assert sys.argv[2:] == [state.read_text(), 'cargo', '--version']\n"
+            "    assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'\n"
+            "    print('cargo 1.99.0 (fixture)')\n"
+            "elif tool == 'rustup':\n"
+            "    assert sys.argv[1:] == ['toolchain', 'install', '--no-self-update']\n"
+            "    assert 'UV_OFFLINE' not in os.environ\n"
+            "    config = tomllib.loads(Path('rust-toolchain.toml').read_text())['toolchain']\n"
+            "    state.write_text(config['channel'])\n"
+            "else:\n"
+            "    assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'\n"
+            "    print('cargo 1.99.0 (fixture)' if tool == 'cargo' else f'rustc {state.read_text()}')\n",
+            encoding="utf-8",
+        )
+        binary.chmod(0o700)
+
+    profile = cloud_profile.RepositoryProfile("fixture", checkout)
+    for mode in ("provision", "startup", "doctor"):
+        report = {}
+        cloud_profile.run_repository(profile, mode, report)
+        assert report["rust_required_version"] == pin
+        commands = [item["argv"][0] for item in report["commands"]]
+        prefix = ["rustup", "rustc", "cargo", "rustup"] if mode == "provision" else ["rustc", "cargo", "rustup"]
+        assert commands[: len(prefix)] == prefix
+        assert Path(commands[len(prefix)]).name == "uv"
+
+    retained.unlink()
+    before = (tmp_path / "observations.jsonl").read_bytes()
+    with pytest.raises(ValueError, match="run connected cloud-provision"):
+        cloud_profile.run_repository(profile, "startup", {})
+    assert before == (tmp_path / "observations.jsonl").read_bytes()
+    assert not retained.exists()
 
 
 def test_mixed_uv_pins_provision_and_restore_offline(

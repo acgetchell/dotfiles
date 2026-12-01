@@ -36,6 +36,12 @@ resolve collisions explicitly rather than replacing user files. Oh My Zsh is
 optional. Cargo and GitHub CLI lookup work without Homebrew. No credential or
 global agent instruction file is created.
 
+Linux setup reads the Rust compiler version from the checkout's
+`rust-toolchain.toml`. It reuses an available rustup installation when
+`rustc` matches that version and Cargo matches the toolchain's bundled Cargo.
+Otherwise it provisions the toolchain
+under `DOTFILES_REVIEW_PREFIX`. The profile doctor checks both versions.
+
 `just update linux-cloud` reconciles the checked-in pins using the same setup
 path; it does not upgrade dependency versions. `just update macos` retains the
 existing Homebrew/Python/Cargo update workflow, which can change dependency
@@ -101,6 +107,12 @@ Environments use the owning checkout's `.venv`; only this dotfiles checkout may
 select its existing private review environment with `review-environment = true`.
 Optional tool recipes must already exist in the owning repository and honor the
 chosen lifecycle: provisioning may install tools, checks must only inspect them.
+
+For each checkout with a `rust-toolchain.toml`, connected provisioning runs
+rustup in that checkout before the first dependency build. This installs its
+selected channel, components, and targets. Repositories that adopt the same
+RRT Rust pin share the installed compiler. Startup and doctor verify the
+selected compiler and Cargo with automatic downloads disabled.
 
 ```sh
 just cloud-provision target/cloud-inventory.toml

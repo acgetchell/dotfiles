@@ -75,9 +75,9 @@ Ensure human-facing output is intentional and machine-consumed data remains pars
 
 ## Validation
 
-Prefer consumer repository commands using published `research-repo-tools` v0.2.3
-or a deliberately adopted newer release. The [shared workflow](references/shared-notebooks.md)
-defines locked and isolated invocations, consumer policy, and severity rules.
+Use the consumer repository's notebook commands and honor its deliberate
+`research-repo-tools` pin. For a consumer without a pin, use the exact release
+and isolated invocation in the [shared workflow](references/shared-notebooks.md).
 
 - `notebooks inspect` provides compact repair diagnostics; `--json` gives a versioned inventory. Neither changes source or IDs.
 - Repair structure before `check`, `lint`, or `advise`; inspection does not certify validity.

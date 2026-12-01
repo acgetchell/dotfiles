@@ -19,6 +19,7 @@ import pytest
 import linux_review
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+RUST_PIN = tomllib.loads((REPOSITORY / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
 
 
 def executable(path: Path, body: str) -> None:
@@ -71,9 +72,24 @@ def linux_boundary(tmp_path: Path) -> dict[str, str]:
     checksum.chmod(0o700)
     executable(binaries / "uname", 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac')
     executable(binaries / "getconf", 'echo "${FAKE_LIBC:-glibc 2.39}"')
-    for name in ("zsh", "stow", "cargo"):
+    (binaries / "python3").symlink_to(sys.executable)
+    for name in ("zsh", "stow"):
         executable(binaries / name, f"echo {name} fixture")
-    executable(binaries / "rustc", "echo 'rustc 1.85.0 (fixture)'")
+    executable(binaries / "rustup", f'test "$*" = "run {RUST_PIN} cargo --version" || exit 2\necho "cargo 1.85.0 (fixture)"')
+    executable(binaries / "cargo", 'echo "cargo 1.85.0 (fixture)"')
+    executable(binaries / "rustc", f'echo "rustc {RUST_PIN} (fixture)"')
+    installer = releases / "rustup-init"
+    executable(
+        installer,
+        """mkdir -p "$CARGO_HOME/bin"
+for tool in rustc cargo rustup; do
+    name="$tool"
+    if [ "$tool" = rustup ]; then name=cargo; fi
+    printf '#!/bin/bash\\necho "%s %s (fixture)"\\n' "$name" "$6" > "$CARGO_HOME/bin/$tool"
+    chmod +x "$CARGO_HOME/bin/$tool"
+done""",
+    )
+    (releases / "rustup-init.sha256").write_text(hashlib.sha256(installer.read_bytes()).hexdigest(), encoding="ascii")
     scanner_bin = tmp_path / "install/venv/bin"
     scanner_bin.mkdir(parents=True)
     packages = tomllib.loads((REPOSITORY / "uv.lock").read_text())["package"]
@@ -183,8 +199,8 @@ def test_root_python_selector_is_shared_by_tooling_and_scanner(linux_boundary: d
 
 @pytest.mark.parametrize("tool", ["rustc", "cargo"])
 @pytest.mark.parametrize("mode", ["setup", "check"])
-def test_missing_rust_tool_fails_before_provisioning_or_checks(linux_boundary: dict[str, str], tool: str, mode: str) -> None:
-    """A complete setup must detect the native Rust fixture's prerequisites."""
+def test_missing_rust_tool_is_installed_only_during_setup(linux_boundary: dict[str, str], tool: str, mode: str) -> None:
+    """Setup repairs missing prerequisites while offline checks report them."""
     if mode == "check":
         setup = run_installer(linux_boundary)
         assert setup.returncode == 0, setup.stderr
@@ -192,8 +208,14 @@ def test_missing_rust_tool_fails_before_provisioning_or_checks(linux_boundary: d
     before = {path: path.read_bytes() if path.exists() else None for path in logs}
     (Path(linux_boundary["PATH"]) / tool).unlink()
     result = run_installer(linux_boundary, mode)
+    if mode == "setup":
+        assert result.returncode == 0, result.stderr
+        assert (Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "cargo/bin" / tool).is_file()
+        assert "rustup-init" in Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
+        assert run_installer(linux_boundary, "check").returncode == 0
+        return
     assert result.returncode == 2
-    assert f"Required tool '{tool}' unavailable" in result.stderr
+    assert f"Expected rustc {RUST_PIN} and cargo 1.85.0 (fixture)" in result.stderr
     assert "setup complete" not in result.stdout
     assert {path: path.read_bytes() if path.exists() else None for path in logs} == before
 
@@ -224,18 +246,19 @@ def test_direct_check_records_missing_rust_tool_without_launching_ci(linux_bound
     ("identity", "compiler_exit", "supported"),
     [
         ("rustc 1.84.1 (old fixture)", 0, False),
-        ("rustc 1.85.0 (fixture)", 0, True),
-        ("rustc 1.85.0-beta.1 (fixture)", 0, True),
-        ("rustc 1.85.0-nightly (fixture)", 0, True),
+        (f"rustc {RUST_PIN} (fixture)", 0, True),
+        (f"rustc {RUST_PIN}-beta.1 (fixture)", 0, False),
+        (f"rustc {RUST_PIN}-nightly (fixture)", 0, False),
+        ("rustc 1.85.0 (fixture)", 0, False),
         ("rustc 1.84.0-nightly (old fixture)", 0, False),
-        ("rustc 2.0.0 (fixture)", 0, True),
+        ("rustc 2.0.0 (fixture)", 0, False),
         ("rustc unknown", 0, False),
         ("rustc 1.85.0oops", 0, False),
         pytest.param("rustc 1.85.0 (fixture)", 7, False, id="failed_probe"),
     ],
 )
-def test_rust_version_floor_is_checked_before_work(linux_boundary: dict[str, str], mode: str, identity: str, compiler_exit: int, *, supported: bool) -> None:
-    """Reject old/malformed compilers before downloads or the expensive suite."""
+def test_rust_pin_is_checked_before_work(linux_boundary: dict[str, str], mode: str, identity: str, compiler_exit: int, *, supported: bool) -> None:
+    """Provision a mismatched compiler before builds, and reject drift offline."""
     if mode != "setup":
         setup = run_installer(linux_boundary)
         assert setup.returncode == 0, setup.stderr
@@ -250,10 +273,12 @@ def test_rust_version_floor_is_checked_before_work(linux_boundary: dict[str, str
         else ["/bin/bash", str(REPOSITORY / "bin/linux-review.sh"), mode]
     )
     result = subprocess.run(argv, env=linux_boundary, capture_output=True, text=True, check=False, timeout=30)  # noqa: S603 - isolated host boundary.
-    assert result.returncode == (0 if supported else 2), result.stderr
-    if not supported:
-        diagnostic = "rustc" if compiler_exit and mode == "direct-check" else "Rust >= 1.85"
-        assert diagnostic in result.stderr
+    assert result.returncode == (0 if mode == "setup" or supported else 2), result.stderr
+    if mode == "setup":
+        downloads = Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
+        assert ("rustup-init" in downloads) is not supported
+    elif not supported:
+        assert "rustc" in result.stderr
         assert {path: path.read_bytes() if path.exists() else None for path in logs} == before
         if mode == "direct-check":
             report_path = next(Path(linux_boundary["DOTFILES_REVIEW_ARTIFACTS"]).glob("check-*/environment.json"))

@@ -15,12 +15,13 @@ and Windows full setup fail with actionable diagnostics. See the
 [platform overview](../README.md#platform-scope) for the macOS and Linux rebuild
 profiles.
 
-The host must provide Bash, Git, Zsh, GNU Stow, and a native Rust toolchain
-(`rustc` >= 1.85, Cargo, and its native linker). Zsh is required by the native
-timing suite; Stow is required by isolated link integration tests. The Rust
-toolchain compiles the offline review fixtures in the full test suite. Setup
-and checks reject missing tools, unrecognized Rust versions, and Rust versions
-below 1.85 before launching that suite. Connected provisioning also
+The host must provide Bash, Git, Zsh, GNU Stow, and a native linker. Zsh runs
+the native timing suite and Stow runs the isolated link integration tests.
+Connected setup reads `rust-toolchain.toml` and reuses an available rustup
+installation if the active compiler matches the pin and Cargo matches the
+binary shipped with that toolchain. Otherwise it installs
+the toolchain under `DOTFILES_REVIEW_PREFIX`. Offline checks require the
+pinned versions before launching the suite. Connected provisioning also
 needs curl, tar, unzip, sha256sum, getconf, standard Unix utilities, and HTTPS CA
 certificates. Load approved modules or ask the environment owner to supply base
 tools. The installer does not run sudo, install system packages, or install a
@@ -34,8 +35,7 @@ checksum before installation. Locked `uv sync --locked --group dev` selects the
 repository Python from `.python-version`; a matching site Python can be selected
 with `UV_PYTHON`. The native scanner shares that locked Python 3.15 environment
 under `DOTFILES_REVIEW_PREFIX/venv`, including the selected site interpreter.
-Installing these release binaries does not compile Rust or require Homebrew;
-the full test suite still requires the host Rust toolchain described above.
+The full test suite uses the provisioned Rust toolchain to compile its fixtures.
 
 ## Connected provisioning
 
@@ -55,7 +55,15 @@ isolated macOS tool stand-ins; it does not provision desktop files on Linux.
 Desktop setup (`just setup macos`), Brewfile/health checks, and macOS defaults
 are separate from this installer.
 
-Network destinations for provisioning include GitHub release assets, Python
+To prepare additional checkouts on a tooling-only host, list those projects in
+a [cloud inventory](rebuild-profiles.md#connected-provisioning-and-offline-restoration)
+and run `bash bin/linux-review.sh exec just cloud-provision PATH/TO/inventory.toml`
+while connected. Each project's Rust toolchain is installed before its locked
+environment is built. The example inventory's dotfiles entry runs the full
+machine-profile doctor, including shell link checks, and belongs on managed hosts.
+
+Network destinations for provisioning include Rust distributions and rustup from
+`static.rust-lang.org`, GitHub release assets, Python
 distributions selected by uv, the configured package index, and the pinned
 dprint plugin in `dprint.json`. Use a site-approved proxy or mirror and certificate
 configuration. Setup warms dprint's plugin cache. A failed download, checksum,
