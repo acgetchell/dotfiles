@@ -54,7 +54,7 @@ changes or explicit platform branches.
 2. Check the repository lockfile with its established tool (`uv lock --check` for uv); do not silently refresh it during an audit.
 3. Ensure environment, lint, and type-check target settings agree with `requires-python` and the supported source surface.
 4. Map changed files to build, install, import, entry-point, optional-feature, platform, or native-extension risks. Trace the affected contract through unchanged helpers and fixtures that the actual workflow executes; a clean diff in those helpers is not portability evidence.
-5. Select the smallest relevant lint and type checks through repository recipes, respecting parent-owned validation commands. When Windows is supported and the configured checker supports platform targeting, check affected source and tests for Windows as well as the local host; record this as static evidence, not a native run.
+5. Use focused repository checks, respecting parent-owned validation commands. When Windows is supported and the checker can target it, run the [Windows-targeted check](references/windows-boundaries.md#imports-and-platform-targets) on affected source and tests alongside host checks. Record the checked revision or working-tree identity. Refresh affected checks after review or CI edits before PR handoff.
 6. Produce the wheel and sdist with the established build frontend when artifact semantics changed (`uv build` for uv projects).
 7. Inspect artifacts, install the wheel into an isolated environment outside the checkout using the established environment tooling, and exercise the affected public consumer.
 8. Report proven configurations separately from declared but untested support.
