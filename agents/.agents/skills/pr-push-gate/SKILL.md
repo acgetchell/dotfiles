@@ -84,6 +84,12 @@ For an open-only request, report the PR link and current status here.
 
 ## Reconcile each hosted head
 
+When authorized to manage the merge, inspect auto-merge and queue state at
+takeover and on each new head. Before reconciling an unverified head, disable
+any armed auto-merge and remove any active queue entry that could merge it.
+Confirm the PR is still open and those requests are cleared. If it merged
+concurrently, verify which head landed and report any checks still outstanding.
+
 Track the remote head SHA, its workflow jobs, check runs, commit statuses,
 security findings, and unresolved review threads. Investigate findings as
 they arrive. Wait for all CI and security reports and in-progress reviews
@@ -109,15 +115,19 @@ inspect the new head and repeat.
 ## Follow the PR through merge
 
 Retain the head SHA whose checks and reviews you reconciled. When requirements
-pass, supply that SHA as a precondition on the authorized merge (with GitHub
-CLI, pass `--match-head-commit`). If the head differs, reconcile the new head before
-retrying.
+pass, supply it as a precondition on the authorized merge or queue submission.
+GitHub CLI accepts `--match-head-commit` for a direct merge. GitHub's GraphQL
+`enqueuePullRequest` mutation accepts `expectedHeadOid`. On a mismatch,
+reconcile the new head before retrying.
 
 For requested auto-merge or a required merge queue, ensure that a new head
 invalidates the pending merge. If auto-merge could carry over to a later head,
-wait for the checks and use a SHA-conditional merge. If you observe a changed
-head with auto-merge still armed, disable it and reconcile again. Monitor any
-queue through completion.
+wait for the checks and use a SHA-conditional merge. Monitor the queue entry
+and its merge-group checks. If the entry is removed, inspect the removal
+reason. Respect a manual cancellation. For a failed check, diagnose the
+failure, validate and publish any corrections, then reconcile the current
+head before requeuing it with its SHA. Report a persistent failure that
+requires maintainer action.
 
 Verify that GitHub reports `MERGED`. Read the merge commit SHA from the PR
 and confirm it is an ancestor of the intended base branch's current remote
