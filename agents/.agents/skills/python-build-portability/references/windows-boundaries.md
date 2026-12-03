@@ -43,37 +43,12 @@ or serializer. Shell quoting takes effect only after the file parses.
 For example, Just reads backslash escapes in double-quoted strings. Its
 single-quoted literal preserves the backslashes in this fixed test path. For
 arbitrary paths that can contain the quote delimiter, pass the value as data.
-This pytest example uses `just` and the active environment's `python` on
-`PATH`. Just passes the recipe parameters directly to the script interpreter.
-
-```python
-import json
-import subprocess
-from pathlib import Path
-
-
-def test_generated_justfile(tmp_path: Path) -> None:
-    path = r"C:\apps with spaces\python.exe"
-    (tmp_path / "justfile").write_text(
-        "set positional-arguments\n"
-        "[script('python')]\n"
-        f"probe status target='{path}':\n"
-        "    import json, sys\n"
-        "    print(json.dumps(sys.argv[2:]))\n"
-        "    sys.exit(int(sys.argv[1]))\n",
-        encoding="utf-8",
-    )
-    for status in (0, 37):
-        result = subprocess.run(
-            ["just", "probe", str(status)], cwd=tmp_path,
-            capture_output=True, text=True, check=False,
-        )
-        assert result.returncode == status, result.stderr
-        assert json.loads(result.stdout) == [path]
-```
-
-The child reports the path as text on any host. Exercise the real path on
-native Windows as well when the consumer must find or launch that executable.
+The [runnable pytest example](../scripts/test_windows_boundaries.py) generates
+a Justfile with `target='C:\apps with spaces\python.exe'` and runs it with
+`just` and the environment's `python` on `PATH`. The child reports its argument
+list as JSON so the test can check the exact path on both success and exit 37.
+Exercise the real path on native Windows as well when the consumer must find
+or launch that executable.
 
 ## Imports And Platform Targets
 

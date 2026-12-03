@@ -1,0 +1,59 @@
+"""Exercise the portability guide's Windows-targeted checker and generated Justfile."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def test_windows_check_after_editing_nested_helper(tmp_path: Path) -> None:
+    ty = Path(sys.executable).with_name("ty.exe" if os.name == "nt" else "ty")
+    helper = tmp_path / "launcher.py"
+
+    def check(expression: str) -> subprocess.CompletedProcess[str]:
+        helper.write_text(
+            "import os\nimport sys\n\n"
+            "def process_group() -> int | None:\n"
+            "    def read_group() -> int | None:\n"
+            f"        return {expression}\n"
+            "    return read_group()\n",
+            encoding="utf-8",
+        )
+        return subprocess.run(  # noqa: S603
+            [ty, "check", "--python-platform", "win32", "--error", "all", "--no-force-exclude", "--no-respect-ignore-files", helper],
+            cwd=tmp_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    baseline = check("None")
+    assert baseline.returncode == 0, baseline.stdout
+    edited = check("os.getpgrp()")
+    assert edited.returncode == 1, edited.stdout
+    assert "Module `os` has no member `getpgrp`" in edited.stdout, edited.stdout
+    guarded = check('None if sys.platform == "win32" else os.getpgrp()')
+    assert guarded.returncode == 0, guarded.stdout
+
+
+def test_generated_justfile(tmp_path: Path) -> None:
+    just = shutil.which("just")
+    assert just is not None
+    path = r"C:\apps with spaces\python.exe"
+    (tmp_path / "justfile").write_text(
+        "set positional-arguments\n"
+        "[script('python')]\n"
+        f"probe status target='{path}':\n"
+        "    import json, sys\n"
+        "    print(json.dumps(sys.argv[2:]))\n"
+        "    sys.exit(int(sys.argv[1]))\n",
+        encoding="utf-8",
+    )
+    for status in (0, 37):
+        result = subprocess.run([just, "probe", str(status)], cwd=tmp_path, capture_output=True, text=True, check=False, timeout=30)  # noqa: S603
+        assert result.returncode == status, result.stderr
+        assert json.loads(result.stdout) == [path]

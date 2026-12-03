@@ -108,10 +108,16 @@ inspect the new head and repeat.
 
 ## Follow the PR through merge
 
-Continue monitoring while checks or reviews are pending. Once the current
-head's findings are reconciled, enable auto-merge when requested or complete
-the authorized merge when required checks and reviews permit it. Continue
-monitoring through any merge queue.
+Retain the head SHA whose checks and reviews you reconciled. When requirements
+pass, supply that SHA as a precondition on the authorized merge (with GitHub
+CLI, pass `--match-head-commit`). If the head differs, reconcile the new head before
+retrying.
+
+For requested auto-merge or a required merge queue, ensure that a new head
+invalidates the pending merge. If auto-merge could carry over to a later head,
+wait for the checks and use a SHA-conditional merge. If you observe a changed
+head with auto-merge still armed, disable it and reconcile again. Monitor any
+queue through completion.
 
 Verify that GitHub reports `MERGED`. Read the merge commit SHA from the PR
 and confirm it is an ancestor of the intended base branch's current remote
