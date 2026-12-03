@@ -1,26 +1,30 @@
 ---
 name: pr-push-gate
-description: "Prepare an initial or corrective PR push by completing local security, full CI, and CodeRabbit CLI review before publishing changes."
+description: "Gate initial and corrective PR pushes on local security, full CI, and CodeRabbit review. Open or update a PR and, when requested, follow it through merge."
 ---
 
-# PR Push Gate
+# PR Push and Completion
 
-Apply before pushing a branch intended for a PR or updating an existing PR.
-Batch corrections locally so each push carries validated, reviewed changes
-and avoids spending hosted CodeRabbit reviews on incomplete fixes.
+- **`Use $pr-push-gate to open a PR.`** Run the local gates, open or update
+  the PR, and inspect hosted checks on its current head. Return the PR link
+  and current status, including pending or failed checks. Leave the merge
+  decision to the user.
+- **`Use $pr-push-gate to open a PR and follow it through merge.`** Open or
+  resume the PR and monitor each head through checks, review, and corrections.
+  Finish by verifying the merge on the intended base and reporting the PR link
+  and merge SHA.
+
+The user's request sets the scope for staging, committing, pushing, and
+merging. Carry existing authorization for those actions across corrective
+passes. The skill itself grants no Git, repository-settings, or billing
+permissions. Paid reviews require the separate consent described below.
 
 ## Establish the outgoing scope
 
 - Read repository instructions and inspect the current branch, intended base,
   staged and unstaged changes, and non-ignored untracked files. Preserve user work.
-- For an existing PR, inspect the current remote head's workflow jobs, check
-  runs, commit statuses, security findings, and unresolved review threads.
-  Collect completed results before choosing the corrective batch; wait for
-  outstanding checks and reviews before pushing unless the user explicitly
-  directs otherwise. A successful security workflow can still have a failing
-  security-results check.
-- Verify findings against current code and fix valid issues together. Preserve
-  the regression contract. Explain findings that do not warrant a change.
+- For an existing PR, confirm its base and remote head SHA. Before a corrective
+  push, [reconcile the reports and review threads for that head](#reconcile-each-hosted-head).
 - Finish formatting and all intended edits before final validation and review.
 
 ## Complete all three local gates
@@ -50,6 +54,12 @@ findings. After edits, formatting, conflict resolution, or rebasing, refresh
 the gates for the resulting content before pushing. Never push while a gate
 is still running or treat a previous version's successful checks as current.
 
+Carry applicable platform checks into the PR handoff with their commands,
+outcomes, and checked commit or working-tree identity. When review or CI edits
+change covered source, fixtures, tests, or checker inputs, rerun the affected
+checks on the outgoing content. Identify cross-target static checks and native
+jobs separately.
+
 ## Preserve paid-review consent
 
 Follow the shared [CodeRabbit paid-review rules](../../AGENTS.md#coderabbit-paid-review-consent).
@@ -68,11 +78,62 @@ inspect the intended diff again and confirm that these results cover its final
 content and that no intervening edits or base changes invalidated them.
 Committing already validated content is not itself a source change.
 
-Git authorization remains separate: the skill does not authorize staging,
-commits, pushes, merges, or repository-setting changes. Use existing task
-authorization where it covers the operation. Push the completed batch once,
-then inspect required hosted checks on the new head before claiming merge
-readiness. Local gates complement native CI; they do not prove another OS passed.
+Push the validated batch once. Open the PR against the intended base or
+continue with the existing PR. Inspect hosted checks on the published head.
+For an open-only request, report the PR link and current status here.
 
-These instructions guide agent behavior; they are not a technical Git hook or
-a guarantee against raw CLI bypasses.
+## Reconcile each hosted head
+
+When authorized to manage the merge, inspect auto-merge and queue state at
+takeover and on each new head. Before reconciling an unverified head, disable
+any armed auto-merge and remove any active queue entry that could merge it.
+Confirm the PR is still open and those requests are cleared. If it merged
+concurrently, verify which head landed and report any checks still outstanding.
+
+Track the remote head SHA, its workflow jobs, check runs, commit statuses,
+security findings, and unresolved review threads. Investigate findings as
+they arrive. Wait for all CI and security reports and in-progress reviews
+for that head to finish. Include security-results checks even when their
+parent workflows succeeded.
+
+When the repository publishes coverage to Codecov, use
+[codecov-test-gaps](../codecov-test-gaps/SKILL.md) to read the patch report
+for the current head SHA, including when its status is green or informational.
+If the PR comment still names an earlier commit, use the current run's coverage
+artifact or report that current coverage is pending or unavailable. Compare
+uncovered changed lines and partial branches with existing tests. Report
+meaningful gaps and include their tests in the corrective batch when fixes
+are in scope.
+
+Reconcile the final reports and threads against the current code. Explain any
+findings that do not warrant a change. When fixes are needed, address valid
+issues together, preserve the regression contract, and rerun all three local
+gates on the combined fixes. Push one corrective batch unless the user
+explicitly requests separate pushes. Whenever the remote head SHA changes,
+inspect the new head and repeat.
+
+## Follow the PR through merge
+
+Retain the head SHA whose checks and reviews you reconciled. When requirements
+pass, supply it as a precondition on the authorized merge or queue submission.
+GitHub CLI accepts `--match-head-commit` for a direct merge. GitHub's GraphQL
+`enqueuePullRequest` mutation accepts `expectedHeadOid`. On a mismatch,
+reconcile the new head before retrying.
+
+For requested auto-merge or a required merge queue, ensure that a new head
+invalidates the pending merge. If auto-merge could carry over to a later head,
+wait for the checks and use a SHA-conditional merge. Monitor the queue entry
+and its merge-group checks. If the entry is removed, inspect the removal
+reason. Respect a manual cancellation. For a failed check, diagnose the
+failure, validate and publish any corrections, then reconcile the current
+head before requeuing it with its SHA. Report a persistent failure that
+requires maintainer action.
+
+Verify that GitHub reports `MERGED`. Read the merge commit SHA from the PR
+and confirm it is an ancestor of the intended base branch's current remote
+tip, for example with `git merge-base --is-ancestor` after fetching the base.
+Return the PR link and verified merge SHA.
+
+If progress requires human approval, a paid-review decision, or another
+unavailable prerequisite, finish independent work and report the PR link
+(if available), the blocked step, and exactly what is needed to resume.

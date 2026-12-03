@@ -16,7 +16,7 @@ Use repository recipes and the established toolchain. For projects using uv, Ruf
 - `uv lock --check`
 - `uv run --locked ruff check .`
 - `uv run --locked ruff format --check .`
-- `uv run --locked ty check`
+- the project's locked ty check with its CI flags on the host and, for Windows support, the [Windows-targeted invocation](windows-boundaries.md#imports-and-platform-targets)
 - `uv build`
 - artifact inspection followed by an isolated uv wheel install
 - external import, entry-point, extra, and package-resource smoke tests
@@ -30,6 +30,7 @@ sandbox.
 
 Lead with build or portability blockers. For each finding, identify the
 affected artifact or configuration, declared contract, and smallest correction.
-End with the commands executed; artifacts and configurations validated;
-external-consumer evidence; remaining matrix gaps; and tooling or test-quality
-handoffs.
+Report the commands run, artifacts and configurations validated, external-consumer
+results, remaining matrix gaps, and tooling or test-quality handoffs. For each
+platform check, include its target, outcome, and checked commit or working-tree
+identity. Identify native runs separately.

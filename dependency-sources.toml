@@ -14,7 +14,7 @@ version = "0.3.5"
 
 # Native payload pins follow the shared release's actionlint policy.
 [source-builds]
-packages = [ "actionlint-py", "pyyaml", "ruamel-yaml-clib" ]
+packages = [ "actionlint-py", "pyyaml" ]
 group = "build"
 
 [[source-builds.external]]

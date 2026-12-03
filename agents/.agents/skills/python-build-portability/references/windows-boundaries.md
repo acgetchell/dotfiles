@@ -32,14 +32,49 @@ privileges, open-file replacement/deletion, and encoding/newline behavior where
 the changed boundary depends on them. Route durable fixture evidence to
 `python-test-quality` and support-process transport to `python-support-scripts`.
 
+## Paths In Generated Command Files
+
+For runtime code, fixture generators, and installed-consumer tests, trace the
+Python string through the generated file's grammar, then through any shell,
+to the child's argument list. Prefer passing the path as an argument or
+environment value. If it must appear in the file, use that format's literal
+or serializer. Shell quoting takes effect only after the file parses.
+
+For example, Just reads backslash escapes in double-quoted strings. Its
+single-quoted literal preserves the backslashes in this fixed test path. For
+arbitrary paths that can contain the quote delimiter, pass the value as data.
+The [runnable pytest example](../scripts/test_windows_boundaries.py) generates
+a Justfile with `target='C:\apps with spaces\python.exe'` and runs it with
+`just` and the environment's `python` on `PATH`. The child reports its argument
+list as JSON so the test can check the exact path on both success and exit 37.
+Exercise the real path on native Windows as well when the consumer must find
+or launch that executable.
+
 ## Imports And Platform Targets
 
 Trace both import-time and call-time use of platform-specific standard-library
 modules and constants, including helper entry points launched by filename or
 with `-I -S`. Guard the implementation's imports and uses, not only its callers.
-Where the configured type checker supports Windows targeting, apply it to the
-affected source and tests before an expensive native run. A model or successful
-POSIX import cannot establish Windows importability.
+Where the checker supports a Windows target, run it before native CI using the
+project's locked version, strictness, configuration, and file-selection flags.
+For example, run this from the `research-repo-tools` root to check its
+calibration launcher and the consumer tests that exercise it.
+
+```sh
+uv run --locked --group dev ty check --python-platform win32 \
+  --error all --no-force-exclude --no-respect-ignore-files \
+  src/research_repo_tools/_calibration_process.py \
+  tests/performance/public_calibration_consumer.py \
+  tests/performance/test_public_calibration.py
+```
+
+Adapt the paths and flags to the project. Include callbacks and fixture
+generators reached from the affected entry points. Record the command, host,
+target, outcome, and commit SHA or content identity for a dirty tree (including
+relevant untracked files). If review or CI edits change covered code, tests,
+fixtures, checker configuration, or the locked toolchain, rerun the affected
+check and hand off the new identity. Record native Windows job results and
+their revisions separately from this static check.
 
 ## Stream And Process Boundaries
 
