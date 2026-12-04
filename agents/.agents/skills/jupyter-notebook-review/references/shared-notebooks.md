@@ -15,16 +15,48 @@ artifacts against the consumer's expected behavior. Use the factory and public a
 loaders, private attributes, and direct construction of result objects are
 outside the [v0.3.5 integration-test API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.5/docs/notebooks-api.md#python-notebook-integration-test-api).
 
+## Runtime-Generated Notebook Fixtures
+
+A package can own cell inspection, kernel execution, or report generation even
+when it tracks no `.ipynb` files. Follow the existing fixture builder from its
+cell IDs, sources, and metadata through the public API or CLI to the test's
+assertions. Run the relevant source tests and, where the package tests installed
+wheels or sdists, the corresponding consumer cases. Use the inputs those tests
+create in their temporary directories.
+
+Cite the test and fixture cells it exercised. For inspection, record the cell
+properties the assertions checked. For execution, identify the Python
+environment and kernel selected by the harness or recorded in the report, and
+name the outputs or report fields the test verified. A mocked kernel can cover
+report handling. Claim fresh-kernel execution only for a run that launched one.
+Record skipped cases or unavailable environments as gaps.
+
+For example, a v0.3.5 consumer test builds `integration-cell` and runs it twice
+in fresh kernels using the test's interpreter. It reads the cell output from
+the executed notebook and checks the source and lockfile hashes in the JSON
+report. See the [fixture builder and consumer test](https://github.com/acgetchell/research-repo-tools/blob/v0.3.5/tests/notebooks/public_testing_consumer.py#L53-L114).
+
 ## Locked Consumer Environment
 
 Match the notebook dependency group's `research-repo-tools[notebooks]` version
 to the consumer's exact tooling pin and use the API for that release. For a
 consumer adopting the default, declare `research-repo-tools[notebooks]==0.3.5`
-with Python 3.15 or newer. Keep analysis dependencies in the notebook group
-and Ruff 0.17.0 or newer and ty 0.0.86 or newer in the locked development environment.
+with Python 3.15 or newer. Keep analysis dependencies in the notebook group.
+Native notebook lint requires Ruff >=0.16.8 and ty >=0.0.82 in the interpreter
+running the command. The `notebooks` extra supplies the kernel dependencies.
+See the [v0.3.5 native lint contract](https://github.com/acgetchell/research-repo-tools/blob/v0.3.5/docs/RUNNING_NOTEBOOKS.md#python-linting).
+
+Consumers using `research-repo-tools[python-tools]==0.3.5` can use its exact
+Ruff 0.16.9 and ty 0.0.84 pins alongside the notebook extra, or declare both
+as `research-repo-tools[notebooks,python-tools]==0.3.5`. See the
+[v0.3.5 extra definitions](https://github.com/acgetchell/research-repo-tools/blob/v0.3.5/pyproject.toml#L19-L22).
+For a standalone environment that selects its own checkers, the preferred
+pair is Ruff 0.17.0 and ty 0.0.86.
 
 The default group name is `notebook`; substitute the consumer's configured group
-where it differs. Run from the consumer root, including `dev` for the checkers:
+where it differs. Run from the consumer root. These examples include `dev`
+because it supplies the checkers here. Use the groups that supply them in the
+consumer's lock.
 
 ```sh
 uv run --locked --group notebook --group dev research-repo-tools notebooks inspect notebooks/example.ipynb

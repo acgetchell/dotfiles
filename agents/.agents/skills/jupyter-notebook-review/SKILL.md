@@ -1,6 +1,6 @@
 ---
 name: jupyter-notebook-review
-description: "Review or fix notebook reproducibility, cell identity, outputs, environments, and generated artifacts."
+description: "Review or fix notebook reproducibility, cell identity, outputs, environments, and artifacts, including notebook tooling exercised by generated fixtures."
 ---
 
 # Jupyter Notebook Review
@@ -8,6 +8,8 @@ description: "Review or fix notebook reproducibility, cell identity, outputs, en
 Review notebooks as reproducible computational artifacts rather than scratchpads. Keep production logic in importable modules, CLIs, or examples; let notebooks orchestrate those APIs and interpret artifacts.
 
 ## Workflow
+
+For notebook tooling exercised through [runtime-generated notebook fixtures](references/shared-notebooks.md#runtime-generated-notebook-fixtures), follow the fixture tests. For notebooks in the checkout, use the following steps.
 
 1. Locate the named notebooks or use `rg --files -g '*.ipynb'`.
 2. Inspect structure with `notebooks inspect`; follow [the shared workflow](references/shared-notebooks.md) for invocation and environment setup.

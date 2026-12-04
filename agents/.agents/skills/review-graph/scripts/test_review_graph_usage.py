@@ -7,6 +7,18 @@ import pytest
 import review_graph_usage as usage
 
 
+def test_report_preserves_cached_tokens_and_distinguishes_unknown_from_zero(tmp_path: Path) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    for cached in (5, 0, None):
+        attempt = usage.start_request(ledger, stage="audit", provider="local", model=None, scope_digest="fixture")
+        usage.finish_request(ledger, attempt, status="succeeded", usage={"measurement_source": "fixture", "input_tokens": 8, "cached_input_tokens": cached})
+
+    group = usage.summarize([ledger])["groups"][0]
+    assert group["input_tokens_known"] == 24
+    assert group["cached_input_tokens_known"] == 5
+    assert group["unknown_cached_input_attempts"] == 1
+
+
 def test_report_reads_unicode_separators_inside_a_json_string(tmp_path: Path) -> None:
     ledger = tmp_path / "usage.jsonl"
     stage = "plan\u2028review"

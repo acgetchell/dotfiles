@@ -24,6 +24,7 @@ from http.client import HTTPException
 from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase
 from typing import TYPE_CHECKING, Any
+from unicodedata import normalize
 from urllib.parse import quote, unquote
 
 from bibliography_context import (
@@ -194,7 +195,7 @@ class DoiEntry:
 
 def identity_text(value: str) -> str:
     """Normalize punctuation and case without dropping identity-bearing words."""
-    return re.sub(r"\W+", " ", value.casefold()).strip()
+    return re.sub(r"\W+", " ", normalize("NFC", value).casefold()).strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -631,7 +632,8 @@ def author_families(value: object) -> tuple[str, ...]:
 
 def tokens(text: str) -> set[str]:
     """Tokenize text for a conservative metadata-overlap check."""
-    return {token for token in re.findall(r"[a-z0-9]+", text.lower()) if len(token) > 2 and token not in STOPWORDS}
+    words = identity_text(text).replace("_", " ").split()
+    return {word for word in words if len(word) > 2 and word not in STOPWORDS}
 
 
 def title_score(title: str, entry: str) -> float:
@@ -646,9 +648,10 @@ def title_score(title: str, entry: str) -> float:
 def author_score(author_names: Iterable[str], entry: str, title: str) -> float | None:
     """Match names only in the author-leading text before an identified title."""
     names = {normalized for name in author_names if (normalized := identity_text(name))}
-    title_pattern = r"\W+".join(re.escape(word) for word in re.findall(r"\w+", title))
+    title_pattern = r"\W+".join(re.escape(word) for word in re.findall(r"\w+", normalize("NFC", title)))
     if not names or not title_pattern:
         return None
+    entry = normalize("NFC", entry)
     for match in re.finditer(rf"(?<!\w){title_pattern}(?!\w)", entry, flags=re.IGNORECASE):
         author_text = entry[: match.start()].rstrip(" \t*_`\"'\u201c\u2018[")
         if not any(character.isalpha() for character in author_text):

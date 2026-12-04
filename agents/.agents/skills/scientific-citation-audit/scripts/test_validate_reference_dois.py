@@ -30,6 +30,23 @@ def metadata(title: str, *, family: str = "Shewchuk", year: int = 1997) -> dict[
     return {"title": title, "author": [{"family": family, "given": "J. R."}], "issued": {"date-parts": [[year]]}, "container-title": "Fixture Journal"}
 
 
+@pytest.mark.parametrize(("resolved", "expected"), [("Основы геометрии", "OK"), ("Другая работа", "MISMATCH")])
+def test_title_overlap_compares_non_latin_words(resolved: str, expected: str) -> None:
+    entry = MODULE.DoiEntry(MODULE.Doi.parse("10.1234/example"), 1, "Иванов. Основы геометрии. (1997).")
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: metadata(resolved, family="Иванов"))
+    assert result.status == expected
+    assert result.title_score == (1.0 if expected == "OK" else 0.0)
+
+
+@pytest.mark.parametrize(("local", "resolved"), [("Théorie", "The\u0301orie"), ("The\u0301orie", "Théorie")])
+def test_canonically_equivalent_titles_match_complete_citations(local: str, resolved: str) -> None:
+    entry = MODULE.DoiEntry(MODULE.Doi.parse("10.1234/example"), 1, f"Pe\u0301rez. {local}. (1997).")
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: metadata(resolved, family="Pérez"))
+    assert result.title_score == 1.0
+    assert result.author_score == 1.0
+    assert result.status == MODULE.AuditStatus.OK
+
+
 @pytest.mark.parametrize("title", [{"text": "Robust predicates"}, True, 1997, [{"text": "Robust predicates"}]])
 def test_metadata_cannot_turn_nontext_titles_into_identity(title: object) -> None:
     raw = metadata("Robust predicates")

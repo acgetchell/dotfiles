@@ -207,7 +207,7 @@ def finish_request(path: Path, request_id: str, *, status: str, usage: dict[str,
 
 def _add_measurements(group: dict[str, Any], usage: dict[str, Any]) -> None:
     """Add known measurements to their totals and count attempts missing each measurement."""
-    for direction in ("input", "output"):
+    for direction in ("input", "output", "cached_input"):
         count = usage.get(f"{direction}_tokens")
         if count is None:
             group[f"unknown_{direction}_attempts"] += 1
@@ -283,8 +283,10 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
                 "unknown_cost_attempts": 0,
                 "input_tokens_known": 0,
                 "output_tokens_known": 0,
+                "cached_input_tokens_known": 0,
                 "unknown_input_attempts": 0,
                 "unknown_output_attempts": 0,
+                "unknown_cached_input_attempts": 0,
                 "elapsed_seconds_known": 0.0,
                 "unknown_elapsed_attempts": 0,
             },

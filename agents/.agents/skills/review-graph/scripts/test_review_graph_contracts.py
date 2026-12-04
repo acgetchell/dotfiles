@@ -132,6 +132,7 @@ def test_partial_assessment_reports_the_remaining_candidate(path: str, router: s
         ("> - ~~~Python\n>   print(42)\n>   ~~~\n", "````text\n```python\n```\n````\n"),
         ("1.  Example\n\n    ```python\n    print(42)\n    ```\n", "Prose.\n\n    ```python\n    print(42)\n    ```\n"),
         ("<!--\n~~~text\n-->\n\n~~~python\nprint(42)\n~~~\n", "<!--\n~~~python\nprint(42)\n~~~\n-->\n"),
+        ("```sh\nuv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\ncat <<'PY'\nuv run python - <<'END'\nprint(42)\nEND\nPY\n```\n"),
     ],
 )
 def test_markdown_only_capture_routes_fenced_python_to_style_review(tmp_path: Path, example: str, literal: str) -> None:

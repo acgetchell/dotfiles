@@ -45,6 +45,20 @@ def test_packet_owns_its_source_and_baseline(case: dict[str, Any], packet: dict[
     assert packet == original
 
 
+@pytest.mark.parametrize("invalid", [None, {"scope": {}}, {"baseline": {"decisions": {}, "usage": []}}])
+def test_suite_validates_selected_cases_before_first_request(
+    case: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: dict[str, Any] | None
+) -> None:
+    document = tmp_path / "suite.json"
+    output = tmp_path / "results"
+    document.write_text(json.dumps({"cases": [case, None if invalid is None else {**case, **invalid}]}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["routing-experiment", "--input", str(document), "--output-dir", str(output), "--live"])
+    monkeypatch.setattr(experiment, "call_jev", lambda *_: pytest.fail("Invalid suite reached the provider"))
+
+    assert experiment.main() == 2
+    assert not output.exists()
+
+
 def test_every_leaf_is_asked_and_labels_do_not_leak(case: dict[str, Any], packet: dict[str, Any]) -> None:
     expected = {e.catalog_id for e in load_routing_catalog(DEFAULT_ROUTING_CATALOG) if e.target_kind == "leaf"}
     assert set(packet["request"]["questions"]) == expected
