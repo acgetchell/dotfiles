@@ -45,7 +45,7 @@ MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 _PYTHON_HEREDOC = re.compile(
     # Common replay guides change to a literal directory before invoking Python.
     r"""(?:cd[ \t]+(?:--[ \t]+)?(?:[\w./~+-]+|'[^']*'|"[\w ./~+-]*")[ \t]*&&[ \t]*)?"""
-    r"(?:uv[ \t]+run[ \t]+(?:--locked[ \t]+)?)?python(?:3(?:\.\d+)?)?[ \t]+-[ \t]*<<[ \t]*"
+    r"(?:uv[ \t]+run[ \t]+(?:--locked[ \t]+)?)?python(?:3(?:\.\d+)?)?[ \t]+-[ \t]*<<(?P<strip_tabs>-?)[ \t]*"
     r"""(?P<quote>['"]?)(?P<end>[a-zA-Z_][a-zA-Z_0-9]*)(?P=quote)[ \t]*"""
 )
 
@@ -58,7 +58,8 @@ def _starts_with_python_heredoc(content: str) -> bool:
         return False
     has_source = False
     for line in body.split("\n"):
-        if line == match["end"]:
+        delimiter_line = line.lstrip("\t") if match["strip_tabs"] else line
+        if delimiter_line == match["end"]:
             return has_source
         if line.strip():
             has_source = True

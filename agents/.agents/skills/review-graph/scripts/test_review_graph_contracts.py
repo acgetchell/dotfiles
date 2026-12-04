@@ -135,6 +135,8 @@ def test_partial_assessment_reports_the_remaining_candidate(path: str, router: s
         ("```sh\nuv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\ncat <<'PY'\nuv run python - <<'END'\nprint(42)\nEND\nPY\n```\n"),
         ("```sh\n \t\n  uv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\n \t\ncat <<'PY'\nprint(42)\nPY\n```\n"),
         ("```sh\ncd pkg && uv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\ncd pkg && cat <<'PY'\nprint(42)\nPY\n```\n"),
+        ("```sh\npython - <<-'PY'\n\tprint(42)\n\tPY\n```\n", "```sh\npython - <<-'PY'\n\tprint(42)\n PY\n```\n"),
+        ("```sh\npython - <<-END\nprint(42)\nEND\n```\n", "```sh\npython - <<END\nprint(42)\n\tEND\n```\n"),
     ],
 )
 def test_markdown_only_capture_routes_fenced_python_to_style_review(tmp_path: Path, example: str, literal: str) -> None:
