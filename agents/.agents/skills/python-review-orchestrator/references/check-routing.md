@@ -36,7 +36,7 @@ Run selected rows in contract-dependency order. Establish build and platform con
 | `python-build-portability` | Whole-package baseline (inspect build/install and supported-platform evidence regardless of staged diff), wheels, sdists, package discovery/data, installed imports, entry points, extras, markers, supported runtimes/platforms, native extensions, external consumers; platform-sensitive scripts and fixtures, including unpackaged tooling | Changed-file scope covers only workflow commands or tool pins and no Python platform contract is affected |
 | `python-style-hygiene` | Python source, tests, stubs, or code examples (including documentation) are in scope, even when lint passes. | The scope contains no Python code or examples. |
 | `python-api-design` | Material public or cross-module concepts, imports/exports, callable signatures, return shapes, protocols, callbacks, stubs, extension hooks, or compatibility | Private helpers with no material shared caller contract |
-| `jupyter-notebook-review` | Notebook cells, metadata, outputs, execution, plotting, environments, or notebook artifacts | A normal Python module merely supports a notebook |
+| `jupyter-notebook-review` | Notebook cells, metadata, outputs, execution, plotting, environments, or notebook artifacts. Select a CLI that runs fixture-built notebooks and writes execution reports even with no tracked `.ipynb`. | A generic CSV reader imported by a notebook has no notebook-specific behavior. |
 | `python-cli-review` | User-visible command arguments, output, privacy, application files, dates/times, or exit behavior | Only parser/model or support-transform internals are in scope |
 | `python-parse-dont-validate` | Raw external values carry structural or semantic invariants into trusted code | Passive reports or already-validated values |
 | `python-scientific-review` | Mathematical, numerical, statistical, geometric, stochastic, dataframe-computation, or scientific-oracle behavior | Plot formatting or generic file plumbing only |
@@ -46,6 +46,12 @@ Run selected rows in contract-dependency order. Establish build and platform con
 | `python-production-review` | Always select for final synthesis, including when the Python orchestrator is invoked directly. Run after any selected specialists and reconcile findings, ordinary modules, integration risks and readiness | Required even when no narrower specialist applies |
 
 Select `project-tooling-review` outside this skill when recipes, workflows, validation configuration, installers, or tool versions are in scope. Select documentation review for suite-wide docs consistency. Shared ownership does not justify loading unrelated Python specialists.
+
+Include executable Python examples embedded in shell fences, such as a replay
+guide that passes Python source to `uv run python -` through a here-document.
+Capture recognizes a direct invocation and a literal `cd pkg &&` prefix. For
+other compound shell examples, inspect which command consumes the here-document
+and select Python style review when Python reads its body.
 
 For PRs or platform-sensitive changes, the coordinator applies
 [platform coverage and native CI](../../review-graph/references/platform-ci-review.md)
@@ -71,7 +77,7 @@ Prefer repository commands. Otherwise choose the smallest applicable evidence:
 | Parser/model | Rejection and acceptance tests plus `uv run --locked ty check` |
 | Scientific | Targeted numerical/property/fixture tests; benchmark only for performance claims |
 | Support script | Fixture/golden tests and safe `--help` smoke check |
-| Notebook | Structured lint; execute only when runtime behavior or artifacts are in scope |
+| Notebook | Structured lint for notebook files. For generated inputs, run the provider's relevant fixture tests. Execute cells only when runtime behavior or artifacts are in scope. |
 | Build/install | `uv lock --check`, `uv build`, isolated uv wheel install, external import, entry points/extras |
 | Tests only | Narrow pytest target or repository test recipe |
 | Docs/examples | Documentation and example validators |

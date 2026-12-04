@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -41,19 +42,43 @@ _CAPTURE_MODES = frozenset(("branch", "staged", "worktree", "baseline"))
 _TIMEOUT_SECONDS = 30
 _BLOB_BATCH_BYTES = 16 * 1024 * 1024
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
+_PYTHON_HEREDOC = re.compile(
+    # Common replay guides change to a literal directory before invoking Python.
+    r"""(?:cd[ \t]+(?:--[ \t]+)?(?:[\w./~+-]+|'[^']*'|"[\w ./~+-]*")[ \t]*&&[ \t]*)?"""
+    r"(?:uv[ \t]+run[ \t]+(?:--locked[ \t]+)?)?python(?:3(?:\.\d+)?)?[ \t]+-[ \t]*<<(?P<strip_tabs>-?)[ \t]*"
+    r"""(?P<quote>['"]?)(?P<end>[a-zA-Z_][a-zA-Z_0-9]*)(?P=quote)[ \t]*"""
+)
+
+
+def _starts_with_python_heredoc(content: str) -> bool:
+    """Recognize a direct Python stdin example at the start of a shell fence."""
+    first, _, body = content.lstrip(" \t\n").partition("\n")
+    match = _PYTHON_HEREDOC.fullmatch(first)
+    if match is None:
+        return False
+    has_source = False
+    for line in body.split("\n"):
+        delimiter_line = line.lstrip("\t") if match["strip_tabs"] else line
+        if delimiter_line == match["end"]:
+            return has_source
+        if line.strip():
+            has_source = True
+    return False
 
 
 def _contains_python_fence(stream: BinaryIO) -> bool:
     """Read CommonMark block tokens only for files containing a possible Python fence."""
-    if not any((b"```" in line or b"~~~" in line) and b"py" in line.lower() for line in stream):
+    if not any((b"```" in line or b"~~~" in line or b"<<" in line) and b"py" in line.lower() for line in stream):
         return False
     stream.seek(0)
-    # Only block structure and fence info matter. Inline markup inside prose is irrelevant.
+    # Inline markup inside prose cannot establish an executable example.
     parser = MarkdownIt("commonmark").disable("inline")
     for token in parser.parse(stream.read().decode("utf-8", errors="replace")):
         if token.type == "fence":
             words = token.info.split(maxsplit=1)
             if words and words[0].lower() in {"python", "python3", "py", "pycon"}:
+                return True
+            if words and words[0].lower() in {"sh", "bash", "zsh"} and _starts_with_python_heredoc(token.content):
                 return True
     return False
 

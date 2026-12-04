@@ -551,6 +551,22 @@ def budget_manifest(*, cases: int, max_requests: int, max_retries: int, max_inpu
 
 def run_case(case: dict[str, Any], output: Path, *, live: bool, plan: dict[str, Any] | None = None, policy: dict[str, Any] | None = None) -> dict[str, Any]:
     """Persist pre-request inputs and per-attempt usage even when a run is interrupted."""
+    packet, baseline_usage = _prepare_run(case, plan)
+    return _run_prepared_case(packet, baseline_usage, output, live=live, policy=policy)
+
+
+def _prepare_run(case: dict[str, Any], plan: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Freeze the case and check imported measurements before starting any requests."""
+    packet = prepare(case, plan=plan)
+    usage = packet["baseline"].get("usage", {"measurement_source": "baseline measurements unavailable"})
+    if not isinstance(usage, dict):
+        msg = "baseline usage must be a measurement object"
+        raise TypeError(msg)
+    return packet, measurements(usage)
+
+
+def _run_prepared_case(packet: dict[str, Any], baseline_usage: dict[str, Any], output: Path, *, live: bool, policy: dict[str, Any] | None) -> dict[str, Any]:
+    """Publish the frozen inputs and retain each subsequent attempt and its result."""
     policy = policy or {}
     inclusion_threshold = policy.get("inclusion_threshold", 0.5)
     coordinator_floor = policy.get("coordinator_floor")
@@ -563,12 +579,9 @@ def run_case(case: dict[str, Any], output: Path, *, live: bool, plan: dict[str, 
     ):
         msg = "invalid retry or inclusion policy"
         raise ValueError(msg)
-    packet = prepare(case, plan=plan)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     write_json(output / "packet.json", packet)
     ledger = output / "usage.jsonl"
-    # An imported baseline is a reference measurement, not another request made by this run.
-    baseline_usage = measurements(packet["baseline"].get("usage", {"measurement_source": "baseline measurements unavailable"}))
     ledger.touch(mode=0o600, exist_ok=False)
     result: dict[str, Any] = {"status": "not-run", "probabilities": {}, "request_digest": packet["request_digest"]}
     attempts = []
@@ -597,7 +610,7 @@ def run_case(case: dict[str, Any], output: Path, *, live: bool, plan: dict[str, 
     )
     write_json(output / "comparison.json", report)
     return {
-        "case_id": case["id"],
+        "case_id": packet["case_id"],
         "status": result["status"],
         "candidate_count": len(packet["catalog"]),
         "disagreements": len(report["disagreements"]),
@@ -682,6 +695,22 @@ def _argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _selected_cases(document: dict[str, Any], split: str, *, plan: Path | None) -> list[dict[str, Any]]:
+    """Select the requested split from a single case or a suite of case objects."""
+    cases = document.get("cases", [document])
+    if not isinstance(cases, list) or any(not isinstance(case, dict) for case in cases):
+        msg = "cases must be an array of objects"
+        raise TypeError(msg)
+    if plan is not None and len(cases) != 1:
+        msg = "use a plan only with one case"
+        raise ValueError(msg)
+    chosen = [case for case in cases if case.get("split", "development") == split]
+    if not chosen:
+        msg = "no cases in requested split"
+        raise ValueError(msg)
+    return chosen
+
+
 def main() -> int:
     """Run an explicit small-scope comparison or fixture split; no network by default."""
     args = _argument_parser().parse_args()
@@ -720,15 +749,7 @@ def main() -> int:
                 )
             )
             return 0
-        document = read_json(args.input)
-        cases = document.get("cases", [document])
-        if not isinstance(cases, list) or not cases or (args.plan and len(cases) != 1):
-            msg = "use a plan only with one case"
-            raise ValueError(msg)
-        chosen = [case for case in cases if case.get("split", "development") == args.split]
-        if not chosen:
-            msg = "no cases in requested split"
-            raise ValueError(msg)
+        chosen = _selected_cases(read_json(args.input), args.split, plan=args.plan)
         budget = budget_manifest(
             cases=len(chosen) if args.live else 0,
             max_requests=args.max_requests,
@@ -736,16 +757,18 @@ def main() -> int:
             max_input_tokens=args.max_input_tokens,
             max_cost_usd=args.max_cost_usd,
         )
+        plan = read_json(args.plan) if args.plan else None
+        prepared = [_prepare_run(case, plan) for case in chosen]
         root = output_root(args.output_dir)
         write_json(root / "budget.json", budget)
         summaries = []
-        for index, case in enumerate(chosen):
+        for index, (packet, baseline_usage) in enumerate(prepared):
             summaries.append(
-                run_case(
-                    case,
+                _run_prepared_case(
+                    packet,
+                    baseline_usage,
                     root / f"case-{index:03d}",
                     live=args.live,
-                    plan=read_json(args.plan) if args.plan else None,
                     policy={"inclusion_threshold": args.inclusion_threshold, "coordinator_floor": args.coordinator_floor, "max_retries": args.max_retries},
                 )
             )

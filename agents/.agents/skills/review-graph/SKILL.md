@@ -46,16 +46,16 @@ instructions/references, and lazy schema/provenance access. Coordinator executio
 Use `references/routing-catalog.json` through `scripts/review_graph_plan.py`,
 which owns catalog/router/rule IDs, skill paths, priorities, and synthesis dependencies.
 
-1. Classify the captured repository paths.
-2. Run `review_graph_runtime.py routing-projection` with the capture mode, requested and captured paths,
-   consulted routers, and any `captured_python_example_paths`.
-   Inspect candidates, path matches, and semantic triggers. Consult a surface's `references/check-routing.md`
-   for unresolved ownership or applicability. Keep orchestrator bodies unloaded during routing.
+1. Classify captured paths. For Markdown shell fences feeding Python, consult
+   `python-review-orchestrator` and select `python.style` even when capture misses them.
+2. Run `review_graph_runtime.py routing-projection` with capture mode, requested/captured paths,
+   consulted routers and `captured_python_example_paths`. Inspect candidates, matches and
+   semantic triggers. Resolve ownership and applicability using the surface's
+   `references/check-routing.md`. Leave orchestrator bodies unloaded.
 3. Inspect the affected contracts and return `routing_overrides` for each matched
    specialist: select it, justify `not-applicable`, reuse exact evidence, or record
    an exclusion/blocker. Include semantic additions even without path matches.
-   Do not repeat catalog-owned identity fields or select a whole language suite
-   from file extensions alone.
+   Omit catalog-owned identity fields. File extensions alone cannot select a language suite.
 4. The planner rejects unassessed path-matched specialists. It retains mandatory
    classifier surfaces, independent review, and syntheses, expands unmatched
    omissions to `not-applicable`, and verifies exhaustive closure.

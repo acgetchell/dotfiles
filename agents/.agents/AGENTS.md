@@ -1,5 +1,13 @@
 # Shared Agent Instructions
 
+## Local Worktrees
+
+On Adam's computer, make all code changes and run builds, tests, and benchmarks
+from the repository's visible local `main` or issue-branch worktree. Keep
+experimental code and tooling changes visible there for review as you work.
+Use a separate checkout, temporary clone, or additional worktree for this work
+only when running on a cloud computer.
+
 ## Branch Naming
 
 When creating a branch, follow the repository's documented or established naming
