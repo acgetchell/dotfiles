@@ -43,14 +43,16 @@ _TIMEOUT_SECONDS = 30
 _BLOB_BATCH_BYTES = 16 * 1024 * 1024
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 _PYTHON_HEREDOC = re.compile(
-    r"[ \t]*(?:uv[ \t]+run[ \t]+(?:--locked[ \t]+)?)?python(?:3(?:\.\d+)?)?[ \t]+-[ \t]*<<[ \t]*"
+    # Common replay guides change to a literal directory before invoking Python.
+    r"""(?:cd[ \t]+(?:--[ \t]+)?(?:[\w./~+-]+|'[^']*'|"[\w ./~+-]*")[ \t]*&&[ \t]*)?"""
+    r"(?:uv[ \t]+run[ \t]+(?:--locked[ \t]+)?)?python(?:3(?:\.\d+)?)?[ \t]+-[ \t]*<<[ \t]*"
     r"""(?P<quote>['"]?)(?P<end>[a-zA-Z_][a-zA-Z_0-9]*)(?P=quote)[ \t]*"""
 )
 
 
 def _starts_with_python_heredoc(content: str) -> bool:
     """Recognize a direct Python stdin example at the start of a shell fence."""
-    first, _, body = content.lstrip("\n").partition("\n")
+    first, _, body = content.lstrip(" \t\n").partition("\n")
     match = _PYTHON_HEREDOC.fullmatch(first)
     if match is None:
         return False

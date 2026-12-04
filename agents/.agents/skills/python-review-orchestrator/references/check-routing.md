@@ -49,7 +49,9 @@ Select `project-tooling-review` outside this skill when recipes, workflows, vali
 
 Include executable Python examples embedded in shell fences, such as a replay
 guide that passes Python source to `uv run python -` through a here-document.
-Inspect compound shell examples manually when automatic capture misses them.
+Capture recognizes a direct invocation and a literal `cd pkg &&` prefix. For
+other compound shell examples, inspect which command consumes the here-document
+and select Python style review when Python reads its body.
 
 For PRs or platform-sensitive changes, the coordinator applies
 [platform coverage and native CI](../../review-graph/references/platform-ci-review.md)
