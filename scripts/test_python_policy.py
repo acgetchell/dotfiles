@@ -135,11 +135,64 @@ def test_python_sync_selects_one_environment_for_tooling_and_scanner(tmp_path: P
     )
     assert result.returncode == 0, result.stdout + result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    assert len(calls) == 1
-    root = calls[0]
+    root, helper = calls
     assert root["argv"] == ["sync", "--locked", "--group", "dev"]
     assert root["python"] == sys.executable
     assert root["environment"] == str(scanner_environment)
+    assert helper["argv"] == ["run", "--locked", "--isolated", "--only-group", "tooling", "python", "-I", "-c", "import research_repo_tools"]
+
+
+def test_offline_helper_cache_is_independent_of_satisfied_project(tmp_path: Path) -> None:
+    """Populate a new cache from a local wheel, disconnect the index, and retry."""
+    uv, just = shutil.which("uv"), shutil.which("just")
+    assert uv is not None
+    assert just is not None
+    source = tmp_path / "package"
+    module = source / "src/research_repo_tools"
+    module.mkdir(parents=True)
+    (module / "__init__.py").touch()
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "research-repo-tools"\nversion = "0.1.0"\n[build-system]\nrequires = ["uv_build"]\nbuild-backend = "uv_build"\n', encoding="utf-8"
+    )
+    index = tmp_path / "index"
+    package_index = index / "research-repo-tools"
+    consumer = tmp_path / "consumer"
+    consumer.mkdir()
+    shutil.copy2(REPOSITORY_ROOT / "justfile", consumer / "justfile")
+    pin = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["required-version"]
+    (consumer / "pyproject.toml").write_text(
+        '[project]\nname = "cache-test"\nversion = "1.0"\nrequires-python = ">=3.15"\n'
+        '[dependency-groups]\ntooling = ["research-repo-tools==0.1.0"]\ndev = [{include-group = "tooling"}]\n'
+        f'[tool.uv]\nrequired-version = "{pin}"\n[[tool.uv.index]]\nurl = "{index.as_uri()}"\ndefault = true\n',
+        encoding="utf-8",
+    )
+    environment = {
+        **os.environ,
+        "UV_CACHE_DIR": str(tmp_path / "setup cache"),
+        "UV_PROJECT_ENVIRONMENT": str(consumer / ".venv"),
+        "UV_PYTHON": sys.executable,
+        "UV_NO_SYNC": "1",
+        "UV_OFFLINE": "1",
+    }
+
+    def run(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(args, cwd=consumer, env=environment, capture_output=True, text=True, check=check, timeout=30)  # noqa: S603 - local fixture and pinned tools.
+
+    run(uv, "build", "--wheel", "--out-dir", str(package_index), str(source))
+    (wheel,) = package_index.glob("*.whl")
+    (package_index / "index.html").write_text(f'<a href="{wheel.name}">{wheel.name}</a>', encoding="utf-8")
+    run(uv, "lock")
+    run(uv, "sync", "--locked", "--group", "dev")
+    environment["UV_CACHE_DIR"] = str(tmp_path / "branch cache")
+    hidden = wheel.rename(tmp_path / wheel.name)
+    run(uv, "sync", "--locked", "--group", "dev", "--check")
+    cold = run(just, "python-sync", check=False)
+    assert cold.returncode != 0
+    assert wheel.name in cold.stderr
+    hidden.rename(wheel)
+    run(just, "python-sync")
+    wheel.unlink()
+    run(just, "python-sync")
 
 
 @pytest.mark.parametrize(
@@ -260,6 +313,8 @@ def _assert_focused_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, w
     assert [json.loads(line) for line in log.read_text().splitlines()] == [
         ["--version"],
         ["run", "--locked", "pytest", CONTRACT_TESTS, "-n", "0"],
+        ["sync", "--locked", "--group", "dev"],
+        ["run", "--locked", "--isolated", "--only-group", "tooling", "python", "-I", "-c", "import research_repo_tools"],
         ["run", "--locked", "pytest", "--ignore", CONTRACT_TESTS, "-n", workers or "4", "--dist", "worksteal", "--max-worker-restart", "0", *selection],
     ]
 
@@ -324,6 +379,7 @@ def test_parallel_recipe_runs_every_case_and_propagates_worker_failure(tmp_path:
         f"#!{sys.executable}\nimport json, subprocess, sys\nfrom pathlib import Path\n"
         f"if sys.argv[1:] == ['--version']: print('uv {version}'); sys.exit(0)\n"
         f"if sys.argv[1:] == ['run', '--locked', 'pytest', {CONTRACT_TESTS!r}, '-n', '0']: sys.exit(0)\n"
+        "if sys.argv[1:4] in (['sync', '--locked', '--group'], ['run', '--locked', '--isolated']): sys.exit(0)\n"
         "assert sys.argv[1:4] == ['run', '--locked', 'pytest']\n"
         f"with Path({str(delegations)!r}).open('a') as output: output.write(json.dumps(sys.argv[4:]) + '\\n')\n"
         "sys.exit(subprocess.run([sys.executable, '-m', 'pytest', *sys.argv[4:]]).returncode)\n",

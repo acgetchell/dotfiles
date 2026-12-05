@@ -136,7 +136,7 @@ asset="rumdl-v$version-$architecture-unknown-linux-gnu.tar.gz"
 install_release rumdl "$version" "https://github.com/rvben/rumdl/releases/download/v$version" "$asset" "$asset.sha256"
 
 if [[ "$mode" == setup ]]; then
-  uv sync --locked --group dev
+  just python-sync
   # The setup report includes the pinned plugin check for disconnected validation.
   uv run --locked --no-sync python scripts/linux_review.py setup
   echo "linux-review: setup complete. Run bin/linux-review.sh check in the same site/module environment."

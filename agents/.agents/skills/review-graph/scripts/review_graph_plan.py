@@ -155,6 +155,7 @@ COMPLETION_BLOCKING_DISPOSITIONS = frozenset({"budget-deferred", "capability-blo
 ROUTING_TARGET_KINDS = frozenset({"router", "leaf", "synthesis", "independent"})
 ROUTING_LAYERS = frozenset({"repository", "surface", "finalization"})
 _CLASSIFIER_SURFACES = ("tooling", "cpp", "rust", "python", "documentation")
+_SKILL_DOCUMENTATION_PATTERNS = ("**/skills/*/SKILL.md", "**/skills/*/references/**/*.md")
 DEFAULT_SKILL_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ROUTING_CATALOG = Path(__file__).resolve().parents[1] / "references" / "routing-catalog.json"
 
@@ -1498,23 +1499,23 @@ def assess_routing_discoveries(decisions: Sequence[RoutingDecision], discoveries
     return Assessment(not blockers, tuple(blockers))
 
 
-def _python_example_signals(paths: Sequence[str], examples: Sequence[str]) -> set[str]:
+def _python_example_signals(paths: Sequence[str], examples: Sequence[str]) -> set[tuple[str, str]]:
     """Bind each reported Python fence to a Markdown file in the selected scope."""
     if examples and (set(examples) - set(paths) or any(PurePosixPath(path).suffix.lower() not in MARKDOWN_SUFFIXES for path in examples)):
         msg = "captured Python example paths must be Markdown files in the captured scope"
         raise ValueError(msg)
-    return {f"{path}: captured Markdown contains a fenced Python example" for path in examples}
+    return {(path, "captured Markdown contains a fenced Python example") for path in examples}
 
 
-def classify_repository_paths(paths: Sequence[str], *, release_readiness: bool = False, python_example_paths: Sequence[str] = ()) -> dict[str, tuple[str, ...]]:  # noqa: C901
+def _repository_signals(paths: Sequence[str], *, release_readiness: bool, python_example_paths: Sequence[str]) -> dict[str, tuple[tuple[str, str], ...]]:  # noqa: C901
     """Return conservative repository-surface signals, including shared owners."""
     normalized = tuple(str(PurePosixPath(path)) for path in paths)
-    signals: dict[str, set[str]] = {surface: set() for surface in _CLASSIFIER_SURFACES}
+    signals: dict[str, set[tuple[str, str]]] = {surface: set() for surface in _CLASSIFIER_SURFACES}
     signals["python"] = _python_example_signals(normalized, python_example_paths)
 
     def add(surface: str, path: str, reason: str) -> None:
         """Record a path and reason once per classified surface."""
-        signals[surface].add(f"{path}: {reason}")
+        signals[surface].add((path, reason))
 
     has_cpp = any(fnmatch.fnmatch(path, pattern) for path in normalized for pattern in ("*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.ixx", "*.cppm"))
     has_rust = any(path.endswith(".rs") or PurePosixPath(path).name in {"Cargo.toml", "Cargo.lock"} for path in normalized)
@@ -1575,22 +1576,37 @@ def classify_repository_paths(paths: Sequence[str], *, release_readiness: bool =
                 add("rust", path, "shared workflow/recipe may alter Rust validation")
             if has_python:
                 add("python", path, "shared workflow/recipe may alter Python validation")
-        if basename in {
-            "README.md",
-            "AGENTS.md",
-            "CONTRIBUTING.md",
-            "SECURITY.md",
-            "CODE_OF_CONDUCT.md",
-            "CITATION.cff",
-            "REFERENCES.md",
-            "BIBLIOGRAPHY.md",
-            "CITATIONS.md",
-        } or path.startswith("docs/"):
+        if (
+            basename
+            in {
+                "README.md",
+                "AGENTS.md",
+                "CONTRIBUTING.md",
+                "SECURITY.md",
+                "CODE_OF_CONDUCT.md",
+                "CITATION.cff",
+                "REFERENCES.md",
+                "BIBLIOGRAPHY.md",
+                "CITATIONS.md",
+            }
+            or path.startswith("docs/")
+            or any(_catalog_path_matches(path, pattern) for pattern in _SKILL_DOCUMENTATION_PATTERNS)
+        ):
             add("documentation", path, "active repository documentation")
             add("tooling", path, "documentation may describe commands or maintainer workflow")
     if release_readiness:
         add("documentation", "<active-doc-inventory>", "release readiness requires the full active documentation suite")
     return {surface: tuple(sorted(values)) for surface, values in signals.items() if values}
+
+
+def _signal_evidence(signals: Mapping[str, Sequence[tuple[str, str]]]) -> dict[str, tuple[str, ...]]:
+    """Render stable display strings while retaining literal path identities for routing."""
+    return {surface: tuple(sorted(f"{path}: {reason}" for path, reason in values)) for surface, values in signals.items()}
+
+
+def classify_repository_paths(paths: Sequence[str], *, release_readiness: bool = False, python_example_paths: Sequence[str] = ()) -> dict[str, tuple[str, ...]]:
+    """Report repository-surface evidence for the routing projection."""
+    return _signal_evidence(_repository_signals(paths, release_readiness=release_readiness, python_example_paths=python_example_paths))
 
 
 _COMPACT_ROUTING_OVERRIDE_FIELDS = frozenset(
@@ -1632,7 +1648,8 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = f"compact routing must consult {REPOSITORY_ROUTER_ID}"
         raise ValueError(msg)
     normalized_paths = tuple(str(PurePosixPath(path)) for path in captured_paths)
-    signals = classify_repository_paths(normalized_paths, release_readiness=release_readiness, python_example_paths=python_example_paths)
+    classified = _repository_signals(normalized_paths, release_readiness=release_readiness, python_example_paths=python_example_paths)
+    signals = _signal_evidence(classified)
     override_ids = tuple(str(item.get("catalog_id", "")) for item in overrides)
     _validate_unique_ids(override_ids, label="compact routing overrides")
     catalog_by_id = {entry.catalog_id: entry for entry in catalog}
@@ -1665,9 +1682,8 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = "semantic applicability decisions required for path-matched candidates: " + ", ".join(unresolved)
         raise ValueError(msg)
 
-    signal_paths = {
-        surface: tuple(dict.fromkeys(value.split(":", 1)[0] for value in evidence if not value.startswith("<"))) for surface, evidence in signals.items()
-    }
+    captured = set(normalized_paths)
+    signal_paths = {surface: tuple(dict.fromkeys(path for path, _reason in values if path in captured)) for surface, values in classified.items()}
     decisions: list[RoutingDecision] = []
     for entry in active_entries:
         override = overrides_by_id.get(entry.catalog_id)
@@ -1747,18 +1763,7 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
 
 def _catalog_path_matches(path: str, pattern: str) -> bool:
     """Match catalog globs with Git-style `**/` zero-directory behavior."""
-    variants = {pattern}
-    pending = [pattern]
-    while pending:
-        candidate = pending.pop()
-        marker = candidate.find("**/")
-        if marker < 0:
-            continue
-        without_marker = candidate[:marker] + candidate[marker + 3 :]
-        if without_marker not in variants:
-            variants.add(without_marker)
-            pending.append(without_marker)
-    return any(fnmatch.fnmatch(path, candidate) for candidate in variants)
+    return PurePosixPath(path).full_match(pattern)
 
 
 def _routers_for_examples(routers: Sequence[str], python_example_paths: Sequence[str]) -> tuple[str, ...]:

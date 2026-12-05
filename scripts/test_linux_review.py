@@ -124,7 +124,7 @@ done""",
     just_body += "\n".join(f"{name}_version) echo {value} ;;" for name, value in pins.items())
     just_body += (
         '\nesac\nelse\n[[ "$JUST_TEMPDIR" == "$DOTFILES_REVIEW_PREFIX/"* && -d "$JUST_TEMPDIR" ]]\n'
-        'printf "%s\\n" "$*" >> "$CALL_LOG"; exit "${PLUGIN_CHECK_EXIT_CODE:-0}"; fi'
+        'printf "%s\\n" "$*" >> "$CALL_LOG"; if [[ "$1" == yaml-fmt-check ]]; then exit "${PLUGIN_CHECK_EXIT_CODE:-0}"; fi; fi'
     )
     release_fixture(releases, f"just-{pins['just']}-x86_64-unknown-linux-musl.tar.gz", "just", just_body, "SHA256SUMS")
     release_fixture(releases, "dprint-x86_64-unknown-linux-gnu.zip", "dprint", f"echo dprint {pins['dprint']}", "SHASUMS256.txt")
@@ -159,7 +159,7 @@ def test_fresh_setup_and_rerun_use_pins_custom_storage_and_no_shell_changes(linu
     assert len(Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()) == 8
     assert {path.name for path in (Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "bin").iterdir()} == {"uv", "just", "dprint", "rumdl"}
     calls = Path(linux_boundary["CALL_LOG"]).read_text()
-    assert calls.count("sync --locked --group dev") == 2
+    assert calls.splitlines().count("python-sync") == 2
     assert "--project tooling/semgrep" not in calls
     assert "run --locked --no-sync python scripts/linux_review.py setup" in calls
     assert "yaml-fmt-check" in calls

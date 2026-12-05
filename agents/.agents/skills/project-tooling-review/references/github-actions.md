@@ -30,8 +30,10 @@ matrix cell, or add a skip merely to make the workflow green.
 
 Treat third-party review surfaces as separate evidence:
 
-- a successful commit status or check run means that provider finished its
-  work for a particular head; it is not CI success or approval
+- inspect the provider's status description and require evidence of a completed
+  review on the current head. A successful CodeRabbit status can report a
+  skipped review. Follow the [hosted review gate](../../pr-push-gate/SKILL.md#reconcile-each-hosted-head)
+  for included capacity and incremental review requests
 - the latest review decision may remain `CHANGES_REQUESTED` while an
   incremental review finds no new issues
 - unresolved inline threads remain actionable or require an evidence-backed

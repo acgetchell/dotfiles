@@ -185,7 +185,7 @@ from review_graph_reuse import (
 from review_graph_scheduling import select_execution_lanes
 from review_graph_schema import SchemaDiagnostic, SchemaValidationError, require_schema, require_schema_definition
 from review_graph_scope import excluded_paths, partial_coverage_units, scope_exclusions, validate_partial_obligations
-from review_graph_session import current_execution_context, runtime_command, verify_current_snapshot
+from review_graph_session import current_execution_context, runtime_command, verify_current_snapshot, verify_snapshot
 from review_graph_source_change import verify_live_source
 from review_graph_source_index import navigation_bytes, source_excerpt
 from review_graph_synthesis import synthesis_fields, validate_synthesis
@@ -194,7 +194,7 @@ from review_graph_usage import digest as usage_digest, measure_call
 from review_graph_validation import ArtifactIdentity, ValidationPayload, ValidationRecord, VerifiedValidationRecord, bind_validation_payload
 from review_graph_validation_contracts import ContractBinding, load_contract_binding, object_fields, validation_reuse_prerequisite
 from review_graph_validation_outputs import changed_identity_fields, obligation_identity
-from review_graph_views import bind_execution_instructions, execution_view_bytes
+from review_graph_views import bind_execution_instructions, execution_view_bytes, materialization_renderer
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -4592,6 +4592,18 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         _queue_materialized_write(pending_writes, plan_path, plan_bytes, mode=0o444)
         synthesis_plan_reference = {"path": str(plan_path), "digest": digest_bytes(plan_bytes)}
     dispatches: list[dict[str, Any]] = []
+    snapshot_reference = verify_current_snapshot()
+    renderer = materialization_renderer(snapshot_reference)
+    snapshot_root = Path(snapshot_reference["path"]).parent if snapshot_reference is not None else None
+    frozen_input_digests: set[tuple[str, str]] = set()
+
+    def dispatch_input_digest(path: str) -> str:
+        """Retain every observed identity for a frozen input, even if nodes saw different bytes."""
+        digest = _file_identity_digest(path)
+        if snapshot_root is not None and (input_path := Path(path)).is_relative_to(snapshot_root):
+            frozen_input_digests.add((input_path.relative_to(snapshot_root).as_posix(), digest))
+        return digest
+
     instruction_contexts: dict[tuple[str, ...], dict[str, Any]] = {}
     isolation_entries = {
         node.node_id: (preserved_entries or {}).get(node.node_id)
@@ -4651,9 +4663,9 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             "execution_profile": plan.execution_profile,
             "fresh_context": location == "worker",
             "command_policy": _materialized_command_policy(plan, node, authorized_duplicates),
-            "handoff_catalog_digest": _file_identity_digest(str(catalog_path)),
+            "handoff_catalog_digest": dispatch_input_digest(str(catalog_path)),
             "handoff_destinations": handoff_destinations,
-            "instruction_digests": [[path, _file_identity_digest(path)] for path in instruction_paths],
+            "instruction_digests": [[path, dispatch_input_digest(path)] for path in instruction_paths],
             "instruction_paths": list(instruction_paths),
             "instruction_context": instruction_contexts[instruction_paths],
             "mode": node.mode,
@@ -4680,7 +4692,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         }
         if (execution_context := current_execution_context()) is not None:
             common["execution_context"] = execution_context
-        if (snapshot_reference := verify_current_snapshot()) is not None:
+        if snapshot_reference is not None:
             common["runtime_snapshot"] = snapshot_reference
         if node.mode == "synthesis" and path_inventory_reference is not None:
             common["captured_path_inventory_reference"] = path_inventory_reference
@@ -4810,7 +4822,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             if shared := common.get("shared_inspection_evidence"):
                 runtime_paths.update((shared["source_packet_path"], shared["artifact_path"]))
             common["runtime_input_digests"] = [
-                [path, digest_bytes(pending_writes[Path(path)][0]) if Path(path) in pending_writes else _file_identity_digest(path)]
+                [path, digest_bytes(pending_writes[Path(path)][0]) if Path(path) in pending_writes else dispatch_input_digest(path)]
                 for path in sorted(runtime_paths)
             ]
             # These files are written atomically below; their exact bytes are bound
@@ -4844,7 +4856,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             "worker_payload_path": str(worker_payload_path),
             "worker_prompt": _worker_prompt(contract, common),
         }
-        bind_execution_instructions(entry)
+        bind_execution_instructions(entry, renderer=renderer)
         worker_input_bytes = (json.dumps(entry, indent=2, sort_keys=True) + "\n").encode()
         if node.mode in {"audit", "synthesis", "validation"} or contract == "compact-independent-review":
             persistence_contract["compiler_preflight"] = {"worker_input_path": str(worker_input_path), "digest": digest_bytes(worker_input_bytes)}
@@ -4859,6 +4871,17 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         output["captured_path_inventory_reference"] = path_inventory_reference
     instruction_demand = read_demand([entry["dispatch"]["instruction_paths"] for entry in dispatches])
     output["instruction_preflight"] = instruction_preflight(instruction_demand)
+    worker_input_size = worker_execution_size = 0
+    for entry in dispatches:
+        input_path = Path(entry["worker_input_path"])
+        if input_path in pending_writes:
+            worker_input_size += len(pending_writes[input_path][0])
+            worker_execution_size += len(pending_writes[Path(entry["worker_execution_path"])][0])
+        else:
+            # Preserved entries were materialized by a previous batch.
+            content = (json.dumps(entry, indent=2, sort_keys=True) + "\n").encode()
+            worker_input_size += len(content)
+            worker_execution_size += len(execution_view_bytes(entry, content))
     output["telemetry"] = {
         "instruction_demand": instruction_demand,
         "protocol_read_demand": read_demand(
@@ -4868,9 +4891,9 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             ],
             strict=False,
         ),
-        "worker_input_bytes": sum(len((json.dumps(entry, indent=2, sort_keys=True) + "\n").encode()) for entry in dispatches),
+        "worker_input_bytes": worker_input_size,
         "worker_prompt_bytes": sum(len(entry["worker_prompt"].encode()) for entry in dispatches),
-        "worker_execution_bytes": sum(len(execution_view_bytes(entry, (json.dumps(entry, indent=2, sort_keys=True) + "\n").encode())) for entry in dispatches),
+        "worker_execution_bytes": worker_execution_size,
         "shared_source_packets": len({str(record["artifact_path"]) for record in inspection_groups.values()}),
         "publication_invocations_per_worker": 1,
         "nodes": len(dispatches),
@@ -4891,6 +4914,11 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         ),
     }
     output["dispatch_set_digest"] = digest_bytes(canonical_json(output).encode())
+    if snapshot_reference is not None:
+        manifest = verify_snapshot(snapshot_reference)
+        if mismatches := frozen_input_digests.difference(manifest.files):
+            msg = f"dispatch input differs from frozen runtime: {min(mismatches)[0]}"
+            raise ValueError(msg)
     if operation_output_path is None:
         _publish_materialized_writes(artifact_store, pending_writes)
     else:

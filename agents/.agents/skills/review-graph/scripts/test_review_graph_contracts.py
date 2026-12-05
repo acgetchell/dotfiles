@@ -1,7 +1,9 @@
 """Prompt budgets and semantic routing guards collected before graph execution."""
 
 import json
+import shlex
 from pathlib import Path
+from string import Template
 
 import pytest
 from review_graph_bootstrap import bootstrap_document
@@ -85,6 +87,67 @@ def test_python_production_handoffs_match_the_invoking_coordinator() -> None:
         assert "shared validation ledger" in handoff
     assert "SynthesisBundle" not in before_graph
     assert "SynthesisBundle" in graph.split("### Standalone Mode")[0]
+
+
+def test_rename_and_deletion_triage_inspects_the_reviewed_tree_after_head_moves(tmp_path: Path) -> None:
+    """dotfiles#327 documented a binary that had moved to a benchmark in the reviewed commit."""
+    gate = (SKILL_ROOT / "pr-push-gate/SKILL.md").read_text(encoding="utf-8")
+    triage = (SKILL_ROOT / "review-graph/references/pr-feedback.md").read_text(encoding="utf-8")
+    assert "../review-graph/references/pr-feedback.md#findings-on-renamed-or-deleted-paths" in gate
+    rule = triage.split("## Findings on renamed or deleted paths\n", 1)[1].split("\n## ", 1)[0]
+
+    repo = tmp_path / "fixture"
+    _init_repo(repo)
+    _git(repo, "config", "diff.renames", "false")
+    old, new = "src/main.rs", "benches/control.rs"
+    (repo / old).parent.mkdir()
+    (repo / new).parent.mkdir()
+    (repo / old).write_text("fn main() {}\n", encoding="utf-8")
+    removed = repo / "src/removed.rs"
+    removed.write_text("// deleted\n", encoding="utf-8")
+    (repo / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    _commit_all(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / old).rename(repo / new)
+    removed.unlink()
+    _commit_all(repo)
+    reviewed = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / new).rename(repo / old)
+    removed.write_text("// restored later\n", encoding="utf-8")
+    _commit_all(repo)
+
+    def inspect(command: str, **paths: str) -> str:
+        example = next(span for span in rule.split("`") if span.startswith(f"git {command} "))
+        args = (Template(arg).substitute(base=base, reviewed=reviewed, **paths) for arg in shlex.split(example)[2:])
+        return _git(repo, command, *args)
+
+    assert set(inspect("diff").splitlines()) == {f"R100\t{old}\t{new}", "D\tsrc/removed.rs"}
+    assert inspect("ls-tree", reviewed_path=old) == ""
+    assert inspect("ls-tree", reviewed_path="src/removed.rs") == ""
+    assert [line.split("\t")[-1] for line in inspect("ls-tree", reviewed_path=new).splitlines()] == [new]
+    assert inspect("ls-tree", reviewed_path=f":(literal){new}") == ""
+
+
+def test_hosted_review_gate_requires_head_evidence_after_a_capacity_skip() -> None:
+    """In dotfiles#328 a green status skipped review. In dotfiles#44 a completed review left an earlier changes request open."""
+    gate = (SKILL_ROOT / "pr-push-gate/SKILL.md").read_text(encoding="utf-8")
+    hosted = gate.split("## Reconcile each hosted head\n", 1)[1].split("\n## ", 1)[0]
+    evidence, skipped = " ".join(hosted.split()).split("`Review rate limited`", 1)
+    for requirement in (
+        "/commits/{head}/status",
+        "`state`",
+        "`description`",
+        "`user.login`",
+        "`commit_id == head`",
+        "review outcome",
+        "`reviewDecision`",
+        "unresolved",
+    ):
+        assert requirement in evidence
+    assert "`success`" in evidence
+    assert "Hold merge and queue submission" in skipped
+    assert skipped.index("@coderabbitai rate limit") < skipped.index("@coderabbitai review")
+    assert "#preserve-paid-review-consent" in skipped
 
 
 @pytest.mark.parametrize(
@@ -278,6 +341,37 @@ def test_routing_projection_is_complete_compact_and_hashed() -> None:
     assert projected["rust.errors"]["matched_paths"] == [captured_path]
     assert projected["rust.concurrency"]["matched_paths"] == [captured_path]
     assert projection["projection_digest"].startswith("sha256:")
+
+
+def test_skill_review_incident_requires_documentation_and_pytest_decisions() -> None:
+    docs = [
+        "agents/.agents/skills/pr-push-gate/SKILL.md",
+        "agents/.agents/skills/project-tooling-review/references/github-actions.md",
+        "agents/.agents/skills/review-graph/references/pr-feedback.md",
+    ]
+    test = "agents/.agents/skills/review-graph/scripts/test_review_graph_contracts.py"
+    routers = ["review-graph", "docs-review-orchestrator", "python-review-orchestrator"]
+    paths = [*docs, test]
+    projection = build_routing_projection_document(
+        {"captured_paths": paths, "consulted_routers": routers}, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,)
+    )
+    matched = {entry["catalog_id"]: entry["matched_paths"] for entry in projection["entries"]}
+    assert matched["repo.documentation"] == matched["docs.repository"] == docs
+    assert {signal.split(": ", 1)[0] for signal in projection["classifier_signals"]["documentation"]} == set(docs)
+    assert matched["python.tests"] == [test]
+    assert projection["unmatched_captured_paths"] == []
+    catalog = load_routing_catalog(ROUTING_CATALOG, skill_roots=(SKILL_ROOT,))
+    with pytest.raises(ValueError, match="semantic applicability decisions required") as missing:
+        expand_compact_routing(catalog, consulted_routers=routers, captured_paths=paths, overrides=[])
+    assert all(owner in str(missing.value) for owner in ("docs.repository", "python.tests"))
+
+
+def test_compact_tooling_scope_retains_literal_classifier_paths() -> None:
+    paths = ["<example>/skills/demo/SKILL.md", "skills/demo/references/a: b.md"]
+    routers = ["review-graph", "docs-review-orchestrator"]
+    catalog = load_routing_catalog(ROUTING_CATALOG, skill_roots=(SKILL_ROOT,))
+    decisions = expand_compact_routing(catalog, captured_paths=paths, consulted_routers=routers, overrides=_assessed_fixture_candidates(paths, routers, {}))
+    assert set(next(decision.review_surface for decision in decisions if decision.catalog_id == "repo.tooling")) == set(paths)
 
 
 def test_routing_regression_fixtures_enforce_selected_and_excluded_ownership() -> None:

@@ -10,7 +10,10 @@ so shared Cargo compilation caching is not applicable.
 
 The current [adoption](shared-tooling.md) pins v0.3.5 and includes `actions-check`
 in `github-actions-check`. The current `just check` runs the early guards and
-static checks; `just ci` adds the Semgrep and Python execution lanes. The graph
+static checks; `just ci` adds the Semgrep and Python execution lanes. Current
+`just python-sync` also installs the locked tooling group in a fresh environment
+to populate the selected `UV_CACHE_DIR`, even with a satisfied development
+environment. Linux setup prepares those wheels for disconnected validation. The graph
 and measurements below record the v0.2.7 configuration.
 
 ## Command and dependency graph

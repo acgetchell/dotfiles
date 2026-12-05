@@ -11,6 +11,7 @@ from typing import cast
 
 import pytest
 import review_graph_runtime as runtime
+import review_graph_session as session
 import review_graph_views as views
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
@@ -298,6 +299,65 @@ def test_branch_scope_preserves_source_audits_and_completed_independent_review(t
     assert not runtime._metadata_evidence_blockers(result["lifecycle_input"], [metadata["normalized_record"]])
 
 
+def _active_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Model execution from the retained installation, as in the full CLI fixture."""
+    reference = freeze_runtime(SKILL_ROOT, tmp_path / "frozen", repository=SKILL_ROOT.parents[2])
+    monkeypatch.setattr(runtime, "verify_current_snapshot", lambda: reference)
+    monkeypatch.setattr(views, "__file__", str(Path(reference["path"]).parent / "skills/review-graph/scripts/review_graph_views.py"))
+    return reference
+
+
+def test_materialization_verifies_shared_renderer_once_per_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reference = _active_snapshot(tmp_path, monkeypatch)
+    verified = []
+
+    def verify(value: object) -> session.RuntimeManifest:
+        verified.append(value)
+        return verify_snapshot(value)
+
+    monkeypatch.setattr(session, "verify_snapshot", verify)
+    document, result = _worker_input_fixture(tmp_path)
+    assert len(result["dispatches"]) > 1
+    assert verified == [reference]
+    resource = Path(reference["path"]).parent / "skills/review-graph/SKILL.md"
+    resource.chmod(0o644)
+    resource.write_bytes(b"changed between materializations")
+    with pytest.raises(ValueError, match="frozen runtime resource changed"):
+        runtime.materialize_dispatches(document)
+
+
+def test_changed_snapshot_blocks_batch_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reference = _active_snapshot(tmp_path, monkeypatch)
+    resource = Path(reference["path"]).parent / "skills/review-graph/SKILL.md"
+    bind = runtime.bind_execution_instructions
+
+    def change_during_construction(entry: dict[str, object], *, renderer: views.ExecutionRenderer) -> None:
+        bind(entry, renderer=renderer)
+        resource.chmod(0o644)
+        resource.write_bytes(b"updated during worker construction")
+
+    monkeypatch.setattr(runtime, "bind_execution_instructions", change_during_construction)
+    with pytest.raises(ValueError, match="frozen runtime resource changed"):
+        _worker_input_fixture(tmp_path)
+    assert not (tmp_path / "proof").exists()
+
+
+def test_dispatch_rejects_a_recorded_digest_that_differs_from_the_frozen_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A valid final inventory must also agree with the file identities observed by the batch."""
+    reference = _active_snapshot(tmp_path, monkeypatch)
+    schema = Path(reference["path"]).parent / "skills/review-graph/references/schemas" / runtime._REVIEW_PAYLOAD_SCHEMA.name
+    monkeypatch.setattr(runtime, "_REVIEW_PAYLOAD_SCHEMA", schema)
+    file_digest = runtime._file_identity_digest
+
+    def observed_digest(path: str) -> str:
+        return runtime.digest_bytes(b"different schema contents") if path == str(schema) else file_digest(path)
+
+    monkeypatch.setattr(runtime, "_file_identity_digest", observed_digest)
+    with pytest.raises(ValueError, match=r"dispatch input differs from frozen runtime.*review-payload"):
+        _worker_input_fixture(tmp_path)
+    assert not (tmp_path / "proof").exists()
+
+
 def test_updated_runtime_accepts_frozen_guidance_and_rejects_tampering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reference = _use_historical_views(tmp_path, monkeypatch)
     lifecycle, entries = _worker_input_fixture(tmp_path)
@@ -340,6 +400,19 @@ def test_historical_renderer_excludes_launch_directory_imports(tmp_path: Path, m
     assert runtime._dispatches_by_node(entries, plan=runtime._graph_plan(lifecycle["plan"]), source_state=tuple(lifecycle["source_state"]))
 
 
+def test_historical_renderer_uses_its_imported_instructions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reference = freeze_runtime(SKILL_ROOT, tmp_path / "frozen", repository=SKILL_ROOT.parents[2])
+    monkeypatch.setattr(runtime, "verify_current_snapshot", lambda: reference)
+    monkeypatch.setattr(runtime, "bind_execution_instructions", lambda _entry, **_kwargs: None)
+    original = views.ISOLATION_INSTRUCTIONS
+    monkeypatch.setattr(views, "ISOLATION_INSTRUCTIONS", "Different guidance from the current installation.")
+    _document, dispatches = _worker_input_fixture(tmp_path)
+    audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "audit" and entry["dispatch"]["fresh_context"])
+    instructions = json.loads(Path(audit["worker_execution_path"]).read_bytes())["instructions"]
+    assert original in instructions
+    assert views.ISOLATION_INSTRUCTIONS not in instructions
+
+
 @pytest.mark.parametrize("output", [b"", b"not json", b"[]", b"{}", b'{"instructions":null}'])
 def test_instruction_binding_rejects_bad_renderer_output_without_mutation(monkeypatch: pytest.MonkeyPatch, output: bytes) -> None:
     entry = {"execution_view_instructions": "retained", "dispatch": {"node_id": "audit-1"}}
@@ -347,6 +420,19 @@ def test_instruction_binding_rejects_bad_renderer_output_without_mutation(monkey
     with pytest.raises((ValueError, TypeError)):
         views.bind_execution_instructions(entry)
     assert entry == {"execution_view_instructions": "retained", "dispatch": {"node_id": "audit-1"}}
+
+
+def test_explicit_empty_renderer_is_used() -> None:
+    class Recorder(list[bytes]):
+        def __call__(self, _entry: dict[str, object], content: bytes) -> bytes:
+            self.append(content)
+            return b'{"instructions":"recorded"}'
+
+    recorder = Recorder()
+    entry = {}
+    views.bind_execution_instructions(entry, renderer=recorder)
+    assert entry == {"execution_view_instructions": "recorded"}
+    assert len(recorder) == 1
 
 
 @pytest.mark.parametrize("failure", ["timeout", "exit"])

@@ -74,7 +74,7 @@ def _use_historical_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
     reference = freeze_runtime(live, tmp_path / "frozen", repository=SKILL_ROOT.parents[2])
     monkeypatch.setattr(runtime, "verify_current_snapshot", lambda: reference)
     # Historical materialization did not bind guidance into the canonical input.
-    monkeypatch.setattr(runtime, "bind_execution_instructions", lambda _entry: None)
+    monkeypatch.setattr(runtime, "bind_execution_instructions", lambda _entry, **_kwargs: None)
     return reference
 
 
