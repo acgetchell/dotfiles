@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -155,11 +156,16 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
     return (json.dumps(view, indent=2, sort_keys=True) + "\n").encode()
 
 
-def bind_execution_instructions(entry: dict[str, Any]) -> None:
+type ExecutionRenderer = Callable[[dict[str, Any], bytes], bytes]
+
+
+def bind_execution_instructions(entry: dict[str, Any], *, renderer: ExecutionRenderer | None = None) -> None:
     """Bind new guidance before hashing the canonical input, without a digest cycle."""
     candidate = {key: value for key, value in entry.items() if key != "execution_view_instructions"}
     canonical_bytes = (json.dumps(candidate, indent=2, sort_keys=True) + "\n").encode()
-    view = parse_json_object(execution_view_bytes(candidate, canonical_bytes))
+    if renderer is None:
+        renderer = execution_view_bytes
+    view = parse_json_object(renderer(candidate, canonical_bytes))
     instructions = view.get("instructions")
     if not isinstance(instructions, str) or not instructions:
         msg = "execution renderer did not produce nonempty instruction text"
@@ -194,18 +200,34 @@ def _frozen_view(scripts: str, manifest_digest: str, canonical_bytes: bytes) -> 
     return result.stdout
 
 
+def _historical_renderer(reference: dict[str, str]) -> Path | None:
+    """Use the retained installation's renderer and imports outside the active snapshot."""
+    from review_graph_session import verify_snapshot  # noqa: PLC0415 - avoid the runtime/session initialization cycle.
+
+    manifest = verify_snapshot(reference)
+    relative = "skills/review-graph/scripts/review_graph_views.py"
+    if relative not in dict(manifest.files):
+        msg = "frozen runtime lacks the execution view renderer"
+        raise ValueError(msg)
+    renderer = Path(reference["path"]).parent / relative
+    return None if renderer == Path(__file__).resolve() else renderer
+
+
+def materialization_renderer(reference: dict[str, str] | None) -> ExecutionRenderer:
+    """Select local rendering or per-use historical verification for a batch."""
+    if reference is None or _historical_renderer(reference) is None:
+        return _render_execution_view
+    # Historical rendering executes retained code on disk. Reverify it at each use.
+    return execution_view_bytes
+
+
 def execution_view_bytes(entry: dict[str, Any], canonical_bytes: bytes) -> bytes:
     """Verify historical guidance against its frozen authority, never today's prose."""
-    if "execution_view_instructions" not in entry and (reference := entry["dispatch"].get("runtime_snapshot")):
-        from review_graph_session import verify_snapshot  # noqa: PLC0415 - avoid the runtime/session initialization cycle.
-
-        # Reverify even on cache hits: changed resources must never inherit trust.
-        manifest = verify_snapshot(reference)
-        relative = "skills/review-graph/scripts/review_graph_views.py"
-        if relative not in dict(manifest.files):
-            msg = "frozen runtime lacks the execution view renderer"
-            raise ValueError(msg)
-        renderer = Path(reference["path"]).parent / relative
-        if renderer.read_bytes() != Path(__file__).read_bytes():
-            return _frozen_view(str(renderer.parent), reference["digest"], canonical_bytes)
+    # Reverify even on cache hits: changed resources must never inherit trust.
+    if (
+        "execution_view_instructions" not in entry
+        and (reference := entry["dispatch"].get("runtime_snapshot"))
+        and (renderer := _historical_renderer(reference))
+    ):
+        return _frozen_view(str(renderer.parent), reference["digest"], canonical_bytes)
     return _render_execution_view(entry, canonical_bytes)

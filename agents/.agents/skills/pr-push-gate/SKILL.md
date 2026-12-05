@@ -50,7 +50,9 @@ coverage and content identity establish review of the final outgoing diff;
 do not claim that a reused result is a fresh review.
 
 Verify local review findings, address valid ones, and explain any rejected
-findings. After edits, formatting, conflict resolution, or rebasing, refresh
+findings. For local or hosted findings about a moved or missing path, apply
+the [reviewed-tree and target checks](../review-graph/references/pr-feedback.md#findings-on-renamed-or-deleted-paths).
+After edits, formatting, conflict resolution, or rebasing, refresh
 the gates for the resulting content before pushing. Never push while a gate
 is still running or treat a previous version's successful checks as current.
 
@@ -80,7 +82,8 @@ Committing already validated content is not itself a source change.
 
 Push the validated batch once. Open the PR against the intended base or
 continue with the existing PR. Inspect hosted checks on the published head.
-For an open-only request, report the PR link and current status here.
+For an open-only request, report the PR link and current status, including
+any missing [hosted review evidence](#reconcile-each-hosted-head).
 
 ## Reconcile each hosted head
 
@@ -95,6 +98,26 @@ security findings, and unresolved review threads. Investigate findings as
 they arrive. Wait for all CI and security reports and in-progress reviews
 for that head to finish. Include security-results checks even when their
 parent workflows succeeded.
+
+For a hosted CodeRabbit review, read the latest `state` and `description` for
+its context in `repos/{owner}/{repo}/commits/{head}/status`. Require evidence
+that CodeRabbit finished reviewing this SHA. For a submitted review, verify
+CodeRabbit's identity (`user.login`), require `commit_id == head`, and read the
+review outcome. A completed CodeRabbit review report explicitly covering the
+same SHA also establishes completion. Check the PR's `reviewDecision` and
+unresolved threads, including outdated ones. A completed incremental review
+can leave an earlier changes request outstanding. Verify required approvals
+and reconcile open findings against the current head.
+
+If the status says `success` with `Review rate limited`, the attempt was
+skipped. Hold merge and queue submission while current-head completion
+evidence is missing, even if `gh pr checks` is green or threads auto-resolved.
+If a review is still needed, check included capacity with maintainer
+authorization (`@coderabbitai rate limit`). Once available and authorized,
+request one ordinary incremental review (`@coderabbitai review`) on the
+same head and verify the result. This takes no extra commit or billing
+change. If capacity is unavailable, report the blocker and follow the
+[paid-review consent rules](#preserve-paid-review-consent).
 
 When the repository publishes coverage to Codecov, use
 [codecov-test-gaps](../codecov-test-gaps/SKILL.md) to read the patch report

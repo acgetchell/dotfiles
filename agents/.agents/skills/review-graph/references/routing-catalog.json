@@ -68,7 +68,7 @@
       "target_kind": "router",
       "default_priority": "required-routing-synthesis",
       "synthesis_dependency": null,
-      "path_patterns": ["**/README.md", "**/AGENTS.md", "**/CONTRIBUTING.md", "**/SECURITY.md", "**/CODE_OF_CONDUCT.md", "CITATION.cff", "REFERENCES.md", "BIBLIOGRAPHY.md", "CITATIONS.md", "docs/**"],
+      "path_patterns": ["**/README.md", "**/AGENTS.md", "**/CONTRIBUTING.md", "**/SECURITY.md", "**/CODE_OF_CONDUCT.md", "CITATION.cff", "REFERENCES.md", "BIBLIOGRAPHY.md", "CITATIONS.md", "docs/**", "**/skills/*/SKILL.md", "**/skills/*/references/**/*.md"],
       "semantic_triggers": ["Active documentation, API docs, scientific claims, citations, publication material, or release-readiness coverage are in scope."]
     },
     {
@@ -676,7 +676,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
-      "path_patterns": ["tests/**/*.py", "test/**/*.py", "scripts/tests/**/*.py", "**/conftest.py", "pyproject.toml"],
+      "path_patterns": ["tests/**/*.py", "test/**/*.py", "scripts/tests/**/*.py", "scripts/**/test_*.py", "scripts/**/*_test.py", "**/skills/*/scripts/**/test_*.py", "**/skills/*/scripts/**/*_test.py", "**/conftest.py", "pyproject.toml"],
       "semantic_triggers": ["Tests, fixtures, pytest configuration, coverage, properties, async/subprocess evidence, or regression durability are material."]
     },
     {
@@ -719,7 +719,7 @@
       "target_kind": "leaf",
       "default_priority": "required-routing-synthesis",
       "synthesis_dependency": "repository-synthesis",
-      "path_patterns": ["**/README.md", "**/AGENTS.md", "**/CONTRIBUTING.md", "**/SECURITY.md", "**/CODE_OF_CONDUCT.md", "REFERENCES.md", "BIBLIOGRAPHY.md", "CITATIONS.md", "docs/**"],
+      "path_patterns": ["**/README.md", "**/AGENTS.md", "**/CONTRIBUTING.md", "**/SECURITY.md", "**/CODE_OF_CONDUCT.md", "REFERENCES.md", "BIBLIOGRAPHY.md", "CITATIONS.md", "docs/**", "**/skills/*/SKILL.md", "**/skills/*/references/**/*.md"],
       "semantic_triggers": ["Active docs, navigation, operations, architecture, policies, release guidance, generated ownership, or cross-document consistency are material."]
     },
     {

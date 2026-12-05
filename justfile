@@ -195,6 +195,8 @@ python-lint: python-check
 
 python-sync: _ensure-uv
     uv sync --locked --group dev
+    # A satisfied project environment can coexist with an empty UV_CACHE_DIR.
+    UV_NO_SYNC=false uv run --locked --isolated --only-group tooling python -I -c "import research_repo_tools"
 
 python-typecheck: _ensure-uv
     uv run --locked --group dev research-repo-tools python typecheck
@@ -546,7 +548,7 @@ test-review-contracts: _ensure-uv
 
 # With no arguments, execute the complete remaining inventory; selectors stay optional.
 [positional-arguments]
-test-python *args: test-review-contracts
+test-python *args: test-review-contracts python-sync
     uv run --locked pytest --ignore {{ review_contract_tests }} -n "${DOTFILES_TEST_WORKERS:-4}" --dist worksteal --max-worker-restart 0 "$@"
 
 # Standard-library tests also run on Windows without installing POSIX-only tools.

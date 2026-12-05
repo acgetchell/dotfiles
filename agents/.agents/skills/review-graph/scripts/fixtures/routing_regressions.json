@@ -87,9 +87,19 @@
     {
       "id": "scripts-pytest-suite-routes-to-test-quality",
       "consulted_routers": ["review-graph", "python-review-orchestrator"],
-      "paths": ["scripts/tests/test_release.py", "scripts/tests/integration/conftest.py"],
+      "paths": ["scripts/tests/test_release.py", "scripts/tests/integration/conftest.py", "scripts/test_python_policy.py", "scripts/integration/release_test.py", "scripts/release.py"],
       "expected_matches": {
-        "python.tests": ["scripts/tests/test_release.py", "scripts/tests/integration/conftest.py"]
+        "python.tests": ["scripts/tests/test_release.py", "scripts/tests/integration/conftest.py", "scripts/test_python_policy.py", "scripts/integration/release_test.py"]
+      }
+    },
+    {
+      "id": "nested-skill-references-and-collected-tests-exclude-adjacent-files",
+      "consulted_routers": ["review-graph", "docs-review-orchestrator", "python-review-orchestrator"],
+      "paths": ["skills/demo/references/cli/usage.md", "skills/demo/scripts/integration/cli_test.py", "skills/demo/notes.md", "skills/demo/examples/SKILL.md", "skills/demo/scripts/cli.py", "skills/demo/examples/test_cli.py", "notes.md"],
+      "expected_matches": {
+        "docs.repository": ["skills/demo/references/cli/usage.md"],
+        "docs.scientific-software": [],
+        "python.tests": ["skills/demo/scripts/integration/cli_test.py"]
       }
     },
     {

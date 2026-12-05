@@ -35,6 +35,22 @@ stable IDs and body revisions to distinguish newly arrived/edited feedback from
 feedback missed at startup. Reconcile verified new defects within the remaining
 budget. Comment bookkeeping alone does not restart exhaustive review or CI.
 
+## Findings on renamed or deleted paths
+
+Verify the cited path in the tree the reviewer saw. For a commit, run
+`git diff --find-renames --name-status "$base...$reviewed"` to identify
+renames and deletions. From the repository root, use
+`git ls-tree -r "$reviewed" -- ":(literal)$reviewed_path"` for the cited path
+and any rename destination. Empty output from a successful lookup means the
+path was absent. For uncommitted changes, inspect the captured outgoing
+content, including untracked destinations.
+
+Trace callers and target declarations in that tree. Check whether the finding
+reproduces at the destination or in a caller of a deleted path. Record the
+reviewed revision or snapshot, paths, affected target, and the command and
+result of a build or equivalent behavioral check. If the check is unavailable,
+record what remains unverified.
+
 ## Acceptance Scenario
 
 Use a fixture PR with one actionable inline comment, a resolved/outdated comment
