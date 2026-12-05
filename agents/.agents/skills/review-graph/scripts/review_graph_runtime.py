@@ -4594,6 +4594,16 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     dispatches: list[dict[str, Any]] = []
     snapshot_reference = verify_current_snapshot()
     renderer = materialization_renderer(snapshot_reference)
+    snapshot_root = Path(snapshot_reference["path"]).parent if snapshot_reference is not None else None
+    frozen_input_digests: set[tuple[str, str]] = set()
+
+    def dispatch_input_digest(path: str) -> str:
+        """Retain every observed identity for a frozen input, even if nodes saw different bytes."""
+        digest = _file_identity_digest(path)
+        if snapshot_root is not None and (input_path := Path(path)).is_relative_to(snapshot_root):
+            frozen_input_digests.add((input_path.relative_to(snapshot_root).as_posix(), digest))
+        return digest
+
     instruction_contexts: dict[tuple[str, ...], dict[str, Any]] = {}
     isolation_entries = {
         node.node_id: (preserved_entries or {}).get(node.node_id)
@@ -4653,9 +4663,9 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             "execution_profile": plan.execution_profile,
             "fresh_context": location == "worker",
             "command_policy": _materialized_command_policy(plan, node, authorized_duplicates),
-            "handoff_catalog_digest": _file_identity_digest(str(catalog_path)),
+            "handoff_catalog_digest": dispatch_input_digest(str(catalog_path)),
             "handoff_destinations": handoff_destinations,
-            "instruction_digests": [[path, _file_identity_digest(path)] for path in instruction_paths],
+            "instruction_digests": [[path, dispatch_input_digest(path)] for path in instruction_paths],
             "instruction_paths": list(instruction_paths),
             "instruction_context": instruction_contexts[instruction_paths],
             "mode": node.mode,
@@ -4812,7 +4822,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             if shared := common.get("shared_inspection_evidence"):
                 runtime_paths.update((shared["source_packet_path"], shared["artifact_path"]))
             common["runtime_input_digests"] = [
-                [path, digest_bytes(pending_writes[Path(path)][0]) if Path(path) in pending_writes else _file_identity_digest(path)]
+                [path, digest_bytes(pending_writes[Path(path)][0]) if Path(path) in pending_writes else dispatch_input_digest(path)]
                 for path in sorted(runtime_paths)
             ]
             # These files are written atomically below; their exact bytes are bound
@@ -4905,8 +4915,10 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     }
     output["dispatch_set_digest"] = digest_bytes(canonical_json(output).encode())
     if snapshot_reference is not None:
-        # Resources used to build the queued dispatches must still belong to this snapshot.
-        verify_snapshot(snapshot_reference)
+        manifest = verify_snapshot(snapshot_reference)
+        if mismatches := frozen_input_digests.difference(manifest.files):
+            msg = f"dispatch input differs from frozen runtime: {min(mismatches)[0]}"
+            raise ValueError(msg)
     if operation_output_path is None:
         _publish_materialized_writes(artifact_store, pending_writes)
     else:

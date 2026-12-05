@@ -342,6 +342,22 @@ def test_changed_snapshot_blocks_batch_publication(tmp_path: Path, monkeypatch: 
     assert not (tmp_path / "proof").exists()
 
 
+def test_dispatch_rejects_a_recorded_digest_that_differs_from_the_frozen_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A valid final inventory must also agree with the file identities observed by the batch."""
+    reference = _active_snapshot(tmp_path, monkeypatch)
+    schema = Path(reference["path"]).parent / "skills/review-graph/references/schemas" / runtime._REVIEW_PAYLOAD_SCHEMA.name
+    monkeypatch.setattr(runtime, "_REVIEW_PAYLOAD_SCHEMA", schema)
+    file_digest = runtime._file_identity_digest
+
+    def observed_digest(path: str) -> str:
+        return runtime.digest_bytes(b"different schema contents") if path == str(schema) else file_digest(path)
+
+    monkeypatch.setattr(runtime, "_file_identity_digest", observed_digest)
+    with pytest.raises(ValueError, match=r"dispatch input differs from frozen runtime.*review-payload"):
+        _worker_input_fixture(tmp_path)
+    assert not (tmp_path / "proof").exists()
+
+
 def test_updated_runtime_accepts_frozen_guidance_and_rejects_tampering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reference = _use_historical_views(tmp_path, monkeypatch)
     lifecycle, entries = _worker_input_fixture(tmp_path)
