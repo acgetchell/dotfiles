@@ -155,6 +155,11 @@ def _diagnose(  # noqa: C901, PLR0912, PLR0915
     if isinstance(reference, str):
         _diagnose(value, _resolve_ref(root, reference), root, path, output)
         return
+    if isinstance(condition := schema.get("if"), dict) and isinstance(consequence := schema.get("then"), dict):
+        condition_errors: list[SchemaDiagnostic] = []
+        _diagnose(value, condition, root, path, condition_errors)
+        if not condition_errors:
+            _diagnose(value, consequence, root, path, output)
     one_of = schema.get("oneOf")
     if isinstance(one_of, list) and one_of and all(isinstance(branch, dict) for branch in one_of):
         branch_diagnostics: list[list[SchemaDiagnostic]] = []

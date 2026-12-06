@@ -5,6 +5,7 @@ import shlex
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from review_graph_handoffs import _literal_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH
 from review_graph_read_provenance import verify_runtime_inputs
 from review_graph_reads import bound_read_operands, source_read_operands
@@ -48,20 +49,22 @@ _DIFF_OPTIONS = frozenset(
 
 def _source_discovery_command(command: str) -> bool:
     """Recognize plain local diffs; never interpret arbitrary shell or Git options."""
-    if re.search(r"[;&|`$\n<>]", command):
-        return False
     try:
-        words = shlex.split(command)
+        words = _literal_words(command)
     except ValueError:
         return False
     if words[:2] == ["git", "--no-pager"]:
+        words.pop(1)
+    literal = words[:2] == ["git", "--literal-pathspecs"]
+    if literal:
         words.pop(1)
     if words[:2] != ["git", "diff"]:
         return False
     args = words[2:]
     boundary = args.index("--") if "--" in args else len(args)
     return all(arg in _DIFF_OPTIONS or re.fullmatch(r"(?:-U|--unified=)\d+", arg) for arg in args[:boundary]) and all(
-        path and not PurePosixPath(path).is_absolute() and ".." not in PurePosixPath(path).parts and not path.startswith(":") for path in args[boundary + 1 :]
+        path and not PurePosixPath(path).is_absolute() and ".." not in PurePosixPath(path).parts and (literal or not path.startswith(":"))
+        for path in args[boundary + 1 :]
     )
 
 
@@ -164,7 +167,7 @@ def fixed_branch_comparison(command: str, base: str | None) -> bool:
     if base is None or re.fullmatch(r"[0-9a-f]{40,64}", base) is None:
         return False
     try:
-        words = shlex.split(command)
+        words = _literal_words(command)
     except ValueError:
         return False
     options = words[: words.index("--")] if "--" in words else words
@@ -186,19 +189,37 @@ def refresh_comparison_scope(command: str, previous: dict[str, Any], current: di
     ):
         msg = "repair changed comparison scope; provide a plain git diff against the captured immutable base before dispatch"
         raise ValueError(msg)
-    words = shlex.split(command)
+    words = _literal_words(command)
     boundary = words.index("--") if "--" in words else len(words)
-    expanded = shlex.join([*words[:boundary], "--", *current["captured_scope_paths"]])
+    prefix = words[:boundary]
+    if current.get("requested_paths"):
+        return branch_comparison(prefix, current["requested_paths"])
+    if words[boundary + 1 :] == ["."]:
+        return command
+    paths = current["captured_scope_paths"]
+    # Legacy explicit inventories retain their shape unless a name needs Git literal mode.
+    if any(path.startswith(":") or set("*?[\\").intersection(path) for path in paths):
+        expanded = branch_comparison(prefix, paths)
+    else:
+        expanded = shlex.join([*prefix, "--", *paths])
     # Owned paths remain separately bound by the dispatch. A root diff may
     # show additional paths, but never drops tracked changes from that scope.
     # Untracked paths still require the independent review's direct reads.
-    return expanded if len(expanded) <= MAX_NATIVE_IDENTIFIER_LENGTH else shlex.join([*words[:boundary], "--", "."])
+    return expanded if len(expanded) <= MAX_NATIVE_IDENTIFIER_LENGTH else branch_comparison(prefix, [])
+
+
+def branch_comparison(prefix: list[str], requested_paths: list[str]) -> str:
+    """Keep the immutable comparison and the capture's literal selection independent of inventory size."""
+    if requested_paths and "--literal-pathspecs" not in prefix:
+        position = prefix.index("diff")
+        prefix = [*prefix[:position], "--literal-pathspecs", *prefix[position:]]
+    return shlex.join([*prefix, "--", *(requested_paths or ["."])])
 
 
 def covers_captured_worktree(command: str, capture: Mapping[str, Any]) -> bool:
     """Recognize a full captured HEAD-to-worktree comparison without executing text."""
     try:
-        words = shlex.split(command)
+        words = _literal_words(command)
     except ValueError:
         return False
     boundary = words.index("--") if "--" in words else len(words)

@@ -259,7 +259,7 @@ def test_optional_coverage_remains_strict(dispatch_set: dict[str, Any], damage: 
     assert not Path(entry["worker_payload_path"]).exists()
 
 
-def _validation_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def _validation_fixture(tmp_path: Path, *, coverage_product: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Bind a materialized validator to the fixture's before and after workspace observations."""
     document, _entries = _worker_input_fixture(tmp_path / "original")
     repository = tmp_path / "repository"
@@ -271,8 +271,14 @@ def _validation_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]
     _run_test_git(git, "-C", str(repository), "add", ".gitignore")
     effects = tmp_path / "effects"
     artifacts = (
-        ValidationArtifact("target", "build", "ignored", "repository-rule", status_rule=".gitignore:target/"),
-        ValidationArtifact(str(effects), "log", "outside-repository", "isolated-output-directory"),
+        ValidationArtifact(
+            "target/coverage.xml" if coverage_product else "target",
+            "coverage-product" if coverage_product else "build",
+            "ignored",
+            "repository-rule",
+            status_rule=".gitignore:target/",
+        ),
+        ValidationArtifact(str(effects / "run.log" if coverage_product else effects), "log", "outside-repository", "isolated-output-directory"),
     )
     plan = plan_from_document(_sparse_plan_document(), repository_root=repository)
     unit = replace(plan.coalesced_validation_units[0], allowed_artifacts=artifacts)
@@ -295,6 +301,25 @@ def _validation_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]
         "workspace_after": after,
     }
     return entry, dispatch
+
+
+def test_passing_publication_requires_unreported_coverage_product(tmp_path: Path) -> None:
+    entry, dispatch = _validation_fixture(tmp_path, coverage_product=True)
+    product = tmp_path / "repository" / "target" / "coverage.xml"
+    product.unlink()
+    payload = _execution_payload(entry, "passed", 0, "1s")
+    payload["executions"][0]["artifact_paths"] = [str(tmp_path / "effects" / "run.log")]
+    with pytest.raises(ValueError, match=r"coverage product requires exact file content.*target/coverage\.xml"):
+        _publish(entry, payload)
+    assert not Path(entry["worker_payload_path"]).exists()
+
+    product.write_bytes(b"<coverage/>\n")
+    dispatch["workspace_after"] = runtime.capture_workspace_snapshot(dispatch)["records"]
+    assert _publish(entry, payload)["status"] == "published"
+    _content, metadata = runtime.compile_validation({"dispatch": dispatch, "payload": payload})
+    observed = next(item for item in metadata["normalized_record"]["artifacts"] if item["path"] == "target/coverage.xml")
+    assert observed["artifact_digest"] == digest_bytes(product.read_bytes())
+    assert observed["artifact_digest_mode"] == "content-sha256-v1"
 
 
 @pytest.mark.parametrize("references", ["roots", "children", "unknown", "absent", "empty"])

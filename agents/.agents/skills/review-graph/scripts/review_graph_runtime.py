@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import unicodedata
 from collections import Counter
 from contextlib import nullcontext, suppress
 from contextvars import ContextVar
@@ -191,6 +193,7 @@ from review_graph_source_index import navigation_bytes, source_excerpt
 from review_graph_synthesis import synthesis_fields, validate_synthesis
 from review_graph_timing import timing_blocker, timing_documents, timing_prerequisite
 from review_graph_usage import digest as usage_digest, measure_call
+from review_graph_user_instruction import frozen_user_instruction, user_read_identity, verified_user_instruction
 from review_graph_validation import ArtifactIdentity, ValidationPayload, ValidationRecord, VerifiedValidationRecord, bind_validation_payload
 from review_graph_validation_contracts import ContractBinding, load_contract_binding, object_fields, validation_reuse_prerequisite
 from review_graph_validation_outputs import changed_identity_fields, obligation_identity
@@ -247,6 +250,7 @@ _BOUNDED_WORKSPACE_DIRECTORY_NAMES = frozenset(
 _BOUNDED_WORKSPACE_ENTRY_LIMIT = 256
 _BOUNDED_WORKSPACE_POLICY = "bounded-directory-metadata-v3"
 _RECURSIVE_WORKSPACE_POLICY = "recursive-content-sha256-v2"
+_RETAINED_WORKSPACE_POLICY = "retained-tree-metadata-v1"
 _SCHEMA_ID_VERSION_RE = re.compile(r"(?P<name>[^/]+)-v(?P<version>[1-9][0-9]*)\.schema\.json\Z")
 _PLANNED_VALIDATION_IDENTITY_KEYS = frozenset(
     {
@@ -2142,6 +2146,11 @@ def _validation_artifacts_body(  # noqa: C901
             msg = f"trusted workspace_after snapshot lacks validation artifact {approved.path}"
             raise ValueError(msg)
         observed_status, observed_digest, exists, observed_digest_mode = observed
+        if approved.kind == "coverage-product" and (
+            observed_digest_mode not in {"content-sha256-v1", "absent-v1"} or (not exists and payload.get("status") in {"passed", "reused"})
+        ):
+            msg = f"coverage product requires exact file content for successful validation: {approved.path}"
+            raise ValueError(msg)
         if not exists and raw is not None:
             msg = f"validation payload claims an artifact absent from the trusted snapshot: {approved.path}"
             raise ValueError(msg)
@@ -2369,6 +2378,12 @@ def _bounded_workspace_directory_digest(path: Path) -> str:
     return digest_bytes(canonical_json(manifest).encode())
 
 
+def _workspace_file_digest(path: Path) -> str:
+    """Stream exact file bytes using bounded memory."""
+    with path.open("rb") as stream:
+        return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _recursive_workspace_directory_digest(path: Path) -> str:
     """Hash recursive contents while pruning known cache and build subtrees."""
     records: list[dict[str, object]] = []
@@ -2391,7 +2406,7 @@ def _recursive_workspace_directory_digest(path: Path) -> str:
             if child.is_symlink():
                 records.append({"kind": "symlink", "path": relative, "target": str(child.readlink())})
             elif child.is_file():
-                records.append({"digest": digest_bytes(child.read_bytes()), "kind": "file", "path": relative})
+                records.append({"digest": _workspace_file_digest(child), "kind": "file", "path": relative})
             else:
                 records.append({"kind": "special", "mode": child.stat().st_mode, "path": relative})
     records.sort(key=lambda item: str(item["path"]))
@@ -2405,7 +2420,7 @@ def _workspace_content_digest(path: Path, *, declared_cache: bool = False) -> tu
     if path.is_symlink():
         return True, digest_bytes(f"symlink:{path.readlink()}".encode()), "symlink-target-v1"
     if path.is_file():
-        return True, digest_bytes(path.read_bytes()), "content-sha256-v1"
+        return True, _workspace_file_digest(path), "content-sha256-v1"
     if not path.is_dir():
         return True, digest_bytes(f"special:{path.stat().st_mode}".encode()), "special-metadata-v1"
     if declared_cache or path.name in _BOUNDED_WORKSPACE_DIRECTORY_NAMES:
@@ -2436,6 +2451,110 @@ def _git_path_status(repository_root: Path, path: Path) -> str:
     return "ignored" if status_source == "repository-rule" and status_rule is not None else "untracked"
 
 
+def _coverage_directories(unit: ValidationUnit) -> dict[str, str]:
+    """Identify directories whose undeclared contents must survive validation."""
+    return {str(Path(item.path).parent): item.repository_status for item in unit.allowed_artifacts if item.kind == "coverage-product"}
+
+
+def _coverage_names_by_directory(paths: set[Path]) -> dict[tuple[int, int], set[str]]:
+    """Index declared names by their containing directory, including alternate spellings of that directory."""
+    names: dict[tuple[int, int], set[str]] = {}
+    for path in paths:
+        try:
+            parent = path.parent.stat()
+        except FileNotFoundError:
+            continue
+        names.setdefault((parent.st_dev, parent.st_ino), set()).add(path.name)
+    return names
+
+
+def _stored_coverage_names(directory: Path, entries: set[str], declared: set[str]) -> set[str]:
+    """Select directory entries without conflating distinct hard links or following a leaf symlink."""
+    matched = declared & entries
+    for name in declared - entries:
+        folded = unicodedata.normalize("NFD", name).casefold()
+        candidates = [entry for entry in entries if unicodedata.normalize("NFD", entry).casefold() == folded]
+        if len(candidates) == 1:
+            with suppress(FileNotFoundError):
+                if os.path.samestat((directory / name).lstat(), (directory / candidates[0]).lstat()):
+                    matched.add(candidates[0])
+    return matched
+
+
+def _retained_tree_inventory(directory: Path, outputs: set[Path]) -> tuple[str, list[str]]:
+    """Bind retained entries and identify existing product parents without reading file payloads."""
+    digest = hashlib.sha256(canonical_json(str(directory)).encode() + b"\n")
+    output_names = _coverage_names_by_directory(outputs)
+    parent_names = _coverage_names_by_directory({parent for output in outputs for parent in output.parents})
+    existing_parents: list[str] = []
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    if directory.exists():
+        root_info = directory.stat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            msg = f"coverage products require a directory: {directory}"
+            raise ValueError(msg)
+        root_identity = [".", root_info.st_mode, root_info.st_dev, root_info.st_ino]
+        existing_parents.append(digest_bytes(canonical_json(root_identity).encode()))
+        for root, dirs, files in directory.walk(on_error=raise_walk_error, follow_symlinks=False):
+            info = root.stat()
+            key = (info.st_dev, info.st_ino)
+            entries = set(dirs + files)
+            excluded = _stored_coverage_names(root, entries, output_names.get(key, set()))
+            structural = _stored_coverage_names(root, set(dirs), parent_names.get(key, set()))
+            dirs[:] = sorted(set(dirs) - excluded)
+            for name in sorted(entries - excluded):
+                path = root / name
+                info = path.lstat()
+                identity = [path.relative_to(directory).as_posix(), info.st_mode, info.st_dev, info.st_ino]
+                if name in structural:
+                    existing_parents.append(digest_bytes(canonical_json(identity).encode()))
+                    continue
+                identity.extend([info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+                digest.update(canonical_json(identity).encode() + b"\n")
+    return "sha256:" + digest.hexdigest(), existing_parents
+
+
+def _coverage_layout(unit: ValidationUnit, repository_root: Path, paths: tuple[str, ...]) -> tuple[dict[str, tuple[Path, str]], set[Path]]:
+    """Resolve dedicated coverage directories and declared outputs without walking their contents."""
+    directories = {raw: (_workspace_path(raw, repository_root), status) for raw, status in _coverage_directories(unit).items()}
+    if not directories:
+        return directories, set()
+    outputs = {(repository_root / path).parent.resolve() / Path(path).name for path in paths}
+    for directory, _status in directories.values():
+        if directory == repository_root or any(directory.is_relative_to(output) for output in outputs):
+            msg = f"coverage products require a dedicated output directory without a whole-directory declaration: {directory}"
+            raise ValueError(msg)
+    return directories, outputs
+
+
+def _coverage_inventory_records(unit: ValidationUnit, repository_root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
+    """Observe each coverage parent independently of its products' Git status."""
+    directories, outputs = _coverage_layout(unit, repository_root, paths)
+    records: list[dict[str, object]] = []
+    for raw_directory, (directory, product_status) in sorted(directories.items()):
+        status = _git_path_status(repository_root, directory)
+        if product_status == "outside-repository":
+            _verified_artifact_status(raw_directory, product_status, repository_root, unit.isolation_root)
+        elif status == "outside-repository":
+            msg = f"ignored coverage product directory is outside the captured repository: {directory}"
+            raise ValueError(msg)
+        digest, existing_parents = _retained_tree_inventory(directory, outputs)
+        records.append(
+            {
+                "digest": digest,
+                "exists": directory.is_dir(),
+                "path": raw_directory,
+                "snapshot_mode": _RETAINED_WORKSPACE_POLICY,
+                "status": status,
+                "existing_output_parents": existing_parents,
+            }
+        )
+    return records
+
+
 def capture_workspace_snapshot(dispatch: dict[str, Any]) -> dict[str, Any]:
     """Capture canonical digests for one materialized validation workspace policy."""
     raw_unit = dispatch.get("validation_unit")
@@ -2448,7 +2567,7 @@ def capture_workspace_snapshot(dispatch: dict[str, Any]) -> dict[str, Any]:
         _validate_isolated_workspace_paths(dispatch, unit, ())
     approved = {artifact.path: artifact for artifact in unit.allowed_artifacts}
     paths = tuple(dict.fromkeys((*unit.expected_workspace_effects, *approved)))
-    records: list[dict[str, object]] = []
+    records = _coverage_inventory_records(unit, repository_root, paths)
     for raw_path in paths:
         resolved = _workspace_path(raw_path, repository_root)
         status = _git_path_status(repository_root, resolved)
@@ -2457,6 +2576,13 @@ def capture_workspace_snapshot(dispatch: dict[str, Any]) -> dict[str, Any]:
             artifact is not None and artifact.kind == "cache" and artifact.repository_status == status and status in {"ignored", "outside-repository"}
         )
         source = _workspace_path(raw_path, repository_root, follow_symlinks=False)
+        if artifact and artifact.kind == "coverage-product":
+            if status != artifact.repository_status:
+                msg = f"coverage product {raw_path} has status {status}, expected {artifact.repository_status}"
+                raise ValueError(msg)
+            if source.is_symlink() or (source.exists() and not source.is_file()):
+                msg = f"coverage product must be a regular file: {raw_path}"
+                raise ValueError(msg)
         exists, digest, snapshot_mode = _workspace_content_digest(source, declared_cache=declared_cache)
         records.append({"digest": digest, "exists": exists, "path": raw_path, "snapshot_mode": snapshot_mode, "status": status})
     return {"node_id": unit.node_id, "records": records, "schema_version": 1, "source_state": list(unit.source_state)}
@@ -2482,10 +2608,10 @@ def _workspace_snapshot(dispatch: dict[str, Any], name: str) -> dict[str, tuple[
             msg = f"{name} record {ordinal} has invalid status {status}"
             raise ValueError(msg)
         _sha256_digest(digest, f"{name} digest")
-        if snapshot_mode not in VALIDATION_ARTIFACT_DIGEST_MODES | {"absent-v1"}:
+        if snapshot_mode not in VALIDATION_ARTIFACT_DIGEST_MODES | {"absent-v1", _RETAINED_WORKSPACE_POLICY}:
             msg = f"{name} record {ordinal} has invalid snapshot mode {snapshot_mode}"
             raise ValueError(msg)
-        if exists == (snapshot_mode == "absent-v1") or (not exists and digest != digest_bytes(b"absent")):
+        if snapshot_mode != _RETAINED_WORKSPACE_POLICY and (exists == (snapshot_mode == "absent-v1") or (not exists and digest != digest_bytes(b"absent"))):
             msg = f"{name} record {ordinal} has inconsistent existence and snapshot identity"
             raise ValueError(msg)
         snapshot[path] = (status, digest, exists, snapshot_mode)
@@ -2536,7 +2662,24 @@ def _validation_workspace_audit(dispatch: dict[str, Any], unit: ValidationUnit) 
         raise ValueError(msg)
     before = _workspace_snapshot(dispatch, "workspace_before")
     after = _workspace_snapshot(dispatch, "workspace_after")
-    changed = tuple(sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path)))
+    inventories = _coverage_directories(unit)
+    existing_parents = {
+        name: {raw["path"]: set(_text_list(raw, "existing_output_parents")) for raw in _records(dispatch, name) if raw["path"] in inventories}
+        for name in ("workspace_before", "workspace_after")
+    }
+    for directory in inventories:
+        if any(directory not in snapshot or snapshot[directory][3] != _RETAINED_WORKSPACE_POLICY for snapshot in (before, after)):
+            msg = f"workspace snapshot lacks the retained coverage inventory: {directory}"
+            raise ValueError(msg)
+        # Newly created product parents are allowed. Every previously observed parent must keep its identity.
+        removed_parents = existing_parents["workspace_before"][directory] - existing_parents["workspace_after"][directory]
+        old_status, old_digest, previously_existed, _ = before[directory]
+        status, digest, exists, _ = after[directory]
+        newly_ignored = not previously_existed and exists and (old_status, status) == ("untracked", "ignored")
+        if old_digest != digest or removed_parents or (old_status != status and not newly_ignored):
+            msg = f"validation produced unexpected workspace changes under {directory}"
+            raise ValueError(msg)
+    changed = tuple(sorted(path for path in (set(before) | set(after)) - inventories.keys() if before.get(path) != after.get(path)))
     allowed = (*unit.expected_workspace_effects, *(artifact.path for artifact in unit.allowed_artifacts))
     unexpected = tuple(path for path in changed if not _path_allowed(path, allowed))
     unsafe = tuple(path for path in changed if after.get(path, before.get(path, ("", "", False, "absent-v1")))[0] not in {"ignored", "outside-repository"})
@@ -3766,6 +3909,9 @@ def _applicable_instruction_paths(repository_root: Path, owned_paths: tuple[str,
             if parent == parent.parent:
                 break
             parent = parent.parent
+    if binding := frozen_user_instruction():
+        candidates.discard(Path(binding["resolved_path"]))
+        candidates.add(Path(binding["path"]))
     return tuple(sorted(str(path) for path in candidates))
 
 
@@ -4165,7 +4311,8 @@ def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) 
     if contract.get("mode") == "validation":
         unit = _validation_unit(dispatch["validation_unit"])
         bind_validation_payload(ValidationPayload.from_raw(payload), unit)
-        if payload.get("artifacts"):
+        requires_products = payload["status"] in {"passed", "reused"} and any(artifact.kind == "coverage-product" for artifact in unit.allowed_artifacts)
+        if payload.get("artifacts") or requires_products:
             observed = capture_workspace_snapshot(dispatch)
             _validation_artifacts_body(payload, unit, _workspace_snapshot({"workspace_after": observed["records"]}, "workspace_after"))
         paths = tuple(artifact.path for artifact in unit.allowed_artifacts)
@@ -4819,10 +4966,12 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             # Source context retains captured path types and source-read provenance;
             # it is not a planner-owned runtime file (and may be a symlink/gitlink).
             runtime_paths = {node.skill_path, *instruction_paths, *node.static_references, str(common["payload_schema"]["path"])}
+            if binding := frozen_user_instruction():
+                runtime_paths.add(binding["resolved_path"])
             if shared := common.get("shared_inspection_evidence"):
                 runtime_paths.update((shared["source_packet_path"], shared["artifact_path"]))
             common["runtime_input_digests"] = [
-                [path, digest_bytes(pending_writes[Path(path)][0]) if Path(path) in pending_writes else dispatch_input_digest(path)]
+                [path, digest_bytes(pending_writes[Path(path)][0]) if Path(path) in pending_writes else user_read_identity(path) or dispatch_input_digest(path)]
                 for path in sorted(runtime_paths)
             ]
             # These files are written atomically below; their exact bytes are bound
@@ -7853,18 +8002,18 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
         return result
     entries = {entry["node_id"]: entry for entry in dispatch_set["dispatches"]}
     selection = select_execution_lanes(document, modes={node.node_id: node.mode for node in plan.actual_worker_nodes}, entries=entries, ready=ready)
-    identity = digest_bytes(
-        canonical_json({"input": document, "previous_dispatch_set_digest": dispatch_set["dispatch_set_digest"], "journal_head": head}).encode()
-    )
-    store = Path(_required_text(document, "artifact_store")).resolve() / f"schedule-{identity[7:23]}"
-    pending: dict[Path, tuple[bytes, int]] = {}
-    coordinator_id = selection["coordinator_node_id"]
     lineage = {
         "previous_dispatch_set_digest": dispatch_set["dispatch_set_digest"],
         "previous_dispatches_path": str(args.dispatches.resolve()),
         "journal_head": head,
         "scheduling_input": document,
     }
+    source_paths = {"journal_path": str(args.journal.resolve()), "current_capture_path": str(args.current_capture.resolve())}
+    # Timing preparation can change lane selection without advancing the journal.
+    identity = digest_bytes(canonical_json({"lineage": lineage, **source_paths, "selection": selection}).encode())
+    store = Path(_required_text(document, "artifact_store")).resolve() / f"schedule-{identity[7:23]}"
+    pending: dict[Path, tuple[bytes, int]] = {}
+    coordinator_id = selection["coordinator_node_id"]
     if coordinator_id is not None and entries[coordinator_id]["dispatch"]["execution_location"] == "worker":
         entries[coordinator_id] = _coordinator_lane_entry(entries[coordinator_id], store, pending)
         dispatch_set = {**dispatch_set, "dispatches": [entries[entry["node_id"]] for entry in dispatch_set["dispatches"]], "scheduling_lineage": lineage}
@@ -7879,8 +8028,7 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
         "dispatches_path": str(store / "dispatches.json"),
         "lifecycle_input_path": str(store / "lifecycle.json"),
         "schedule_input_path": str(store / "schedule-input.json"),
-        "journal_path": str(args.journal.resolve()),
-        "current_capture_path": str(args.current_capture.resolve()),
+        **source_paths,
     }
     selected_ids = [*selection["worker_node_ids"], *([coordinator_id] if coordinator_id is not None else [])]
     schedule_input = {
@@ -8684,7 +8832,12 @@ def _preflight_outputs(unit: ValidationUnit, repository_root: Path) -> tuple[lis
     blockers: list[str] = []
     approved = {artifact.path: artifact for artifact in unit.allowed_artifacts}
     effect_root = Path(unit.isolation_root) if unit.requires_isolation and unit.isolation_root is not None else repository_root
-    for path in dict.fromkeys((*unit.expected_workspace_effects, *approved)):
+    paths = tuple(dict.fromkeys((*unit.expected_workspace_effects, *approved)))
+    try:
+        _coverage_layout(unit, repository_root, paths)
+    except (OSError, ValueError) as error:
+        blockers.append(f"cannot use coverage output layout: {format_exception_diagnostics(error)}")
+    for path in paths:
         try:
             resolved = _workspace_path(path, effect_root if path in unit.expected_workspace_effects else repository_root)
             if not resolved.is_relative_to(repository_root) or (unit.requires_isolation and path in unit.expected_workspace_effects):
@@ -10403,6 +10556,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _argument_parser().parse_args(argv)
     document: object = None
     try:
+        if binding := frozen_user_instruction():
+            verified_user_instruction(binding["path"])
         document = parse_json_object(args.input.read_bytes())
         operation_document = _operation_input(document, args)
         usage_ledger = os.environ.get("REVIEW_GRAPH_USAGE_LEDGER", "")

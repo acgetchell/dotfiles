@@ -30,7 +30,7 @@
         "required": ["path", "kind"],
         "properties": {
           "path": {"type": "string", "minLength": 1},
-          "kind": {"enum": ["build", "cache", "coverage", "log", "report", "test-result", "other"]}
+          "kind": {"enum": ["build", "cache", "coverage", "coverage-product", "log", "report", "test-result", "other"]}
         }
       }
     },
@@ -42,7 +42,7 @@
         "required": ["path", "kind"],
         "properties": {
           "path": {"type": "string", "minLength": 1},
-          "kind": {"enum": ["build", "cache", "coverage", "log", "report", "test-result", "other"]}
+          "kind": {"enum": ["build", "cache", "coverage", "coverage-product", "log", "report", "test-result", "other"]}
         }
       }
     },

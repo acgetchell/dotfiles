@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from review_graph_git import branch_comparison
 from review_graph_plan import (
     DEFAULT_ROUTING_CATALOG,
     DEFAULT_SKILL_ROOT,
@@ -73,9 +74,7 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
         "instruction_paths": sorted(instructions),
         "execution_profile": choices["execution_profile"],
         **(
-            {"release_readiness": True}
-            if release
-            else {"change_target": shlex.join(["git", "diff", capture["merge_base"], "--", *capture["captured_scope_paths"]])}
+            {"release_readiness": True} if release else {"change_target": branch_comparison(["git", "diff", capture["merge_base"]], capture["requested_paths"])}
         ),
         "routing_overrides": choices.get("routing_overrides", []),
         "captured_path_dispositions": choices.get("captured_path_dispositions", []),

@@ -4,6 +4,8 @@ import re
 import shlex
 from pathlib import Path
 
+from review_graph_handoffs import _literal_words
+
 _RG_FLAGS = frozenset(
     {
         "-n",
@@ -42,9 +44,12 @@ _RG_COUNTS = frozenset({"-A", "-B", "-C", "-m", "--after-context", "--before-con
 
 def shell_words(command: str) -> list[str] | None:
     """Reject substitution, compounds, redirects and ambiguous shell syntax."""
-    if any(character in command for character in "`$\n\r"):
+    if "\n" in command or "\r" in command:
         return None
     try:
+        # shlex strips quoting, so check expansion syntax while the quotes are still available.
+        if "$" in command or "`" in command:
+            return _literal_words(command)
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
         lexer.whitespace_split = True
         lexer.commenters = ""  # An in-word hash is a filename character in the shell.

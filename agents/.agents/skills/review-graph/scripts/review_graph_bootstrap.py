@@ -17,6 +17,7 @@ from review_graph_results import EvaluationRejection, parse_json_object
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
 from review_graph_session import bootstrap_frozen, runtime_command, verify_current_snapshot
 from review_graph_starter import STARTER_EXAMPLE, STARTER_SCHEMA, starter_metrics, starter_preflight, starter_template
+from review_graph_user_instruction import frozen_user_instruction, verified_user_instruction
 from review_graph_validation_contracts import validation_reuse_prerequisite
 
 PLANNING_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "planning-input-v1.schema.json"
@@ -40,7 +41,9 @@ def _capture_command(capture: dict[str, Any]) -> str:
     if isinstance(base_ref, str) and base_ref:
         command.extend(("--base", base_ref))
     for path in capture.get("requested_paths", []):
-        command.extend(("--path", str(path)))
+        value = str(path)
+        # Keep option-like filenames literal for both argparse and the worker observation builder.
+        command.extend(("--path", f"./{value}" if value.startswith("-") else value))
     return shlex.join(command)
 
 
@@ -56,6 +59,8 @@ def _detach_containers(value: Any) -> Any:
 def bootstrap_document(capture: dict[str, Any], template: dict[str, Any]) -> dict[str, Any]:
     """Return an independently editable planning document bound to the supplied capture."""
     merged = dict(template)
+    if (binding := frozen_user_instruction()) and isinstance(paths := merged.get("instruction_paths", []), list):
+        merged["instruction_paths"] = [path for path in paths if path not in (binding["path"], binding["resolved_path"])] + [binding["path"]]
     capture_mode = capture.get("capture_mode")
     captured_paths = capture.get("captured_scope_paths")
     merged.update(
@@ -157,6 +162,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, required=True, help="immutable normalized planning document")
     parser.add_argument("--catalog", type=Path, default=DEFAULT_ROUTING_CATALOG)
     parser.add_argument("--skill-root", action="append", type=Path)
+    parser.add_argument("--user-instruction", type=Path, help="bind one installed user-level AGENTS.md by absolute path for every worker")
     parser.add_argument("--python-runner", type=Path, help="explicit Python argv/environment/lock policy, verified and frozen before planning")
     parser.add_argument("--helper-version", help="require this packaged research-repo-tools version in a separate helper environment (Python -E -s)")
     parser.add_argument("--full-output", action="store_true", help="print the complete saved bundle instead of a compact receipt")
@@ -201,6 +207,9 @@ def main(argv: list[str] | None = None) -> int:
     """Normalize, validate, plan, and persist one deterministic bootstrap result."""
     args = _parser().parse_args(argv)
     try:
+        if args.user_instruction is not None and verified_user_instruction(str(args.user_instruction)) is None:
+            msg = "--user-instruction requires bootstrap from the matching frozen runtime"
+            raise ValueError(msg)
         capture = _read_object(args.capture)
         choices = _read_object(args.starter_config) if args.starter_config else None
         if args.resume_from:

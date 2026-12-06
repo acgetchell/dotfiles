@@ -10,6 +10,7 @@ from typing import Any
 from review_graph_integrity import canonical_json, digest_bytes
 from review_graph_read_provenance import file_identity
 from review_graph_session import runtime_command
+from review_graph_user_instruction import verified_user_instruction
 
 CHUNK_BYTES = 16 * 1024
 LARGE_CORPUS_BYTES = 128 * 1024
@@ -28,6 +29,8 @@ class InstructionChunkOutOfRangeError(ValueError):
 
 def _content(path: str) -> bytes:
     """Read the instruction bytes and reject a change between fingerprinting and reading the file."""
+    if binding := verified_user_instruction(path):
+        return binding["text"].encode("utf-8")
     identity = file_identity(path)
     content = Path(path).read_bytes()
     if digest_bytes(content) != identity:
@@ -63,6 +66,7 @@ def instruction_context(paths: tuple[str, ...], store: Path) -> tuple[dict[str, 
         files.append(
             {
                 "path": path,
+                **({"resolved_path": binding["resolved_path"], "symlinks": binding["symlinks"]} if (binding := verified_user_instruction(path)) else {}),
                 "digest": digest,
                 "snapshot_path": str(snapshot),
                 "bytes": len(content),
@@ -108,7 +112,8 @@ def read_manifest_chunk(manifest: dict[str, Any], path: str, chunk: int) -> byte
         msg = "instruction file or chunk is not in the bound manifest"
         raise ValueError(msg)
     snapshot = _content(record["snapshot_path"])
-    if digest_bytes(snapshot) != record["digest"] or file_identity(path) != record["digest"]:
+    live_digest = binding["digest"] if (binding := verified_user_instruction(path)) else file_identity(path)
+    if digest_bytes(snapshot) != record["digest"] or live_digest != record["digest"]:
         msg = "required instruction identity changed; recapture and replan"
         raise ValueError(msg)
     if not 0 <= chunk < len(record["chunks"]):
