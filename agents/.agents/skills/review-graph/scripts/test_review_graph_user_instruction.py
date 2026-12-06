@@ -54,9 +54,12 @@ def test_absolute_instruction_link_preserves_raw_spelling_and_checks_file_identi
         user_instruction.capture_user_instruction(installed)
 
 
-def test_installed_instruction_in_frozen_branch_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0915 - exercise one frozen run through reuse.
+@pytest.mark.parametrize("installed_name", [".agents", "$guidance"])
+def test_installed_instruction_in_frozen_branch_review(  # noqa: PLR0915 - exercise one frozen run through reuse.
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed_name: str
+) -> None:
     capture, choices = _fixture(tmp_path)
-    installed = tmp_path / ".agents"
+    installed = tmp_path / installed_name
     installed.mkdir()
     skills = installed / "skills"
     skills.symlink_to(DEFAULT_SKILL_ROOT, target_is_directory=True)
