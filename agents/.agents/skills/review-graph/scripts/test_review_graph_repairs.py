@@ -28,7 +28,7 @@ from review_graph_runtime import (
     recover_validation_launch,
     review_worker_payload_write,
 )
-from test_support_review_graph import _json_plan, _prepare_all_fixture_timing, _sparse_plan, _worker_input_fixture
+from test_support_review_graph import _json_plan, _prepare_all_fixture_timing, _sparse_plan, _worker_input_document, _worker_input_fixture
 from test_support_review_graph_evidence import _compact_audit_payload
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _continuation_fixture, _late_validation_plan
 from test_support_review_graph_recovery import _block_validator, _interrupt_recovery_write, _recovery_fixture
@@ -309,7 +309,6 @@ def test_recovery_rejects_modified_historical_failure(tmp_path: Path) -> None:
 
 
 def test_blocked_commandless_validation_and_absent_outputs_compile(tmp_path: Path) -> None:
-    document, _dispatches = _worker_input_fixture(tmp_path / "initial")
     plan = _sparse_plan()
     original = plan.coalesced_validation_units[0]
     artifact = ValidationArtifact(
@@ -321,7 +320,8 @@ def test_blocked_commandless_validation_and_absent_outputs_compile(tmp_path: Pat
     assert validation_node.coverage == unit.captured_paths
     nodes = tuple(validation_node if node.node_id == unit.node_id else node for node in plan.actual_worker_nodes)
     plan = replace(plan, coalesced_validation_units=(unit,), actual_worker_nodes=nodes)
-    dispatches = materialize_dispatches({**document, "artifact_store": str(tmp_path / "blocked"), "plan": _json_plan(plan)})
+    document = _worker_input_document(tmp_path / "blocked", plan)
+    dispatches = materialize_dispatches(document)
     entry = next(item for item in dispatches["dispatches"] if item["node_id"] == unit.node_id)
     assert entry["dispatch"]["owned_paths"] == list(unit.captured_paths)
     snapshot = [

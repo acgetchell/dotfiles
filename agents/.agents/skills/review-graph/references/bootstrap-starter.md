@@ -82,7 +82,13 @@ identities. It supplies `baseline: true` and `requested_scope: branch`; baseline
 identifies the repository gate without broadening review scope.
 
 The branch comparison uses the captured merge base and original path
-restrictions. The independent dispatch lists every planned file, including
+restrictions. When the literal path list would push either generated command
+over 4,096 characters, recapture and diff read `requested_paths` from the
+original capture and verify its SHA-256 digest. Keep that capture at its
+recorded path through repair and handoff. If it moves or the selectors
+change, restore the original file before retrying.
+
+The independent dispatch lists every planned file, including
 untracked files that need direct inspection. If installed user guidance also
 applies, add `--user-instruction "$HOME/.agents/AGENTS.md"` at bootstrap.
 See [required instruction corpora](instruction-corpora.md).

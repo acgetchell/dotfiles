@@ -1,7 +1,11 @@
 # Review Graph Python Environment
 
-Run the graph scripts with Python 3.15 or newer and the published
+Run the graph coordinator on macOS or Linux with Python 3.15 or newer and the published
 [research-repo-tools](https://pypi.org/project/research-repo-tools/) package.
+It uses POSIX file locks and directory synchronization to protect review artifacts.
+On Windows, the [standalone validation timing helper](../../review-validator/references/execution-timing.md)
+accepts Windows paths and runs the specified command in its working directory.
+
 In dotfiles, `just skills-helper-setup` reads the tooling pins from `uv.lock`
 and prepares a versioned helper directory.
 The standalone commands below use a tested pair of exact pins. Markdown scope
@@ -98,8 +102,7 @@ explicit `uv pip install --python` target provides the persistent environment
 needed by retained commands. `--no-config` excludes consumer configuration, and
 the cleared selectors prevent ambient environment and install-target choices.
 Python `-E -s` excludes `PYTHONPATH`, `PYTHONHOME`, and user site packages.
-Use the appropriate `Scripts/python.exe` path on Windows. See the
-[uv commands](https://docs.astral.sh/uv/reference/cli/) and
+See the [uv commands](https://docs.astral.sh/uv/reference/cli/) and
 [environment selectors](https://docs.astral.sh/uv/reference/environment/).
 
 For offline regression checks from a prepared dotfiles checkout, replace the

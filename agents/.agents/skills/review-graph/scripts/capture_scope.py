@@ -9,6 +9,7 @@ __lazy_modules__ = (
     "research_repo_tools.process",
     "review_graph_git_objects",
     "review_graph_reuse",
+    "review_graph_selection",
 )
 
 import argparse
@@ -32,6 +33,7 @@ from review_graph_capture_timing import collect_timings, phase, timed_phase
 from review_graph_environment import check_helper_compatibility
 from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_reuse import SNAPSHOT_FORMAT, source_snapshot
+from review_graph_selection import CaptureSelection
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, Sequence
@@ -686,7 +688,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", default=".", help="Path inside the Git repository")
     parser.add_argument("--mode", choices=("branch", "staged", "worktree", "baseline"), default="branch", help="Review scope to fingerprint")
     parser.add_argument("--base", help="Explicit base ref for branch mode")
-    parser.add_argument("--path", action="append", default=[], help="Repository-relative or absolute path boundary; repeat for multiple paths")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--path", action="append", default=[], help="Repository-relative or absolute path boundary; repeat for multiple paths")
+    selection.add_argument("--paths-from-capture", type=Path, help="Original capture containing a retained list of requested paths")
+    parser.add_argument("--paths-digest", help="Required SHA-256 identity of the retained path selection")
     parser.add_argument("--output", type=Path, help="Atomically save the complete capture outside the repository and print a compact receipt")
     parser.add_argument("--timings", action="store_true", help="Write inclusive phase/Git timings to stderr, separately from source evidence")
     return parser
@@ -759,7 +764,14 @@ def _capture_main(arguments: argparse.Namespace) -> int:
         requested_repo = Path(os.path.abspath(arguments.repo))  # noqa: PTH100 - preserve a user-provided symlink alias for path translation.
         with phase("git_discovery"):
             root = Path(_decode(_run_git(git, requested_repo, ("rev-parse", "--show-toplevel"))))
-            pathspecs = _normalize_pathspecs(root, requested_repo, arguments.path)
+            if (arguments.paths_from_capture is None) != (arguments.paths_digest is None):
+                msg = "--paths-from-capture and --paths-digest must be supplied together"
+                raise ValueError(msg)
+            pathspecs = (
+                CaptureSelection(arguments.paths_from_capture, arguments.paths_digest).read()
+                if arguments.paths_from_capture is not None
+                else _normalize_pathspecs(root, requested_repo, arguments.path)
+            )
         manifest = _scope_data(git, root, arguments.mode, arguments.base, pathspecs)
         result = persist_capture(manifest, arguments.output) if arguments.output is not None else manifest
     except (ExecutableNotFoundError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

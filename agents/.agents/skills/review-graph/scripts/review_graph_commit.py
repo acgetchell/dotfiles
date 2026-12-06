@@ -12,7 +12,7 @@ from capture_scope import _run_git, _scope_data, _status
 from review_graph_git import _source_discovery_command, fixed_branch_comparison, metadata_audit_blockers
 from review_graph_git_objects import GitPathIdentity
 from review_graph_handoffs import _literal_words
-from review_graph_integrity import canonical_json, digest_bytes
+from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_reuse import CommitHandoffTransition, source_snapshot
 from review_graph_schema import require_schema_definition
 from review_graph_validation import VerifiedValidationRecord
@@ -46,7 +46,7 @@ def verify_commit_transition(transition: CommitHandoffTransition) -> None:
         policies = _history_mapping(declarations.get(policy["kind"]), f"reconciliation.{policy['kind']}")
         declared = policies.get(policy["node_id"])
         record = _history_record(retained, policy["node_id"] + ".metadata_path")
-        if policy["policy"] != declared or policy["record_digest"] != digest_bytes(canonical_json(record).encode()):
+        if policy["policy"] != declared or policy["record_digest"] != digest_json(record):
             msg = "preserved commit evidence differs from its immutable reconciliation history"
             raise ValueError(msg)
     for key, snapshot in (("previous_capture", transition.before), ("new_capture", transition.after)):
@@ -93,7 +93,7 @@ def _verify_retained_records(proof: dict[str, Any], retained: dict[str, bytes]) 
         msg = "native replacement differs from its retained execution identity"
         raise ValueError(msg)
     original_records = [_history_record(retained, name) for name in retained if name.endswith(".metadata_path")]
-    if proof["source_records"] != {record["evidence_id"]: digest_bytes(canonical_json(record).encode()) for record in original_records}:
+    if proof["source_records"] != {record["evidence_id"]: digest_json(record) for record in original_records}:
         msg = "commit source records differ from original immutable evidence"
         raise ValueError(msg)
 
@@ -185,7 +185,7 @@ def commit_node_reasons(mode: str, record: dict[str, Any], transition: CommitHan
     if mode == "audit":
         return metadata_audit_blockers(record, transition)
     policy = proof.get("preserved_evidence", {}).get(record.get("evidence_id"))
-    if policy is not None and policy["record_digest"] == digest_bytes(canonical_json(record).encode()):
+    if policy is not None and policy["record_digest"] == digest_json(record):
         return []
     return [{"reason_code": f"{mode}-commit-policy", "reason": "No verified source-only reconciliation for this exact immutable evidence."}]
 
@@ -219,12 +219,7 @@ def reconciliation_policy(
             "original_evidence_id": trusted.record.evidence_id,
             "target_source_state": list(transition.after.source_state),
         }
-        preserved[trusted.record.evidence_id] = {
-            "record_digest": digest_bytes(canonical_json(record).encode()),
-            "policy": policy,
-            "node_id": node_id,
-            "kind": "validation_records",
-        }
+        preserved[trusted.record.evidence_id] = {"record_digest": digest_json(record), "policy": policy, "node_id": node_id, "kind": "validation_records"}
     for node_id, policy in document.get("independent_reviews", {}).items():
         trusted = records.get(node_id, {})
         if isinstance(trusted, VerifiedValidationRecord):
@@ -246,12 +241,7 @@ def reconciliation_policy(
             raise ValueError(msg)
         if blockers := metadata_audit_blockers(record, transition):
             raise ValueError("independent review requires current Git-sensitive inspection: " + canonical_json(blockers))
-        preserved[record["evidence_id"]] = {
-            "record_digest": digest_bytes(canonical_json(record).encode()),
-            "policy": policy,
-            "node_id": node_id,
-            "kind": "independent_reviews",
-        }
+        preserved[record["evidence_id"]] = {"record_digest": digest_json(record), "policy": policy, "node_id": node_id, "kind": "independent_reviews"}
     return preserved
 
 
@@ -277,7 +267,7 @@ def _handoff_comparison(target: str, transition: MetadataTransition) -> bool:
     comparison = comparison_commit(transition)
     if transition.before.capture_mode != "branch":
         return _unchanged_comparison(target, comparison)
-    return fixed_branch_comparison(target, comparison)
+    return fixed_branch_comparison(target, comparison, transition.before.requested_paths)
 
 
 def pin_independent_rechecks(plan: GraphPlan, transition: CommitHandoffTransition) -> GraphPlan:

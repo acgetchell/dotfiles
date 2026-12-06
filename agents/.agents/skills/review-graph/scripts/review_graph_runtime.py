@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, assert_never, cast
 from capture_scope import captured_head_changes
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes
 from review_graph_bench import benchmark_identity, benchmark_recipes, equivalent_recipe
-from review_graph_bootstrap import bootstrap_document
+from review_graph_bootstrap import bootstrap_document, recapture_selection
 from review_graph_commit import (
     commit_node_reasons,
     history_files,
@@ -78,7 +78,7 @@ from review_graph_hosted import hosted_coverage
 from review_graph_independent import CHECK_LABELS, SCHEMA as _INDEPENDENT_PAYLOAD_SCHEMA, render_independent_payload
 from review_graph_instruction_delta import reconcile_instructions, retained_input_texts
 from review_graph_instructions import instruction_context, instruction_preflight, read_demand
-from review_graph_integrity import canonical_json, digest_bytes
+from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_isolation import ISOLATION_INSTRUCTIONS, IsolationPublicationError, IsolationViolationError, forbidden_artifacts, isolation_violations
 from review_graph_lifecycle import ComprehensiveRestart, RepairBudgetExtension, ReviewLifecycle, lifecycle_from_document
 from review_graph_metrics import projected_waves, source_demand
@@ -86,6 +86,8 @@ from review_graph_path_inventory import captured_path_inventory, dependency_path
 from review_graph_phases import pending_validation_barrier, phase_accounting, require_validation_barrier, validate_validation_barrier
 from review_graph_plan import (
     _COMPACT_ROUTING_OVERRIDE_FIELDS,
+    _REVIEW_RESULT_SECTIONS,
+    _VALIDATION_RESULT_SECTIONS,
     DEFAULT_ROUTING_CATALOG,
     DEFAULT_SKILL_ROOT,
     EVIDENCE_SCHEMA_VERSION,
@@ -129,6 +131,7 @@ from review_graph_plan import (
     _partition_execution_epochs,
     _review_native_result_blockers,
     _schedule_with_validation_barrier,
+    _skill_loading_fields,
     _synthesis_reused_evidence_ids,
     _validation_environment_identity,
     _validation_ledger_expected_fields,
@@ -785,7 +788,7 @@ def _review_normalized_record(payload: dict[str, Any], expectation: ReviewEviden
         "mode": evidence.mode,
         "node_id": evidence.node_id,
         "nearby_contract_owners": list(_text_list(payload, "nearby_contract_owners")),
-        "payload_digest": digest_bytes(canonical_json(payload).encode()),
+        "payload_digest": digest_json(payload),
         "record_type": "review",
         "requirement_ids": list(evidence.requirement_ids),
         "selection_reason": expectation.selection_reason,
@@ -846,7 +849,7 @@ def _planned_validation_identity(unit: ValidationUnit) -> dict[str, Any]:
 
 def _planned_validation_digest(unit: ValidationUnit) -> str:
     """Hash the canonical execution identity of a planned validation unit."""
-    return digest_bytes(canonical_json(_planned_validation_identity(unit)).encode())
+    return digest_json(_planned_validation_identity(unit))
 
 
 def _planned_validation_units(plan: GraphPlan) -> list[dict[str, Any]]:
@@ -925,7 +928,7 @@ def _dispatched_planned_validations(dispatch: dict[str, Any]) -> dict[str, tuple
             raise ValueError(msg)
         digest = _required_text(record, "planned_validation_digest")
         _sha256_digest(digest, "planned validation digest")
-        if digest != digest_bytes(canonical_json(identity).encode()):
+        if digest != digest_json(identity):
             msg = f"planned validation unit {unit_id} digest does not match its execution identity"
             raise ValueError(msg)
         for requirement_id in requirement_ids:
@@ -1310,14 +1313,7 @@ def compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  #
         "worktree_fingerprint": expected[1],
     }
     section_bodies = {
-        "## Skill Loading": "\n".join(
-            (
-                f"- Skill file: {skill_path}",
-                f"- Skill digest: {expectation.skill_digest}",
-                f"- References loaded: {', '.join(str(path) for path in reference_paths) or 'none'}",
-                f"- Reference digests: {', '.join(f'{path}={digest}' for path, digest in reference_digests) or 'none'}",
-            )
-        ),
+        "## Skill Loading": "\n".join(f"- {label}: {value}" for label, value in _skill_loading_fields(expectation)),
         "## State Verification": _state_verification(dispatch, evidence, changed_paths),
         "## Scope Inspected": scope_body,
         "## Findings": _findings_body(findings),
@@ -1336,20 +1332,7 @@ def compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  #
             )
         ),
     }
-    sections = (
-        "## Skill Loading",
-        "## State Verification",
-        "## Scope Inspected",
-        "## Findings",
-        "## Validation",
-        "## Validation Requirements",
-        "## Predecessor Coverage",
-        "## Changes",
-        "## Handoffs",
-        "## Limitations",
-        "## Machine Evidence",
-    )
-    body = "\n\n".join(f"{section}\n\n{section_bodies[section]}" for section in sections[:-1])
+    body = "\n\n".join(f"{section}\n\n{section_bodies[section]}" for section in _REVIEW_RESULT_SECTIONS[:-1])
     if mode == "synthesis":
         body += "\n\n### Readiness Verdict\n\n" + payload["readiness_verdict"] + "\n\n" + "; ".join(payload["verdict_reasons"])
         body += "\n\n### Synthesis Reconciliation\n\n" + canonical_json(synthesis_fields(payload))
@@ -1753,7 +1736,7 @@ def compile_independent_payload(document: dict[str, Any]) -> tuple[bytes, dict[s
     if blockers:
         raise ValueError("; ".join(blockers))
     content, metadata = _compile_independent_native({"dispatch": dispatch, "status": payload["status"], "limitations": payload["limitations"]}, native)
-    metadata["payload_digest"] = digest_bytes(canonical_json(payload).encode())
+    metadata["payload_digest"] = digest_json(payload)
     return content, metadata
 
 
@@ -2305,7 +2288,7 @@ def _validation_normalized_record(
         "limitations": list(_text_list(payload, "limitations")),
         "mode": "validation",
         "node_id": evidence.node_id,
-        "payload_digest": digest_bytes(canonical_json(payload).encode()),
+        "payload_digest": digest_json(payload),
         "record_type": "validation",
         "requirement_ids": list(evidence.requirement_ids),
         "skill_id": "review-validator",
@@ -2368,14 +2351,14 @@ def _bounded_workspace_directory_digest(path: Path) -> str:
     manifest = {
         "entry_limit": _BOUNDED_WORKSPACE_ENTRY_LIMIT,
         "entry_count": len(all_entry_metadata),
-        "entry_metadata_digest": digest_bytes(canonical_json(all_entry_metadata).encode()),
-        "entry_name_digest": digest_bytes(canonical_json([entry["name"] for entry in all_entry_metadata]).encode()),
+        "entry_metadata_digest": digest_json(all_entry_metadata),
+        "entry_name_digest": digest_json([entry["name"] for entry in all_entry_metadata]),
         "policy": _BOUNDED_WORKSPACE_POLICY,
         "root": {"mode": root_stat.st_mode, "mtime_ns": root_stat.st_mtime_ns, "size": root_stat.st_size},
         "sampled_entries": all_entry_metadata[:_BOUNDED_WORKSPACE_ENTRY_LIMIT],
         "truncated": truncated,
     }
-    return digest_bytes(canonical_json(manifest).encode())
+    return digest_json(manifest)
 
 
 def _workspace_file_digest(path: Path) -> str:
@@ -2410,7 +2393,7 @@ def _recursive_workspace_directory_digest(path: Path) -> str:
             else:
                 records.append({"kind": "special", "mode": child.stat().st_mode, "path": relative})
     records.sort(key=lambda item: str(item["path"]))
-    return digest_bytes(canonical_json(records).encode())
+    return digest_json(records)
 
 
 def _workspace_content_digest(path: Path, *, declared_cache: bool = False) -> tuple[bool, str, str]:
@@ -2497,7 +2480,7 @@ def _retained_tree_inventory(directory: Path, outputs: set[Path]) -> tuple[str, 
             msg = f"coverage products require a directory: {directory}"
             raise ValueError(msg)
         root_identity = [".", root_info.st_mode, root_info.st_dev, root_info.st_ino]
-        existing_parents.append(digest_bytes(canonical_json(root_identity).encode()))
+        existing_parents.append(digest_json(root_identity))
         for root, dirs, files in directory.walk(on_error=raise_walk_error, follow_symlinks=False):
             info = root.stat()
             key = (info.st_dev, info.st_ino)
@@ -2510,7 +2493,7 @@ def _retained_tree_inventory(directory: Path, outputs: set[Path]) -> tuple[str, 
                 info = path.lstat()
                 identity = [path.relative_to(directory).as_posix(), info.st_mode, info.st_dev, info.st_ino]
                 if name in structural:
-                    existing_parents.append(digest_bytes(canonical_json(identity).encode()))
+                    existing_parents.append(digest_json(identity))
                     continue
                 identity.extend([info.st_size, info.st_mtime_ns, info.st_ctime_ns])
                 digest.update(canonical_json(identity).encode() + b"\n")
@@ -2852,14 +2835,7 @@ def compile_validation(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]
                 "- Review severities: P0 not evaluated; P1 not evaluated; P2 not evaluated; P3 not evaluated",
             )
         ),
-        "## Skill Loading": "\n".join(
-            (
-                f"- Skill file: {skill_path}",
-                f"- Skill digest: {expectation.skill_digest}",
-                f"- References loaded: {', '.join(str(path) for path in reference_paths) or 'none'}",
-                f"- Reference digests: {', '.join(f'{path}={digest}' for path, digest in expectation.reference_digests) or 'none'}",
-            )
-        ),
+        "## Skill Loading": "\n".join(f"- {label}: {value}" for label, value in _skill_loading_fields(expectation)),
         "## Validation Plan": _validation_plan_expected_body(expectation),
         "## State Verification": _validation_state_verification(dispatch, evidence),
         "## Requirements": _validation_requirements_expected_body(expectation, evidence),
@@ -2876,21 +2852,7 @@ def compile_validation(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]
             )
         ),
     }
-    sections = (
-        "## Outcome Summary",
-        "## Skill Loading",
-        "## Validation Plan",
-        "## State Verification",
-        "## Requirements",
-        "## Executions",
-        "## Reused Evidence",
-        "## Artifacts",
-        "## Source And Git State",
-        "## Validation Ledger Export",
-        "## Limitations",
-        "## Machine Evidence",
-    )
-    body = "\n\n".join(f"{section}\n\n{section_bodies[section]}" for section in sections[:-1])
+    body = "\n\n".join(f"{section}\n\n{section_bodies[section]}" for section in _VALIDATION_RESULT_SECTIONS[:-1])
     content = (
         f"# Validation Result\n\n{header}\n\n{body}\n\n## Machine Evidence\n\n"
         f"{NATIVE_EVIDENCE_BLOCK_OPEN}{canonical_json(machine_payload)}{NATIVE_EVIDENCE_BLOCK_CLOSE}\n"
@@ -3177,7 +3139,7 @@ def _canonical_worker_payload(content: bytes, *, expectation: ReviewEvidenceExpe
 def _verify_independent_payload_binding(content: bytes, metadata: dict[str, Any], expectation: ReviewEvidenceExpectation, evidence: ReviewEvidence) -> None:
     """Bind structured judgments to sealed bytes and every rendered native section."""
     payload = _canonical_worker_payload(content)
-    if metadata.get("payload_digest") != digest_bytes(canonical_json(payload).encode()):
+    if metadata.get("payload_digest") != digest_json(payload):
         msg = "independent canonical payload digest differs from metadata"
         raise ValueError(msg)
     if "worker_payload_path" in metadata and parse_json_object(Path(metadata["worker_payload_path"]).read_bytes()) != payload:
@@ -3321,7 +3283,7 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
 
     if isinstance(expectation, ReviewEvidenceExpectation) and expectation.canonical_worker_payload is not None:
         bound_payload = _canonical_worker_payload(content, expectation=expectation)
-        if metadata.get("payload_digest") != digest_bytes(canonical_json(bound_payload).encode()):
+        if metadata.get("payload_digest") != digest_json(bound_payload):
             msg = "bound canonical worker payload digest differs from metadata"
             raise ValueError(msg)
         if payload_bytes is not None and parse_json_object(payload_bytes) != bound_payload:
@@ -3367,7 +3329,7 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
                 if expectation.mode == "synthesis":
                     require_schema(payload, _SYNTHESIS_PAYLOAD_SCHEMA)
                     validate_synthesis(payload, expectation.predecessor_evidence_ids, metadata.get("synthesis_bundle"))
-                payload_digest = digest_bytes(canonical_json(payload).encode())
+                payload_digest = digest_json(payload)
                 if metadata.get("payload_digest") != payload_digest:
                     msg = f"worker payload digest does not match compiled artifact: {artifact_path}"
                     raise ValueError(msg)
@@ -3378,7 +3340,7 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
                 raise TypeError(msg)
             payload = _canonical_worker_payload(content)
             verify_native_results(payload, native_target(evidence.fingerprints.metadata_transitions, evidence.node_id))
-            payload_digest = digest_bytes(canonical_json(payload).encode())
+            payload_digest = digest_json(payload)
             if metadata.get("payload_digest") != payload_digest:
                 msg = f"worker payload digest does not match compiled artifact: {artifact_path}"
                 raise ValueError(msg)
@@ -3554,7 +3516,7 @@ def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord
         if record.get("status") not in {"completed", "no-findings"}:
             continue
         for requirement_id, requirement in _validation_records(record):
-            digest = digest_bytes(canonical_json(requirement).encode())
+            digest = digest_json(requirement)
             origin = _required_text(record, "evidence_id")
             binding = bindings.get((origin, requirement_id, digest))
             planned_id = binding.planned_requirement_id if binding is not None else requirement_id
@@ -3629,7 +3591,7 @@ def _commit_validation_reference(plan: GraphPlan, record: dict[str, Any], requir
             continue
         prior = _validation_unit(proof["previous_native_units"][unit.node_id])
         identity = proof["source_records"].get(record["evidence_id"])
-        if identity != digest_bytes(canonical_json(record).encode()) or metadata_audit_blockers(record, transition):
+        if identity != digest_json(record) or metadata_audit_blockers(record, transition):
             continue
         reuse_binding = _reused_validation_reference(plan, record, requirement, prior, None)
         if original_digest == _planned_validation_digest(prior) or reuse_binding is not None:
@@ -3725,7 +3687,7 @@ def build_synthesis_bundle(document: dict[str, Any]) -> dict[str, Any]:  # noqa:
         _required_text(raw, "status")
         _text_list(raw, "requirement_ids")
         record = dict(raw)
-        record["record_digest"] = digest_bytes(canonical_json(record).encode())
+        record["record_digest"] = digest_json(record)
         records.append(record)
     bundle: dict[str, Any] = {"schema_version": 1, "source_state": list(source_state), "records": sorted(records, key=lambda item: item["evidence_id"])}
     if plan is not None:
@@ -3733,7 +3695,7 @@ def build_synthesis_bundle(document: dict[str, Any]) -> dict[str, Any]:  # noqa:
         bundle["plan_context"] = _synthesis_plan_context(plan, sorted(immutable_records, key=lambda item: item["evidence_id"]))
         if document.get("external_metadata_transitions"):
             bundle["plan_context"]["external_metadata_transitions"] = document["external_metadata_transitions"]
-    bundle["bundle_digest"] = digest_bytes(canonical_json(bundle).encode())
+    bundle["bundle_digest"] = digest_json(bundle)
     return bundle
 
 
@@ -3991,8 +3953,8 @@ def _inspection_groups(plan: GraphPlan, source_state: tuple[str, str, str], arti
             )
         if not observations:
             continue
-        observation_digest = digest_bytes(canonical_json(observations).encode())
-        identity = digest_bytes(canonical_json({"observation_digest": observation_digest, "source_state": source_state}).encode())
+        observation_digest = digest_json(observations)
+        identity = digest_json({"observation_digest": observation_digest, "source_state": source_state})
         record: dict[str, object] = {
             "artifact_path": str(artifact_store / f"inspection.{identity.removeprefix('sha256:')[:16]}.json"),
             "group_id": f"inspection:{identity.removeprefix('sha256:')[:16]}",
@@ -4406,7 +4368,7 @@ def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes
     preflight = _preflight_audit_payload(contract_document, payload) if payload is not None else None
     payload_digest = digest_bytes(payload_bytes)
     identity_record: dict[str, object] = {
-        "contract_digest": digest_bytes(canonical_json(contract_document).encode()),
+        "contract_digest": digest_json(contract_document),
         "node_id": node_id,
         "payload_byte_count": len(payload_bytes),
         "payload_digest": payload_digest,
@@ -4425,7 +4387,7 @@ def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes
         write_targets.insert(0, candidate_path)
     eligibility = preflight.pop("reuse_eligibility", None) if preflight is not None else None
     review: dict[str, Any] = {
-        "approval_identity": digest_bytes(canonical_json(identity_record).encode()),
+        "approval_identity": digest_json(identity_record),
         "artifact_write_targets": write_targets,
         "decision": "valid-bound-artifact-write",
         **identity_record,
@@ -5062,7 +5024,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             "Serialized context and planned demand; waves assume equal durations and serialize validation/fixes. Unknown observations remain null."
         ),
     }
-    output["dispatch_set_digest"] = digest_bytes(canonical_json(output).encode())
+    output["dispatch_set_digest"] = digest_json(output)
     if snapshot_reference is not None:
         manifest = verify_snapshot(snapshot_reference)
         if mismatches := frozen_input_digests.difference(manifest.files):
@@ -6016,7 +5978,7 @@ def _preserve_metadata_barrier_history(
             "sequence": len(migrated) + 1,
         }
         event.pop("event_digest")
-        event["event_digest"] = digest_bytes(canonical_json(event).encode())
+        event["event_digest"] = digest_json(event)
         migrated.append(event)
     _fold_execution_journal(plan, _state(continuation, "source_state"), tuple(migrated))
     _write_text_once(path, "".join(canonical_json(event) + "\n" for event in migrated))
@@ -6095,9 +6057,7 @@ def _prepare_commit_handoff(  # noqa: PLR0913 - the continuation binds the compl
         "preserved_evidence": {},
         "native_ci": document["native_ci"],
         "previous_native_units": {unit.node_id: asdict(unit) for unit in plan.coalesced_validation_units if unit.node_id in document["native_ci"]},
-        "source_records": {
-            _record_document(record)["evidence_id"]: digest_bytes(canonical_json(_record_document(record)).encode()) for record in records.values()
-        },
+        "source_records": {_record_document(record)["evidence_id"]: digest_json(_record_document(record)) for record in records.values()},
     }
     transition = replace(transition, commit_handoff=proof)
     verify_commit_identity(transition)
@@ -6116,7 +6076,7 @@ def _prepare_commit_handoff(  # noqa: PLR0913 - the continuation binds the compl
     retained = []
     history_sources = dict(sources)
     for source in _verified_reused_sources(plan, _state(document, "source_state")):
-        key = "reused-" + digest_bytes(canonical_json(source).encode())[7:23]
+        key = "reused-" + digest_json(source)[7:23]
         history_sources[key] = source
     for name, content in history_files(
         {
@@ -6455,10 +6415,8 @@ def _review_control_inputs(document: dict[str, Any], args: argparse.Namespace) -
 
 def _review_control_request_identity(document: dict[str, Any], args: argparse.Namespace, capture: dict[str, Any]) -> str:
     """A corrected output destination does not change an identical control request."""
-    return digest_bytes(
-        canonical_json(
-            {"document": document, "journal_path": str(args.journal.resolve()), "dispatches_path": str(args.dispatches.resolve()), "capture": capture}
-        ).encode()
+    return digest_json(
+        {"document": document, "journal_path": str(args.journal.resolve()), "dispatches_path": str(args.dispatches.resolve()), "capture": capture}
     )
 
 
@@ -6474,7 +6432,7 @@ def _replay_review_control(marker: Path, request_identity: str) -> dict[str, Any
         retained.get("schema_version") != 1
         or retained.get("request_identity") != request_identity
         or not isinstance(result, dict)
-        or retained.get("result_identity") != digest_bytes(canonical_json(result).encode())
+        or retained.get("result_identity") != digest_json(result)
         or retained.get("result_identity") != stopped.get("result_identity")
         or result.get("stop_reason") != stopped.get("stop_reason")
     ):
@@ -6733,11 +6691,11 @@ def _publish_review_control(  # noqa: PLR0913
     for original in events:
         event = {**original, "plan_digest": _plan_digest(plan), "previous_event_digest": migrated[-1]["event_digest"] if migrated else None}
         event.pop("event_digest")
-        event["event_digest"] = digest_bytes(canonical_json(event).encode())
+        event["event_digest"] = digest_json(event)
         migrated.append(event)
     _fold_execution_journal(plan, _state(document, "source_state"), tuple(migrated))
     dispatches = {"schema_version": 1, "plan_digest": _plan_digest(plan), "source_state": document["source_state"], "dispatches": list(entries.values())}
-    dispatches["dispatch_set_digest"] = digest_bytes(canonical_json(dispatches).encode())
+    dispatches["dispatch_set_digest"] = digest_json(dispatches)
     paths = {
         key: str(store / filename)
         for key, filename in (
@@ -6754,7 +6712,7 @@ def _publish_review_control(  # noqa: PLR0913
         lifecycle_input=lifecycle,
         dispatch_set=dispatches,
     )
-    result_identity = digest_bytes(canonical_json(result).encode())
+    result_identity = digest_json(result)
     retained = {"schema_version": 1, "request_identity": request_identity, "result_identity": result_identity, "result": result}
     outputs = {
         Path(paths["lifecycle_input_path"]): (json.dumps(lifecycle, indent=2, sort_keys=True) + "\n").encode(),
@@ -6886,8 +6844,8 @@ def _exhausted_mutation_locked(document: dict[str, Any], plan: GraphPlan) -> dic
     }
     stop_path = store / "repair-budget-exhausted.json"
     result.update(stop_path=str(stop_path), control_result_path=str(stop_path))
-    request_identity = digest_bytes(canonical_json(document).encode())
-    result_identity = digest_bytes(canonical_json(result).encode())
+    request_identity = digest_json(document)
+    result_identity = digest_json(result)
     retained = {"schema_version": 1, "request_identity": request_identity, "result_identity": result_identity, "result": result}
     _write_bytes_atomically_once(stop_path, (canonical_json(retained) + "\n").encode(), mode=0o444)
     binding = require_run_control(plan.review_lifecycle.run_control)
@@ -7055,7 +7013,9 @@ def advance_after_mutation(document: dict[str, Any]) -> dict[str, Any]:  # noqa:
             msg = "verification follow-up must keep the same repair_epoch and already repaired paths; interleaved staging uses its separate continuation"
             raise ValueError(msg)
     interleaved_history = _interleaved_repair_history(document, sources, interleaved) if interleaved is not None else None
-    planning_input = bootstrap_document(new_capture, planning_template)
+    state_command = _required_text(document, "state_verification_command")
+    selection = recapture_selection(state_command, new_capture)
+    planning_input = bootstrap_document(new_capture, planning_template, selection=selection)
     captured = frozenset(captured_paths)
     exclusions = {
         (item["catalog_id"], item["path"]): item
@@ -7068,7 +7028,7 @@ def advance_after_mutation(document: dict[str, Any]) -> dict[str, Any]:  # noqa:
         if planning_input["concrete_change_target"]:
             planning_input["change_target"] = shlex.join(["git", "--no-pager", "diff", previous_capture["head"], "--", "."])
     if planning_input.get("change_target"):
-        planning_input["change_target"] = refresh_comparison_scope(planning_input["change_target"], previous_capture, new_capture)
+        planning_input["change_target"] = refresh_comparison_scope(planning_input["change_target"], previous_capture, new_capture, selection=selection)
     planning_input["independent_review_after_audits"] = old_plan.independent_review_after_audits
     planning_input["review_lifecycle"] = json.loads(canonical_json(asdict(old_plan.review_lifecycle)))
     planning_input["planning_purpose"] = "repair-verification"
@@ -7114,7 +7074,7 @@ def advance_after_mutation(document: dict[str, Any]) -> dict[str, Any]:  # noqa:
             "repository_root": str(repository_root),
             "routing_catalog_path": str(catalog_path),
             "source_state": list(new_state),
-            "state_verification_command": _required_text(document, "state_verification_command"),
+            "state_verification_command": state_command,
         }
     )
     lifecycle = json.loads(canonical_json({"plan": asdict(new_plan), "source_state": list(new_state)}))
@@ -7448,7 +7408,7 @@ def _verified_journal_evidence(
         "artifact_id": evidence.raw_result_artifact_id,
         "evidence_id": evidence.evidence_id,
         "evidence_status": evidence.status,
-        "normalized_record_digest": digest_bytes(canonical_json(normalized).encode()),
+        "normalized_record_digest": digest_json(normalized),
     }
     if any(binding.node_id == node.node_id for binding in plan.software_doi_rechecks):
         return {**record, "canonical_doi_source": {key: source[key] for key in ("artifact_path", "metadata_path")}}, limitations
@@ -7575,7 +7535,7 @@ def _fold_execution_journal(plan: GraphPlan, source_state: tuple[str, str, str],
         event_digest = _sha256_digest(event.get("event_digest"), "event_digest")
         unsigned = dict(event)
         unsigned.pop("event_digest")
-        if event_digest != digest_bytes(canonical_json(unsigned).encode()):
+        if event_digest != digest_json(unsigned):
             msg = f"journal event {expected_sequence} digest does not match its content"
             raise ValueError(msg)
         previous_digest = event_digest
@@ -7692,7 +7652,7 @@ def _prepare_journal_event(
         "source_state": list(source_state),
         "status": request.status,
     }
-    event["event_digest"] = digest_bytes(canonical_json(event).encode())
+    event["event_digest"] = digest_json(event)
     return event, existing_size
 
 
@@ -7740,7 +7700,7 @@ def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source
     expected_digest = _required_text(dispatch_set, "dispatch_set_digest")
     unsigned = dict(dispatch_set)
     unsigned.pop("dispatch_set_digest")
-    if expected_digest != digest_bytes(canonical_json(unsigned).encode()):
+    if expected_digest != digest_json(unsigned):
         msg = "dispatch set digest does not match its content"
         raise ValueError(msg)
     entries: dict[str, dict[str, Any]] = {}
@@ -8010,7 +7970,7 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
     }
     source_paths = {"journal_path": str(args.journal.resolve()), "current_capture_path": str(args.current_capture.resolve())}
     # Timing preparation can change lane selection without advancing the journal.
-    identity = digest_bytes(canonical_json({"lineage": lineage, **source_paths, "selection": selection}).encode())
+    identity = digest_json({"lineage": lineage, **source_paths, "selection": selection})
     store = Path(_required_text(document, "artifact_store")).resolve() / f"schedule-{identity[7:23]}"
     pending: dict[Path, tuple[bytes, int]] = {}
     coordinator_id = selection["coordinator_node_id"]
@@ -8018,7 +7978,7 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
         entries[coordinator_id] = _coordinator_lane_entry(entries[coordinator_id], store, pending)
         dispatch_set = {**dispatch_set, "dispatches": [entries[entry["node_id"]] for entry in dispatch_set["dispatches"]], "scheduling_lineage": lineage}
         dispatch_set.pop("dispatch_set_digest")
-        dispatch_set["dispatch_set_digest"] = digest_bytes(canonical_json(dispatch_set).encode())
+        dispatch_set["dispatch_set_digest"] = digest_json(dispatch_set)
     lifecycle = {
         key: value
         for key, value in document.items()
@@ -8108,13 +8068,13 @@ def _fallback_to_coordinator_locked(document: dict[str, Any], args: argparse.Nam
     if original["dispatch"]["execution_location"] != "worker":
         msg = f"fallback node is not assigned to a worker: {node_id}"
         raise ValueError(msg)
-    identity = digest_bytes(canonical_json({"dispatch_set_digest": dispatch_set["dispatch_set_digest"], "node_id": node_id, "journal_head": head}).encode())
+    identity = digest_json({"dispatch_set_digest": dispatch_set["dispatch_set_digest"], "node_id": node_id, "journal_head": head})
     store = Path(_required_text(document, "artifact_store")).resolve() / f"fallback-{identity[7:23]}"
     pending: dict[Path, tuple[bytes, int]] = {}
     entry = _coordinator_lane_entry(original, store, pending)
     updated = {**dispatch_set, "dispatches": [entry if item["node_id"] == node_id else item for item in dispatch_set["dispatches"]]}
     updated.pop("dispatch_set_digest")
-    updated["dispatch_set_digest"] = digest_bytes(canonical_json(updated).encode())
+    updated["dispatch_set_digest"] = digest_json(updated)
     lifecycle = {"plan": document["plan"], "source_state": list(source_state)}
     if "external_metadata_transitions" in document:
         lifecycle["external_metadata_transitions"] = document["external_metadata_transitions"]
@@ -8400,7 +8360,7 @@ def _migrate_validation_journal(
             "sequence": len(migrated) + 1,
         }
         event.pop("event_digest", None)
-        event["event_digest"] = digest_bytes(canonical_json(event).encode())
+        event["event_digest"] = digest_json(event)
         migrated.append(event)
 
     for event in events:
@@ -8648,7 +8608,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
         raise ValueError(msg)
     node_id = _required_text(document, "node_id")
     reason = _required_text(document, "reason")
-    request_identity = digest_bytes(canonical_json(document).encode())
+    request_identity = digest_json(document)
     marker = _audit_replacement_marker(plan)
     if marker.exists() or marker.is_symlink():
         prior = parse_json_object(read_control_file(marker))
@@ -8707,7 +8667,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     context = _partial_audit_context(document, args, entries[node_id]) if partial else None
     # Classification is part of the transition identity, including every reason.
     identity_input = {**record, "partial_audit": context["partial_audit"]} if context is not None else record
-    identity = digest_bytes(canonical_json(identity_input).encode())[7:23]
+    identity = digest_json(identity_input)[7:23]
     record["replacement_node_ids"] = {old: f"{old}-replacement-{identity}" for old in sorted(affected)}
     repository = Path(entries[node_id]["dispatch"]["repository_root"]).resolve()
     history = Path(_required_text(document, "artifact_store")).resolve() / f"audit-history-{identity}"
@@ -9098,7 +9058,7 @@ def _recover_validation(document: dict[str, Any], args: argparse.Namespace, *, c
             "previous_journal_head": head,
         }
     )
-    identity = digest_bytes(canonical_json(recovery).encode())[7:23]
+    identity = digest_json(recovery)[7:23]
     recovery["attempt_id"] = f"validation-recovery:{identity}"
     history_kind = "execution" if checks_started else "launch"
     history = Path(_required_text(document, "artifact_store")).resolve() / f"{history_kind}-history-{identity}"
@@ -10510,7 +10470,7 @@ def _run_operation(document: dict[str, Any], args: argparse.Namespace) -> int:  
             msg = f"next-ready output path is not a directory: {output_directory}"
             raise ValueError(msg)
         generation = _required_int(cast("dict[str, Any]", output["journal"]), "event_count")
-        identity = digest_bytes(canonical_json(output).encode()).removeprefix("sha256:")[:16]
+        identity = digest_json(output).removeprefix("sha256:")[:16]
         output_path = output_directory / f"next-ready.{generation:06d}.{identity}.json"
         output["output_generation"] = generation
         output["output_path"] = str(output_path)

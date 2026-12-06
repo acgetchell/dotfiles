@@ -431,17 +431,15 @@ def _inline_end(text: str, start: int) -> int | None:
     return cursor + 1
 
 
-def _reference_candidate(text: str, start: int, end: int) -> tuple[str | None, int, int]:
-    """Select a reference label, match end, and fallback cursor for unresolved forms."""
+def _reference_candidate(text: str, start: int, end: int) -> tuple[str | None, int]:
+    """Return the reference label and its end offset."""
     label = _label(text[start + 1 : end - 1])
-    match_end, cursor = end, start + 1
     if text[end : end + 1] == "[" and (label_end := _label_end(text, end)) is not None:
         raw_label = text[end + 1 : label_end - 1]
         explicit = _label(raw_label) if raw_label else label
         if raw_label == "" or explicit is not None:
-            label, match_end = explicit, label_end
-            cursor = end  # An unresolved full form may start a later full form.
-    return label, match_end, cursor
+            return explicit, label_end
+    return label, end
 
 
 def _close_link(text: str, opening: _OpenBracket, end: int, definitions: dict[str, str]) -> _LinkMatch | None:
@@ -451,7 +449,7 @@ def _close_link(text: str, opening: _OpenBracket, end: int, definitions: dict[st
     label = None
     match_end = _inline_end(text, end)
     if match_end is None:
-        label, match_end, _fallback = _reference_candidate(text, opening.start, end)
+        label, match_end = _reference_candidate(text, opening.start, end)
         if label not in definitions:
             return None
     return _LinkMatch(opening.start - int(opening.image), match_end, text[opening.start + 1 : end - 1], label, opening.image)
@@ -503,10 +501,16 @@ def _link_matches(text: str, definitions: dict[str, str]) -> list[_LinkMatch]:
     return matches
 
 
+def _mask_definition_lines(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]) -> str:
+    """Hide definitions from link discovery while retaining every source offset."""
+    definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
+    return "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(lines))
+
+
 def inline_links(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tuple[InlineLink, ...]:
     """Resolve inline destinations using the same boundaries as visible claims."""
-    definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
-    text = "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(text.split("\n")))
+    if parsed:
+        text = _mask_definition_lines(text.split("\n"), parsed)
     links = []
     matches = _link_matches(text, _definition_destinations(parsed))
     images = [match for match in matches if match.image]
@@ -565,9 +569,10 @@ def mask_images(text: str, parsed: tuple[ReferenceDefinition, ...] = (), *, incl
 
 def reference_uses(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]) -> tuple[ReferenceUse, ...]:
     """Resolve uses across lines while retaining their original source locations."""
+    if not parsed:
+        return ()
     definitions = _definition_destinations(parsed)
-    definition_lines = {index for definition in parsed for index in range(definition.start, definition.end)}
-    text = "\n".join(" " * len(line) if index in definition_lines else line for index, line in enumerate(lines))
+    text = _mask_definition_lines(lines, parsed)
     return tuple(
         ReferenceUse(definitions[match.label], text.count("\n", 0, match.start), match.text, match.start, match.end)
         for match in _reference_matches(text, definitions)

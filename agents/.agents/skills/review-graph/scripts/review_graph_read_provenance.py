@@ -10,6 +10,7 @@ from review_graph_discovery import SourceDiscovery, bind_discovery
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import digest_bytes
 from review_graph_reads import shell_words, source_read_operands
+from review_graph_selection import CaptureSelection
 from review_graph_user_instruction import user_read_identity
 
 
@@ -58,6 +59,20 @@ def require_instruction_reads(dispatch: dict[str, Any], payload: dict[str, Any])
         raise MissingReadProvenanceError(msg)
 
 
+def _capture_arguments_match(arguments: list[str], requested_paths: tuple[str, ...]) -> bool:
+    """Recognize the capture interface and bind any retained selectors to the observed output."""
+    arguments = [word for word in arguments if not word.startswith("--output=")]
+    options = arguments[::2]
+    allowed = {"--mode", "--repo", "--base", "--path", "--output"}
+    retained = {"--paths-from-capture", "--paths-digest"}
+    if len(arguments) % 2 or set(options) - allowed - retained:
+        return False
+    if retained.isdisjoint(options):
+        return True
+    selection = CaptureSelection.from_tail(arguments)
+    return selection is not None and retained.isdisjoint(options[:-2]) and "--path" not in options and selection.read() == list(requested_paths)
+
+
 def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # noqa: PLR0911 - reject every unbound protocol boundary.
     """Bind the framework's exact capture operation and its observed JSON output."""
     prefix = dispatch.get("state_verification_command", "")
@@ -84,9 +99,6 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
         executable.append(str(root / "skills/review-graph/scripts/capture_scope.py"))
     if words[: len(executable)] != executable:
         return None
-    arguments = [word for word in words[len(executable) :] if not word.startswith("--output=")]
-    if len(arguments) % 2 or any(arguments[index] not in {"--mode", "--repo", "--base", "--path", "--output"} for index in range(0, len(arguments), 2)):
-        return None
     path = outputs[0]
     if Path(path).is_relative_to(Path(dispatch["repository_root"])):
         return None
@@ -96,6 +108,8 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
         file_identity(path)
         snapshot = source_snapshot(json.loads(Path(path).read_bytes()))
         snapshot.verify()
+        if not _capture_arguments_match(words[len(executable) :], snapshot.requested_paths):
+            return None
     except OSError, ValueError, TypeError:
         # A failed capture stays in the ledger as an unclassified command. It
         # cannot certify protocol provenance or prevent a blocked submission.

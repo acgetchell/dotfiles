@@ -3,10 +3,8 @@
 
 import base64
 import contextlib
-import importlib.util
 import io
 import json
-import sys
 import tempfile
 from hashlib import sha256
 from http.client import IncompleteRead
@@ -15,14 +13,8 @@ from typing import Any
 
 import pytest
 
-SCRIPT = Path(__file__).with_name("validate_reference_dois.py")
-SPEC = importlib.util.spec_from_file_location("validate_reference_dois", SCRIPT)
-if SPEC is None or SPEC.loader is None:
-    message = "validate_reference_dois.py could not be loaded"
-    raise RuntimeError(message)
-MODULE = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
+import validate_reference_dois as MODULE  # noqa: N812 - preserve the suite's module alias.
+from validate_reference_dois import SoftwareCitation
 
 
 def metadata(title: str, *, family: str = "Shewchuk", year: int = 1997) -> dict[str, object]:
@@ -787,44 +779,42 @@ README_DEFINITIONS = (
 )
 
 
+@pytest.fixture(scope="module")
+def software_citation(tmp_path_factory: pytest.TempPathFactory) -> SoftwareCitation:
+    """Load the immutable canonical software identity shared by Markdown cases."""
+    cff = tmp_path_factory.mktemp("software-citation") / "CITATION.cff"
+    cff.write_text(CFF, encoding="utf-8")
+    return SoftwareCitation.load(cff)
+
+
 @pytest.mark.parametrize(("layout", "line"), [(README_BADGES + README_BADGE_DEFINITIONS, 1), (README_DEFINITIONS, 2)])
-def test_readme_badge_and_definition_blocks_use_canonical_identity(tmp_path: Path, layout: str, line: int) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_readme_badge_and_definition_blocks_use_canonical_identity(software_citation: SoftwareCitation, layout: str, line: int) -> None:
     entries = MODULE.extract_entries(layout)
     assert [(entry.doi.value, entry.line) for entry in entries] == [(SOFTWARE_DOI, line)]
     original = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata())
     assert original[0].status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
-    checked = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    checked = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert checked[0].status == MODULE.AuditStatus.OK
     assert checked[0].local_status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
     assert checked[0].canonical_software is not None
 
 
-def test_badge_layout_without_definitions_retains_literal_text(tmp_path: Path) -> None:
+def test_badge_layout_without_definitions_retains_literal_text(software_citation: SoftwareCitation) -> None:
     """The original incomplete fixture renders literal markup under CommonMark."""
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
     entry = MODULE.extract_entries(README_BADGES)[0]
-    row = MODULE.validate_entries([entry], 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))[0]
+    row = MODULE.validate_entries([entry], 1, 0.45, lambda *_: software_metadata(), citation=software_citation)[0]
     assert entry.entry == " ".join(README_BADGES.splitlines())
     assert row.status == MODULE.AuditStatus.MISMATCH
     assert row.canonical_software is None
 
 
 @pytest.mark.parametrize("definition_first", [False, True])
-def test_definition_blocks_do_not_absorb_adjacent_real_citations(tmp_path: Path, definition_first: bool) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_definition_blocks_do_not_absorb_adjacent_real_citations(software_citation: SoftwareCitation, definition_first: bool) -> None:
     citation = "Shewchuk. Robust predicates. (1997). DOI: https://doi.org/10.1234/paper"
     blocks = [README_DEFINITIONS, citation] if definition_first else [citation, README_DEFINITIONS]
     entries = MODULE.extract_entries("\n".join(blocks))
     rows = MODULE.validate_entries(
-        entries,
-        1,
-        0.45,
-        lambda doi, _: software_metadata() if doi.value == SOFTWARE_DOI else metadata("Robust predicates"),
-        citation=MODULE.SoftwareCitation.load(cff),
+        entries, 1, 0.45, lambda doi, _: software_metadata() if doi.value == SOFTWARE_DOI else metadata("Robust predicates"), citation=software_citation
     )
     assert len(rows) == 2
     assert all(row.status == MODULE.AuditStatus.OK for row in rows)
@@ -835,11 +825,9 @@ def test_definition_blocks_do_not_absorb_adjacent_real_citations(tmp_path: Path,
 
 @pytest.mark.parametrize("claim", ["Wrong, A. " + SOFTWARE_TITLE + ". 2026.", "Getchell. Unrelated science. 2026.", "Getchell. " + SOFTWARE_TITLE + ". 2001."])
 @pytest.mark.parametrize("reference", [False, True])
-def test_readme_markup_preserves_conflicting_visible_claims(tmp_path: Path, claim: str, reference: bool) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_readme_markup_preserves_conflicting_visible_claims(software_citation: SoftwareCitation, claim: str, reference: bool) -> None:
     text = f"[{claim}][doi]\n\n{README_DEFINITIONS}" if reference else claim + "\n" + README_BADGES
-    rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert rows[0].line == (1 if reference else 2)
     assert rows[0].status == MODULE.AuditStatus.MISMATCH
     assert rows[0].canonical_software is None
@@ -852,9 +840,9 @@ def test_readme_markup_preserves_conflicting_visible_claims(tmp_path: Path, clai
 @pytest.mark.parametrize("name", [SOFTWARE_TITLE.partition(":")[0], "unrelated-project"])
 @pytest.mark.parametrize("inline_pointer", [False, True])
 @pytest.mark.parametrize("linked_name", [False, True])
-def test_named_citation_instructions_require_the_same_canonical_software(tmp_path: Path, name: str, inline_pointer: bool, linked_name: bool) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_named_citation_instructions_require_the_same_canonical_software(
+    software_citation: SoftwareCitation, name: str, inline_pointer: bool, linked_name: bool
+) -> None:
     displayed_name = f"[{name}](https://example.org/software)" if linked_name else name
     pointer = f"[Zenodo concept DOI](https://doi.org/{SOFTWARE_DOI})" if inline_pointer else "[Zenodo concept DOI][doi]"
     text = (
@@ -864,18 +852,16 @@ def test_named_citation_instructions_require_the_same_canonical_software(tmp_pat
         f"{pointer} covers all versions; use the version-specific DOI from\n"
         "the corresponding Zenodo record when citing an exact release.\n\n" + README_DEFINITIONS
     )
-    rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert [row.line for row in rows] == [4, 8]
     assert (rows[0].status == MODULE.AuditStatus.OK) is (name == SOFTWARE_TITLE.partition(":")[0])
     assert (rows[0].canonical_software is not None) is (name == SOFTWARE_TITLE.partition(":")[0])
     assert rows[1].status == MODULE.AuditStatus.OK
 
 
-def test_named_pointer_vocabulary_does_not_weaken_ordinary_title_claims(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_named_pointer_vocabulary_does_not_weaken_ordinary_title_claims(software_citation: SoftwareCitation) -> None:
     entry = MODULE.extract_entries(f"Exact record. https://doi.org/{SOFTWARE_DOI}")[0]
-    row = MODULE.validate_entry(entry, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    row = MODULE.validate_entry(entry, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert row.status == MODULE.AuditStatus.MISMATCH
     assert row.mismatched_fields == ("title",)
     assert row.canonical_software is None
@@ -884,13 +870,11 @@ def test_named_pointer_vocabulary_does_not_weaken_ordinary_title_claims(tmp_path
 @pytest.mark.parametrize(
     "link", ["[DOI][Software DOI]", "[Software DOI][]", "[Software DOI]", "[![DOI][badge]][Software DOI]", "[![DOI](badge.svg)][Software DOI]"]
 )
-def test_reference_forms_retain_use_and_definition_occurrences(tmp_path: Path, link: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_reference_forms_retain_use_and_definition_occurrences(software_citation: SoftwareCitation, link: str) -> None:
     text = link + f"\n\n[software   doi]: <https://doi.org/{SOFTWARE_DOI}>\n[badge]: https://example.org/badge.svg"
     entries = MODULE.extract_entries(text)
     assert [(entry.line, entry.doi.value) for entry in entries] == [(1, SOFTWARE_DOI), (3, SOFTWARE_DOI)]
-    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert all(row.status == MODULE.AuditStatus.OK for row in rows)
 
 
@@ -901,26 +885,22 @@ def test_unrelated_link_syntax_does_not_create_a_reference_occurrence(link: str)
 
 
 @pytest.mark.parametrize("separator", [" ", "\n  ", "\n"])
-def test_reference_definition_title_retains_local_claims(tmp_path: Path, separator: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_reference_definition_title_retains_local_claims(software_citation: SoftwareCitation, separator: str) -> None:
     entry = MODULE.extract_entries(f'[doi]: https://doi.org/{SOFTWARE_DOI}{separator}"Wrong. Unrelated science. 2001."')[0]
-    row = MODULE.validate_entry(entry, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    row = MODULE.validate_entry(entry, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert row.status == MODULE.AuditStatus.MISMATCH
     assert row.canonical_software is None
     assert row.local_years == ("2001",)
 
 
-def test_multiline_definition_title_does_not_contaminate_next_citation(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_multiline_definition_title_does_not_contaminate_next_citation(software_citation: SoftwareCitation) -> None:
     text = f'[doi]: https://doi.org/{SOFTWARE_DOI}\n  "Wrong.\n  Unrelated science. 2001."\nShewchuk. Robust predicates. 1997. https://doi.org/10.1234/paper'
     rows = MODULE.validate_entries(
         MODULE.extract_entries(text),
         1,
         0.45,
         lambda doi, _: software_metadata() if doi.value == SOFTWARE_DOI else metadata("Robust predicates"),
-        citation=MODULE.SoftwareCitation.load(cff),
+        citation=software_citation,
     )
     assert [(row.line, row.status) for row in rows] == [(1, MODULE.AuditStatus.MISMATCH), (4, MODULE.AuditStatus.OK)]
     assert rows[1].local_years == ("1997",)
@@ -936,31 +916,27 @@ def test_multiline_definition_title_does_not_contaminate_next_citation(tmp_path:
         (f"Getchell. {SOFTWARE_TITLE}. 2001.", MODULE.AuditStatus.MISMATCH),
     ],
 )
-def test_reference_destination_on_next_line_preserves_use_claims(tmp_path: Path, angle_destination: bool, claim: str, status: Any) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_reference_destination_on_next_line_preserves_use_claims(software_citation: SoftwareCitation, angle_destination: bool, claim: str, status: Any) -> None:
     destination = f"https://doi.org/{SOFTWARE_DOI}"
     if angle_destination:
         destination = f"<{destination}>"
     text = f"[{claim}][doi]\n\n[doi]:\n  {destination}\n[guide]: https://example.org/guide"
     entries = MODULE.extract_entries(text)
     assert [(entry.line, entry.doi.value) for entry in entries] == [(1, SOFTWARE_DOI), (4, SOFTWARE_DOI)]
-    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert [row.status for row in rows] == [status, MODULE.AuditStatus.OK]
     assert rows[0].canonical_software is None
     assert rows[1].canonical_software is not None
 
 
-def test_continued_definition_retains_title_and_adjacent_citation_boundaries(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_continued_definition_retains_title_and_adjacent_citation_boundaries(software_citation: SoftwareCitation) -> None:
     text = f'[doi]:\n  https://doi.org/{SOFTWARE_DOI}\n  "Wrong.\n  Unrelated science. 2001."\nShewchuk. Robust predicates. 1997. https://doi.org/10.1234/paper'
     rows = MODULE.validate_entries(
         MODULE.extract_entries(text),
         1,
         0.45,
         lambda doi, _: software_metadata() if doi.value == SOFTWARE_DOI else metadata("Robust predicates"),
-        citation=MODULE.SoftwareCitation.load(cff),
+        citation=software_citation,
     )
     assert [(row.line, row.status) for row in rows] == [(2, MODULE.AuditStatus.MISMATCH), (5, MODULE.AuditStatus.OK)]
     assert rows[0].local_years == ("2001",)
@@ -991,26 +967,22 @@ def test_definition_destination_and_title_keep_distinct_doi_occurrences() -> Non
 
 
 @pytest.mark.parametrize("tail", ['"DOI" Wrong. Unrelated science. 2001.', '"DOI Wrong. Unrelated science. 2001.', "Wrong. Unrelated science. 2001."])
-def test_invalid_definition_tail_remains_an_ordinary_citation(tmp_path: Path, tail: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_invalid_definition_tail_remains_an_ordinary_citation(software_citation: SoftwareCitation, tail: str) -> None:
     text = f"[doi]\n\n[1]: Wrong. Unrelated science. 2001. https://doi.org/{SOFTWARE_DOI}\n\n[doi]: https://doi.org/{SOFTWARE_DOI} {tail}"
     entries = MODULE.extract_entries(text)
     assert [(entry.line, entry.doi.value) for entry in entries] == [(3, SOFTWARE_DOI), (5, SOFTWARE_DOI)]
-    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert all(row.status == MODULE.AuditStatus.MISMATCH and row.canonical_software is None for row in rows)
     assert all(row.local_years == ("2001",) for row in rows)
 
 
 @pytest.mark.parametrize("split_destination", [False, True])
-def test_multiline_reference_label_retains_conflicting_use(tmp_path: Path, split_destination: bool) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_multiline_reference_label_retains_conflicting_use(software_citation: SoftwareCitation, split_destination: bool) -> None:
     separator = "\n  " if split_destination else " "
     text = f"[Wrong. Unrelated science. 2001.][SOFTWARE concept doi]\n\n[software\nconcept\ndoi]:{separator}<https://doi.org/{SOFTWARE_DOI}>"
     entries = MODULE.extract_entries(text)
     assert [(entry.line, entry.doi.value) for entry in entries] == [(1, SOFTWARE_DOI), (6 if split_destination else 5, SOFTWARE_DOI)]
-    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert [row.status for row in rows] == [MODULE.AuditStatus.MISMATCH, MODULE.AuditStatus.OK]
     assert rows[0].canonical_software is None
     assert rows[0].local_years == ("2001",)
@@ -1018,9 +990,7 @@ def test_multiline_reference_label_retains_conflicting_use(tmp_path: Path, split
 
 @pytest.mark.parametrize("marker", ["-", "1.", "#", "[other]:"])
 @pytest.mark.parametrize("delimiters", ['""', "''", "()"])
-def test_block_markers_inside_open_definition_title_retain_claims(tmp_path: Path, marker: str, delimiters: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_block_markers_inside_open_definition_title_retain_claims(software_citation: SoftwareCitation, marker: str, delimiters: str) -> None:
     text = (
         f"[doi]: https://doi.org/{SOFTWARE_DOI} {delimiters[0]}DOI\n{marker} Wrong. Unrelated science. 2001.{delimiters[1]}\n"
         "Shewchuk. Robust predicates. 1997. https://doi.org/10.1234/paper"
@@ -1030,7 +1000,7 @@ def test_block_markers_inside_open_definition_title_retain_claims(tmp_path: Path
         1,
         0.45,
         lambda doi, _: software_metadata() if doi.value == SOFTWARE_DOI else metadata("Robust predicates"),
-        citation=MODULE.SoftwareCitation.load(cff),
+        citation=software_citation,
     )
     assert [(row.line, row.status) for row in rows] == [(1, MODULE.AuditStatus.MISMATCH), (3, MODULE.AuditStatus.OK)]
     assert [row.local_years for row in rows] == [("2001",), ("1997",)]
@@ -1058,13 +1028,11 @@ def test_reference_uses_keep_first_definition_binding() -> None:
         ("[Wrong.\nUnrelated science. 2001.]", "Wrong. Unrelated science. 2001."),
     ],
 )
-def test_multiline_reference_uses_retain_visible_conflicts_and_start_lines(tmp_path: Path, use: str, label: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_multiline_reference_uses_retain_visible_conflicts_and_start_lines(software_citation: SoftwareCitation, use: str, label: str) -> None:
     text = f"# References\n\n{use}\n\n[{label}]: https://doi.org/{SOFTWARE_DOI}"
     entries = MODULE.extract_entries(text)
     assert [(entry.line, entry.doi.value) for entry in entries] == [(3, SOFTWARE_DOI), (6, SOFTWARE_DOI)]
-    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert [row.status for row in rows] == [MODULE.AuditStatus.MISMATCH, MODULE.AuditStatus.OK]
     assert rows[0].local_years == ("2001",)
     assert rows[0].canonical_software is None
@@ -1233,32 +1201,26 @@ def test_multiline_image_mask_preserves_reference_source_lines() -> None:
     assert [(entry.line, entry.doi.value) for entry in MODULE.extract_entries(text)] == [(4, "10.1234/paper"), (7, "10.1234/paper")]
 
 
-def test_unresolved_reference_text_cannot_become_a_claim_free_pointer(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_unresolved_reference_text_cannot_become_a_claim_free_pointer(software_citation: SoftwareCitation) -> None:
     text = f"[DOI][Wrong. Unrelated science. 2001.] https://doi.org/{SOFTWARE_DOI}"
-    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))[0]
+    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)[0]
     assert row.status == MODULE.AuditStatus.MISMATCH
     assert row.canonical_software is None
     assert row.local_years == ("2001",)
 
 
-def test_literal_inline_syntax_in_code_is_not_a_claim_free_pointer(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_literal_inline_syntax_in_code_is_not_a_claim_free_pointer(software_citation: SoftwareCitation) -> None:
     text = f"`[DOI](Wrong.2001)` [DOI][doi]\n\n[doi]: https://doi.org/{SOFTWARE_DOI}"
-    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))[0]
+    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)[0]
     assert row.status == MODULE.AuditStatus.MISMATCH
     assert row.local_years == ("2001",)
     assert row.canonical_software is None
 
 
 @pytest.mark.parametrize("image", ["![Wrong. Unrelated science. 2001.][missing]", "![Wrong. Unrelated science. 2001.][]", "![Wrong. Unrelated science. 2001.]"])
-def test_unresolved_image_text_retains_visible_conflicts(tmp_path: Path, image: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_unresolved_image_text_retains_visible_conflicts(software_citation: SoftwareCitation, image: str) -> None:
     text = f"{image} [DOI][doi]\n\n[doi]: https://doi.org/{SOFTWARE_DOI}"
-    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))[0]
+    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)[0]
     assert row.status == MODULE.AuditStatus.MISMATCH
     assert row.local_years == ("2001",)
     assert row.canonical_software is None
@@ -1305,11 +1267,9 @@ def test_backticks_in_inline_link_metadata_do_not_hide_later_references(prefix: 
 
 
 @pytest.mark.parametrize("title", ["[Wrong. Unrelated science. 2001.]: https://doi.org/{doi}", "![Wrong. Unrelated science. 2001.](https://example.org)"])
-def test_definition_title_claims_are_not_reparsed_as_markdown(tmp_path: Path, title: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_definition_title_claims_are_not_reparsed_as_markdown(software_citation: SoftwareCitation, title: str) -> None:
     text = f'[doi]: https://doi.org/{SOFTWARE_DOI} "{title.format(doi=SOFTWARE_DOI)}"'
-    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))[0]
+    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)[0]
     assert row.status == MODULE.AuditStatus.MISMATCH
     assert row.canonical_software is None
     assert row.local_years == ("2001",)
@@ -1318,22 +1278,18 @@ def test_definition_title_claims_are_not_reparsed_as_markdown(tmp_path: Path, ti
 @pytest.mark.parametrize(
     "inner", ["[DOI][paper]", "[paper]", "[paper][]", "[unresolved [DOI][paper]][missing]", "[[paper]][missing]", "[unresolved [paper][]][missing]"]
 )
-def test_inner_doi_reference_takes_precedence_over_outer_inline_link(tmp_path: Path, inner: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_inner_doi_reference_takes_precedence_over_outer_inline_link(software_citation: SoftwareCitation, inner: str) -> None:
     text = f"[Wrong. Unrelated science. 2001.\n{inner}](https://example.org)\n\n[paper]: https://doi.org/{SOFTWARE_DOI}"
-    rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert [(row.line, row.status) for row in rows] == [(2, MODULE.AuditStatus.MISMATCH), (4, MODULE.AuditStatus.OK)]
     assert rows[0].local_years == ("2001",)
     assert rows[0].canonical_software is None
 
 
 @pytest.mark.parametrize("name", [SOFTWARE_TITLE, SOFTWARE_TITLE.partition(":")[0]])
-def test_definition_title_can_supply_matching_software_citation_instructions(tmp_path: Path, name: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_definition_title_can_supply_matching_software_citation_instructions(software_citation: SoftwareCitation, name: str) -> None:
     text = f'[doi]: https://doi.org/{SOFTWARE_DOI} "If you use {name} in your work, cite the software using CITATION.cff."'
-    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))[0]
+    row = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)[0]
     assert row.status == MODULE.AuditStatus.OK
     assert row.canonical_software is not None
     assert row.local_status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
@@ -1350,25 +1306,21 @@ def test_definition_title_can_supply_matching_software_citation_instructions(tmp
         "![nested [level [{claims}]]][badge]",
     ],
 )
-def test_image_text_cannot_supply_missing_identity_claims(tmp_path: Path, image: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_image_text_cannot_supply_missing_identity_claims(software_citation: SoftwareCitation, image: str) -> None:
     image = image.format(claims=f"Getchell. {SOFTWARE_TITLE}. 2026.")
     text = f"Wrong. Unrelated science. 2001.\n{image}\n[DOI][doi]\n\n[badge]: https://example.org/badge.svg\n[doi]: https://doi.org/{SOFTWARE_DOI}"
     entries = MODULE.extract_entries(text)
     assert image in entries[0].entry
-    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(entries, 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert [(row.line, row.status) for row in rows] == [(3, MODULE.AuditStatus.MISMATCH), (6, MODULE.AuditStatus.OK)]
     assert rows[0].local_years == ("2001",)
     assert "title" in rows[0].mismatched_fields
     assert "year" in rows[0].mismatched_fields
 
 
-def test_repeated_software_pointer_is_checked_per_occurrence(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_repeated_software_pointer_is_checked_per_occurrence(software_citation: SoftwareCitation) -> None:
     text = "\n\n".join([SOFTWARE_LINKS[0], SOFTWARE_LINKS[-1], f"Wrong Author. Another title (2001). https://doi.org/{SOFTWARE_DOI}"])
-    rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert [row.status for row in rows] == [MODULE.AuditStatus.OK, MODULE.AuditStatus.OK, MODULE.AuditStatus.MISMATCH]
     assert len({row.line for row in rows}) == 3
     assert rows[0].canonical_software == rows[1].canonical_software
@@ -1380,15 +1332,12 @@ def software_metadata() -> dict[str, object]:
     return {**metadata(SOFTWARE_TITLE, family="Getchell", year=2026), "DOI": SOFTWARE_DOI}
 
 
-def test_direct_software_reconciliation_uses_the_supplied_doi_claim(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF, encoding="utf-8")
-    citation = MODULE.SoftwareCitation.load(cff)
+def test_direct_software_reconciliation_uses_the_supplied_doi_claim(software_citation: SoftwareCitation) -> None:
     raw = software_metadata()
     metadata = MODULE.CslMetadata.parse(raw)
     result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.45, lambda *_: raw)
-    assert MODULE.reconcile_software(result, metadata, raw, citation).status == MODULE.AuditStatus.OK
-    assert MODULE.reconcile_software(result, metadata, {**raw, "DOI": "10.1234/other"}, citation).status == MODULE.AuditStatus.MISMATCH
+    assert MODULE.reconcile_software(result, metadata, raw, software_citation).status == MODULE.AuditStatus.OK
+    assert MODULE.reconcile_software(result, metadata, {**raw, "DOI": "10.1234/other"}, software_citation).status == MODULE.AuditStatus.MISMATCH
 
 
 @pytest.mark.parametrize(
@@ -1419,26 +1368,24 @@ def test_resolver_query_and_fragment_are_separate_from_literal_doi_punctuation()
 
 
 @pytest.mark.parametrize("link", SOFTWARE_LINKS)
-def test_software_link_requires_context_then_matches_explicit_cff(tmp_path: Path, link: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_software_link_requires_context_then_matches_explicit_cff(software_citation: SoftwareCitation, link: str) -> None:
     entry = MODULE.extract_entries(link)[0]
     original = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata())
     assert original.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
-    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert result.status == MODULE.AuditStatus.OK
     assert result.local_status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
-    assert result.to_json_object()["canonical_software"]["doi"] == SOFTWARE_DOI
+    canonical = result.to_json_object()["canonical_software"]
+    assert isinstance(canonical, dict)
+    assert canonical["doi"] == SOFTWARE_DOI
     assert original.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
 
 
 @pytest.mark.parametrize("field", ["published-print", "published", "published-online"])
 @pytest.mark.parametrize("canonical", [False, True])
-def test_software_pointers_retain_conflicting_publication_dates(tmp_path: Path, field: str, canonical: bool) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_software_pointers_retain_conflicting_publication_dates(software_citation: SoftwareCitation, field: str, canonical: bool) -> None:
     raw = {**software_metadata(), "issued": {"date-parts": [[2025]]}, field: {"date-parts": [[2026]]}}
-    citation = MODULE.SoftwareCitation.load(cff) if canonical else None
+    citation = software_citation if canonical else None
     result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.45, lambda *_: raw, citation=citation)
     assert result.status == MODULE.AuditStatus.MISMATCH
     assert result.mismatched_fields == ("year",)
@@ -1448,11 +1395,9 @@ def test_software_pointers_retain_conflicting_publication_dates(tmp_path: Path, 
 
 @pytest.mark.parametrize("claim", ["Wrong, A. " + SOFTWARE_TITLE + ". 2026.", "Getchell. Unrelated science. 2026.", "Getchell. " + SOFTWARE_TITLE + ". 2001."])
 @pytest.mark.parametrize("link", SOFTWARE_LINKS[:2])
-def test_canonical_software_never_overrides_local_contradictions(tmp_path: Path, claim: str, link: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_canonical_software_never_overrides_local_contradictions(software_citation: SoftwareCitation, claim: str, link: str) -> None:
     entry = MODULE.extract_entries(f"{claim}\n{link}")[0]
-    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert result.status == MODULE.AuditStatus.MISMATCH
     assert result.canonical_software is None
 
@@ -1461,38 +1406,30 @@ def test_canonical_software_never_overrides_local_contradictions(tmp_path: Path,
     ("field", "value"),
     [("DOI", "10.1234/wrong"), ("DOI", "invalid"), ("title", "Another work"), ("author", [{"family": "Wrong"}]), ("issued", {"date-parts": [[2001]]})],
 )
-def test_canonical_software_rejects_wrong_resolved_identity(tmp_path: Path, field: str, value: object) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_canonical_software_rejects_wrong_resolved_identity(software_citation: SoftwareCitation, field: str, value: object) -> None:
     raw = {**software_metadata(), field: value}
-    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.0, lambda *_: raw, citation=MODULE.SoftwareCitation.load(cff))
+    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.0, lambda *_: raw, citation=software_citation)
     assert result.status == MODULE.AuditStatus.MISMATCH
 
 
-def test_wrong_linked_doi_cannot_match_canonical_identity(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_wrong_linked_doi_cannot_match_canonical_identity(software_citation: SoftwareCitation) -> None:
     entry = MODULE.extract_entries(SOFTWARE_LINKS[0].replace(SOFTWARE_DOI, "10.1234/wrong"))[0]
-    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(cff))
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=software_citation)
     assert result.status == MODULE.AuditStatus.MISMATCH
 
 
 @pytest.mark.parametrize("field", ["DOI", "author", "issued"])
-def test_incomplete_resolved_software_is_not_a_match(tmp_path: Path, field: str) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_incomplete_resolved_software_is_not_a_match(software_citation: SoftwareCitation, field: str) -> None:
     raw = software_metadata()
     del raw[field]
-    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.45, lambda *_: raw, citation=MODULE.SoftwareCitation.load(cff))
+    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.45, lambda *_: raw, citation=software_citation)
     assert result.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
 
 
-def test_one_incomplete_resolver_author_prevents_canonical_software_success(tmp_path: Path) -> None:
-    cff = tmp_path / "CITATION.cff"
-    cff.write_text(CFF)
+def test_one_incomplete_resolver_author_prevents_canonical_software_success(software_citation: SoftwareCitation) -> None:
     raw = {**software_metadata(), "author": [{"family": "Getchell"}, {"given": "A."}]}
 
-    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.45, lambda *_: raw, citation=MODULE.SoftwareCitation.load(cff))
+    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.45, lambda *_: raw, citation=software_citation)
 
     assert result.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
     assert result.resolved_authors == ("Getchell",)

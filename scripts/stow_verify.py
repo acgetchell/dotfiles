@@ -40,10 +40,7 @@ class Report:
 
 def resolve_link(link: Path) -> Path:
     """Return the absolute path one symlink references, whether or not the target exists."""
-    target = link.readlink()
-    if not target.is_absolute():
-        target = link.parent / target
-    return target.resolve()
+    return (link.parent / link.readlink()).resolve()
 
 
 def check_stowed_file(home_file: Path, source: Path, dotfiles_dir: Path, report: Report) -> None:
@@ -52,9 +49,9 @@ def check_stowed_file(home_file: Path, source: Path, dotfiles_dir: Path, report:
         raw_target = home_file.readlink()
         if not home_file.exists():
             report.fail(f"{home_file} is a dangling symlink -> {raw_target}")
-        elif resolve_link(home_file) == source.resolve():
+        elif (target := (home_file.parent / raw_target).resolve()) == source.resolve():
             report.ok(f"{home_file} -> {raw_target}")
-        elif resolve_link(home_file).is_relative_to(dotfiles_dir):
+        elif target.is_relative_to(dotfiles_dir):
             report.fail(f"{home_file} symlink points to the wrong repository file (expected {source})")
         else:
             report.fail(f"{home_file} symlink points outside {dotfiles_dir}")

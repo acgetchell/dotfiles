@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from review_graph_integrity import canonical_json, digest_bytes
+from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_session import runtime_command
 
 
@@ -75,7 +75,7 @@ def timing_documents(dispatch: dict[str, Any], policy: object) -> tuple[dict[Pat
         "schema_version": 1,
         "node_id": dispatch["node_id"],
         "source_state": dispatch["source_state"],
-        "validation_identity": digest_bytes(canonical_json(unit).encode()),
+        "validation_identity": digest_json(unit),
         "policy": policy,
         "launches": launches,
     }

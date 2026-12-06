@@ -19,7 +19,7 @@ from review_graph_plan import plan_from_document
 from review_graph_schema import require_schema_definition
 from review_graph_session import _check_portable_references, freeze_runtime, verify_snapshot
 from review_graph_timing import timing_blocker, timing_documents
-from test_support_review_graph import SKILL_ROOT, _json_plan, _run_test_git, _sparse_plan_document, _worker_input_fixture
+from test_support_review_graph import SKILL_ROOT, _run_test_git, _sparse_plan_document, _worker_input_document, _worker_input_fixture
 from test_support_review_graph_evidence import _compact_audit_payload
 from test_support_review_graph_sessions import _fixture, _invoke
 
@@ -300,9 +300,8 @@ def test_frozen_uv_runner_supplies_writable_cache_for_capture_and_publication(tm
     unavailable_cache = tmp_path / "not-a-cache"
     unavailable_cache.write_text("not a writable cache directory")
     environment = {**os.environ, "UV_CACHE_DIR": str(unavailable_cache), "UV_OFFLINE": "1"}
-    document, _entries = _worker_input_fixture(tmp_path)
     plan = plan_from_document(_sparse_plan_document(), repository_root=project)
-    document.update(artifact_store=str(tmp_path / "frozen-proof"), repository_root=str(project), plan=_json_plan(plan))
+    document = _worker_input_document(tmp_path / "frozen-proof", plan, repository=project)
     request, output = tmp_path / "request.json", tmp_path / "dispatches.json"
     request.write_text(json.dumps(document))
     subprocess.run(  # noqa: S603 - pinned runtime and explicit fixture runner.
