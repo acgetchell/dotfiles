@@ -293,16 +293,21 @@ def _late_handoff_replan() -> GraphPlan:
     return plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
 
 
-def _worker_input_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Materialize the sparse plan's worker inputs in a temporary artifact store."""
-    document = {
-        "artifact_store": str(tmp_path / "proof"),
+def _worker_input_document(artifact_store: Path, plan: GraphPlan, *, repository: Path = SKILL_ROOT.parents[2]) -> dict[str, Any]:
+    """Build the request for a fixture plan before writing its worker inputs."""
+    return {
+        "artifact_store": str(artifact_store),
         "authorization": "review-only",
-        "plan": _json_plan(_sparse_plan()),
-        "repository_root": str(SKILL_ROOT.parents[2]),
+        "plan": _json_plan(plan),
+        "repository_root": str(repository),
         "source_state": ["scope", "worktree", "repository"],
         "state_verification_command": "capture_scope.py --mode baseline",
     }
+
+
+def _worker_input_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Materialize the sparse plan's worker inputs in a temporary artifact store."""
+    document = _worker_input_document(tmp_path / "proof", _sparse_plan())
     return document, materialize_dispatches(document)
 
 

@@ -9,9 +9,10 @@ from review_graph_handoffs import _literal_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH
 from review_graph_read_provenance import verify_runtime_inputs
 from review_graph_reads import bound_read_operands, source_read_operands
+from review_graph_selection import CaptureSelection
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from review_graph_reuse import MetadataTransition
 
@@ -136,7 +137,10 @@ def _metadata_context_blockers(record: dict[str, Any], transition: MetadataTrans
         blockers = [
             blocker
             for blocker in blockers
-            if not (blocker.get("dependency") == "head" and fixed_branch_comparison(blocker.get("command", ""), transition.before.merge_base))
+            if not (
+                blocker.get("dependency") == "head"
+                and fixed_branch_comparison(blocker.get("command", ""), transition.before.merge_base, transition.before.requested_paths)
+            )
         ]
     paths = set(record.get("files_inspected", [])) | set(record.get("nearby_contract_owners", []))
     paths.update(path for command in record.get("commands_executed", []) for path in bound_read_operands(command, record.get("protocol_commands", [])))
@@ -162,10 +166,42 @@ def _metadata_context_blockers(record: dict[str, Any], transition: MetadataTrans
     return blockers
 
 
-def fixed_branch_comparison(command: str, base: str | None) -> bool:
+def literal_diff_base(prefix: list[str]) -> str | None:
+    """Recognize a literal worktree diff with one fixed revision and no path operands yet."""
+    revisions = [arg for arg in prefix if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", arg)]
+    if len(revisions) != 1 or "--literal-pathspecs" not in prefix or {"--", "HEAD", "--cached", "--staged"}.intersection(prefix):
+        return None
+    base = revisions[0]
+    return base if _source_discovery_command(shlex.join(["HEAD" if arg == base else arg for arg in prefix])) else None
+
+
+def _selected_diff(command: str) -> tuple[str, CaptureSelection] | None:
+    """Recognize the current runtime's exact command for a manifest-backed diff."""
+    if "--paths-from-capture" not in command:
+        return None
+    try:
+        words = _literal_words(command)
+        selection = CaptureSelection.from_tail(words)
+        if selection is None or len(words) < 7:
+            return None
+        prefix = shlex.split(words[-5])
+    except ValueError:
+        return None
+    base = literal_diff_base(prefix)
+    return (base, selection) if base is not None and command == selection.diff_command(prefix) else None
+
+
+def fixed_branch_comparison(command: str, base: str | None, requested_paths: Sequence[str] | None = None) -> bool:
     """Prove a plain worktree diff against a captured immutable branch base."""
     if base is None or re.fullmatch(r"[0-9a-f]{40,64}", base) is None:
         return False
+    if retained := _selected_diff(command):
+        revision, reference = retained
+        try:
+            paths = reference.read()
+        except OSError, ValueError:
+            return False
+        return revision == base and (requested_paths is None or paths == list(requested_paths))
     try:
         words = _literal_words(command)
     except ValueError:
@@ -178,8 +214,14 @@ def fixed_branch_comparison(command: str, base: str | None) -> bool:
     )
 
 
-def refresh_comparison_scope(command: str, previous: dict[str, Any], current: dict[str, Any]) -> str:
+def refresh_comparison_scope(command: str, previous: dict[str, Any], current: dict[str, Any], *, selection: CaptureSelection | None = None) -> str:
     """Refresh only a new repair dispatch, retaining the original comparison base."""
+    if retained := _selected_diff(command):
+        base, reference = retained
+        if base != previous.get("merge_base") or reference.read() != current["requested_paths"] or previous["requested_paths"] != current["requested_paths"]:
+            msg = "repair differs from the original comparison base or retained path selection"
+            raise ValueError(msg)
+        return command
     if set(previous["captured_scope_paths"]) == set(current["captured_scope_paths"]):
         return command
     if not (
@@ -193,7 +235,7 @@ def refresh_comparison_scope(command: str, previous: dict[str, Any], current: di
     boundary = words.index("--") if "--" in words else len(words)
     prefix = words[:boundary]
     if current.get("requested_paths"):
-        return branch_comparison(prefix, current["requested_paths"])
+        return branch_comparison(prefix, current["requested_paths"], selection=selection)
     if words[boundary + 1 :] == ["."]:
         return command
     paths = current["captured_scope_paths"]
@@ -208,12 +250,29 @@ def refresh_comparison_scope(command: str, previous: dict[str, Any], current: di
     return expanded if len(expanded) <= MAX_NATIVE_IDENTIFIER_LENGTH else branch_comparison(prefix, [])
 
 
-def branch_comparison(prefix: list[str], requested_paths: list[str]) -> str:
+def branch_comparison(prefix: list[str], requested_paths: list[str], *, selection: CaptureSelection | None = None) -> str:
     """Keep the immutable comparison and the capture's literal selection independent of inventory size."""
     if requested_paths and "--literal-pathspecs" not in prefix:
         position = prefix.index("diff")
         prefix = [*prefix[:position], "--literal-pathspecs", *prefix[position:]]
+    if selection is not None and literal_diff_base(prefix) is not None:
+        return selection.diff_command(prefix)
     return shlex.join([*prefix, "--", *(requested_paths or ["."])])
+
+
+def compact_branch_target(command: str, base: str, paths: list[str], selection: CaptureSelection) -> str:
+    """Compact an explicit template only when its operands already select these literal paths."""
+    try:
+        words = _literal_words(command)
+        boundary = words.index("--")
+    except ValueError:
+        return command
+    prefix = words[:boundary]
+    if words[boundary + 1 :] != paths or not fixed_branch_comparison(shlex.join(prefix), base):
+        return command
+    if "--literal-pathspecs" not in prefix and any(path.startswith(":") or set("*?[\\").intersection(path) for path in paths):
+        return command
+    return branch_comparison(prefix, paths, selection=selection)
 
 
 def covers_captured_worktree(command: str, capture: Mapping[str, Any]) -> bool:
@@ -225,7 +284,7 @@ def covers_captured_worktree(command: str, capture: Mapping[str, Any]) -> bool:
     boundary = words.index("--") if "--" in words else len(words)
     options = [capture["head"] if word == "HEAD" else word for word in words[:boundary]]
     paths = set(words[boundary + 1 :])
-    return fixed_branch_comparison(shlex.join([*options, *words[boundary:]]), capture["head"]) and (
+    return fixed_branch_comparison(shlex.join([*options, *words[boundary:]]), capture["head"], capture["requested_paths"]) and (
         not paths or paths == {"."} or paths == set(capture["requested_paths"]) or paths == set(capture["captured_scope_paths"])
     )
 

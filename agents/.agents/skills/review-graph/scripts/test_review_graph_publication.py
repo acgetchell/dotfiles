@@ -22,6 +22,7 @@ from test_support_review_graph import (
     _publish,
     _run_test_git,
     _sparse_plan_document,
+    _worker_input_document,
     _worker_input_fixture,
 )
 from test_support_review_graph_evidence import _compact_audit_payload, _compile_materialized_evidence, _execution_payload, _source_by_node, _synthesis_payload
@@ -261,7 +262,6 @@ def test_optional_coverage_remains_strict(dispatch_set: dict[str, Any], damage: 
 
 def _validation_fixture(tmp_path: Path, *, coverage_product: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Bind a materialized validator to the fixture's before and after workspace observations."""
-    document, _entries = _worker_input_fixture(tmp_path / "original")
     repository = tmp_path / "repository"
     repository.mkdir()
     (repository / ".gitignore").write_text("target/\n")
@@ -283,9 +283,8 @@ def _validation_fixture(tmp_path: Path, *, coverage_product: bool = False) -> tu
     plan = plan_from_document(_sparse_plan_document(), repository_root=repository)
     unit = replace(plan.coalesced_validation_units[0], allowed_artifacts=artifacts)
     plan = replace(plan, coalesced_validation_units=(unit,))
-    materialized = runtime.materialize_dispatches(
-        {**document, "plan": _json_plan(plan), "repository_root": str(repository), "artifact_store": str(tmp_path / "proof")}
-    )
+    document = _worker_input_document(tmp_path / "proof", plan, repository=repository)
+    materialized = runtime.materialize_dispatches(document)
     entry = next(item for item in materialized["dispatches"] if item["result_contract"] == "compact-validation")
     before = runtime.capture_workspace_snapshot(entry["dispatch"])["records"]
     (repository / "target").mkdir()

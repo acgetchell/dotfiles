@@ -4,7 +4,9 @@ Use `baseline-release` for a whole-repository release-readiness review with a
 POSIX `just ci` gate. It discovers repository instructions and routing candidates,
 prepares schema-valid operator choices, and uses the normal bootstrap, preflight,
 immutable dispatches, and bounded repair lifecycle. Use general bootstrap
-`--input` for other commands, native Windows execution, or multiple validation units.
+`--input` for other commands or multiple validation units. Run either bootstrap
+on macOS or Linux. When a release requires native Windows validation, record the
+Windows CI job and the commit it tested. See [Platform coverage and native CI](platform-ci-review.md#graph-dispatch-and-delivery).
 
 ## Prepare And Bootstrap
 

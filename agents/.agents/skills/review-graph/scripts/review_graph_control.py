@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from review_graph_integrity import canonical_json, digest_bytes
+from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, RunControlBinding
 
 if TYPE_CHECKING:
@@ -96,9 +96,7 @@ def issue_run_control(origin: dict[str, Any], *, repository: Path, root: Path | 
     if not repository.is_dir() or root.is_relative_to(repository) or repository.is_relative_to(root):
         msg = "run control initialization requires a real repository and an external control store"
         raise ValueError(msg)
-    identity = _write_control_file(
-        root / "identity.json", {"schema_version": 1, "origin_digest": digest_bytes(canonical_json(origin).encode()), "repository_root": str(repository)}
-    )
+    identity = _write_control_file(root / "identity.json", {"schema_version": 1, "origin_digest": digest_json(origin), "repository_root": str(repository)})
     generation = _write_control_file(
         root / "generation-000.json",
         {
@@ -200,7 +198,7 @@ def extend_run_control(binding: RunControlBinding, policy: dict[str, Any], *, pa
         "parent_result": parent_result,
         "policy": {key: value for key, value in policy.items() if key != "run_control"},
     }
-    name = "generation-" + digest_bytes(canonical_json(generation).encode())[7:23] + ".json"
+    name = "generation-" + digest_json(generation)[7:23] + ".json"
     reference = _write_control_file(Path(binding.identity.path).with_name(name), generation)
     return RunControlBinding(binding.identity, reference)
 

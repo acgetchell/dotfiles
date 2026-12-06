@@ -13,7 +13,7 @@ from review_graph_handoffs import _literal_words, audit_observations, validation
 from review_graph_plan import plan_from_document
 from review_graph_read_provenance import bind_runtime_reads
 from review_graph_session import runtime_command
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _worker_input_fixture
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _sparse_plan, _worker_input_document
 from test_support_review_graph_capture import _commit_all, _init_repo
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
 
@@ -100,15 +100,15 @@ def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_
 
 def test_invalid_custom_observation_can_be_corrected_before_materialization(tmp_path: Path) -> None:
 
-    document, _entries = _worker_input_fixture(tmp_path / "prior")
     store = tmp_path / "new-dispatch"
-    request = {**document, "artifact_store": str(store), "state_verification_command": "custom-capture --output old.json"}
+    request = _worker_input_document(store, _sparse_plan())
+    request["state_verification_command"] = "custom-capture --output old.json"
     with pytest.raises(ValueError, match="custom capture command must emit full capture JSON"):
         runtime.materialize_dispatches(request)
     assert not store.exists()
     request["state_verification_command"] = "custom-capture"
     result = runtime.materialize_dispatches(request)
-    assert result["source_state"] == document["source_state"]
+    assert result["source_state"] == request["source_state"]
 
 
 @pytest.mark.parametrize("name", ["R&D", "review;copy", "quoted'path", "literal$(value)`name", "line\nbreak"])

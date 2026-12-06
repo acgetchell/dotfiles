@@ -13,7 +13,7 @@ from review_graph_plan import plan_from_document
 from review_graph_read_provenance import MissingReadProvenanceError, file_identity, verify_runtime_inputs
 from review_graph_reads import source_read_operands
 from review_graph_session import runtime_command
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git, _worker_input_fixture
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git, _sparse_plan, _worker_input_document, _worker_input_fixture
 from test_support_review_graph_evidence import _accept, _compact_audit_payload, _discovery_payload, _publish_worker_bytes
 from test_support_review_graph_handoffs import _staging_fixture
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _mutation_with_audit_source
@@ -152,9 +152,8 @@ def test_hash_bearing_reader_operands_keep_their_actual_identity(operand: str) -
 
 @pytest.mark.parametrize("content", [None, "", "{", "[]", "null", "{}"])
 def test_failed_capture_does_not_prevent_truthful_blocked_publication(tmp_path: Path, content: str | None) -> None:
-    document, _entries = _worker_input_fixture(tmp_path)
+    document = _worker_input_document(tmp_path / "failed-capture-proof", _sparse_plan())
     command = shlex.join([*runtime_command(Path(runtime.__file__).with_name("capture_scope.py")), "--mode", "baseline"])
-    document["artifact_store"] = str(tmp_path / "failed-capture-proof")
     document["state_verification_command"] = command
     entries = runtime.materialize_dispatches(document)
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")

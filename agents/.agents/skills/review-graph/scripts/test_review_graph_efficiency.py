@@ -17,7 +17,7 @@ from research_repo_tools.process import ExecutableNotFoundError, run_command_byt
 from review_graph_benchmark import RUNTIME_INPUT_SCHEMA, _snapshot_baseline, _trial, benchmark_fixture
 from review_graph_metrics import projected_waves, source_demand
 from review_graph_plan import ValidationArtifact, validation_requirements_from_document
-from test_support_review_graph import SKILL_ROOT, _json_plan, _sparse_plan, _sparse_plan_document, _worker_input_fixture
+from test_support_review_graph import SKILL_ROOT, _sparse_plan, _sparse_plan_document, _worker_input_document, _worker_input_fixture
 from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload
 from test_support_review_graph_lifecycle import _late_validation_fixture, _late_validation_plan
 from test_support_review_graph_scheduling import _preflight_request
@@ -277,12 +277,12 @@ def test_planning_rejects_prose_effect_before_materialization() -> None:
 
 
 def test_successful_validation_may_leave_permitted_outputs_absent(tmp_path: Path) -> None:
-    document, _entries = _worker_input_fixture(tmp_path / "original")
     plan = _sparse_plan()
     artifact = ValidationArtifact(str(tmp_path / "never-created"), "build", "outside-repository", "isolated-output-directory")
     unit = replace(plan.coalesced_validation_units[0], allowed_artifacts=(artifact,))
     plan = replace(plan, coalesced_validation_units=(unit,))
-    dispatches = runtime.materialize_dispatches({**document, "plan": _json_plan(plan), "artifact_store": str(tmp_path / "absent")})
+    document = _worker_input_document(tmp_path / "absent", plan)
+    dispatches = runtime.materialize_dispatches(document)
     entry = next(item for item in dispatches["dispatches"] if item["node_id"] == unit.node_id)
     snapshot = runtime.capture_workspace_snapshot(entry["dispatch"])["records"]
     dispatch = {

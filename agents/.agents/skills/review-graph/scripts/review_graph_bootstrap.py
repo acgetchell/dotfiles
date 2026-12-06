@@ -11,10 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
+from review_graph_git import compact_branch_target
+from review_graph_handoffs import _literal_words
+from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_json
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, plan_from_document
 from review_graph_receipts import artifact_reference, stage_receipt
 from review_graph_results import EvaluationRejection, parse_json_object
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
+from review_graph_selection import CaptureSelection
 from review_graph_session import bootstrap_frozen, runtime_command, verify_current_snapshot
 from review_graph_starter import STARTER_EXAMPLE, STARTER_SCHEMA, starter_metrics, starter_preflight, starter_template
 from review_graph_user_instruction import frozen_user_instruction, verified_user_instruction
@@ -30,7 +34,7 @@ def _source_state(capture: dict[str, Any]) -> list[object]:
     return [capture.get("scope_fingerprint"), capture.get("captured_worktree_fingerprint"), capture.get("repository_state_fingerprint")]
 
 
-def _capture_command(capture: dict[str, Any]) -> str:
+def _capture_command(capture: dict[str, Any], selection: CaptureSelection | None = None) -> str:
     """Reconstruct the capture command with the original repository, comparison base, and requested paths."""
     capture_script = Path(__file__).resolve().with_name("capture_scope.py")
     command = runtime_command(capture_script, "--mode", str(capture.get("capture_mode", "<missing>")))
@@ -40,11 +44,35 @@ def _capture_command(capture: dict[str, Any]) -> str:
     base_ref = capture.get("base_ref")
     if isinstance(base_ref, str) and base_ref:
         command.extend(("--base", base_ref))
+    if selection is not None:
+        return shlex.join([*command, *selection.arguments()])
     for path in capture.get("requested_paths", []):
         value = str(path)
         # Keep option-like filenames literal for both argparse and the worker observation builder.
         command.extend(("--path", f"./{value}" if value.startswith("-") else value))
     return shlex.join(command)
+
+
+def _long_selection(capture: dict[str, Any], capture_path: Path, template: dict[str, Any]) -> CaptureSelection | None:
+    """Share the selection if either generated command exceeds the native field limit."""
+    paths = capture.get("requested_paths")
+    if not paths:
+        return None
+    target = template.get("change_target")
+    if len(_capture_command(capture)) <= MAX_NATIVE_IDENTIFIER_LENGTH and (not isinstance(target, str) or len(target) <= MAX_NATIVE_IDENTIFIER_LENGTH):
+        return None
+    return CaptureSelection(capture_path.resolve(), digest_json(paths))
+
+
+def recapture_selection(command: str, capture: dict[str, Any]) -> CaptureSelection | None:
+    """Rebind a compact recapture to its original selection before rebuilding a repair plan."""
+    if "--paths-from-capture" not in command:
+        return None
+    selection = CaptureSelection.from_tail(_literal_words(command))
+    if selection is not None and (command != _capture_command(capture, selection) or selection.read() != capture["requested_paths"]):
+        msg = "repair recapture differs from the original path selection"
+        raise ValueError(msg)
+    return selection
 
 
 def _detach_containers(value: Any) -> Any:
@@ -56,13 +84,15 @@ def _detach_containers(value: Any) -> Any:
     return value
 
 
-def bootstrap_document(capture: dict[str, Any], template: dict[str, Any]) -> dict[str, Any]:
+def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, selection: CaptureSelection | None = None) -> dict[str, Any]:
     """Return an independently editable planning document bound to the supplied capture."""
     merged = dict(template)
     if (binding := frozen_user_instruction()) and isinstance(paths := merged.get("instruction_paths", []), list):
         merged["instruction_paths"] = [path for path in paths if path not in (binding["path"], binding["resolved_path"])] + [binding["path"]]
     capture_mode = capture.get("capture_mode")
     captured_paths = capture.get("captured_scope_paths")
+    if selection is not None and capture_mode == "branch" and isinstance(target := merged.get("change_target"), str):
+        merged["change_target"] = compact_branch_target(target, capture["merge_base"], capture["requested_paths"], selection)
     merged.update(
         {
             "base_ref": capture.get("base_ref"),
@@ -96,7 +126,7 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any]) -> dic
     elif isinstance(captured_paths, list):
         merged.setdefault("concrete_change_target", bool(captured_paths))
 
-    capture_command = _capture_command(capture)
+    capture_command = _capture_command(capture, selection)
     raw_requirements = merged.get("validation_requirements", [])
     if isinstance(raw_requirements, list):
         normalized: list[object] = []
@@ -218,7 +248,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(msg)
             return _resume_starter(capture, choices, args)
         template = starter_template(capture, choices) if choices is not None else _read_object(args.input)
-        document = bootstrap_document(capture, template)
+        selection = _long_selection(capture, args.capture, template)
+        document = bootstrap_document(capture, template, selection=selection)
         document["independent_review_after_audits"] = args.delivery_profile == "routine" and document["authorization"] == "review-and-fix"
         require_schema(document, PLANNING_SCHEMA)
         root = Path(str(document["repository_root"]))
@@ -242,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             "repository_root": document["repository_root"],
             "routing_catalog_path": str(args.catalog.resolve()),
             "source_state": source_state,
-            "state_verification_command": _capture_command(document),
+            "state_verification_command": _capture_command(document, selection),
         }
         lifecycle_input = {"plan": plan_document, "source_state": source_state}
         require_schema_definition(materialization_input, RUNTIME_SCHEMA, "materialize-dispatches")
@@ -322,7 +353,11 @@ def _resume_starter(capture: dict[str, Any], choices: dict[str, Any], args: argp
     if "preflight_input" not in output or capture != output.get("capture"):
         msg = "preflight continuation requires the original starter capture and bundle"
         raise ValueError(msg)
-    document = bootstrap_document(capture, starter_template(capture, choices))
+    template = starter_template(capture, choices)
+    selection = _long_selection(capture, Path(output["capture_path"]), template)
+    if selection is not None:
+        selection.read()
+    document = bootstrap_document(capture, template, selection=selection)
     if "independent_review_after_audits" in output["planning_input"]:
         document["independent_review_after_audits"] = output["planning_input"]["independent_review_after_audits"]
     require_schema(document, PLANNING_SCHEMA)

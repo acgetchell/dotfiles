@@ -23,7 +23,7 @@ from review_graph_coverage import coverage_reference, reused_dependency_paths, r
 from review_graph_executor import executor_permissions
 from review_graph_frontmatter import frontmatter_text, parse_frontmatter
 from review_graph_git import covers_captured_worktree
-from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_bytes, digest_json
+from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ReviewLifecycle, lifecycle_from_document
 from review_graph_path_inventory import captured_path_inventory
 from review_graph_provenance import audit_input_reference, metadata_transition_reference, review_scope_body
@@ -2745,7 +2745,7 @@ def _native_json_block(text: str) -> tuple[Mapping[str, Any] | None, tuple[str, 
     if not isinstance(parsed, Mapping):
         return None, (*blockers, "native result evidence block must be a JSON object")
     try:
-        canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        canonical = canonical_json(parsed)
     except RecursionError:
         canonical = None
         blockers.append("native result evidence block exceeds the nesting limit")
@@ -3069,7 +3069,7 @@ def _native_metadata_transition_blockers(body: str, fingerprints: FingerprintEvi
         return (f"native result {section} has duplicate metadata transition representations",)
     label = "External metadata transitions reference" if compact else "External metadata transitions"
     value = metadata_transition_reference(fingerprints.metadata_transitions) if compact else [asdict(item) for item in fingerprints.metadata_transitions]
-    expected = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    expected = canonical_json(value)
     return _native_values_blockers(body, section=section, label=label, expected=(expected,))
 
 
@@ -3099,7 +3099,7 @@ def _coverage_reuse_native_blockers(scope: str, context: dict[str, Any] | None) 
         compact = _native_field_values(scope, "Coverage reuse reference")
         label = "Coverage reuse reference" if compact else "Coverage reuse"
         proof = coverage_reference(context) if compact else context
-        serialized_reuse = json.dumps(proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        serialized_reuse = canonical_json(proof)
         blockers.extend(_native_values_blockers(scope, section="Scope Inspected", label=label, expected=(serialized_reuse,)))
         if compact and _native_field_values(scope, "Coverage reuse"):
             blockers.append("native result contains competing coverage reuse representations")
@@ -3120,7 +3120,7 @@ def _scope_provenance_blockers(scope: str, expectation: ReviewEvidenceExpectatio
         blockers = list(_coverage_reuse_native_blockers(scope, expectation.coverage_reuse))
         if expectation.audit_input_identity is not None:
             identity = audit_input_reference(expectation.audit_input_identity) if reference else audit_inputs_document(expectation.audit_input_identity)
-            serialized = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            serialized = canonical_json(identity)
             label = "Audit input identity reference" if reference else "Audit input identity"
             blockers.extend(_native_values_blockers(scope, section="Scope Inspected", label=label, expected=(serialized,)))
             if reference and _native_field_values(scope, "Audit input identity"):
@@ -3148,25 +3148,22 @@ def _scope_provenance_blockers(scope: str, expectation: ReviewEvidenceExpectatio
     )
 
 
+def _skill_loading_fields(expectation: ReviewEvidenceExpectation | ValidationEvidenceExpectation) -> tuple[tuple[str, str], ...]:
+    """Bind the ordered skill-loading fields to the files identified by the dispatch."""
+    return (
+        ("Skill file", expectation.skill_path),
+        ("Skill digest", expectation.skill_digest),
+        ("References loaded", ", ".join(path for path, _ in expectation.reference_digests) or "none"),
+        ("Reference digests", ", ".join(f"{path}={digest}" for path, digest in expectation.reference_digests) or "none"),
+    )
+
+
 def _ordinary_review_native_blockers(  # noqa: C901, PLR0912
     sections: Mapping[str, str], expectation: ReviewEvidenceExpectation, evidence: ReviewEvidence
 ) -> tuple[str, ...]:
     """Reconcile the ordinary worker's Markdown sections with its dispatch and structured result."""
-    blockers: list[str] = []
-    skill_loading = sections["## Skill Loading"]
-    references_loaded = ", ".join(path for path, _ in expectation.reference_digests) or "none"
-    reference_digests = ", ".join(f"{path}={digest}" for path, digest in expectation.reference_digests) or "none"
-    blockers.extend(
-        _native_header_blockers(
-            skill_loading,
-            result_kind="Review Skill Loading",
-            expected_fields=(
-                ("Skill file", expectation.skill_path),
-                ("Skill digest", expectation.skill_digest),
-                ("References loaded", references_loaded),
-                ("Reference digests", reference_digests),
-            ),
-        )
+    blockers = list(
+        _native_header_blockers(sections["## Skill Loading"], result_kind="Review Skill Loading", expected_fields=_skill_loading_fields(expectation))
     )
     state_verification = sections["## State Verification"]
     blockers.extend(
@@ -3644,21 +3641,8 @@ def _validation_native_sections_blockers(  # noqa: C901, PLR0912, PLR0915
     sections: Mapping[str, str], expectation: ValidationEvidenceExpectation, evidence: ValidationEvidence
 ) -> tuple[str, ...]:
     """Check the validator's Markdown plan, executions, artifacts, and ledger against the structured evidence."""
-    blockers: list[str] = []
-    skill_loading = sections["## Skill Loading"]
-    references_loaded = ", ".join(path for path, _ in expectation.reference_digests) or "none"
-    reference_digests = ", ".join(f"{path}={digest}" for path, digest in expectation.reference_digests) or "none"
-    blockers.extend(
-        _native_header_blockers(
-            skill_loading,
-            result_kind="Validation Skill Loading",
-            expected_fields=(
-                ("Skill file", expectation.skill_path),
-                ("Skill digest", expectation.skill_digest),
-                ("References loaded", references_loaded),
-                ("Reference digests", reference_digests),
-            ),
-        )
+    blockers = list(
+        _native_header_blockers(sections["## Skill Loading"], result_kind="Validation Skill Loading", expected_fields=_skill_loading_fields(expectation))
     )
     validation_plan = sections["## Validation Plan"]
     if validation_plan != _validation_plan_expected_body(expectation):
