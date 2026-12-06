@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from capture_scope import _run_git, _scope_data
 from review_graph_bootstrap import main as bootstrap, recapture_selection
-from review_graph_git import fixed_branch_comparison, refresh_comparison_scope
+from review_graph_git import covers_captured_worktree, fixed_branch_comparison, refresh_comparison_scope
 from review_graph_read_provenance import _capture_output
 from review_graph_runtime import advance_after_mutation, materialize_dispatches, resume_after_authorized_commit
 from review_graph_starter import starter_template
@@ -67,6 +67,11 @@ def test_long_selection_survives_repair_and_commit(tmp_path: Path, long_branch: 
     assert fixed_branch_comparison(target, initial["merge_base"], initial["requested_paths"])
     assert not fixed_branch_comparison(target, initial["merge_base"], ["AGENTS.md"])
     repo = Path(initial["repository_root"])
+    assert covers_captured_worktree(target, initial)
+    baseline = _scope_data("git", repo, "baseline", None, [])
+    assert isinstance(baseline["captured_scope_paths"], list)
+    assert "AGENTS.md" in baseline["captured_scope_paths"]
+    assert not covers_captured_worktree(target, baseline)
     (repo / second).write_text("pub fn repaired() {}\n")
     repaired = _scope_data("git", repo, "branch", initial["merge_base"], initial["requested_paths"])
     template = bundle["planning_input"]

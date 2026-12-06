@@ -2,10 +2,10 @@
 
 import argparse
 import json
+import os
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,7 +58,7 @@ class CaptureSelection:
 
 
 def main() -> int:
-    """Run Git with literal argv and pass its patch and exit status through unchanged."""
+    """Replace the helper with Git so the executor controls its lifetime and streams."""
     from review_graph_git import literal_diff_base  # noqa: PLC0415 - only the diff CLI needs Git comparison policy.
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -77,7 +77,7 @@ def main() -> int:
         if git is None:
             msg = "git is unavailable"
             raise ValueError(msg)
-        return subprocess.run([git, *prefix[1:], "--", *paths], check=False).returncode  # noqa: S603 - validated Git flags and literal path operands.
+        os.execv(git, [git, *prefix[1:], "--", *paths])  # noqa: S606 - resolved Git executable, validated flags and literal operands.
     except (OSError, ValueError) as error:
         print(f"review_graph_selection: {error}", file=sys.stderr)
         return 2

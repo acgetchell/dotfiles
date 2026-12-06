@@ -284,7 +284,7 @@ def covers_captured_worktree(command: str, capture: Mapping[str, Any]) -> bool:
     boundary = words.index("--") if "--" in words else len(words)
     options = [capture["head"] if word == "HEAD" else word for word in words[:boundary]]
     paths = set(words[boundary + 1 :])
-    return fixed_branch_comparison(shlex.join([*options, *words[boundary:]]), capture["head"]) and (
+    return fixed_branch_comparison(shlex.join([*options, *words[boundary:]]), capture["head"], capture["requested_paths"]) and (
         not paths or paths == {"."} or paths == set(capture["requested_paths"]) or paths == set(capture["captured_scope_paths"])
     )
 
