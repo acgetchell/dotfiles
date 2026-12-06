@@ -1315,16 +1315,16 @@ def test_runtime_snapshot_bounds_known_build_trees_without_reading_file_contents
     payload_path.write_bytes(b"artifact bytes must not be read")
     plan = _sparse_plan()
     unit = replace(plan.coalesced_validation_units[0], allowed_artifacts=(), expected_workspace_effects=(str(build_root),))
-    original_read_bytes = Path.read_bytes
+    original_open = Path.open
 
-    def guarded_read_bytes(path: Path) -> bytes:
+    def guarded_open(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
         """Permit metadata inspection but detect an attempted read of the build payload."""
-        if path == payload_path:
+        if "r" in mode and path == payload_path:
             msg = "bounded workspace snapshots must not hash cache/build file contents"
             raise AssertionError(msg)
-        return original_read_bytes(path)
+        return original_open(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+    monkeypatch.setattr(Path, "open", guarded_open)
     snapshot = capture_workspace_snapshot({"repository_root": str(repository_root), "validation_unit": json.loads(json.dumps(asdict(unit)))})
 
     assert snapshot["records"] == [
@@ -1409,18 +1409,19 @@ def test_recursive_workspace_snapshot_bounds_nested_build_trees_without_reading_
     plan = _sparse_plan()
     unit = replace(plan.coalesced_validation_units[0], allowed_artifacts=(), expected_workspace_effects=(str(workspace_root),))
     dispatch = {"repository_root": str(repository_root), "validation_unit": json.loads(json.dumps(asdict(unit)))}
-    original_read_bytes = Path.read_bytes
+    original_open = Path.open
     read_paths: list[Path] = []
 
-    def guarded_read_bytes(path: Path) -> bytes:
+    def guarded_open(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
         """Record file reads and fail on any payload below the bounded workspace root."""
-        read_paths.append(path)
-        if path.is_relative_to(bounded_root):
-            msg = "recursive workspace snapshots must not hash nested cache/build file contents"
-            raise AssertionError(msg)
-        return original_read_bytes(path)
+        if "r" in mode:
+            read_paths.append(path)
+            if path.is_relative_to(bounded_root):
+                msg = "recursive workspace snapshots must not hash nested cache/build file contents"
+                raise AssertionError(msg)
+        return original_open(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+    monkeypatch.setattr(Path, "open", guarded_open)
     before = capture_workspace_snapshot(dispatch)
     bounded_payload.write_bytes(b"changed bounded metadata")
     after_bounded_change = capture_workspace_snapshot(dispatch)

@@ -40,6 +40,7 @@ from review_graph_reuse import (
     verify_reuse_inputs,
 )
 from review_graph_scope import excluded_paths, scope_exclusions
+from review_graph_user_instruction import frozen_user_instruction, verified_user_instruction
 from review_graph_validation_contracts import texts
 
 if TYPE_CHECKING:
@@ -385,6 +386,14 @@ class ValidationArtifact:
     status_rule: str | None = None
 
 
+def _validate_coverage_product_pins(artifacts: tuple[ValidationArtifact, ...]) -> None:
+    """A declared coverage product can pin only the raw digest of its regular file."""
+    for artifact in artifacts:
+        if artifact.kind == "coverage-product" and artifact.artifact_digest_mode not in {None, "content-sha256-v1"}:
+            msg = f"coverage-product {artifact.path} requires content-sha256-v1 for a pinned digest"
+            raise ValueError(msg)
+
+
 @dataclass(frozen=True)
 class ValidationRequirement:
     """One declared validation need before compatible needs are coalesced."""
@@ -422,6 +431,10 @@ class ValidationRequirement:
     requires_isolation: bool = False
     isolation_root: str | None = None
 
+    def __post_init__(self) -> None:
+        """Check coverage pins before the requirement can enter a plan."""
+        _validate_coverage_product_pins(self.allowed_artifacts)
+
 
 @dataclass(frozen=True)
 class ValidationUnit:
@@ -457,6 +470,10 @@ class ValidationUnit:
     expected_workspace_effects: tuple[str, ...] = ()
     requires_isolation: bool = False
     isolation_root: str | None = None
+
+    def __post_init__(self) -> None:
+        """Check coverage pins on coalesced, directly constructed, and restored units."""
+        _validate_coverage_product_pins(self.allowed_artifacts)
 
 
 @dataclass(frozen=True)
@@ -2048,7 +2065,7 @@ def coalesce_validation_requirements(
             or any(
                 not _nonempty_text(artifact.path)
                 or len(artifact.path) > MAX_NATIVE_IDENTIFIER_LENGTH
-                or artifact.kind not in {"build", "cache", "coverage", "log", "other", "report", "test-result"}
+                or artifact.kind not in {"build", "cache", "coverage", "coverage-product", "log", "other", "report", "test-result"}
                 or artifact.repository_status not in {"ignored", "outside-repository"}
                 or artifact.status_source not in {"isolated-output-directory", "repository-rule"}
                 or (artifact.artifact_id is not None and (not _nonempty_text(artifact.artifact_id) or len(artifact.artifact_id) > MAX_NATIVE_IDENTIFIER_LENGTH))
@@ -2270,6 +2287,8 @@ def _validate_plan_edges(nodes: Sequence[WorkerNode]) -> None:
 
 def _file_identity_digest(path: str) -> str:
     """Hash one planner-resolved skill or reference file."""
+    if binding := verified_user_instruction(path):
+        return binding["digest"]
     try:
         content = Path(path).read_bytes()
     except OSError as error:
@@ -5928,8 +5947,10 @@ def _validated_repository_root(repository_root: Path | None) -> Path | None:
 
 
 def _resolve_repository_instruction_path(raw_path: str, repository_root: Path | None, skill_roots: Sequence[Path]) -> Path:
-    """Resolve the instruction file against the repository or approved skill roots and check containment."""
+    """Return the bound installed instruction or resolve a file within the repository or approved skill roots."""
     roots = tuple(root.resolve() for root in skill_roots)
+    if (binding := frozen_user_instruction()) and raw_path in {binding["path"], binding["resolved_path"]}:
+        return Path(binding["path"])
     if raw_path.startswith("$SKILLS_ROOT/"):
         return _resolve_skill_root_path(raw_path, roots)
     if not raw_path.strip() or "\\" in raw_path or ".." in PurePosixPath(raw_path).parts:
@@ -5957,7 +5978,7 @@ def _resolve_repository_instruction_path(raw_path: str, repository_root: Path | 
 
 
 def _resolved_instruction_tuple(item: Mapping[str, Any], name: str, repository_root: Path | None, skill_roots: Sequence[Path]) -> tuple[str, ...]:
-    """Resolve instruction paths in declaration order against the allowed repository and skill roots."""
+    """Resolve declared instructions in order, preserving the installed name of the frozen user instruction."""
     return tuple(str(_resolve_repository_instruction_path(path, repository_root, skill_roots)) for path in _tuple_field(item, name))
 
 

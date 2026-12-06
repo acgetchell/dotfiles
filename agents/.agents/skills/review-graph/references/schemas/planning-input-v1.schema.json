@@ -351,6 +351,16 @@
     },
     "artifact": {
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "coverage-product"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
       "properties": {
         "artifact_digest": {
           "pattern": "^sha256:[0-9a-f]{64}$",
@@ -380,6 +390,7 @@
             "build",
             "cache",
             "coverage",
+            "coverage-product",
             "log",
             "report",
             "test-result",
@@ -401,6 +412,16 @@
         "kind",
         "repository_status"
       ],
+      "then": {
+        "properties": {
+          "artifact_digest_mode": {
+            "enum": [
+              "content-sha256-v1",
+              null
+            ]
+          }
+        }
+      },
       "type": "object"
     },
     "node": {

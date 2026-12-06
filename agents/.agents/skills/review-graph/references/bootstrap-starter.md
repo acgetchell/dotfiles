@@ -38,6 +38,18 @@ Edit `operator.json` before bootstrap:
   The example's Python directories are illustrative; inspect the recipe's actual
   outputs, including nested caches and source-adjacent intermediates. Planning
   verifies each against tracked repository ignore rules.
+- For coverage directories that retain failed runs, declare each current file
+  as a `coverage-product`, for example
+  `{"path": "coverage/cobertura.xml", "kind": "coverage-product"}` and
+  `{"path": "coverage/.coverage", "kind": "coverage-product"}`. Use a
+  dedicated output directory and omit the enclosing directory from the
+  allowed outputs. The validator streams each product's SHA-256 and checks
+  retained entries recursively by name and filesystem metadata. Repository
+  ignore rules can cover individual products in a directory containing
+  tracked or untracked siblings. Validation can create missing directories
+  needed for declared products and must preserve existing siblings. Historical
+  payload bytes are never opened. An unexpected creation, removal, or
+  metadata change in that inventory fails the workspace audit.
 - Inspect `just ci`, its nested recipes, and test fixtures against the task's
   restrictions. Set `command_policy.disposition` to `allowed` only when that
   exact gate is authorized, and record why. This preset permits declared outputs
@@ -68,6 +80,12 @@ recapture command, repository working directory, and concrete change target
 from the capture. The planner still owns routing, independent review, and node
 identities. It supplies `baseline: true` and `requested_scope: branch`; baseline
 identifies the repository gate without broadening review scope.
+
+The branch comparison uses the captured merge base and original path
+restrictions. The independent dispatch lists every planned file, including
+untracked files that need direct inspection. If installed user guidance also
+applies, add `--user-instruction "$HOME/.agents/AGENTS.md"` at bootstrap.
+See [required instruction corpora](instruction-corpora.md).
 
 The generated command sets `UV_CACHE_DIR` to `artifact_root/uv-cache` and redirects
 stdout/stderr to `artifact_root/ci.log`, with shell-quoted paths and the original

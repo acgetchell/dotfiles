@@ -9,7 +9,7 @@ authors = [{ name = "Adam Getchell", email = "adam@adamgetchell.org" }]
 
 [tool.uv]
 package = false
-required-version = "==0.13.12"
+required-version = "==0.13.13"
 # The source distribution does not bundle Semgrep's native engine.
 no-build-package = ["semgrep"]
 override-dependencies = [
@@ -252,7 +252,7 @@ dev = [
   "pytest-xdist==3.8.0",
   "research-repo-tools[semgrep]==0.3.5",
   "ruff==0.17.6",
-  "ty==1.1.0",
+  "ty==1.2.0",
   "yamllint==1.38.0",
   "zizmor==1.33.1",
 ]

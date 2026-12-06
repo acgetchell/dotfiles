@@ -176,7 +176,7 @@ class ArtifactIdentity:
         _digest(self.digest, "artifact digest")
         if (
             self.digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES | {"absent-v1"}
-            or self.kind not in {"build", "cache", "coverage", "log", "report", "test-result", "other"}
+            or self.kind not in {"build", "cache", "coverage", "coverage-product", "log", "report", "test-result", "other"}
             or self.repository_status not in {"ignored", "outside-repository"}
         ):
             msg = "artifact identity has an unsupported mode, kind, or repository status"

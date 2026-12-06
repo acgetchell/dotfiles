@@ -252,12 +252,18 @@ representation without changing the dispatch or rerunning validation.
   - Artifact ID: <opaque ID|none>
   - Artifact digest: <sha256: followed by exactly 64 lowercase hexadecimal characters>
   - Artifact digest mode: <content-sha256-v1|recursive-content-sha256-v2|bounded-directory-metadata-v3|symlink-target-v1|special-metadata-v1>
-  - Kind: <build|cache|coverage|log|other>
+  - Kind: <build|cache|coverage|coverage-product|log|report|test-result|other>
   - Repository status: <ignored|outside-repository>
 
 Compute each digest from the completed artifact before returning the result. A
 regular file uses `sha256:` followed immediately by exactly 64 lowercase
 hexadecimal characters containing the SHA-256 of its raw bytes.
+
+A `coverage-product` names an individual current output such as
+`coverage/cobertura.xml`. A successful validation requires the regular
+file's content digest. Workspace snapshots also compare the metadata of
+retained entries under its parent. Only the declared products appear as
+coverage artifacts in the result.
 
 For `recursive-content-sha256-v2`, hash a directory root that is not itself a
 bounded cache/build root as follows. Canonical JSON sorts object keys

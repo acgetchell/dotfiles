@@ -1,16 +1,61 @@
 """Regression evidence for semantic Git dependencies across external staging."""
 
 import json
+import shlex
 from pathlib import Path
 
 import pytest
 from capture_scope import _scope_data
-from review_graph_git import covers_captured_worktree, fixed_branch_comparison, git_dependency_blockers
+from review_graph_commit import _unchanged_comparison
+from review_graph_git import branch_comparison, covers_captured_worktree, fixed_branch_comparison, git_dependency_blockers, refresh_comparison_scope
 from review_graph_receipts import stage_receipt
 from review_graph_runtime import _load_evidence_source, _metadata_evidence_blockers, compile_review, main, resume_after_external_metadata
 from test_support_review_graph import _run_test_git
+from test_support_review_graph_capture import _commit_all, _git, _init_repo
 from test_support_review_graph_evidence import _accept, _discovery_payload, _publish_worker_bytes
 from test_support_review_graph_handoffs import _staging_fixture
+
+
+@pytest.mark.parametrize("scope", ["restricted", "root", "legacy-explicit"])
+def test_repaired_comparison_selects_literal_files_in_git(tmp_path: Path, scope: str) -> None:
+    repo = tmp_path / "repository"
+    _init_repo(repo)
+    directory = repo / "$schema;R&D's"
+    directory.mkdir()
+    initial = directory / "initial.py"
+    added = directory / "new.py" if scope == "restricted" else repo / ":(unknown).py"
+    outside = repo / "outside.py"
+    for path in (initial, added, outside):
+        path.write_bytes(b"original\n")
+    _commit_all(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    requested = [directory.name] if scope == "restricted" else []
+    initial.write_bytes(b"first edit\n")
+    previous = _scope_data("git", repo, "branch", base, requested)
+    prefix = ["git", "diff", "--name-only", "-z", base]
+    target = branch_comparison(prefix, requested)
+    if scope == "legacy-explicit":
+        target = shlex.join([*prefix, "--", initial.relative_to(repo).as_posix()])
+    added.write_bytes(b"repair\n")
+    current = _scope_data("git", repo, "branch", base, requested)
+    updated = refresh_comparison_scope(target, previous, current)
+    # A later out-of-scope edit distinguishes the original root selector from an expanded inventory.
+    outside.write_bytes(b"outside\n")
+    expected = {path.relative_to(repo).as_posix() for path in (initial, added)}
+    if scope == "root":
+        expected.add(outside.name)
+    assert set(_git(repo, *shlex.split(updated)[1:]).split("\0")[:-1]) == expected
+    assert fixed_branch_comparison(updated, base)
+    assert _unchanged_comparison(updated, base)
+
+
+@pytest.mark.parametrize("operand", ["$schema", '"$schema"', "src/*", "a;other", "a && other", "a >other", "a\nother"])
+def test_comparison_checks_reject_shell_syntax_in_original_command(operand: str) -> None:
+    base = "a" * 40
+    command = f"git --literal-pathspecs diff {base} -- {operand}"
+    assert not fixed_branch_comparison(command, base)
+    assert not _unchanged_comparison(command, base)
+    assert not covers_captured_worktree(command, {"head": base, "requested_paths": [operand], "captured_scope_paths": [operand]})
 
 
 @pytest.mark.parametrize("option", ["--cached", "--staged", "HEAD", "origin/main", "&& git log -1", "a" * 40])

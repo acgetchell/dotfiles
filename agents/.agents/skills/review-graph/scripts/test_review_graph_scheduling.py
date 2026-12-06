@@ -2,16 +2,17 @@
 
 import hashlib
 import json
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import pytest
-from review_graph_runtime import JournalEventRequest, _graph_plan, append_journal_event, main, materialize_dispatches, next_ready_nodes
+from review_graph_runtime import JournalEventRequest, _graph_plan, advance_after_mutation, append_journal_event, main, materialize_dispatches, next_ready_nodes
 from review_graph_scheduling import select_execution_lanes
 from test_support_review_graph import SKILL_ROOT
 from test_support_review_graph_evidence import _compact_audit_payload, _publish_worker_bytes, _typed_synthesis_payload
-from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
+from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _mutation_request
 from test_support_review_graph_scheduling import _audits, _capacity, _fixture, _run_schedule
 
 
@@ -424,6 +425,57 @@ def test_creation_failure_waits_for_busy_coordinator_without_losing_reservation_
     assert resumed["coordinator_node_id"] == failed_id
     assert coordinator_id not in resumed["reserved_node_ids"]
     assert "creation_failure" not in json.loads(Path(resumed["schedule_input_path"]).read_text())
+
+
+def test_repair_schedule_resumes_after_timing_preparation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    request = _mutation_request(tmp_path)
+    request["planning_template"]["pre_review_validation_requirement_ids"] = ["baseline-validation"]
+    repair = advance_after_mutation(request)
+    (validator,) = repair["new_plan"]["pre_review_validation_nodes"]
+    capacity = tmp_path / "capacity.json"
+    capacity.write_text(json.dumps(_capacity(0)))
+
+    def schedule(inputs: dict[str, str], name: str) -> dict[str, Any]:
+        args = [
+            "schedule-ready",
+            "--input",
+            inputs["schedule_input_path"],
+            "--dispatches",
+            inputs["dispatches_path"],
+            "--current-capture",
+            inputs["current_capture_path"],
+            "--journal",
+            inputs["journal_path"],
+            "--artifact-store",
+            request["artifact_store"],
+            "--worker-capacity",
+            str(capacity),
+            "--output",
+            str(tmp_path / f"{name}.json"),
+        ]
+        assert main(args) == 0
+        return json.loads(capsys.readouterr().out)
+
+    initial = schedule({**repair, "schedule_input_path": repair["lifecycle_input_path"], "current_capture_path": repair["capture_path"]}, "initial")
+    waiting_inputs = initial["next_operation_inputs"]
+    waiting = schedule(waiting_inputs, "waiting")
+    assert waiting["status"] == "waiting"
+    assert waiting["node_counts"]["reserved"] == 0
+    assert schedule(waiting_inputs, "waiting") == waiting
+    prepare = next(item["timing_prerequisite"]["prepare_command"] for item in waiting["waiting"] if item["node_id"] == validator)
+    Path(prepare[prepare.index("--shell-policy") + 1]).write_text(json.dumps({"shell_argv": ["/bin/sh", "-c"]}))
+    subprocess.run(prepare, check=True, capture_output=True)  # noqa: S603 - use the repair validator's generated timing command.
+
+    resumed_inputs = waiting["next_operation_inputs"]
+    scheduled = schedule(resumed_inputs, "scheduled")
+    assert scheduled["status"] == "scheduled"
+    assert scheduled["continuation"]["path"] != waiting["continuation"]["path"]
+    assert schedule(resumed_inputs, "scheduled") == scheduled
+    for receipt in (scheduled, schedule(waiting_inputs, "same-input-after-timing")):
+        result = json.loads(Path(receipt["output"]["path"]).read_bytes())
+        next_input = json.loads(Path(result["schedule_input_path"]).read_bytes())
+        assert result["ready_node_ids"] == next_input["reserved_node_ids"] == [validator]
+    assert json.loads(Path(resumed_inputs["schedule_input_path"]).read_bytes())["reserved_node_ids"] == []
 
 
 def test_schedule_replay_is_idempotent_and_output_conflict_leaves_store_retryable(tmp_path: Path) -> None:

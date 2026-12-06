@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from review_graph_bootstrap import PLANNING_SCHEMA
 from review_graph_plan import (
     EVIDENCE_SCHEMA_VERSION,
     NATIVE_EVIDENCE_BLOCK_CLOSE,
@@ -80,7 +81,8 @@ from review_graph_plan import (
     validation_environment_digest,
     validation_evidence_expectation,
 )
-from test_support_review_graph import _captured_rust_repository, _sparse_plan_document
+from review_graph_schema import SchemaValidationError, require_schema_definition
+from test_support_review_graph import _captured_rust_repository, _sparse_plan, _sparse_plan_document
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 ROUTING_CATALOG = Path(__file__).resolve().parents[1] / "references" / "routing-catalog.json"
@@ -1282,36 +1284,69 @@ def test_graph_document_rejects_non_boolean_fields(field: str, value: object, ru
         plan_from_document(document, repository_root=repository)
 
 
-def test_graph_document_preserves_optional_validation_artifact_identity(rust_capture: dict[str, Any]) -> None:
+@pytest.mark.parametrize(
+    ("kind", "pin", "expected_mode"),
+    [
+        ("log", {"artifact_digest": "sha256:" + "a" * 64}, "content-sha256-v1"),
+        ("coverage-product", {}, None),
+        ("coverage-product", {"artifact_digest": "sha256:" + "a" * 64}, "content-sha256-v1"),
+        ("coverage-product", {"artifact_digest": "sha256:" + "a" * 64, "artifact_digest_mode": "content-sha256-v1"}, "content-sha256-v1"),
+    ],
+)
+def test_graph_document_preserves_optional_validation_artifact_identity(
+    rust_capture: dict[str, Any], kind: str, pin: dict[str, str], expected_mode: str | None
+) -> None:
     repository = Path(rust_capture["repository_root"])
     document = _exhaustive_rust_document(rust_capture)
     validation = cast("list[dict[str, object]]", document["validation_requirements"])[0]
-    artifact_digest = "sha256:" + "a" * 64
     validation["isolation_root"] = "/external/review-validator"
-    validation["allowed_artifacts"] = [
-        {
-            "path": "/external/review-validator/command.log",
-            "artifact_id": "artifact://command-log",
-            "artifact_digest": artifact_digest,
-            "kind": "log",
-            "repository_status": "outside-repository",
-        }
-    ]
-
+    artifact = {
+        "path": "/external/review-validator/command.log",
+        "artifact_id": "artifact://command-log",
+        **pin,
+        "kind": kind,
+        "repository_status": "outside-repository",
+    }
+    validation["allowed_artifacts"] = [artifact]
+    require_schema_definition(artifact, PLANNING_SCHEMA, "artifact")
     plan = plan_from_document(document, repository_root=repository)
 
     assert plan.coalesced_validation_units[0].allowed_artifacts == (
         ValidationArtifact(
             path="/external/review-validator/command.log",
             artifact_id="artifact://command-log",
-            artifact_digest=artifact_digest,
-            artifact_digest_mode="content-sha256-v1",
-            kind="log",
+            artifact_digest=pin.get("artifact_digest"),
+            artifact_digest_mode=expected_mode,
+            kind=kind,
             repository_status="outside-repository",
             status_source="isolated-output-directory",
         ),
     )
     assert plan.coalesced_validation_units[0].isolation_root == "/external/review-validator"
+
+
+@pytest.mark.parametrize("mode", ["recursive-content-sha256-v2", "symlink-target-v1", "special-metadata-v1", "bounded-directory-metadata-v3"])
+def test_planning_rejects_incompatible_coverage_product_pin(rust_capture: dict[str, Any], mode: str) -> None:
+    repository = Path(rust_capture["repository_root"])
+    document = _exhaustive_rust_document(rust_capture)
+    validation = cast("list[dict[str, object]]", document["validation_requirements"])[0]
+    validation["isolation_root"] = "/external/review-validator"
+    artifact = {
+        "path": "/external/review-validator/coverage/report.xml",
+        "kind": "coverage-product",
+        "repository_status": "outside-repository",
+        "artifact_digest": "sha256:" + "a" * 64,
+        "artifact_digest_mode": mode,
+    }
+    validation["allowed_artifacts"] = [artifact]
+    with pytest.raises(SchemaValidationError, match="artifact_digest_mode"):
+        require_schema_definition(artifact, PLANNING_SCHEMA, "artifact")
+    with pytest.raises(ValueError, match="content-sha256-v1"):
+        plan_from_document(document, repository_root=repository)
+
+    unit = _sparse_plan().coalesced_validation_units[0]
+    with pytest.raises(ValueError, match="content-sha256-v1"):
+        replace(unit, allowed_artifacts=(ValidationArtifact(**artifact, status_source="isolated-output-directory"),))
 
 
 def test_validation_artifact_status_requires_repository_owned_ignore_rule(tmp_path: Path) -> None:

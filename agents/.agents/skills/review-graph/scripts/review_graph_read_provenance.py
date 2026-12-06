@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from review_graph_discovery import SourceDiscovery, bind_discovery
+from review_graph_handoffs import _literal_words
 from review_graph_integrity import digest_bytes
 from review_graph_reads import shell_words, source_read_operands
+from review_graph_user_instruction import user_read_identity
 
 
 class MissingReadProvenanceError(ValueError):
@@ -37,7 +39,7 @@ def verify_runtime_inputs(inputs: tuple[tuple[str, str], ...], repository: str) 
     """Reject changed, missing, or repository files relabelled as external reads."""
     root = Path(repository)
     for path, digest in inputs:
-        if Path(path).is_relative_to(root) or file_identity(path) != digest:
+        if Path(path).is_relative_to(root) or (user_read_identity(path) or file_identity(path)) != digest:
             msg = f"runtime read identity changed or is not external: {path}"
             raise ValueError(msg)
 
@@ -65,7 +67,14 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
     from review_graph_execution import command_prefix  # noqa: PLC0415 - optional bound runner identity.
     from review_graph_session import ORIGIN_FILE, runtime_command  # noqa: PLC0415 - optional framework capture identity.
 
-    words = shell_words(prefix)
+    suffix = shlex.quote(observation["capture_path"]) if observation is not None else command[len(prefix) + 3 :]
+    try:
+        words = _literal_words(prefix)
+        outputs = shlex.split(suffix)
+    except ValueError:
+        return None
+    if len(outputs) != 1 or suffix != shlex.quote(outputs[0]):
+        return None
     executable = runtime_command(Path(__file__).with_name("capture_scope.py"))
     if reference := dispatch.get("runtime_snapshot"):
         root = Path(reference["path"]).parent
@@ -73,17 +82,10 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
         if (origin_path := root / ORIGIN_FILE).is_file() and json.loads(origin_path.read_bytes())["helper_version"] is not None:
             executable.extend(("-E", "-s"))
         executable.append(str(root / "skills/review-graph/scripts/capture_scope.py"))
-    if words is None or words[: len(executable)] != executable:
+    if words[: len(executable)] != executable:
         return None
     arguments = [word for word in words[len(executable) :] if not word.startswith("--output=")]
     if len(arguments) % 2 or any(arguments[index] not in {"--mode", "--repo", "--base", "--path", "--output"} for index in range(0, len(arguments), 2)):
-        return None
-    suffix = shlex.quote(observation["capture_path"]) if observation is not None else command[len(prefix) + 3 :]
-    try:
-        outputs = shlex.split(suffix)
-    except ValueError:
-        return None
-    if len(outputs) != 1 or suffix != shlex.quote(outputs[0]):
         return None
     path = outputs[0]
     if Path(path).is_relative_to(Path(dispatch["repository_root"])):
@@ -136,7 +138,11 @@ def _instruction_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] 
     if record is None:
         msg = "instruction file is not in the bound manifest"
         raise ValueError(msg)
-    return {reference["path"]: reference["digest"], record["snapshot_path"]: record["digest"], record["path"]: record["digest"]}
+    return {
+        reference["path"]: reference["digest"],
+        record["snapshot_path"]: record["digest"],
+        record["path"]: user_read_identity(record["path"]) or record["digest"],
+    }
 
 
 def _payload_input(path: str, dispatch: dict[str, Any], payload: dict[str, Any]) -> dict[str, str]:

@@ -8,12 +8,18 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from capture_scope import _scope_data
 from review_graph_bootstrap import PLANNING_SCHEMA, RUNTIME_SCHEMA, bootstrap_document, main
 from review_graph_git import fixed_branch_comparison
+from review_graph_handoffs import audit_observations
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, plan_from_document
-from review_graph_runtime import main as runtime_main
+from review_graph_read_provenance import _capture_output
+from review_graph_reuse import source_snapshot
+from review_graph_runtime import main as runtime_main, materialize_dispatches, publish_worker_payload_bytes, resume_after_external_metadata
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
 from review_graph_starter import STARTER_EXAMPLE, STARTER_SCHEMA, starter_template
+from test_support_review_graph import _run_test_git
+from test_support_review_graph_evidence import _accept, _compact_audit_payload
 from test_support_review_graph_sessions import _fixture, _invoke
 
 
@@ -21,7 +27,94 @@ def test_starter_comparison_is_commit_handoff_eligible(tmp_path: Path) -> None:
     capture, choices = _fixture(tmp_path)
     target = starter_template(capture, choices)["change_target"]
     assert fixed_branch_comparison(target, capture["merge_base"])
-    assert shlex.split(target) == ["git", "diff", capture["merge_base"], "--", *capture["captured_scope_paths"]]
+    assert shlex.split(target) == ["git", "--literal-pathspecs", "diff", capture["merge_base"], "--", *capture["requested_paths"]]
+
+
+def test_worker_recaptures_literal_dash_prefixed_paths(tmp_path: Path) -> None:
+    original, choices = _fixture(tmp_path)
+    repo = Path(original["repository_root"])
+    selected = ["--output", "-notes.md", "ordinary file.txt"]
+    for name in [*selected, "unselected.txt"]:
+        (repo / name).write_text("new file\n")
+    capture = _scope_data("git", repo, "branch", original["merge_base"], selected)
+    assert capture["captured_scope_paths"] == selected
+    document = bootstrap_document(capture, starter_template(capture, choices))
+    command = document["validation_requirements"][0]["capture_command"]
+    observations = audit_observations({"node_id": "audit", "state_verification_command": command}, tmp_path / "contract.json")
+    for phase in ("before", "after"):
+        observation = observations[phase]
+        subprocess.run(shlex.split(observation["capture_command"]), check=True, capture_output=True, timeout=30)  # noqa: S603 - local fixture capture.
+        assert json.loads(Path(observation["capture_path"]).read_bytes()) == capture
+
+
+def test_quoted_capture_path_preserves_audit_after_staging(tmp_path: Path) -> None:
+    original, choices = _fixture(tmp_path)
+    repo = Path(original["repository_root"])
+    selected = Path(original["requested_paths"][0]).with_name("$schema.rs").as_posix()
+    (repo / selected).write_text("pub fn previous() {}\n")
+    _run_test_git("git", "-C", str(repo), "add", "--", selected)
+    (repo / selected).write_text("pub fn changed() {}\n")
+    capture = _scope_data("git", repo, "branch", original["merge_base"], [selected])
+    for override in choices["routing_overrides"]:
+        override["review_surface"] = [selected]
+    status, path = _invoke(tmp_path, capture, choices)
+    assert status == 0
+    bundle = json.loads(path.read_bytes())
+    dispatches = materialize_dispatches(bundle["materialization_input"])
+    dispatch_path = tmp_path / "dispatches.json"
+    dispatch_path.write_text(json.dumps(dispatches))
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "audit")
+    commands = tuple(item["capture_command"] for item in entry["dispatch"]["audit_observations"].values())
+    assert len(commands) == 2
+    for command in commands:
+        subprocess.run(shlex.split(command), check=True, capture_output=True, timeout=30)  # noqa: S603 - framework-generated observation.
+    dispatch = entry["dispatch"]
+    prefix = dispatch["state_verification_command"]
+    capture_path = dispatch["audit_observations"]["before"]["capture_path"]
+    redirect = " > " + shlex.quote(capture_path)
+    assert _capture_output(prefix + redirect, dispatch) == capture_path
+    for nonliteral in (selected, f'"{selected}"', f"{shlex.quote(selected)}; true"):
+        changed = prefix.replace(shlex.quote(selected), nonliteral)
+        assert _capture_output(changed + redirect, {**dispatch, "state_verification_command": changed}) is None
+    payload = _compact_audit_payload(entry, commands=commands)
+    receipt = publish_worker_payload_bytes(json.loads(Path(entry["worker_payload_contract_path"]).read_bytes()), json.dumps(payload).encode())
+    assert receipt["reuse_eligibility"]["blocker_count"] == 0
+    request = {**bundle["lifecycle_input"], "journal_path": str(tmp_path / "journal.jsonl"), "dispatches_path": str(dispatch_path)}
+    _accept(request, entry, payload)
+    _run_test_git("git", "-C", str(repo), "add", "--", selected)
+    resumed = resume_after_external_metadata(
+        {
+            **request,
+            "previous_capture": capture,
+            "new_capture": _scope_data("git", repo, "branch", original["merge_base"], [selected]),
+            "artifact_store": str(tmp_path / "resumed"),
+        }
+    )
+    assert entry["node_id"] in resumed["preserved_node_ids"]
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_large_branch_starter_materializes_independent_scope(tmp_path: Path, restricted: bool) -> None:
+    original, choices = _fixture(tmp_path)
+    repo = Path(original["repository_root"])
+    directory = Path(original["captured_scope_paths"][0]).parent
+    for index in range(90):
+        (repo / directory / f"historical notes with a long filename {index:04d}.txt").write_text("new\n")
+    (repo / "outside-scope.txt").write_text("other\n")
+    capture = _scope_data("git", repo, "branch", original["merge_base"], [directory.as_posix()] if restricted else [])
+    assert len(shlex.join(source_snapshot(capture).captured_scope_paths)) > 4096
+    untracked = capture["untracked_paths"]
+    assert isinstance(untracked, list)
+    assert ("outside-scope.txt" in untracked) != restricted
+    status, bundle = _invoke(tmp_path, capture, choices)
+    assert status == 0
+    output = tmp_path / "dispatch.json"
+    assert runtime_main(["materialize-dispatches", "--input", str(bundle), "--output", str(output)]) == 0
+    independent = next(entry["dispatch"] for entry in json.loads(output.read_bytes())["dispatches"] if entry["dispatch"]["mode"] == "independent-review")
+    assert independent["planned_paths"] == capture["captured_scope_paths"]
+    target = independent["change_target"]
+    assert fixed_branch_comparison(target, original["merge_base"])
+    assert shlex.split(target)[-2:] == ["--", directory.as_posix() if restricted else "."]
 
 
 def test_starter_bootstrap_fixture(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

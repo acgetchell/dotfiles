@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _MANIFEST = "runtime-manifest.json"
+BINDING_FILE = "user-instruction.json"
 _REFERENCE = "runtime-reference.json"
 _SCRIPT_ROOT = Path(__file__).resolve().parent
 _VERIFIED: set[Path] = set()
@@ -214,8 +215,14 @@ def _check_retained_context(destination: Path, execution_context: dict[str, obje
         raise ValueError(msg)
 
 
-def freeze_runtime(
-    skill_root: Path, destination: Path, *, repository: Path, execution_context: dict[str, object] | None = None, helper_version: str | None = None
+def freeze_runtime(  # noqa: PLR0913 - optional operator bindings are independent bootstrap inputs.
+    skill_root: Path,
+    destination: Path,
+    *,
+    repository: Path,
+    execution_context: dict[str, object] | None = None,
+    helper_version: str | None = None,
+    user_instruction: Path | None = None,
 ) -> dict[str, str]:
     """Atomically retain skills, routing, schemas, scripts and Python support code."""
     root, destination, repository = skill_root.resolve(), destination.absolute(), repository.resolve()
@@ -227,6 +234,7 @@ def freeze_runtime(
         reference = _read_reference(reference_path)
         verify_snapshot(reference)
         _check_retained_context(destination, execution_context)
+        _check_retained_instruction(destination, user_instruction)
         check_retained_origin(destination, helper_version)
         return reference.as_raw()
     if helper_version is not None and execution_context is not None:
@@ -238,6 +246,10 @@ def freeze_runtime(
     content = {"skills/" + path: data for path, data in skills.items()}
     content.update({"skills/review-graph/scripts/research_repo_tools/" + path: data for path, data in support.items()})
     content[ORIGIN_FILE] = (json.dumps(origin, sort_keys=True, indent=2) + "\n").encode()
+    if user_instruction is not None:
+        from review_graph_user_instruction import capture_user_instruction  # noqa: PLC0415 - keep recovery usable with historical helper environments.
+
+        content[BINDING_FILE] = json.dumps(capture_user_instruction(user_instruction), sort_keys=True).encode()
     if execution_context is not None:
         content[CONTEXT_FILE] = (json.dumps(execution_context, sort_keys=True, indent=2) + "\n").encode()
     # A concurrent edit during acquisition must not produce a mixed snapshot.
@@ -261,6 +273,7 @@ def freeze_runtime(
             saved = _read_reference(reference_path)
             verify_snapshot(saved)
             _check_retained_context(destination, execution_context)
+            _check_retained_instruction(destination, user_instruction)
             check_retained_origin(destination, helper_version)
             return saved.as_raw()
     verify_snapshot(reference)
@@ -342,13 +355,38 @@ def _bootstrap_runtime(args: argparse.Namespace, skill_root: Path) -> RuntimeRef
         raise TypeError(msg)
     repository = Path(_text(capture.get("repository_root"), "captured repository root"))
     context = capture_execution_context(json.loads(args.python_runner.read_bytes()), repository) if args.python_runner else None
-    return RuntimeReference.parse(freeze_runtime(skill_root, destination, repository=repository, execution_context=context, helper_version=args.helper_version))
+    return RuntimeReference.parse(
+        freeze_runtime(
+            skill_root,
+            destination,
+            repository=repository,
+            execution_context=context,
+            helper_version=args.helper_version,
+            user_instruction=args.user_instruction,
+        )
+    )
+
+
+def _check_retained_instruction(destination: Path, proposed: Path | None) -> None:
+    """Allow recovery of the original binding, rejecting changed bytes, links or selection."""
+    path = destination / BINDING_FILE
+    if path.is_file():
+        from review_graph_user_instruction import capture_user_instruction  # noqa: PLC0415 - only this optional binding uses the graph's content helpers.
+
+        saved = json.loads(path.read_bytes())
+        if capture_user_instruction(proposed or Path(saved["path"]), expected=saved) == saved:
+            return
+    elif proposed is None:
+        return
+    msg = "frozen user instruction binding cannot change on retry"
+    raise ValueError(msg)
 
 
 def bootstrap_frozen(args: argparse.Namespace, argv: list[str]) -> None:
     """Re-execute startup under the retained version; identical retries recover it."""
     if verify_current_snapshot() is not None:
         check_retained_origin(_SCRIPT_ROOT.parents[2], args.helper_version)
+        _check_retained_instruction(_SCRIPT_ROOT.parents[2], args.user_instruction)
         return
     roots = args.skill_root or [_SCRIPT_ROOT.parents[1]]
     if len(roots) != 1:
@@ -364,6 +402,7 @@ def bootstrap_frozen(args: argparse.Namespace, argv: list[str]) -> None:
         verify_snapshot(reference)
         check_retained_origin(reference.path.parent, args.helper_version)
         _check_resumed_runner(reference, args.python_runner)
+        _check_retained_instruction(reference.path.parent, args.user_instruction)
     else:
         reference = _bootstrap_runtime(args, roots[0])
     frozen = reference.path.parent / "skills"

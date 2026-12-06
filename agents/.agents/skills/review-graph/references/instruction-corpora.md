@@ -6,6 +6,17 @@ globs, in planning `instruction_paths`; the runtime additionally discovers
 ancestor `AGENTS.md` files. It does not interpret prose to discover every
 transitive obligation, select sections, or silently truncate large files.
 
+When a review also requires installed user guidance, pass
+`--user-instruction "$HOME/.agents/AGENTS.md"` to frozen bootstrap. Supply
+the installed filename so the runtime can bind its symlink chain, resolved
+target, and exact UTF-8 bytes. Every worker receives the installed path in
+its instruction corpus. If ancestor discovery finds the same target, the worker
+reads it once under the installed name. Reads through the resolved path retain
+the same binding. The binding covers that single file. Other files
+beside it require their own existing repository or skill-root authority.
+Changes to the file or its installation links require a new bootstrap and
+fresh evidence for dependent workers.
+
 ## Diagnose Before Fanout
 
 Read `instruction_preflight` in the default materialization receipt. It reports
