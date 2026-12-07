@@ -52,6 +52,7 @@ _EXECUTION_FIELDS = (
     "validation_observations",
     "audit_observations",
     "source_discovery",
+    "artifact_read_command",
 )
 
 
@@ -79,7 +80,7 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Publish semantic JSON through publish_command (stdin); the runtime assembles provenance, canonical evidence and receipts. "
             "Record exact text for each actual shell execution in commands_executed, including newlines; prose is not command provenance. "
             "Independent bounded cat/sed/rg reads run together may occupy one newline-separated entry; never split or infer past executions. "
-            "Use source_discovery for captured path selection after the before capture; its policy lists supported selectors. "
+            "For a supplied packet, use jq 'keys' with its literal source_packet_path. "
             "Exact generated instruction, capture, discovery and publication operations may share newline-separated entries with bounded reads. "
             "Publication may use stdin or '<' with an external file containing exactly this node's submitted payload. "
             "Inspect publication reuse_eligibility diagnostics before acceptance; unknown commands and unbound external reads prevent reuse. "
@@ -91,6 +92,12 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Full provenance and recovery commands are available through canonical_input when needed."
         ),
     }
+    if dispatch.get("artifact_read_command"):
+        view["instructions"] += (
+            " After the before capture, use source_discovery for path selection. Append an operation and literal path to artifact_read_command: "
+            "archive-list for a captured tar, removed-blob for a deleted comparison file, or cargo-manifest for an absolute registry Cargo.toml. "
+            "Place -- before a path beginning with a hyphen. Non-UTF-8 removed blobs report encoding and base64 data."
+        )
     if "provenance_examples" in dispatch:
         view["instructions"] += (
             " provenance_examples are illustrative fragments, not performed work; merge only actual reads/commands. "

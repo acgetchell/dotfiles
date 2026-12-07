@@ -28,7 +28,10 @@ unchanged; do not replace them with conversation summaries.
 
 Send one compact note containing:
 
-- capture mode and bounded scope
+- capture mode, comparison base when applicable, requested path restrictions,
+  and selected path count from the bootstrap `review_scope`
+- implementation files outside the selection, using the reported counts by
+  language under `src/`
 - execution profile and authorization
 - selected surface routers and focused skills
 - number of review, validation, independent, and synthesis nodes
@@ -88,6 +91,15 @@ describe the change as fully validated, weaken the regression, or omit the
 supported platform merely to make the matrix green.
 
 ### Coverage And Limitations
+
+In routine delivery, summarize the final `review_scope`. Give the capture mode,
+comparison base when applicable, and selected path count. For each language in
+`src_directory_files`, report how many files were selected, how many of those
+have verified specialist inspection, and how many fell outside scope. An example
+is “Branch review against `origin/main` selected 20 paths. Under `src/`, the
+review selected 0 Rust files, inspected 0, and left 17 outside scope.”
+Report manifest inspection and language test results separately. If the
+inventory is unavailable, describe that limit and leave the counts unknown.
 
 Name selected skills, explicit exclusions, blocked or stale requirements,
 unresolved handoffs, untested configurations, emulation boundaries, unexecuted

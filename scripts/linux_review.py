@@ -244,7 +244,7 @@ def inventory() -> EnvironmentInventory:
     for name in ("just", "dprint", "rumdl"):
         expected[name] = command_output([just, "--evaluate", f"{name}_version"]) if just is not None else "unavailable"
     tools: ToolIdentities = {}
-    for name in ("uv", "just", "dprint", "rumdl", "git", "bash", "zsh", "stow", "rustc", "cargo"):
+    for name in ("uv", "just", "dprint", "rumdl", "git", "bash", "zsh", "stow", "jq", "rustc", "cargo"):
         executable = shutil.which(name)
         lines = command_output([executable, "--version"]).splitlines() if executable is not None else []
         identity = next(iter(lines), "unavailable")

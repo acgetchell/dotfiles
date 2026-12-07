@@ -111,6 +111,9 @@ def test_baseline_reports_blockers_before_accepting_and_preserves_only_proved_au
         framework = [entry["worker_input_path"], entry["worker_execution_path"], shared["artifact_path"], shared["source_packet_path"]]
         commands = [
             "sed -n '1,80p' tool.py\nsed -n '1,80p' state.rs",
+            "sed -n '260,277p;501,513p;542,617p' tool.py\nsed -n '1441,$p' state.rs",
+            shlex.join(["jq", "keys", shared["source_packet_path"]]),
+            shlex.join(["jq", ".budget, (.excerpts | length), (.excerpts[0]|keys)", shared["source_packet_path"]]),
             "\n".join(shlex.join(["cat", "--", path]) for path in [*payload["files_inspected"], *payload["nearby_contract_owners"], *framework]),
         ]
         target = dispatch["skill_id"] == "python-cli-review"

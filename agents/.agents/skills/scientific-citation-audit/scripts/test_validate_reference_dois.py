@@ -756,6 +756,16 @@ authors:
     given-names: Adam
 date-released: 2026-09-28
 """
+LA_STACK_POINTERS = [
+    (
+        f"If you use this library in academic work, please cite it using\n[CITATION.cff](CITATION.cff)\n"
+        f'(or GitHub\'s "Cite this repository" feature). Tagged releases are archived on\nZenodo under the\n[all-versions concept DOI](https://doi.org/{SOFTWARE_DOI}).'
+    ),
+    (
+        f"[![DOI](https://zenodo.org/badge/DOI/{SOFTWARE_DOI}.svg)](https://doi.org/{SOFTWARE_DOI})\n"
+        "[![Docs](https://docs.rs/badge.svg)](https://docs.rs/fixture)<br>\n[![CI](https://example.org/ci.svg)](https://example.org/ci)"
+    ),
+]
 SOFTWARE_LINKS = [
     f"[![DOI](https://zenodo.org/badge/DOI/{SOFTWARE_DOI}.svg)](https://doi.org/{SOFTWARE_DOI})",
     f"DOI: [{SOFTWARE_DOI}](https://doi.org/{SOFTWARE_DOI})",
@@ -1367,7 +1377,7 @@ def test_resolver_query_and_fragment_are_separate_from_literal_doi_punctuation()
     assert not entry.label_conflicts
 
 
-@pytest.mark.parametrize("link", SOFTWARE_LINKS)
+@pytest.mark.parametrize("link", [*SOFTWARE_LINKS, *LA_STACK_POINTERS])
 def test_software_link_requires_context_then_matches_explicit_cff(software_citation: SoftwareCitation, link: str) -> None:
     entry = MODULE.extract_entries(link)[0]
     original = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata())
@@ -1394,7 +1404,7 @@ def test_software_pointers_retain_conflicting_publication_dates(software_citatio
 
 
 @pytest.mark.parametrize("claim", ["Wrong, A. " + SOFTWARE_TITLE + ". 2026.", "Getchell. Unrelated science. 2026.", "Getchell. " + SOFTWARE_TITLE + ". 2001."])
-@pytest.mark.parametrize("link", SOFTWARE_LINKS[:2])
+@pytest.mark.parametrize("link", [*SOFTWARE_LINKS[:2], *LA_STACK_POINTERS])
 def test_canonical_software_never_overrides_local_contradictions(software_citation: SoftwareCitation, claim: str, link: str) -> None:
     entry = MODULE.extract_entries(f"{claim}\n{link}")[0]
     result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=software_citation)
@@ -1412,9 +1422,19 @@ def test_canonical_software_rejects_wrong_resolved_identity(software_citation: S
     assert result.status == MODULE.AuditStatus.MISMATCH
 
 
-def test_wrong_linked_doi_cannot_match_canonical_identity(software_citation: SoftwareCitation) -> None:
-    entry = MODULE.extract_entries(SOFTWARE_LINKS[0].replace(SOFTWARE_DOI, "10.1234/wrong"))[0]
+@pytest.mark.parametrize("link", [SOFTWARE_LINKS[0], *LA_STACK_POINTERS])
+def test_wrong_linked_doi_cannot_match_canonical_identity(software_citation: SoftwareCitation, link: str) -> None:
+    entry = MODULE.extract_entries(link.replace(SOFTWARE_DOI, "10.1234/wrong"))[0]
     result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=software_citation)
+    assert result.status == MODULE.AuditStatus.MISMATCH
+
+
+@pytest.mark.parametrize("link", LA_STACK_POINTERS)
+def test_pointer_rejects_wrong_cff_title(tmp_path: Path, link: str) -> None:
+    path = tmp_path / "CITATION.cff"
+    path.write_text(CFF.replace(SOFTWARE_TITLE, "An unrelated title"), encoding="utf-8")
+    entry = MODULE.extract_entries(link)[0]
+    result = MODULE.validate_entry(entry, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(path))
     assert result.status == MODULE.AuditStatus.MISMATCH
 
 

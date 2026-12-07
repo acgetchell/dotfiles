@@ -2,6 +2,5 @@ interface:
   display_name: "Repo Review"
   short_description: "Delegate complete reviews to Review Graph"
   default_prompt: >-
-    As the $repo-review agent, use $review-graph as the sole mixed-surface review
-    coordinator for this complete repository review request, preserving scope and
-    applying fixes only when requested.
+    Use $repo-review and its $review-graph coordinator to review the requested
+    scope. Apply fixes only when requested.

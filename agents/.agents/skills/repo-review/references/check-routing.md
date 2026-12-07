@@ -12,9 +12,14 @@ repository synthesis.
 
 ## Scope Discovery
 
-Default to branch scope. The normal workflow is to make a branch, review the whole branch, and include any staged, unstaged, or untracked work still sitting on top of it.
+Default to the current branch. A bare review request covers the branch changes
+since the merge base, including staged, unstaged and non-ignored untracked files.
 
-Use whole-repo baseline scope when the user explicitly asks for phrases such as "whole-repo baseline", "baseline checkpoint", "clean repo checkpoint", "full repo review as-is", "review everything as it is", "repo-wide audit against a clean repo", or equivalent. In baseline mode, review tracked repository files even when there is no diff.
+Choose scope from what the user wants reviewed. “Review this repo”, “the entire
+repo”, “look over the whole codebase” and “baseline checkpoint” all request a
+repository-wide baseline, including unchanged files. “Review this PR in this
+repo” and “review everything I changed” target the changes. Honor any explicit
+base, path restriction or exclusion. Both scopes default to routine delivery.
 
 Use read-only discovery commands:
 

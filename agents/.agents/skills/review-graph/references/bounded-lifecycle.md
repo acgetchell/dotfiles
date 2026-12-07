@@ -103,8 +103,12 @@ A fresh comprehensive pass requires `review-control` with
 - `targeted_verification_insufficient`: why affected-contract verification cannot
   cover this trigger.
 
-The operation records authorization without scheduling any audits itself. Carry
-the run-wide lifecycle into any replacement plan; it does not grant more repairs.
+The operation records authorization without scheduling any audits itself. Use
+the returned `review_lifecycle` and verified `current_capture_path` in a new
+bootstrap and fresh artifact store after a superseded capture. The earlier
+journal and dispatch set describe the original source. The explicit request
+binds both repository fingerprints. The replacement plan requires fresh judgments.
+The replacement inherits the run-wide repair budget.
 Planning inputs use `review_lifecycle` from that continuation and
 `planning_purpose: comprehensive-restart`; ordinary repair transitions set
 `planning_purpose: repair-verification` themselves. The planner rejects a stopped

@@ -5,6 +5,8 @@ import shlex
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from review_graph_artifact_read import ArtifactRead
+from review_graph_discovery import changed_discovery
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH
 from review_graph_read_provenance import verify_runtime_inputs
@@ -113,7 +115,11 @@ def git_dependency_blockers(record: dict[str, Any]) -> list[dict[str, str]]:
 
 def audit_git_context(record: dict[str, Any]) -> dict[str, Any]:
     """Retain audit-wide dependencies; no unit-specific Git attribution exists."""
-    return {key: record[key] for key in ("git_sensitive", "git_dependencies", "commands_executed", "runtime_inputs", "protocol_commands") if record.get(key)}
+    return {
+        key: record[key]
+        for key in ("git_sensitive", "git_dependencies", "commands_executed", "runtime_inputs", "protocol_commands", "artifact_reads")
+        if record.get(key)
+    }
 
 
 def _inherited_metadata_context(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -130,9 +136,29 @@ def _inherited_metadata_context(record: dict[str, Any]) -> dict[str, Any] | None
     }
 
 
+def _artifact_blockers(record: dict[str, Any], transition: MetadataTransition) -> list[dict[str, str]]:
+    """Keep each verified artifact tied to its original captured source."""
+    blockers = []
+    for raw in record.get("artifact_reads", []):
+        proof = ArtifactRead(**raw)
+        try:
+            proof.verify_source(transition.before)
+            proof.verify_source(transition.after)
+        except ValueError as error:
+            blockers.append({"reason_code": "unproven-source-read", "path": proof.path, "reason": str(error)})
+    return blockers
+
+
 def _metadata_context_blockers(record: dict[str, Any], transition: MetadataTransition) -> list[dict[str, str]]:
     """Identify Git dependencies whose recorded assumptions no longer hold across the metadata transition."""
     blockers = git_dependency_blockers(record)
+    if transition.before.repository_selection_paths != transition.after.repository_selection_paths:
+        blockers.extend(
+            {"reason_code": "unproven-source-read", "command": command, "reason": "The captured path discovery selection changed."}
+            for command in record.get("protocol_commands", [])
+            if changed_discovery(command, transition.before, transition.after)
+        )
+    blockers.extend(_artifact_blockers(record, transition))
     if transition.before.capture_mode == "branch" and transition.before.merge_base == transition.after.merge_base:
         blockers = [
             blocker

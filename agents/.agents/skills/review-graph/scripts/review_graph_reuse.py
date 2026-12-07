@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from typing import Any, Literal, override
 
 from research_repo_tools.evidence import sha256
+from review_graph_artifact_read import ArtifactRead  # noqa: TC002 - serialized dataclass annotations remain available at runtime.
 from review_graph_discovery import SourceDiscovery  # noqa: TC002 - keep saved dataclass annotations available for runtime consumers.
 from review_graph_git_objects import GitPathIdentity, git_object_id, source_tree_id
 from review_graph_integrity import canonical_json
@@ -187,11 +188,15 @@ class AuditInputIdentity:
     inherited_paths: tuple[str, ...] = ()
     inherited_dependency_paths: tuple[str, ...] = ()
     source_discoveries: tuple[SourceDiscovery, ...] = ()
+    artifact_reads: tuple[ArtifactRead, ...] = ()
 
     def verify_discoveries(self, origin: ReviewSourceSnapshot, target: ReviewSourceSnapshot) -> None:
         """Keep every captured selection dependency unchanged across reuse."""
         for discovery in self.source_discoveries:
             discovery.verify_reuse(origin, target)
+        for proof in self.artifact_reads:
+            proof.verify_source(origin)
+            proof.verify_source(target)
 
 
 def audit_inputs_document(inputs: AuditInputIdentity) -> dict[str, Any]:
@@ -199,7 +204,15 @@ def audit_inputs_document(inputs: AuditInputIdentity) -> dict[str, Any]:
     document = asdict(inputs)
     if not inputs.retained_inputs:
         document.pop("retained_inputs")
-    for field in ("runtime_inputs", "protocol_commands", "command_read_paths", "inherited_paths", "inherited_dependency_paths", "source_discoveries"):
+    for field in (
+        "runtime_inputs",
+        "protocol_commands",
+        "command_read_paths",
+        "inherited_paths",
+        "inherited_dependency_paths",
+        "source_discoveries",
+        "artifact_reads",
+    ):
         if not getattr(inputs, field):
             document.pop(field)
     return document
@@ -228,6 +241,16 @@ class ExternalMetadataTransition(_TransitionEndpoints):
         for field in ("branch", "index_fingerprint", "repository_state_fingerprint"):
             before.pop(field)
             after.pop(field)
+        if self.before.capture_mode == "branch" and self.before.repository_selection_paths is not None and self.after.repository_selection_paths is not None:
+            removed = set(self.before.repository_selection_paths) - set(self.after.repository_selection_paths)
+            missing = {path for path, identity in self.before.repository_path_fingerprints if identity == "absent"}
+            if (
+                removed
+                and removed <= missing.intersection(self.before.captured_scope_paths)
+                and self.before.index_fingerprint != self.after.index_fingerprint
+                and self.before.branch == self.after.branch
+            ):
+                before["repository_selection_paths"] = tuple(path for path in self.before.repository_selection_paths if path not in removed)
         if before != after or (self.before.branch, self.before.index_fingerprint) == (self.after.branch, self.after.index_fingerprint):
             msg = "external metadata transition must change only the index or branch, preserving all content, modes, scope, instructions, HEAD, and base"
             raise ValueError(msg)

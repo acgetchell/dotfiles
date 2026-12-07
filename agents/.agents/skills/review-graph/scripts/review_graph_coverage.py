@@ -215,6 +215,7 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
                 inputs.protocol_commands,
                 command_paths,
                 source_discoveries=inputs.source_discoveries,
+                artifact_reads=inputs.artifact_reads,
             )
             try:
                 verify_reuse_inputs(origin, target, unit_inputs, transition)

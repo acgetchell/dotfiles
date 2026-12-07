@@ -30,16 +30,17 @@ RUNTIME_SCHEMA = REFERENCE_ROOT / "schemas" / "runtime-operation-inputs-v1.schem
 def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[str, Any]:
     """Expand choices without inferring authorization, environment, or output policy."""
     require_schema(choices, STARTER_SCHEMA)
-    release = choices.get("preset", "branch") == "baseline-release"
-    mode = "baseline" if release else "branch"
+    preset = choices.get("preset", "branch")
+    release = preset == "baseline-release"
+    mode = "branch" if preset == "branch" else "baseline"
     if capture.get("capture_mode") != mode or not capture.get("captured_scope_paths"):
-        if release:
-            msg = "baseline-release requires a nonempty baseline capture; recapture with --mode baseline"
+        if mode == "baseline":
+            msg = f"{preset} requires a nonempty baseline capture; recapture with --mode baseline"
             raise ValueError(msg)
         msg = "the just-ci starter requires a nonempty branch capture; use --input for other scopes"
         raise ValueError(msg)
-    if release and capture.get("requested_paths"):
-        msg = "baseline-release requires whole-repository capture; remove --path restrictions and recapture with --mode baseline"
+    if mode == "baseline" and capture.get("requested_paths"):
+        msg = f"{preset} requires whole-repository capture; remove --path restrictions and recapture with --mode baseline"
         raise ValueError(msg)
     repository = Path(capture["repository_root"])
     root = Path(choices["artifact_root"])
@@ -66,7 +67,7 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
             msg = f"$.external_artifacts[{index}].path must be absolute and inside artifact_root; use ignored_outputs for repository-relative outputs"
             raise ValueError(msg)
     instructions = set(choices["instruction_paths"])
-    if release and (repository / "AGENTS.md").is_file():
+    if mode == "baseline" and (repository / "AGENTS.md").is_file():
         instructions.add("AGENTS.md")
     return {
         "authorization": choices["authorization"],
@@ -74,7 +75,9 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
         "instruction_paths": sorted(instructions),
         "execution_profile": choices["execution_profile"],
         **(
-            {"release_readiness": True} if release else {"change_target": branch_comparison(["git", "diff", capture["merge_base"]], capture["requested_paths"])}
+            {"release_readiness": release}
+            if mode == "baseline"
+            else {"change_target": branch_comparison(["git", "diff", capture["merge_base"]], capture["requested_paths"])}
         ),
         "routing_overrides": choices.get("routing_overrides", []),
         "captured_path_dispositions": choices.get("captured_path_dispositions", []),
@@ -134,7 +137,7 @@ def starter_preflight(plan: dict[str, Any], choices: dict[str, Any], repository_
 def starter_metrics(capture_path: Path, choices_path: Path, planning: dict[str, Any], preflight: dict[str, Any]) -> dict[str, Any]:
     """Measure serialized inputs and operations, without estimating model cost."""
     return {
-        "preset": "baseline-release" if planning.get("release_readiness") else "branch",
+        "preset": "baseline-release" if planning.get("release_readiness") else planning["capture_mode"],
         "cli_invocations": 1,
         "protocol_operations": ["bootstrap", "preflight-validation"],
         "protocol_operation_count": 2,

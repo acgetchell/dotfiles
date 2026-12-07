@@ -15,8 +15,9 @@ and Windows full setup fail with actionable diagnostics. See the
 [platform overview](../README.md#platform-scope) for the macOS and Linux rebuild
 profiles.
 
-The host must provide Bash, Git, Zsh, GNU Stow, and a native linker. Zsh runs
-the native timing suite and Stow runs the isolated link integration tests.
+The host must provide Bash, Git, Zsh, GNU Stow, jq, and a native linker.
+The offline review tests use jq to inspect review packets. Zsh runs the native
+timing suite and Stow runs the isolated link integration tests.
 Connected setup reads `rust-toolchain.toml` and reuses an active compiler
 that matches the exact pin and its bundled Cargo. For a site module without
 rustup, it checks Cargo against the binary in `$(rustc --print sysroot)/bin`.

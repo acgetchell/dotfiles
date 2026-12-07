@@ -86,7 +86,7 @@ def test_rg_context_options_resolve_only_actual_file_operands(flags: str) -> Non
     assert source_read_operands(f"rg {flags} 'two words' AGENTS.md pyproject.toml") == ("AGENTS.md", "pyproject.toml")
 
 
-@pytest.mark.parametrize("program", ["1p", "1,600p", "-e '12,35p'"])
+@pytest.mark.parametrize("program", ["1p", "1,600p", "-e '12,35p'", "'260,277p;501,513p;542,617p'", "'1441,$p'", "'1,$p'"])
 def test_numeric_sed_selection_is_a_bounded_reader(program: str) -> None:
     assert source_read_operands(f"sed -n {program} 'source file.py'") == ("source file.py",)
 
@@ -138,7 +138,7 @@ def test_multiline_classification_rejects_unknown_or_dependent_commands(command:
         "sed -n '1e id' tool.py",
         "sed -n '1,10p;10q' tool.py",
         "sed -n /pattern/p tool.py",
-        "sed -n '1,$p' tool.py",
+        "sed -n '1,$p;3w output' tool.py",
     ],
 )
 def test_ambiguous_readers_remain_unclassified(command: str) -> None:

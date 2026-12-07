@@ -4,9 +4,9 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from html.entities import html5
-from string import punctuation
+from string import ascii_lowercase, ascii_uppercase, punctuation
 from typing import TYPE_CHECKING
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,6 +28,67 @@ _INLINE_HTML = re.compile(
     r"|<!--(?:>|->|[\s\S]*?-->)|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<![A-Z]+(?:[ \t\n]+[^>]*)?>"
 )
 _HTML_BREAK = re.compile(r"<br(?=[ \t\n/>])", re.ASCII | re.IGNORECASE)
+
+
+DOI_RESOLVER = r"(?ai:https?://(?:dx\.)?doi\.org/)"
+DOI_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
+DISPLAYED_DOI = re.compile(r"(?<![\w/])(?:" + DOI_RESOLVER + r"(?P<path>\S+)|(?P<bare>10\.[0-9]{4,9}/\S+))")
+
+
+@dataclass(frozen=True, slots=True)
+class Doi:
+    """A resolver-path spelling of a DOI. Bare names enter through parse()."""
+
+    value: str
+
+    @property
+    def name(self) -> str:
+        """Return the literal DOI name, decoding the resolver path exactly once."""
+        return unquote(self.value, errors="surrogateescape")
+
+    @property
+    def identity(self) -> str:
+        """Compare DOI spellings across case and URL percent encoding."""
+        return self.name.translate(DOI_CASE)
+
+    @classmethod
+    def parse(cls, raw: str, *, trim_punctuation: bool = False) -> Doi:
+        """Parse a raw DOI-ish string into a non-empty DOI label."""
+        value = raw.strip()
+        resolver = re.match(DOI_RESOLVER, value, flags=re.ASCII | re.IGNORECASE)
+        value = value[resolver.end() :].partition("#")[0].partition("?")[0] if resolver else value.replace("%", "%25")
+        if trim_punctuation:
+            value = trim_raw_url_doi(value)
+        if not value:
+            msg = "DOI label was empty"
+            raise ValueError(msg)
+        if any(char.isspace() for char in value):
+            msg = f"DOI label contains whitespace: {raw!r}"
+            raise ValueError(msg)
+        doi = cls(value)
+        if not doi.name.startswith("10."):
+            msg = f"DOI label must start with '10.': {raw!r}"
+            raise ValueError(msg)
+        return doi
+
+
+def trim_raw_url_doi(value: str) -> str:
+    """Trim punctuation that commonly follows a raw DOI URL in prose."""
+    return value.rstrip(".,;")
+
+
+def trim_prose_doi(value: str) -> str:
+    """Discard sentence punctuation and only surplus trailing closing delimiters."""
+    surplus = {right: value.count(right) - value.count(left) for left, right in ("()", "[]", "{}", "<>")}
+    end = len(value)
+    while end:
+        char = value[end - 1]
+        if surplus.get(char, 0) > 0:
+            surplus[char] -= 1
+        elif char not in ".,;":
+            break
+        end -= 1
+    return value[:end]
 
 
 @dataclass(frozen=True, slots=True)

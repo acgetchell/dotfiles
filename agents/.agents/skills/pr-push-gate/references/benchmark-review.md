@@ -1,0 +1,35 @@
+# Verified benchmark payload review
+
+Use the consumer's pinned RRT and its [large payload procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload).
+Confirm the pre-acquisition consumer policy covers this run. Run the documented
+offline candidate preflight against the clean preparation commit, original
+owner handoff, and independently trusted acquisition and publication digests.
+Derive the one raw path from the verified publication receipt's archive and
+run identity. Stop if preflight fails.
+
+Record the preparation SHA, base ref, base tip and unique merge base before
+starting the local review. Use the supplier's staged inventory comparisons to
+verify every sibling matches the preparation and the raw path matches the base.
+Use a review worktree only where the consumer's local worktree policy permits
+it. If that setup is unavailable, use full local review or hold the push.
+Run the helper below once in the trusted pinned tooling environment. It runs
+the consumer's normal `just review` on the verified staged selection and
+captures its terminal result and exit status directly. Preserve its stderr as
+the review log. The review timeout defaults to 30 minutes. Set
+`--review-timeout SECONDS` to change it. A timeout retains available diagnostics
+and produces no success receipt. Check the provider status before retrying.
+On a consent request, follow the existing paid-review rules
+and hold this gate. Resolve findings under the normal gate.
+
+```sh
+uv run --locked --group tooling python "$SKILLS_ROOT/pr-push-gate/scripts/benchmark_review.py" \
+  --checkout "$checkout" --preparation "$preparation_commit" --owner "$owner" \
+  --acquisition-sha256 "$acquisition_sha256" --publication-sha256 "$publication_sha256" \
+  --review-tree "$review_tree" --base "$base_ref" --base-tip "$base_tip" \
+  >"$receipt" 2>"$review_log"
+```
+
+The helper checks preflight, staged paths, bytes and the base ref in both the preparation checkout
+and review tree before and after review. Its receipt binds that invocation to the original comparison. A moved base, changed input, skipped
+manifest or report, or missing completion blocks the push. Rerun full-tree
+security, CI and required scientific checks on the complete preparation.

@@ -11,13 +11,21 @@ from typing import Any
 import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
+from review_graph_bootstrap import bootstrap_document
 from review_graph_lifecycle import ReviewLifecycle, lifecycle_from_document
 from review_graph_plan import graph_plan_digest, plan_from_document
 from review_graph_reuse import source_snapshot
-from test_support_review_graph import _materialize, _prepare_all_fixture_timing, _sparse_plan
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _prepare_all_fixture_timing, _run_test_git, _sparse_plan
 from test_support_review_graph_evidence import _payload, _save
 from test_support_review_graph_handoffs import _commit_fixture
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _control_args, _control_cli, _control_fixture, _two_repairs
+from test_support_review_graph_lifecycle import (
+    _baseline_mutation_fixture,
+    _control_args,
+    _control_cli,
+    _control_fixture,
+    _mutation_with_audit_source,
+    _two_repairs,
+)
 
 
 def _history_document() -> dict[str, Any]:
@@ -443,3 +451,78 @@ def test_identical_cli_stop_retrieves_original_cancellations_with_new_output(tmp
     assert _control_cli({**request, "reason": "Different stop request"}, args, tmp_path) == 2
     assert "review stopped" in capsys.readouterr().err
     assert args.output.read_bytes() == result_bytes
+
+
+def test_requested_restart_binds_superseded_and_fresh_source(tmp_path: Path) -> None:
+    result, args = _two_repairs(tmp_path)
+    capture = json.loads(args.current_capture.read_bytes())
+    root = Path(capture["repository_root"])
+    git = shutil.which("git")
+    assert git is not None
+    (root / "LICENSE").unlink()
+    _run_test_git(git, "-C", str(root), "add", "LICENSE")
+    (root / "tool.py").write_text("value = 99\n")
+    replacement = _scope_data(git, root, "baseline", None, ())
+    args.current_capture = tmp_path / "fresh.json"
+    args.current_capture.write_text(json.dumps(replacement))
+    request = {
+        **result["lifecycle_input"],
+        "action": "authorize-restart",
+        "artifact_store": str(tmp_path / "restart"),
+        "restart_trigger": {
+            "trigger": "explicit-user-request",
+            "evidence": "Inspect the corrected source afresh.",
+            "targeted_verification_insufficient": "Full reinspection requested.",
+        },
+    }
+    authorized = runtime.review_control(request, args)
+    policy = authorized["review_lifecycle"]
+    assert policy["repairs_completed"] == policy["repair_budget"] == 2
+    restart = policy["comprehensive_restarts"][-1]
+    assert restart["previous_repository_state"] == capture["repository_state_fingerprint"]
+    assert restart["replacement_repository_state"] == replacement["repository_state_fingerprint"]
+    assert policy == asdict(lifecycle_from_document(policy))
+    assert json.loads(Path(authorized["current_capture_path"]).read_bytes()) == replacement
+    template = {**result["fixture_planning_template"], **authorized["restart_planning"]}
+    fresh = plan_from_document(bootstrap_document(replacement, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=root)
+    assert fresh.dispatch_allowed, fresh.blockers
+    destination = tmp_path / "fresh"
+    destination.mkdir()
+    _, dispatches, _ = _materialize(destination, replacement, fresh)
+    assert dispatches["dispatches"]
+    for entry in dispatches["dispatches"]:
+        assert entry["dispatch"]["source_state"] == list(source_snapshot(replacement).source_state)
+        assert not entry["dispatch"].get("coverage_reuse")
+    with pytest.raises(ValueError, match="authorized replacement capture"):
+        plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=root)
+
+
+def test_source_restart_loads_reused_evidence_after_instruction_change(tmp_path: Path) -> None:
+    mutation, _, source = _mutation_with_audit_source(tmp_path, instructions=True)
+    result = runtime.advance_after_mutation(mutation)
+    assert result["new_plan"]["audit_reuse_transitions"]
+    args = _control_args(tmp_path, result)
+    root = Path(mutation["new_capture"]["repository_root"])
+    git = shutil.which("git")
+    assert git is not None
+    (root / "AGENTS.md").write_text("Review the replacement using these new instructions.\n")
+    replacement = _scope_data(git, root, "baseline", None, ())
+    args.current_capture = tmp_path / "changed-instructions.json"
+    args.current_capture.write_text(json.dumps(replacement))
+    historical = Path(source["metadata_path"]).read_bytes()
+    authorized = runtime.review_control(
+        {
+            **result["lifecycle_input"],
+            "action": "authorize-restart",
+            "artifact_store": str(tmp_path / "restart"),
+            "restart_trigger": {
+                "trigger": "explicit-user-request",
+                "evidence": "Review these changes afresh.",
+                "targeted_verification_insufficient": "The instructions changed.",
+            },
+        },
+        args,
+    )
+    assert authorized["restart_planning"]["planning_purpose"] == "comprehensive-restart"
+    assert json.loads(Path(authorized["current_capture_path"]).read_bytes()) == replacement
+    assert Path(source["metadata_path"]).read_bytes() == historical

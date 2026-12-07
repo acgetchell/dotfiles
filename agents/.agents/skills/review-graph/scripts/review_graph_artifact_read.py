@@ -1,0 +1,258 @@
+"""Inspect captured archives, removed comparison blobs and locked Cargo manifests."""
+
+import argparse
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tarfile
+import tomllib
+import zlib
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from review_graph_git_objects import GitPathIdentity, git_object_id
+from review_graph_handoffs import _literal_words
+from review_graph_integrity import digest_bytes
+from review_graph_session import runtime_command, verify_current_snapshot
+
+if TYPE_CHECKING:
+    from review_graph_reuse import ReviewSourceSnapshot
+
+_ARTIFACT_ERRORS = (ValueError, OSError, RuntimeError, KeyError, IndexError, TypeError, EOFError, zlib.error, tarfile.TarError)
+
+
+@dataclass(frozen=True)
+class ArtifactRead:
+    """Compiler-derived identity of one inspection and its captured source dependency."""
+
+    operation: str
+    path: str
+    identity: str
+    comparison: str | None = None
+
+    def verify_source(self, snapshot: ReviewSourceSnapshot) -> None:
+        """Check the captured path and comparison again before transferring evidence."""
+        identity = _source_identity(snapshot, self.operation, self.path)
+        if self.operation == "removed-blob":
+            if identity != "absent" or self.comparison != (snapshot.merge_base or snapshot.head):
+                msg = "removed file or its comparison changed"
+                raise ValueError(msg)
+        elif identity != self.identity:
+            msg = "artifact read differs from captured source"
+            raise ValueError(msg)
+
+
+def _git_bytes(root: Path, *args: str) -> bytes:
+    """Inspect literal metadata or immutable objects without replacement refs."""
+    from capture_scope import _run_git  # noqa: PLC0415 - capture and evidence modules initialize each other.
+
+    git = shutil.which("git")
+    if git is None:
+        msg = "artifact inspection requires Git"
+        raise ValueError(msg)
+    return _run_git(git, root, ("--no-replace-objects", *args))
+
+
+def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str) -> str:
+    """Resolve the selected side of the capture, including an absent index entry."""
+    if operation not in {"archive-list", "cargo-manifest", "removed-blob"}:
+        msg = "unsupported artifact operation"
+        raise ValueError(msg)
+    paths = dict(snapshot.repository_path_fingerprints)
+    if path not in paths or (operation != "cargo-manifest" and path not in snapshot.captured_scope_paths):
+        msg = "artifact read requires a captured path in scope"
+        raise ValueError(msg)
+    if snapshot.capture_mode != "staged":
+        if path in snapshot.repository_symlink_paths:
+            msg = "artifact read requires a captured path without symlink traversal"
+            raise ValueError(msg)
+        return paths[path]
+
+    index = _git_bytes(Path(snapshot.repository_root), "ls-files", "--stage", "-z")
+    if sha256(index).hexdigest() != snapshot.index_fingerprint:
+        msg = "index no longer matches the staged capture"
+        raise ValueError(msg)
+    for record in index.split(b"\0"):
+        metadata, _, filename = record.partition(b"\t")
+        if filename == os.fsencode(path):
+            mode, oid, stage = metadata.decode("ascii").split()
+            if stage != "0":
+                msg = "artifact read requires a resolved index entry"
+                raise ValueError(msg)
+            return GitPathIdentity("sha1" if len(oid) == 40 else "sha256", mode, oid).serialize()
+    return "absent"
+
+
+def _regular_bytes(path: Path) -> bytes:
+    """Read only regular files at canonical absolute paths."""
+    from review_graph_control import read_control_file  # noqa: PLC0415 - use the runtime's descriptor-based regular-file reader.
+
+    return read_control_file(path)
+
+
+def _captured_bytes(snapshot: ReviewSourceSnapshot, operation: str, path: str) -> tuple[ArtifactRead, bytes]:
+    """Check the same bytes used by the reader against the captured Git object."""
+    proof = ArtifactRead(operation, path, _source_identity(snapshot, operation, path))
+    entry = GitPathIdentity.parse(proof.identity)
+    if entry.mode not in {"100644", "100755"}:
+        msg = "artifact read requires a captured regular file"
+        raise ValueError(msg)
+    root = Path(snapshot.repository_root)
+    data = _git_bytes(root, "cat-file", "blob", entry.object_id) if snapshot.capture_mode == "staged" else _regular_bytes(root / path)
+    if git_object_id("blob", data, entry.algorithm) != entry.object_id:
+        msg = "artifact bytes differ from captured regular file"
+        raise ValueError(msg)
+    return proof, data
+
+
+def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
+    """Match the installed manifest byte-for-byte with its checksum-verified crate member."""
+    if path.name != "Cargo.toml" or path.parents[2].name != "src":
+        msg = "expected a Cargo registry src manifest"
+        raise ValueError(msg)
+    manifest = _regular_bytes(path)
+    package = tomllib.loads(manifest.decode())["package"]
+    name, version = package["name"], package["version"]
+    directory = f"{name}-{version}"
+    if path.parent.name != directory or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        msg = "registry directory differs from manifest package"
+        raise ValueError(msg)
+    entries = tomllib.loads(lock.decode()).get("package")
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        msg = "Cargo.lock requires an array of package tables"
+        raise ValueError(msg)
+    crates = [
+        item
+        for item in entries
+        if item.get("name") == name and item.get("version") == version and item.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
+    ]
+    archive = path.parents[3] / "cache" / path.parents[1].name / (directory + ".crate")
+    data = _regular_bytes(archive)
+    digest = digest_bytes(data)
+    if len(crates) != 1 or digest != "sha256:" + str(crates[0].get("checksum")):
+        msg = "crate archive differs from captured crates.io lock entry"
+        raise ValueError(msg)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        members = [member for member in tar if member.name == directory + "/Cargo.toml"]
+        if len(members) != 1 or not members[0].isreg() or members[0].size != len(manifest):
+            msg = "crate requires one matching regular Cargo.toml"
+            raise ValueError(msg)
+        reader = tar.extractfile(members[0])
+        if reader is None or reader.read() != manifest:
+            msg = "installed manifest differs from the verified archive member"
+            raise ValueError(msg)
+    return manifest, {str(archive): digest, str(path): digest_bytes(manifest)}
+
+
+def _removed(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, bytes]:
+    """Read an immutable literal comparison blob without Git replacement refs or filters."""
+    comparison = snapshot.merge_base or snapshot.head
+    proof = ArtifactRead("removed-blob", path, "", comparison)
+    proof.verify_source(snapshot)
+    root = Path(snapshot.repository_root)
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", comparison):
+        msg = "comparison requires Git and a full immutable commit ID"
+        raise ValueError(msg)
+    record = _git_bytes(root, "ls-tree", "-z", comparison, "--", path)
+    metadata, _, filename = record.partition(b"\t")
+    if filename != os.fsencode(path) + b"\0" or not re.fullmatch(rb"100(?:644|755) blob [0-9a-f]+", metadata):
+        msg = "comparison path must identify one regular blob"
+        raise ValueError(msg)
+    mode, _, oid = metadata.decode().split()
+    entry = GitPathIdentity("sha1" if len(comparison) == 40 else "sha256", mode, oid)
+    content = _git_bytes(root, "cat-file", "blob", oid)
+    if git_object_id("blob", content, entry.algorithm) != oid:
+        msg = "comparison blob bytes differ from its object ID"
+        raise ValueError(msg)
+    return ArtifactRead("removed-blob", path, entry.serialize(), comparison), content
+
+
+def inspect_artifact(capture: str, state: str, operation: str, path: str) -> tuple[ArtifactRead, dict[str, str], str | list[str] | dict[str, str]]:
+    """Use a verified capture for both display and compiler-side reconstruction."""
+    from review_graph_reuse import source_snapshot  # noqa: PLC0415 - source identities carry these proofs.
+
+    data = _regular_bytes(Path(capture))
+    snapshot = source_snapshot(json.loads(data))
+    snapshot.verify()
+    if ",".join(snapshot.source_state) != state:
+        msg = "artifact reader capture differs from dispatch"
+        raise ValueError(msg)
+    bindings = {capture: digest_bytes(data)}
+    if operation == "removed-blob":
+        proof, content = _removed(snapshot, path)
+        try:
+            return proof, bindings, content.decode("utf-8")
+        except UnicodeDecodeError:
+            return proof, bindings, {"encoding": "base64", "data": base64.b64encode(content).decode("ascii")}
+    elif operation == "cargo-manifest":
+        proof, lock = _captured_bytes(snapshot, operation, "Cargo.lock")
+        content, external = _cargo_manifest(lock, Path(path))
+        bindings.update(external)
+    elif operation == "archive-list":
+        proof, content = _captured_bytes(snapshot, operation, path)
+        with tarfile.open(fileobj=io.BytesIO(content), mode="r:*") as archive:
+            return proof, bindings, [member.name for member in archive]
+    else:
+        msg = "unsupported artifact operation"
+        raise ValueError(msg)
+    return proof, bindings, content.decode("utf-8")
+
+
+def artifact_command(dispatch: dict[str, Any]) -> list[str]:
+    """Use the same dispatch-owned before observation as path discovery."""
+    if discovery := dispatch.get("source_discovery"):
+        # Preserve the frozen runner, script directory and capture arguments.
+        prefix = discovery["command"]
+        return [*prefix[:-5], str(Path(prefix[-5]).with_name("review_graph_artifact_read.py")), *prefix[-4:]]
+    path = dispatch["audit_observations"]["before"]["capture_path"]
+    return runtime_command(Path(__file__), "--capture", path, "--source-state", ",".join(dispatch["source_state"]))
+
+
+def bind_artifact_read(command: str, dispatch: dict[str, Any]) -> tuple[ArtifactRead, dict[str, str]] | None:
+    """Unknown or unverifiable inspection attempts remain conservative ledger entries."""
+    if "review_graph_artifact_read.py" not in command or not dispatch.get("artifact_read_command"):
+        return None
+    try:
+        words = _literal_words(command)
+        prefix = artifact_command(dispatch)
+        if prefix != dispatch["artifact_read_command"] or words[: len(prefix)] != prefix:
+            return None
+        match words[len(prefix) :]:
+            case ["--", operation, path] | [operation, "--", path]:
+                pass
+            case [operation, path] if not path.startswith("-") or path == "-":
+                pass
+            case _:
+                return None
+        proof, inputs, _ = inspect_artifact(prefix[-3], prefix[-1], operation, path)
+    except _ARTIFACT_ERRORS:
+        return None
+    return proof, inputs
+
+
+def main() -> int:
+    """Print the verified identity alongside exactly what the specialist reads."""
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--capture", required=True)
+    parser.add_argument("--source-state", required=True)
+    parser.add_argument("operation", choices=("archive-list", "removed-blob", "cargo-manifest"))
+    parser.add_argument("path")
+    args = parser.parse_args()
+    try:
+        verify_current_snapshot()
+        proof, inputs, output = inspect_artifact(args.capture, args.source_state, args.operation, args.path)
+        print(json.dumps({"proof": asdict(proof), "inputs": inputs, "result": output}, ensure_ascii=True))
+    except _ARTIFACT_ERRORS as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

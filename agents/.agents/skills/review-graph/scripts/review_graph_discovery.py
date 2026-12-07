@@ -115,6 +115,40 @@ def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...]
     return SourceDiscovery(query.paths, query.globs, query.select(snapshot)), digest
 
 
+def _selectors(args: list[str]) -> SourceDiscovery | None:
+    """Parse the native reader's literal selector arguments."""
+    if len(args) % 2 or any(args[index] not in {"--path", "--glob"} for index in range(0, len(args), 2)):
+        return None
+    paths = tuple(args[index + 1] for index in range(0, len(args), 2) if args[index] == "--path")
+    globs = tuple(args[index + 1] for index in range(0, len(args), 2) if args[index] == "--glob")
+    try:
+        query = SourceDiscovery(paths or (".",), globs, ())
+        query.verify()
+    except ValueError:
+        # Failed selector attempts remain in the ledger without being bound.
+        # Capture and integrity failures below must still reject compilation.
+        return None
+    return query
+
+
+def changed_discovery(command: str, before: ReviewSourceSnapshot, after: ReviewSourceSnapshot) -> bool:
+    """Re-evaluate a compiler-bound native ledger entry when Git membership changes."""
+    for line in command.splitlines():
+        if "review_graph_discovery.py" not in line:
+            continue
+        try:
+            words = _literal_words(line)
+        except ValueError:
+            # The compiler only binds native discovery when this literal parse succeeds.
+            continue
+        for index, arg in enumerate(words):
+            if Path(arg).name == "review_graph_discovery.py" and words[index + 1 : index + 5 : 2] == ["--capture", "--source-state"]:
+                selectors = _selectors(words[index + 5 :])
+                if selectors is None or selectors.select(before) != selectors.select(after):
+                    return True
+    return False
+
+
 def bind_discovery(command: str, dispatch: dict[str, Any]) -> tuple[SourceDiscovery, tuple[str, str]] | None:
     """Return the bound selection and its capture path and digest for a recognized command.
 
@@ -131,21 +165,14 @@ def bind_discovery(command: str, dispatch: dict[str, Any]) -> tuple[SourceDiscov
     if words[: len(context["command"])] != context["command"]:
         return None
     args = words[len(context["command"]) :]
-    if len(args) % 2 or any(args[index] not in {"--path", "--glob"} for index in range(0, len(args), 2)):
-        return None
-    paths = tuple(args[index + 1] for index in range(0, len(args), 2) if args[index] == "--path")
-    globs = tuple(args[index + 1] for index in range(0, len(args), 2) if args[index] == "--glob")
-    try:
-        SourceDiscovery(paths or (".",), globs, ()).verify()
-    except ValueError:
-        # Failed selector attempts remain in the ledger without being bound.
-        # Capture and integrity failures below must still reject compilation.
+    selectors = _selectors(args)
+    if selectors is None:
         return None
     capture_path = context["capture_path"]
     if not isinstance(capture_path, str):
         msg = "source discovery capture_path must be a string"
         raise TypeError(msg)
-    query, digest = load_discovery(Path(capture_path), tuple(dispatch["source_state"]), paths, globs)
+    query, digest = load_discovery(Path(capture_path), tuple(dispatch["source_state"]), selectors.paths, selectors.globs)
     return query, (capture_path, digest)
 
 

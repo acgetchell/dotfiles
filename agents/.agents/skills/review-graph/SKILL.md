@@ -31,8 +31,10 @@ instructions/references, and lazy schema/provenance access. Coordinator executio
 
 ## Capture And Authorization
 
-- Honor repository instructions and explicit scope/base/exclusions; otherwise
-  capture branch scope.
+- Honor repository instructions, scope, base and exclusions. Default to branch.
+  When the repository itself is the review target (“review this repo”), capture
+  baseline. Enable release readiness when requested. Report bootstrap
+  `review_scope` before dispatch and specialist source coverage and scope at delivery.
 - Run `capture_scope.py` before routing and after each authorized repair batch.
 - Bootstrap capture and template with
   `review_graph_bootstrap.py`; follow its compact receipt and `next_command`.

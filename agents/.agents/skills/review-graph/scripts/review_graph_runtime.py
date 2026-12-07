@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, assert_never, cast
 
 from capture_scope import captured_head_changes
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes
+from review_graph_artifact_read import ArtifactRead, artifact_command
 from review_graph_bench import benchmark_identity, benchmark_recipes, equivalent_recipe
 from review_graph_bootstrap import bootstrap_document, recapture_selection
 from review_graph_commit import (
@@ -80,7 +81,7 @@ from review_graph_instruction_delta import reconcile_instructions, retained_inpu
 from review_graph_instructions import instruction_context, instruction_preflight, read_demand
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_isolation import ISOLATION_INSTRUCTIONS, IsolationPublicationError, IsolationViolationError, forbidden_artifacts, isolation_violations
-from review_graph_lifecycle import ComprehensiveRestart, RepairBudgetExtension, ReviewLifecycle, lifecycle_from_document
+from review_graph_lifecycle import ComprehensiveRestart, RepairBudgetExtension, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_metrics import projected_waves, source_demand
 from review_graph_path_inventory import captured_path_inventory, dependency_paths
 from review_graph_phases import pending_validation_barrier, phase_accounting, require_validation_barrier, validate_validation_barrier
@@ -189,7 +190,7 @@ from review_graph_reuse import (
 )
 from review_graph_scheduling import select_execution_lanes
 from review_graph_schema import SchemaDiagnostic, SchemaValidationError, require_schema, require_schema_definition
-from review_graph_scope import excluded_paths, partial_coverage_units, scope_exclusions, validate_partial_obligations
+from review_graph_scope import capture_summary, excluded_paths, partial_coverage_units, scope_exclusions, specialist_inspections, validate_partial_obligations
 from review_graph_session import current_execution_context, runtime_command, verify_current_snapshot, verify_snapshot
 from review_graph_source_change import verify_live_source
 from review_graph_source_index import navigation_bytes, source_excerpt
@@ -1037,6 +1038,7 @@ def _compiled_audit_inputs(dispatch: dict[str, Any], payload: dict[str, Any]) ->
         return None
     bound = bind_runtime_reads(dispatch, payload)
     runtime_inputs, protocol_commands, discoveries = bound.inputs, bound.commands, bound.discoveries
+    artifact_reads = bound.artifacts
     context = _reconciled_coverage(dispatch, payload)
     inherited = reused_paths(context)
     if inherited and context is not None:
@@ -1045,6 +1047,7 @@ def _compiled_audit_inputs(dispatch: dict[str, Any], payload: dict[str, Any]) ->
         if isinstance(original, ReviewEvidenceExpectation) and original.audit_input_identity is not None:
             runtime_inputs = tuple(sorted(set(runtime_inputs) | set(original.audit_input_identity.runtime_inputs)))
             discoveries = tuple(dict.fromkeys((*discoveries, *original.audit_input_identity.source_discoveries)))
+            artifact_reads = tuple(dict.fromkeys((*artifact_reads, *original.audit_input_identity.artifact_reads)))
     instruction_paths = _text_list(dispatch, "instruction_paths")
     instruction_digests = tuple((path, _file_identity_digest(path)) for path in instruction_paths)
     if "instruction_digests" in dispatch and instruction_digests != _string_pairs(dispatch, "instruction_digests"):
@@ -1062,6 +1065,7 @@ def _compiled_audit_inputs(dispatch: dict[str, Any], payload: dict[str, Any]) ->
         inherited,
         reused_dependency_paths(context),
         discoveries,
+        artifact_reads,
     )
 
 
@@ -1955,6 +1959,7 @@ def _audit_input_identity(raw: object) -> AuditInputIdentity | None:
         _string_tuple(raw, "inherited_paths") if "inherited_paths" in raw else (),
         _string_tuple(raw, "inherited_dependency_paths") if "inherited_dependency_paths" in raw else (),
         tuple(SourceDiscovery.parse(item) for item in raw.get("source_discoveries", [])),
+        tuple(ArtifactRead(**item) for item in raw.get("artifact_reads", [])),
     )
 
 
@@ -4809,6 +4814,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             if observations := audit_observations(common, worker_payload_contract_path):
                 common["audit_observations"] = observations
                 common["source_discovery"] = discovery_context(common)
+                common["artifact_read_command"] = artifact_command(common)
             common["fresh_context_forbidden_artifacts"] = sorted(
                 {
                     *forbidden_artifacts(node.node_id, isolation_entries),
@@ -6588,7 +6594,7 @@ def _begin_repair_result(  # noqa: PLR0913 - explicit source, journal and author
     }
 
 
-def _review_control_locked(  # noqa: PLR0913
+def _review_control_locked(  # noqa: C901, PLR0913 - serialize source, budget, and journal admission decisions.
     document: dict[str, Any],
     args: argparse.Namespace,
     *,
@@ -6622,7 +6628,12 @@ def _review_control_locked(  # noqa: PLR0913
         policy, parent_result = _extension_base(policy, marker)
     events, state, _head = read_execution_journal(args.journal, plan=plan, source_state=_state(document, "source_state"))
     active = sorted(node_id for node_id, status in state.items() if status == "in-flight")
-    if action != "stop" and source_snapshot(capture).source_state != _current_metadata_state(document):
+    previous_state = _current_metadata_state(document)
+    replacement = source_snapshot(capture).source_state
+    source_restart = action == "authorize-restart" and document["restart_trigger"]["trigger"] == "explicit-user-request" and replacement != previous_state
+    if source_restart:
+        verify_live_source(capture)
+    elif action != "stop" and replacement != previous_state:
         msg = "review control requires the current reviewed capture before authorizing more work"
         raise ValueError(msg)
     if (
@@ -6636,10 +6647,17 @@ def _review_control_locked(  # noqa: PLR0913
         msg = "review control extension requires quiescent execution"
         raise ValueError(msg)
     policy = _updated_review_control_policy(document, policy)
+    if source_restart:
+        restart = SourceRestart(
+            **asdict(policy.comprehensive_restarts[-1]), previous_repository_state=previous_state[2], replacement_repository_state=replacement[2]
+        )
+        policy = replace(policy, comprehensive_restarts=(*policy.comprehensive_restarts[:-1], restart))
     if action == "extend-budget":
         binding = require_run_control(policy.run_control)
         policy = replace(policy, run_control=extend_run_control(binding, asdict(policy), parent_result=parent_result))
-    _sources, records = _accepted_journal_sources(plan, _state(document, "source_state"), events, entries, include_blocked=True)
+    _sources, records = _accepted_journal_sources(
+        plan, _state(document, "source_state"), events, entries, include_blocked=True, check_current_inputs=not source_restart
+    )
     result = {
         "status": "stopped" if policy.stop_reason is not None else action,
         "review_lifecycle": asdict(policy),
@@ -6712,6 +6730,9 @@ def _publish_review_control(  # noqa: PLR0913
         lifecycle_input=lifecycle,
         dispatch_set=dispatches,
     )
+    if document["action"] == "authorize-restart" and source_snapshot(capture).source_state != _current_metadata_state(document):
+        result["restart_planning"] = {"planning_purpose": "comprehensive-restart", "review_lifecycle": result["review_lifecycle"]}
+        result["next_action"] = "Bootstrap current_capture_path with restart_planning and current routing in a fresh artifact store."
     result_identity = digest_json(result)
     retained = {"schema_version": 1, "request_identity": request_identity, "result_identity": result_identity, "result": result}
     outputs = {
@@ -7763,13 +7784,14 @@ def _explicit_synthesis_reuse_sources(
     return sources
 
 
-def _accepted_journal_sources(
+def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input checks are independent choices.
     plan: GraphPlan,
     source_state: tuple[str, str, str],
     events: tuple[dict[str, Any], ...],
     entries: dict[str, dict[str, Any]],
     *,
     include_blocked: bool = False,
+    check_current_inputs: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], list[EvidenceRecord]]:
     """Recover verified source paths and records for accepted nodes and optionally include blocked nodes."""
     state, _head = _fold_execution_journal(plan, source_state, events)
@@ -7791,7 +7813,7 @@ def _accepted_journal_sources(
         if record is not None:
             records.append(record)
         sources[node.node_id] = source
-    for source in _verified_reused_sources(plan, source_state):
+    for source in _verified_reused_sources(plan, source_state, check_current_inputs=check_current_inputs):
         _kind, _expectation, _evidence, _content, record = _load_evidence_source(source, require_normalized=True)
         if record is not None:
             records.append(record)
@@ -7812,7 +7834,7 @@ def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str
     current_source_state = _state(document, "current_source_state")
     if current_source_state != _current_metadata_state(document):
         msg = "next-ready current recapture differs from the plan-bound source state"
-        raise ValueError(msg)
+        raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
     reused_sources = _verified_reused_sources(plan, source_state)
     state, head_digest = _fold_execution_journal(plan, source_state, journal_events)
     dispatches = _dispatches_by_node(dispatch_set, plan=plan, source_state=source_state)
@@ -9190,13 +9212,24 @@ def _proof_limitations(plan: GraphPlan) -> list[dict[str, Any]]:
     return [{**asdict(MissingIntermediateCapture()), "repair_epochs": list(epochs)}] if epochs else []
 
 
+def _delivery_scope(document: dict[str, Any], snapshot: ReviewSourceSnapshot | None, records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Report implementation coverage against the verified current repository inventory."""
+    if capture := document.get("delivery_capture"):
+        snapshot = source_snapshot(capture)
+        snapshot.verify()
+        if snapshot.source_state != _current_metadata_state(document):
+            msg = "delivery scope differs from the current reviewed capture"
+            raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+    return {"review_scope": capture_summary(asdict(snapshot), specialist_inspections(records))} if snapshot is not None else {}
+
+
 def report_delivery(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, PLR0915 - preserve separate typed evidence, source and plan admission gates.
     """Report verified current evidence and outstanding work without certifying a proof."""
     plan = _graph_plan(document["plan"])
     state = _state(document, "source_state")
     if _state(document, "current_source_state") != _current_metadata_state(document):
         msg = "delivery report requires the current reviewed capture"
-        raise ValueError(msg)
+        raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
     records = []
     rejected = []
     for source in _evidence_sources(document, plan):
@@ -9270,6 +9303,7 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, 
     return {
         "schema_version": 1,
         "status": "reported",
+        **_delivery_scope(document, current_snapshot, records),
         "delivery_profile": "routine",
         "graph_proof_status": "not-certified",
         "proof_limitations": _proof_limitations(plan),
@@ -9766,13 +9800,7 @@ def _next_ready_from_files(document: dict[str, Any], args: argparse.Namespace) -
         raise TypeError(msg)
     plan = _graph_plan(raw_plan)
     source_state = _state(document, "source_state")
-    capture = _read_json_object(args.current_capture)
-    document = {**document, "journal_path": str(args.journal)}
-    document["current_source_state"] = [
-        capture.get("scope_fingerprint"),
-        capture.get("captured_worktree_fingerprint"),
-        capture.get("repository_state_fingerprint"),
-    ]
+    document = _with_current_capture({**document, "journal_path": str(args.journal)}, args.current_capture)
     journal_events, _state_view, _head_digest = read_execution_journal(args.journal, plan=plan, source_state=source_state)
     result = next_ready_nodes(document, journal_events=journal_events, dispatch_set=_read_json_object(args.dispatches))
     if not getattr(args, "compact", False):
@@ -9794,7 +9822,7 @@ def _next_ready_from_files(document: dict[str, Any], args: argparse.Namespace) -
     return compact
 
 
-def _with_current_capture(document: dict[str, Any], capture_path: Path) -> dict[str, Any]:
+def _with_current_capture(document: dict[str, Any], capture_path: Path, *, for_delivery: bool = False) -> dict[str, Any]:
     """Return a copy of the input with the current capture's three source fingerprints."""
     capture = _read_json_object(capture_path)
     output = dict(document)
@@ -9803,12 +9831,16 @@ def _with_current_capture(document: dict[str, Any], capture_path: Path) -> dict[
         capture.get("captured_worktree_fingerprint"),
         capture.get("repository_state_fingerprint"),
     ]
+    if "repository_state_format" in capture and tuple(output["current_source_state"]) != _current_metadata_state(document):
+        verify_live_source(capture)
+    if for_delivery and "repository_state_format" in capture:
+        output["delivery_capture"] = capture
     return output
 
 
-def _finalize_document_from_files(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+def _finalize_document_from_files(document: dict[str, Any], args: argparse.Namespace, *, for_delivery: bool = False) -> dict[str, Any]:
     """Bind finalization to the current capture and any supplied journal and dispatch evidence."""
-    output = _with_current_capture(document, args.current_capture)
+    output = _with_current_capture(document, args.current_capture, for_delivery=for_delivery)
     if args.journal is not None:
         output["journal_path"] = str(args.journal)
     if (args.dispatches is None) != (args.journal is None):
@@ -10186,7 +10218,7 @@ def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -
     if args.operation == "next-ready":
         return _next_ready_from_files(document, args)
     if args.operation == "report-delivery":
-        return report_delivery(_finalize_document_from_files(document, args))
+        return report_delivery(_finalize_document_from_files(document, args, for_delivery=True))
     return finalize_proof(_finalize_document_from_files(document, args))
 
 

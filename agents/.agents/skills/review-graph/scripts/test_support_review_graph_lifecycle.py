@@ -316,6 +316,7 @@ def _two_repairs(tmp_path: Path) -> tuple[dict[str, Any], Namespace]:
         )
         lifecycle = result["lifecycle_input"]
         capture = new_capture
+    result["fixture_planning_template"] = template
     return result, _control_args(tmp_path, result)
 
 

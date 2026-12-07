@@ -11,7 +11,7 @@
     "execution_prerequisites"
   ],
   "properties": {
-    "preset": {"enum": ["branch", "baseline-release"], "default": "branch"},
+    "preset": {"enum": ["branch", "baseline", "baseline-release"], "default": "branch"},
     "schema_version": {"const": 1, "type": "integer"},
     "authorization": {"enum": ["review-only", "review-and-fix"]},
     "consulted_routers": {"$ref": "#/$defs/stringArray"},

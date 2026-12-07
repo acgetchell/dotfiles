@@ -1,7 +1,10 @@
 # Scholarly DOI Reconciliation
 
-Use only for completed DOI checks whose titles and authors match and whose
-publication years disagree with primary publisher or journal archive records.
+Use this workflow for three discrepancies in completed DOI checks. A conflicting
+publication year requires matching title and authors. A deposited family-name
+error requires a primary author or publisher record confirming the complete
+local title and author. Missing issuer and year for a standard requires
+edition-specific evidence from the standards body.
 This is a reviewer judgment backed by retained evidence, not automatic publisher
 authentication. Inspect the primary URL, DOI, edition, title, authors, and date
 before recording the disposition. Network failures and identity mismatches
@@ -46,14 +49,34 @@ exactly one disposition. A check has this shape:
 The enclosing resolution requires `reason` and `checks`. Paths and excerpts in
 this example are placeholders. Save actual primary text or HTML outside the
 repository; the digest binds its exact bytes. The excerpt must occur in those
-bytes after HTML/punctuation normalization and support all the extracted fields.
-The verifier requires strong title overlap, all resolved authors, a year-only
+bytes after HTML decoding and whitespace normalization and support all the extracted fields.
+The year disposition requires strong title overlap, all resolved authors, a year-only
 checker disagreement, and the primary year present in the captured local entry.
-It does not approve corrections to titles, authors, DOI identities, or editions.
 `resolver_field` defaults to `resolved_year`. When the selected year agrees with
 the bibliography but other resolver publication fields conflict, name the
 disagreeing `issued`, `published-print`, `published`, or `published-online` field
-and its retained value. The local and disputed years must differ.
+and its retained value. The selected resolver field must contain the disputed year. The local and disputed years must differ.
+
+For an author-only mismatch caused by a deposited family name containing
+part of the given name, use `field: family-name` and
+`disposition: retain-local-family-name`. Give the exact deposited family
+as `resolver_value`. Retain the author's or publisher's primary record with
+the full name and compare it with the local family-first citation.
+
+For an insufficient-context standards record missing both corporate author
+and year, use `field: issuer-year`, `disposition: retain-local-issuer-year`,
+and JSON null for `resolver_value`. Use `authority: standards-body` and put the
+corroborated issuing body in `authors`. Both variants require a retained primary
+excerpt supporting the same work, title, author and publication year. When a
+primary listing omits the DOI, bind the captured DOI and resolved title to the
+same journal in the bibliography and author listing. For an IEEE standard,
+retain the designation and explicitly published year from the standards body.
+If that excerpt omits the DOI, include an additional publisher or standards-body
+citation under `primary_record.edition_record`. Set its `authority` to `publisher`
+or `standards-body`. Provide its HTTPS `url`, absolute `path`, SHA-256 `digest`,
+and a verbatim `excerpt` pairing the complete DOI
+with the exact IEEE designation and edition. Obtain this record independently
+of the local bibliography. A missing cross-reference leaves the occurrence open.
 
 New checker JSON retains the Markdown bytes. `compile-node` binds them to the
 validator's source capture and retains the capture in metadata. For a historical

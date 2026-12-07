@@ -108,9 +108,26 @@ class ComprehensiveRestart:
     @classmethod
     def from_document(cls, raw: Any) -> ComprehensiveRestart:
         """Parse the restart category and detach its evidence from raw input."""
+        if isinstance(raw, dict) and set(raw) == set(SourceRestart.__dataclass_fields__):
+            return SourceRestart(**raw)
         if not isinstance(raw, dict) or set(raw) != {"trigger", "evidence", "targeted_verification_insufficient"}:
             raise ValueError(_RESTART_ERROR)
         return cls(raw["trigger"], raw["evidence"], raw["targeted_verification_insufficient"])
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRestart(ComprehensiveRestart):
+    """Bind an explicit reinspection to both complete repository fingerprints."""
+
+    previous_repository_state: str
+    replacement_repository_state: str
+
+    def __post_init__(self) -> None:
+        """Require distinct complete identities and the original explicit request."""
+        ComprehensiveRestart.__post_init__(self)
+        identities = (self.previous_repository_state, self.replacement_repository_state)
+        if self.trigger != "explicit-user-request" or len(set(identities)) != 2 or any(re.fullmatch(r"[a-f0-9]{64}", item) is None for item in identities):
+            raise ValueError(_RESTART_ERROR)
 
 
 @dataclass(frozen=True)

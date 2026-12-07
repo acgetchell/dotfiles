@@ -1,0 +1,207 @@
+"""Offline composition tests with a staged selection and recorded review outcomes."""
+
+import json
+import sys
+from argparse import Namespace
+from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
+from typing import Any
+
+import pytest
+from benchmark_review import _completed_review, main, reconcile_review
+from research_repo_tools.candidate_reuse import CandidatePreflight
+from research_repo_tools.evidence import sha256
+from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
+
+
+def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: Path, sibling: str, change: str) -> list[tuple[str, ...]]:
+    """Return the recorded outcome from precisely the normal review invocation."""
+    calls: list[tuple[str, ...]] = []
+    reviewed = [] if change == "skipped-sibling" else [sibling]
+    terminal = {
+        "type": "rrt_review_result",
+        "schema": "research-repo-tools/review-result/v1",
+        "status": "completed",
+        "findings": 0,
+        "reused": False,
+        "skipped": False,
+        "reviewed_files": reviewed,
+        "unreviewed_files": [sibling] if change == "skipped-sibling" else [],
+    }
+
+    def recorded_run(program: str, args: tuple[str, ...], **kwargs: Any) -> CompletedProcess[bytes]:
+        if program != "just":
+            return run_command_bytes(program, args, **kwargs)
+        calls.append(args)
+        assert args == ("review", "base")
+        assert kwargs["cwd"] == tree
+        assert kwargs["input"] == b""
+        assert kwargs["timeout"] == 240
+        if change == "checkout-base-during":
+            run_command_bytes("git", ("-C", str(checkout), "update-ref", "refs/heads/base", "HEAD"))
+        if change == "changed-during":
+            (tree / sibling).write_text("changed during review")
+        output = b"" if change == "no-output" else json.dumps({} if change == "no-terminal" else terminal).encode()
+        return CompletedProcess(args, 3 if change == "failed-review" else 0, output, b"")
+
+    monkeypatch.setattr("benchmark_review.run_command_bytes", recorded_run)
+    return calls
+
+
+def _mock_preflight(monkeypatch: pytest.MonkeyPatch, prep: str, raw: Path, sibling: str) -> None:
+    """Keep the supplier preflight offline and distinguish invalid owner bytes."""
+
+    def offline_preflight(_root: Path, evidence: bytes, _policy: bytes, **kwargs: Any) -> CandidatePreflight:
+        if (
+            evidence != b"verified payload"
+            or kwargs["commit"] != prep
+            or kwargs["publication_sha256"] != sha256(kwargs["publication_receipt"])
+            or kwargs["acquisition_sha256"] != sha256(b"assertion")
+        ):
+            msg = "preflight mismatch"
+            raise ValueError(msg)
+        return CandidatePreflight(prep, "fixture", (str(raw), sibling))
+
+    monkeypatch.setattr("benchmark_review.parse_evidence", lambda payload, _manifest: payload)
+    monkeypatch.setattr("benchmark_review.parse_candidate_policy", lambda policy: policy)
+    monkeypatch.setattr("benchmark_review.preflight_candidate_release", offline_preflight)
+
+
+@pytest.mark.parametrize(
+    ("change", "error", "invocations"),
+    [
+        ("none", None, 1),
+        ("skipped-sibling", "terminal branch review lacks complete coverage", 1),
+        ("changed-base", "comparison base tip changed", 0),
+        ("checkout-base-before", "comparison base tip changed", 0),
+        ("checkout-base-during", "comparison base tip changed", 1),
+        ("changed-payload", "preflight mismatch", 0),
+        ("changed-sibling", "staged review must contain every sibling", 0),
+        ("hidden-sibling", "index flags", 0),
+        ("changed-during", "unstaged or untracked changes", 1),
+        ("no-terminal", "terminal branch review lacks complete coverage", 1),
+        ("no-output", "successful terminal completion", 1),
+        ("failed-review", "successful terminal completion", 1),
+    ],
+)
+def test_projection_requires_verified_payload_and_every_reviewed_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, error: str | None, invocations: int
+) -> None:
+    tree, owner = tmp_path / "review", tmp_path / "owner"
+    tree.mkdir()
+    owner.mkdir()
+
+    def git(*args: str) -> str:
+        return run_command_bytes("git", ("-C", str(tree), *args)).stdout.decode().strip()
+
+    git("init", "-b", "base")
+    git("config", "user.email", "test@example.org")
+    git("config", "user.name", "Fixture")
+    git("commit", "--allow-empty", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    git("switch", "-c", "preparation")
+    raw = Path("studies/runs/fixture/run.json")
+    (tree / raw).parent.mkdir(parents=True)
+    (tree / raw).write_bytes(b"verified payload")
+    sibling = "report.md"
+    (tree / sibling).write_text("Findings\n")
+    git("add", ".")
+    git("commit", "-m", "preparation")
+    prep = git("rev-parse", "HEAD")
+    checkout = tmp_path / "preparation"
+    run_command_bytes("git", ("clone", "--local", str(tree), str(checkout)))
+    run_command_bytes("git", ("-C", str(checkout), "branch", "base", base))
+    git("switch", "--detach", base)
+    git("restore", "--source", prep, "--staged", "--worktree", "--", sibling)
+    publication = {"identity": "fixture", "archive": "studies"}
+    for name, data in (
+        ("publication.json", json.dumps(publication).encode()),
+        ("run.json", b"verified payload"),
+        ("policy.json", b"{}"),
+        ("evidence.json", b"{}"),
+    ):
+        (owner / name).write_bytes(data)
+    calls = _mock_branch_review(monkeypatch, tree, checkout, sibling, change)
+    if change == "checkout-base-before":
+        run_command_bytes("git", ("-C", str(checkout), "update-ref", "refs/heads/base", prep))
+    if change == "hidden-sibling":
+        git("update-index", "--assume-unchanged", sibling)
+        (tree / sibling).write_text("hidden")
+    if change == "changed-base":
+        git("update-ref", "refs/heads/base", prep)
+    if change == "changed-sibling":
+        (tree / sibling).write_text("changed after review")
+        git("add", sibling)
+    if change == "changed-payload":
+        (owner / "run.json").write_bytes(b"changed acquisition")
+
+    _mock_preflight(monkeypatch, prep, raw, sibling)
+    request = Namespace(
+        checkout=checkout,
+        review_tree=tree,
+        owner=owner,
+        review_timeout=240,
+        base="base",
+        base_tip=base,
+        preparation=prep,
+        acquisition_sha256=sha256(b"assertion"),
+        publication_sha256=sha256((owner / "publication.json").read_bytes()),
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            reconcile_review(request)
+    else:
+        result = reconcile_review(request)
+        assert result["payload"] == raw.as_posix()
+        assert result["preparation"] == prep
+        assert result["base_tip"] == base
+        assert result["staged_paths"] == result["terminal_review"]["reviewed_files"] == [sibling]
+    assert len(calls) == invocations
+
+
+@pytest.mark.parametrize("failure", [ExecutableNotFoundError("just is unavailable"), TimeoutExpired("git", 120)])
+def test_cli_reports_process_failures(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: Exception) -> None:
+    def fail(_args: Namespace) -> None:
+        raise failure
+
+    monkeypatch.setattr("benchmark_review.reconcile_review", fail)
+    options = ["checkout", "review-tree", "owner", "base", "base-tip", "preparation", "acquisition-sha256", "publication-sha256"]
+    monkeypatch.setattr(sys, "argv", ["benchmark_review", *(arg for option in options for arg in ("--" + option, "fixture"))])
+    assert main() == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == str(failure)
+
+
+@pytest.mark.parametrize("invalid", [{"reviewed_files": "a"}, {"reviewed_files": [1]}, {"findings": True}, {"findings": -1}, {"reused": 1}, {"skipped": True}])
+def test_completed_result_requires_supplier_field_types(invalid: dict[str, Any]) -> None:
+    terminal = {
+        "type": "rrt_review_result",
+        "schema": "research-repo-tools/review-result/v1",
+        "status": "completed",
+        "findings": 1,
+        "reused": False,
+        "skipped": False,
+        "reviewed_files": ["a"],
+    }
+    assert _completed_review(terminal).reviewed_files == ("a",)
+    for key in ("findings", "reused"):
+        with pytest.raises(ValueError, match="terminal branch review"):
+            _completed_review({field: value for field, value in terminal.items() if field != key})
+    with pytest.raises(ValueError, match="terminal branch review"):
+        _completed_review({**terminal, **invalid})
+
+
+def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr("benchmark_review._selection", lambda _args: {"staged_paths": ["a"]})
+
+    def timeout(program: str, _args: tuple[str, ...], **kwargs: Any) -> None:
+        raise TimeoutExpired(program, kwargs["timeout"], output=b"review started\n", stderr=b"waiting\n")
+
+    monkeypatch.setattr("benchmark_review.run_command_bytes", timeout)
+    with pytest.raises(TimeoutExpired) as error:
+        reconcile_review(Namespace(review_timeout=17, review_tree=tmp_path, base="main"))
+    assert error.value.timeout == 17
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == ["waiting", "review started"]

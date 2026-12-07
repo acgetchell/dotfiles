@@ -1,0 +1,257 @@
+"""Exercise compiler-derived inspection identities against actual Git and Cargo contents."""
+
+import base64
+import io
+import json
+import shlex
+import tarfile
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from capture_scope import _scope_data
+from research_repo_tools.process import run_command_bytes
+from review_graph_artifact_read import artifact_command, inspect_artifact
+from review_graph_bootstrap import _capture_command, bootstrap_document
+from review_graph_eligibility import reuse_eligibility
+from review_graph_git import metadata_audit_blockers
+from review_graph_integrity import digest_bytes
+from review_graph_plan import plan_from_document
+from review_graph_read_provenance import bind_runtime_reads
+from review_graph_reuse import ExternalMetadataTransition, regular_file_fingerprint, source_snapshot
+from review_graph_runtime import advance_after_mutation, materialize_dispatches
+from review_graph_scope import capture_summary
+from review_graph_views import execution_view_bytes
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _json_plan, _run_test_git
+from test_support_review_graph_evidence import _accept, _payload
+from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+
+
+def _archive(path: Path, member: str, content: bytes) -> None:
+    with tarfile.open(path, "w:gz") as archive:
+        info = tarfile.TarInfo(member)
+        info.size = len(content)
+        archive.addfile(info, io.BytesIO(content))
+
+
+def _dispatch(tmp_path: Path, capture: dict[str, Any]) -> dict[str, Any]:
+    path = tmp_path / "before.capture.json"
+    path.write_text(json.dumps(capture))
+    dispatch = {
+        "repository_root": capture["repository_root"],
+        "source_state": list(source_snapshot(capture).source_state),
+        "audit_observations": {"before": {"capture_path": str(path), "capture_command": _capture_command(capture)}},
+    }
+    dispatch["artifact_read_command"] = artifact_command(dispatch)
+    return dispatch
+
+
+def test_archive_and_removed_blob_bind_distinct_source_inputs(tmp_path: Path) -> None:
+    git, root, _template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    (root / "tool.py").unlink()
+    _archive(root / "run.tar.gz", "study.csv", b"1,2\n")
+    capture = _scope_data(git, root, "branch", "HEAD", ())
+    dispatch = _dispatch(tmp_path, capture)
+    prefix = artifact_command(dispatch)
+    cases = {"archive-list": ("run.tar.gz", ["study.csv"]), "removed-blob": ("tool.py", "value = 1\n")}
+    for operation, (path, expected) in cases.items():
+        proof, _inputs, output = inspect_artifact(prefix[-3], prefix[-1], operation, path)
+        assert output == expected
+        command = shlex.join([*prefix, operation, path])
+        bound = bind_runtime_reads(dispatch, {"commands_executed": [command]})
+        assert bound.artifacts == (proof,)
+        assert bound.commands == (command,)
+        if operation == "removed-blob":
+            assert proof.comparison == capture["merge_base"]
+            assert proof.identity == regular_file_fingerprint("tool.py", b"value = 1\n")
+        (root / path).write_bytes(b"replacement")
+        with pytest.raises(ValueError, match=r"removed file or its comparison changed|artifact read differs from captured source"):
+            proof.verify_source(source_snapshot(_scope_data(git, root, "branch", "HEAD", ())))
+        if operation == "archive-list":
+            (root / path).unlink()
+    for tail in (
+        ["extract", "run.tar.gz"],
+        ["archive-list", "../outside.tar"],
+        ["archive-list", "LICENSE"],
+        ["archive-list", "run.tar.gz", "--to-command=tool"],
+    ):
+        assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join([*prefix, *tail])]}).commands
+
+
+def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> None:
+    git, root, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    manifest = tmp_path / "registry/src/fixture/getrandom-0.4.4/Cargo.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes(b'[package]\nname = "getrandom"\nversion = "0.4.4"\nrust-version = "1.85"\n')
+    archive = tmp_path / "registry/cache/fixture/getrandom-0.4.4.crate"
+    archive.parent.mkdir(parents=True)
+    _archive(archive, "getrandom-0.4.4/Cargo.toml", manifest.read_bytes())
+    lock = root / "Cargo.lock"
+    checksum = digest_bytes(archive.read_bytes())[7:]
+    lock.write_text(f'[[package]]\nname="getrandom"\nversion="0.4.4"\nsource="registry+https://github.com/rust-lang/crates.io-index"\nchecksum="{checksum}"\n')
+    doc = root / "release-notes.txt"
+    doc.write_text("Prepare release.\n")
+    template["captured_path_dispositions"].append({"paths": [doc.name], "disposition": "historical", "catalog_ids": [], "reason": "Retained release notes."})
+    capture = _scope_data(git, root, "baseline", None, ())
+    _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=root)
+    lifecycle = {"plan": _json_plan(plan), "source_state": list(source_snapshot(capture).source_state)}
+    command = _capture_command(capture)
+    entries = materialize_dispatches(
+        {
+            **lifecycle,
+            "repository_root": str(root),
+            "state_verification_command": command,
+            "authorization": "review-only",
+            "artifact_store": str(tmp_path / "old"),
+        }
+    )
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["skill_id"] == "python-cli-review")
+    dispatch = entry["dispatch"]
+    legacy = {**entry, "dispatch": {key: value for key, value in dispatch.items() if key != "artifact_read_command"}}
+    assert "artifact_read_command" not in json.loads(execution_view_bytes(legacy, json.dumps(legacy).encode()))["dispatch"]
+    Path(dispatch["audit_observations"]["before"]["capture_path"]).write_text(json.dumps(capture))
+    prefix = json.loads(Path(entry["worker_execution_path"]).read_bytes())["dispatch"]["artifact_read_command"]
+    read = shlex.join([*prefix, "cargo-manifest", str(manifest)])
+    payload = _payload(dispatch["owned_paths"], dispatch=dispatch)
+    payload.update(commands_executed=[read, "sed -n '260,277p;501,513p;542,617p' tool.py", "sed -n '1441,$p' tool.py"])
+    payload["nearby_contract_owners"].append(str(manifest))
+    source = _accept({**lifecycle, "journal_path": str(tmp_path / "old.jsonl")}, entry, payload)
+    record = json.loads(Path(source["metadata_path"]).read_bytes())["normalized_record"]
+    assert reuse_eligibility(record, str(root))["status"] == "no-known-ledger-blockers"
+    doc.write_text("Verified release.\n")
+    request = {
+        **lifecycle,
+        "previous_capture": capture,
+        "new_capture": _scope_data(git, root, "baseline", None, ()),
+        "planning_template": template,
+        "authorization_before": "review-only",
+        "authorization_after": "review-and-fix",
+        "repair_epoch": 1,
+        "changed_paths": [doc.name],
+        "artifact_store": str(tmp_path / "repair"),
+        "state_verification_command": command,
+        "sources": [source],
+    }
+    assert record["evidence_id"] in advance_after_mutation(request)["reused_evidence_ids"]
+    (root / "tool.py").write_text("value = 0\n")
+    changed = _scope_data(git, root, "baseline", None, ())
+    assert (
+        record["evidence_id"]
+        not in advance_after_mutation({**request, "new_capture": changed, "changed_paths": [doc.name, "tool.py"], "artifact_store": str(tmp_path / "changed")})[
+            "reused_evidence_ids"
+        ]
+    )
+    original = lock.read_text()
+    for bad in (original.replace("crates.io-index", "other-index"), original.replace(checksum, "f" * 64), "package = [1]", "package = 1"):
+        lock.write_text(bad)
+        alternate = _dispatch(tmp_path, _scope_data(git, root, "baseline", None, ()))
+        assert not bind_runtime_reads(alternate, {"commands_executed": [shlex.join([*artifact_command(alternate), "cargo-manifest", str(manifest)])]}).commands
+    lock.write_text(original)
+    original_manifest = manifest.read_bytes()
+    for altered in (original_manifest + b"# changed\n", original_manifest.replace(b"1.85", b"1.86")):
+        manifest.write_bytes(altered)
+        assert not bind_runtime_reads(dispatch, payload).artifacts
+    manifest.write_bytes(original_manifest)
+    assert bind_runtime_reads(dispatch, payload).artifacts
+    archive.unlink()
+    assert not bind_runtime_reads(dispatch, payload).artifacts
+
+
+def test_branch_deletion_preserves_mixed_content_and_scope_counts(tmp_path: Path) -> None:
+    git, root, _template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    implementation = root / "src/lib.rs"
+    implementation.parent.mkdir()
+    implementation.write_text("pub fn state() {}\n")
+    _run_test_git(git, "-C", str(root), "add", "src")
+    _run_test_git(git, "-C", str(root), "commit", "-m", "implementation")
+    (root / "Cargo.lock").write_text("version = 3\n")
+    (root / "notes.md").write_text("Release notes\n")
+    docs = _scope_data(git, root, "branch", "HEAD", ())
+    summary = capture_summary(docs, {})
+    assert summary["src_directory_files"]["Rust"] == {"selected": 0, "outside_scope": 1, "inspected_by_language_specialist": 0}
+    assert summary["base_ref"] == "HEAD"
+    assert summary["merge_base"] == docs["head"]
+    (root / "tool.py").unlink()
+    _run_test_git(git, "-C", str(root), "add", "Cargo.lock")
+    origin = source_snapshot(_scope_data(git, root, "branch", "HEAD", ()))
+    _run_test_git(git, "-C", str(root), "add", "tool.py")
+    staged = source_snapshot(_scope_data(git, root, "branch", "HEAD", ()))
+    ExternalMetadataTransition(origin, staged).verify()
+    assert set(origin.repository_selection_paths or ()) - set(staged.repository_selection_paths or ()) == {"tool.py"}
+    discover = shlex.join(["python", "/frozen/review_graph_discovery.py", "--capture", "/capture", "--source-state", ",".join(origin.source_state)])
+    for pattern, blocked in (("*.py", True), ("*.rs", False)):
+        command = discover + " --glob " + shlex.quote(pattern)
+        record = {"commands_executed": [command], "protocol_commands": [command]}
+        assert bool(metadata_audit_blockers(record, ExternalMetadataTransition(origin, staged))) is blocked
+    implementation.chmod(0o755)
+    with pytest.raises(ValueError, match="preserving all content"):
+        ExternalMetadataTransition(origin, source_snapshot(_scope_data(git, root, "branch", "HEAD", ()))).verify()
+
+
+def test_packet_queries_require_the_original_dispatch_owned_input(tmp_path: Path) -> None:
+    packet = tmp_path / "packet.json"
+    packet.write_bytes(b'{"budget": 2, "excerpts": []}')
+    other = tmp_path / "other.json"
+    other.write_bytes(packet.read_bytes())
+    dispatch = {
+        "repository_root": str(tmp_path / "repo"),
+        "shared_inspection_evidence": {"source_packet_path": str(packet), "source_packet_digest": digest_bytes(packet.read_bytes())},
+    }
+    for path, query in ((other, "keys"), (packet, "input"), (packet, 'include "external"; keys')):
+        command = shlex.join(["jq", query, str(path)])
+        assert not bind_runtime_reads(dispatch, {"commands_executed": [command]}).commands
+    packet.write_bytes(b"{}")
+    assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(["jq", "keys", str(packet)])]}).commands
+
+
+def test_staged_archive_cli_and_replay_read_only_the_captured_index(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    archive = root / "-run.tar"
+    _archive(archive, "staged.csv", b"staged")
+    _run_test_git(git, "-C", str(root), "add", "--", archive.name)
+    _archive(archive, "unstaged.csv", b"unstaged")
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, ()))
+    prefix = artifact_command(dispatch)
+    for tail in (["archive-list", "--", archive.name], ["--", "archive-list", archive.name]):
+        command = [*prefix, *tail]
+        result = json.loads(run_command_bytes(command[0], command[1:]).stdout)
+        assert result["result"] == ["staged.csv"]
+        receipts = bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
+        assert len(receipts) == 1
+        assert receipts[0].identity == result["proof"]["identity"]
+    _run_test_git(git, "-C", str(root), "add", "--", archive.name)
+    assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
+
+
+def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_file(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    image = root / "-image.bin"
+    original = b"\x89PNG\r\n\xff\x00"
+    image.write_bytes(original)
+    _run_test_git(git, "-C", str(root), "add", "--", image.name)
+    _run_test_git(git, "-C", str(root), "commit", "-m", "binary input")
+    _run_test_git(git, "-C", str(root), "rm", "--", image.name)
+    image.write_bytes(b"new working file")
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, ()))
+    command = [*artifact_command(dispatch), "removed-blob", "--", image.name]
+    result = json.loads(run_command_bytes(command[0], command[1:]).stdout)
+    assert result["result"]["encoding"] == "base64"
+    assert base64.b64decode(result["result"]["data"], validate=True) == original
+    receipts = bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
+    assert [proof.identity for proof in receipts] == [regular_file_fingerprint(image.name, original)]
+
+
+def test_scope_counts_deleted_and_specialist_reviewed_cpp_sources() -> None:
+    paths = ["src/module.cppm", "src/module.ixx", "src/old.hxx", "src/public.hh"]
+    capture = {
+        "capture_mode": "branch",
+        "captured_scope_paths": paths,
+        "requested_paths": [],
+        "repository_path_fingerprints": {**dict.fromkeys(paths, "present"), "src/old.hxx": "absent", "src/other.hpp": "present", "src/gone.hh": "absent"},
+    }
+    assert capture_summary(capture, {"C++": {"src/old.hxx", "src/module.cppm"}})["src_directory_files"]["C++"] == {
+        "selected": 4,
+        "inspected_by_language_specialist": 2,
+        "outside_scope": 1,
+    }

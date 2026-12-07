@@ -43,6 +43,10 @@ If a required recipe or tool is missing, report the limitation and hold the push
 Independent validation commands may overlap when they do not interfere. Keep
 reviewed source and configuration stable while CodeRabbit runs.
 
+When consumer policy explicitly adopted RRT offline preflight for this
+acquisition before collection, follow [verified benchmark payload review](references/benchmark-review.md)
+to combine preflight of the single raw payload with local review of every sibling.
+
 Require a complete review result. Authentication failures, missing completion,
 unreviewed files, interruptions, and paid-consent requests are not completed
 reviews. Reuse or incremental review is acceptable only when its retained
