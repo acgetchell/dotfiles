@@ -1959,7 +1959,7 @@ def _audit_input_identity(raw: object) -> AuditInputIdentity | None:
         _string_tuple(raw, "inherited_paths") if "inherited_paths" in raw else (),
         _string_tuple(raw, "inherited_dependency_paths") if "inherited_dependency_paths" in raw else (),
         tuple(SourceDiscovery.parse(item) for item in raw.get("source_discoveries", [])),
-        tuple(ArtifactRead(**item) for item in raw.get("artifact_reads", [])),
+        tuple(ArtifactRead.parse(item) for item in _records(raw, "artifact_reads")),
     )
 
 

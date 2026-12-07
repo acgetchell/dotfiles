@@ -122,14 +122,24 @@ def audit_git_context(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _inherited_metadata_context(record: dict[str, Any]) -> dict[str, Any] | None:
+def _inherited_metadata_context(record: dict[str, Any], root: PurePosixPath) -> dict[str, Any] | None:
     """Reconstruct the original Git context for reused coverage units, returning None when there is no reuse."""
     context = record.get("coverage_reuse")
     if not context:
         return None
     units = [unit for unit in context["units"] if unit["disposition"] == "reused"]
+    if not units:
+        return None
+    original = context.get("original_git_context", {})
+    declared = {root / path for unit in context["units"] for path in (*unit["owned_paths"], *unit["dependency_paths"])}
+    inherited = {root / path for unit in units for path in (*unit["owned_paths"], *unit["dependency_paths"])}
     return {
-        **context.get("original_git_context", {}),
+        **original,
+        **(
+            {"artifact_reads": [proof for proof in original["artifact_reads"] if root / proof["path"] in inherited or root / proof["path"] not in declared]}
+            if "artifact_reads" in original
+            else {}
+        ),
         "evidence_id": context["evidence_id"],
         "files_inspected": sorted({*unit["owned_paths"] for unit in units}),
         "nearby_contract_owners": sorted({*unit["dependency_paths"] for unit in units}),
@@ -140,7 +150,7 @@ def _artifact_blockers(record: dict[str, Any], transition: MetadataTransition) -
     """Keep each verified artifact tied to its original captured source."""
     blockers = []
     for raw in record.get("artifact_reads", []):
-        proof = ArtifactRead(**raw)
+        proof = ArtifactRead.parse(raw)
         try:
             proof.verify_source(transition.before)
             proof.verify_source(transition.after)
@@ -318,7 +328,7 @@ def covers_captured_worktree(command: str, capture: Mapping[str, Any]) -> bool:
 def metadata_audit_blockers(record: dict[str, Any], transition: MetadataTransition, *, fresh_current: bool = False) -> list[dict[str, str]]:
     """Check fresh and inherited judgments without presenting old reads as fresh."""
     blockers = [] if fresh_current else _metadata_context_blockers(record, transition)
-    inherited = _inherited_metadata_context(record)
+    inherited = _inherited_metadata_context(record, PurePosixPath(transition.before.repository_root))
     if inherited is not None:
         blockers.extend({**blocker, "evidence_id": inherited["evidence_id"]} for blocker in _metadata_context_blockers(inherited, transition))
     return blockers
@@ -344,7 +354,7 @@ def discovery_reconciliation(record: dict[str, Any], transition: MetadataTransit
         "nearby_contract_owners": record.get("nearby_contract_owners", []),
         **(
             {"inherited": discovery_reconciliation(inherited, transition), "inherited_evidence_id": inherited["evidence_id"]}
-            if (inherited := _inherited_metadata_context(record)) is not None
+            if (inherited := _inherited_metadata_context(record, PurePosixPath(transition.before.repository_root))) is not None
             else {}
         ),
     }

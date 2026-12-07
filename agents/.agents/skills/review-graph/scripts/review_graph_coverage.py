@@ -1,6 +1,7 @@
 """Explicit audit coverage partitions and content-bound delta decisions."""
 
 from contextlib import suppress
+from dataclasses import asdict
 from pathlib import PurePosixPath
 from typing import Any, cast
 
@@ -195,11 +196,18 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
         # Declared paths belong to their units; unassigned reader operands
         # remain conservative dependencies of every judgment.
         command_paths = tuple(path for path in inputs.command_read_paths if root / path in unit_paths or root / path not in declared)
+        artifact_reads = tuple(proof for proof in inputs.artifact_reads if root / proof.path in unit_paths or root / proof.path not in declared)
         reason = unit["dependency_uncertainty"]
         deltas = []
         rejected_inputs = []
         metadata_blockers = intervening_metadata_blockers(
-            {**payload, **normalized_read_provenance(inputs), "files_inspected": unit["owned_paths"], "nearby_contract_owners": unit["dependency_paths"]},
+            {
+                **payload,
+                **normalized_read_provenance(inputs),
+                "artifact_reads": [asdict(proof) for proof in artifact_reads],
+                "files_inspected": unit["owned_paths"],
+                "nearby_contract_owners": unit["dependency_paths"],
+            },
             transition.metadata_transitions,
         )
         if metadata_blockers:
@@ -215,7 +223,7 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
                 inputs.protocol_commands,
                 command_paths,
                 source_discoveries=inputs.source_discoveries,
-                artifact_reads=inputs.artifact_reads,
+                artifact_reads=artifact_reads,
             )
             try:
                 verify_reuse_inputs(origin, target, unit_inputs, transition)

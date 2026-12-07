@@ -3,22 +3,26 @@
 import base64
 import io
 import json
+import lzma
 import shlex
 import tarfile
+from dataclasses import asdict
+from hashlib import shake_256
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from capture_scope import _scope_data
 from research_repo_tools.process import run_command_bytes
-from review_graph_artifact_read import artifact_command, inspect_artifact
+from review_graph_artifact_read import ArtifactRead, artifact_command, inspect_artifact
 from review_graph_bootstrap import _capture_command, bootstrap_document
+from review_graph_coverage import coverage_decisions
 from review_graph_eligibility import reuse_eligibility
 from review_graph_git import metadata_audit_blockers
 from review_graph_integrity import digest_bytes
 from review_graph_plan import plan_from_document
 from review_graph_read_provenance import bind_runtime_reads
-from review_graph_reuse import ExternalMetadataTransition, regular_file_fingerprint, source_snapshot
+from review_graph_reuse import AuditInputIdentity, AuditReuseTransition, ExternalMetadataTransition, regular_file_fingerprint, source_snapshot
 from review_graph_runtime import advance_after_mutation, materialize_dispatches
 from review_graph_scope import capture_summary
 from review_graph_views import execution_view_bytes
@@ -255,3 +259,90 @@ def test_scope_counts_deleted_and_specialist_reviewed_cpp_sources() -> None:
         "inspected_by_language_specialist": 2,
         "outside_scope": 1,
     }
+
+
+def test_damaged_xz_member_fails_through_cli_and_binding(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    archive = root / "evidence.tar.xz"
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        for name in ("first", "second"):
+            data = shake_256(name.encode()).digest(512 * 1024)
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+    # Damage the first XZ stream after the TAR header is available but before the next member.
+    split = 256 * 1024
+    compressed = bytearray(lzma.compress(raw.getvalue()[:split]))
+    compressed[len(compressed) // 2] ^= 0xFF
+    archive.write_bytes(compressed + lzma.compress(raw.getvalue()[split:]))
+    with tarfile.open(archive, "r:xz") as tar:
+        first = tar.next()
+        assert first is not None
+        assert first.name == "first"
+        with pytest.raises(lzma.LZMAError):
+            tar.getmembers()
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
+    command = [*artifact_command(dispatch), "archive-list", archive.name]
+    result = run_command_bytes(command[0], command[1:], check=False)
+    assert result.returncode == 2
+    assert result.stderr
+    assert b"Traceback" not in result.stderr
+    assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"operation": "archive-lits"},
+        {"identity": []},
+        {"path": "../a"},
+        {"comparison": "a" * 40},
+        {"operation": "removed-blob"},
+        {"operation": "cargo-manifest"},
+        {"extra": 1},
+    ],
+)
+def test_saved_artifact_proofs_require_their_operation_fields(invalid: dict[str, Any]) -> None:
+    proof = ArtifactRead("archive-list", "a", regular_file_fingerprint("a", b"input"))
+    assert ArtifactRead.parse(asdict(proof)) == proof
+    with pytest.raises(ValueError, match="invalid artifact read proof"):
+        ArtifactRead.parse({**asdict(proof), **invalid})
+
+
+@pytest.mark.parametrize("assigned", [True, False])
+def test_archive_dependency_rechecks_only_its_coverage_units(tmp_path: Path, *, assigned: bool) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    archive = root / "data.tar.gz"
+    _archive(archive, "first", b"first")
+    capture = _scope_data(git, root, "baseline", None, ())
+    prefix = artifact_command(_dispatch(tmp_path, capture))
+    proof, _, _ = inspect_artifact(prefix[-3], prefix[-1], "archive-list", archive.name)
+    origin = source_snapshot(capture)
+    _archive(archive, "second", b"second")
+    target = source_snapshot(_scope_data(git, root, "baseline", None, ()))
+    owned = ("state.rs", "tool.py")
+    units = [
+        {
+            "unit_id": path,
+            "owned_paths": [path],
+            "dependency_paths": [archive.name] if assigned and path == "state.rs" else [],
+            "dependency_uncertainty": "",
+            "finding_indices": [],
+        }
+        for path in owned
+    ]
+    inputs = AuditInputIdentity(owned, owned, (), (), artifact_reads=(proof,))
+    transition = AuditReuseTransition("audit", origin.source_state, target.source_state, "", "", "", ())
+    result = coverage_decisions({"findings": [], "coverage_units": units}, origin, target, inputs, transition)
+    assert [unit["disposition"] for unit in result] == ["recheck", "reused" if assigned else "recheck"]
+    _run_test_git(git, "-C", str(root), "add", "--", archive.name)
+    staging = ExternalMetadataTransition(target, source_snapshot(_scope_data(git, root, "baseline", None, ())))
+    staging.verify()
+    context = {
+        "evidence_id": "audit",
+        "original_git_context": {"artifact_reads": [asdict(proof)]},
+        "units": [{**units[0], "disposition": "recheck"}, {**units[1], "disposition": "reused"}],
+    }
+    blockers = metadata_audit_blockers({"coverage_reuse": context}, staging, fresh_current=True)
+    assert [blocker["path"] for blocker in blockers] == ([] if assigned else [archive.name])

@@ -4,6 +4,7 @@ import argparse
 import base64
 import io
 import json
+import lzma
 import os
 import re
 import shutil
@@ -24,7 +25,7 @@ from review_graph_session import runtime_command, verify_current_snapshot
 if TYPE_CHECKING:
     from review_graph_reuse import ReviewSourceSnapshot
 
-_ARTIFACT_ERRORS = (ValueError, OSError, RuntimeError, KeyError, IndexError, TypeError, EOFError, zlib.error, tarfile.TarError)
+_ARTIFACT_ERRORS = (ValueError, OSError, RuntimeError, KeyError, IndexError, TypeError, EOFError, zlib.error, lzma.LZMAError, tarfile.TarError)
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,27 @@ class ArtifactRead:
     path: str
     identity: str
     comparison: str | None = None
+
+    @classmethod
+    def parse(cls, value: object) -> ArtifactRead:
+        """Decode a saved proof and verify that its fields match its operation."""
+        match value:
+            case {"operation": str() as operation, "path": str() as path, "identity": str() as identity} if (
+                set(value) <= {"operation", "path", "identity", "comparison"}
+                and operation in {"archive-list", "cargo-manifest", "removed-blob"}
+                and all(part not in {"", ".", ".."} for part in path.split("/"))
+                and "\x00" not in path
+            ):
+                entry = GitPathIdentity.parse(identity)
+                comparison = value.get("comparison")
+                if entry.mode in {"100644", "100755"} and (
+                    (operation == "removed-blob" and isinstance(comparison, str) and re.fullmatch(rf"[0-9a-f]{{{len(entry.object_id)}}}", comparison))
+                    or (operation == "archive-list" and comparison is None)
+                    or (operation == "cargo-manifest" and path == "Cargo.lock" and comparison is None)
+                ):
+                    return cls(operation, path, identity, comparison)
+        msg = "invalid artifact read proof"
+        raise ValueError(msg)
 
     def verify_source(self, snapshot: ReviewSourceSnapshot) -> None:
         """Check the captured path and comparison again before transferring evidence."""
