@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import zlib
 from contextlib import suppress
@@ -24,6 +26,8 @@ from review_graph_integrity import digest_bytes
 from review_graph_session import runtime_command, verify_current_snapshot
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from review_graph_reuse import ReviewSourceSnapshot
 
 _codec_errors: list[type[Exception]] = []
@@ -47,13 +51,13 @@ _ARTIFACT_ERRORS = (
     zlib.error,
     *_codec_errors,
     tarfile.TarError,
-    subprocess.TimeoutExpired,
+    subprocess.SubprocessError,
 )
 
 
-def _archive_members(archive: tarfile.TarFile) -> list[tarfile.TarInfo]:
+def _archive_members(archive: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
     """Require iteration to finish at a zero block or physical end of file."""
-    members = archive.getmembers()
+    yield from archive
     # tarfile can silently stop at a damaged header after the first member.
     archive.fileobj.seek(archive.offset)
     if archive.fileobj.read(tarfile.BLOCKSIZE) not in (b"", bytes(tarfile.BLOCKSIZE)):
@@ -64,7 +68,6 @@ def _archive_members(archive: tarfile.TarFile) -> list[tarfile.TarInfo]:
         if chunk.strip(b"\0"):
             msg = "unexpected nonzero data after the TAR end marker"
             raise tarfile.ReadError(msg)
-    return members
 
 
 @dataclass(frozen=True)
@@ -97,11 +100,15 @@ class ArtifactRead:
         msg = "invalid artifact read proof"
         raise ValueError(msg)
 
-    def verify_source(self, snapshot: ReviewSourceSnapshot, *, live_index: bool = False) -> None:
+    def verify_source(self, snapshot: ReviewSourceSnapshot) -> None:
         """Check the captured path and comparison again before transferring evidence."""
-        identity = _source_identity(snapshot, self.operation, self.path, live_index=live_index)
+        identity = _source_identity(snapshot, self.operation, self.path, live_index=False)
         if self.operation == "removed-blob":
-            if identity != "absent" or self.comparison != (snapshot.merge_base or snapshot.head):
+            if (
+                identity != "absent"
+                or self.comparison != (snapshot.merge_base or snapshot.head)
+                or _comparison_blob(snapshot, self.path).serialize() != self.identity
+            ):
                 msg = "removed file or its comparison changed"
                 raise ValueError(msg)
         elif identity != self.identity:
@@ -159,19 +166,67 @@ def _regular_bytes(path: Path) -> bytes:
     return read_control_file(path)
 
 
-def _captured_bytes(snapshot: ReviewSourceSnapshot, operation: str, path: str) -> tuple[ArtifactRead, bytes]:
-    """Check the same bytes used by the reader against the captured Git object."""
+def _regular_artifact(snapshot: ReviewSourceSnapshot, operation: str, path: str) -> tuple[ArtifactRead, GitPathIdentity]:
+    """Require a captured regular Git blob before choosing how to read it."""
     proof = ArtifactRead(operation, path, _source_identity(snapshot, operation, path))
     entry = GitPathIdentity.parse(proof.identity)
     if entry.mode not in {"100644", "100755"}:
         msg = "artifact read requires a captured regular file"
         raise ValueError(msg)
+    return proof, entry
+
+
+def _captured_bytes(snapshot: ReviewSourceSnapshot, operation: str, path: str) -> tuple[ArtifactRead, bytes]:
+    """Check the same bytes used by the reader against the captured Git object."""
+    proof, entry = _regular_artifact(snapshot, operation, path)
     root = Path(snapshot.repository_root)
     data = _git_bytes(root, "cat-file", "blob", entry.object_id) if snapshot.capture_mode == "staged" else _regular_bytes(root / path)
     if git_object_id("blob", data, entry.algorithm) != entry.object_id:
         msg = "artifact bytes differ from captured regular file"
         raise ValueError(msg)
     return proof, data
+
+
+def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, list[str]]:
+    """Verify the compressed input on disk before reading any archive metadata."""
+    from review_graph_control import open_control_file  # noqa: PLC0415 - use the runtime's regular-file boundary.
+
+    root = Path(snapshot.repository_root)
+    proof, entry = _regular_artifact(snapshot, "archive-list", path)
+    with tempfile.TemporaryFile() as spool:
+        if snapshot.capture_mode == "staged":
+            git = shutil.which("git")
+            if git is None:
+                msg = "artifact inspection requires Git"
+                raise ValueError(msg)
+            subprocess.run(  # noqa: S603 - resolved executable and immutable object ID, without a shell.
+                [git, "--no-replace-objects", "-C", str(root), "cat-file", "blob", entry.object_id],
+                stdin=subprocess.DEVNULL,
+                stdout=spool,
+                stderr=subprocess.PIPE,
+                check=True,
+                timeout=30,
+            )
+        else:
+            with open_control_file(root / path) as source:
+                remaining = os.fstat(source.fileno()).st_size
+                while remaining and (chunk := source.read(min(remaining, 1024 * 1024))):
+                    spool.write(chunk)
+                    remaining -= len(chunk)
+                if remaining or source.read(1):
+                    msg = "archive size changed during inspection"
+                    raise ValueError(msg)
+        size = spool.seek(0, os.SEEK_END)
+        spool.seek(0)
+        digest = hashlib.new(entry.algorithm, f"blob {size}\0".encode(), usedforsecurity=False)
+        while chunk := spool.read(1024 * 1024):
+            digest.update(chunk)
+        if digest.hexdigest() != entry.object_id:
+            msg = "artifact bytes differ from captured regular file"
+            raise ValueError(msg)
+        spool.seek(0)
+        with tarfile.open(fileobj=spool, mode="r:*", stream=True) as archive:  # ty: ignore[no-matching-overload] Python 3.13+ supports uncached member iteration.
+            return proof, [member.name for member in _archive_members(archive)]
 
 
 def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
@@ -213,11 +268,9 @@ def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
     return manifest, {str(archive): digest, str(path): digest_bytes(manifest)}
 
 
-def _removed(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, bytes]:
-    """Read an immutable literal comparison blob without Git replacement refs or filters."""
+def _comparison_blob(snapshot: ReviewSourceSnapshot, path: str) -> GitPathIdentity:
+    """Resolve a removed path's literal regular blob in its immutable comparison."""
     comparison = snapshot.merge_base or snapshot.head
-    proof = ArtifactRead("removed-blob", path, "", comparison)
-    proof.verify_source(snapshot, live_index=True)
     root = Path(snapshot.repository_root)
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", comparison):
         msg = "comparison requires Git and a full immutable commit ID"
@@ -228,12 +281,20 @@ def _removed(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, b
         msg = "comparison path must identify one regular blob"
         raise ValueError(msg)
     mode, _, oid = metadata.decode().split()
-    entry = GitPathIdentity("sha1" if len(comparison) == 40 else "sha256", mode, oid)
-    content = _git_bytes(root, "cat-file", "blob", oid)
-    if git_object_id("blob", content, entry.algorithm) != oid:
+    return GitPathIdentity("sha1" if len(comparison) == 40 else "sha256", mode, oid)
+
+
+def _removed(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, bytes]:
+    """Read comparison bytes only after observing absence in the selected source."""
+    if _source_identity(snapshot, "removed-blob", path) != "absent":
+        msg = "removed file or its comparison changed"
+        raise ValueError(msg)
+    entry = _comparison_blob(snapshot, path)
+    content = _git_bytes(Path(snapshot.repository_root), "cat-file", "blob", entry.object_id)
+    if git_object_id("blob", content, entry.algorithm) != entry.object_id:
         msg = "comparison blob bytes differ from its object ID"
         raise ValueError(msg)
-    return ArtifactRead("removed-blob", path, entry.serialize(), comparison), content
+    return ArtifactRead("removed-blob", path, entry.serialize(), snapshot.merge_base or snapshot.head), content
 
 
 def inspect_artifact(capture: str, state: str, operation: str, path: str) -> tuple[ArtifactRead, dict[str, str], str | list[str] | dict[str, str]]:
@@ -258,9 +319,8 @@ def inspect_artifact(capture: str, state: str, operation: str, path: str) -> tup
         content, external = _cargo_manifest(lock, Path(path))
         bindings.update(external)
     elif operation == "archive-list":
-        proof, content = _captured_bytes(snapshot, operation, path)
-        with tarfile.open(fileobj=io.BytesIO(content), mode="r:*") as archive:
-            return proof, bindings, [member.name for member in _archive_members(archive)]
+        proof, listing = _archive_listing(snapshot, path)
+        return proof, bindings, listing
     else:
         msg = "unsupported artifact operation"
         raise ValueError(msg)

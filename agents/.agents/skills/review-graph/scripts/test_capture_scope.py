@@ -454,6 +454,27 @@ def test_captured_line_bounds_cover_base_deletions_and_no_final_newline(tmp_path
     assert no_final_newline["captured_path_line_bounds"] == {"untracked.txt": 2}
 
 
+def test_staged_capture_rejects_index_change_after_deriving_line_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    path = repo / "source.txt"
+    path.write_text("first\n")
+    _git(repo, "add", path.name)
+    status = capture_scope._status
+
+    def restage(repository: Path, paths: Sequence[str]) -> list[str]:
+        path.write_text("replacement\nwith more lines\n")
+        _git(repository, "add", path.name)
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", restage)
+    git = shutil.which("git")
+    assert git is not None
+    with pytest.raises(RuntimeError, match="staged index changed during scope capture"):
+        _scope_data(git, repo, "staged", None, ())
+
+
 def test_staged_line_bounds_use_head_and_index_not_unstaged_worktree(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)

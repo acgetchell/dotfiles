@@ -126,8 +126,17 @@ class SourceRestart(ComprehensiveRestart):
         """Require distinct complete identities and the original explicit request."""
         ComprehensiveRestart.__post_init__(self)
         identities = (self.previous_repository_state, self.replacement_repository_state)
-        if self.trigger != "explicit-user-request" or len(set(identities)) != 2 or any(re.fullmatch(r"[a-f0-9]{64}", item) is None for item in identities):
+        if (
+            self.trigger != "explicit-user-request"
+            or any(not _repository_fingerprint(item) for item in identities)
+            or self.previous_repository_state == self.replacement_repository_state
+        ):
             raise ValueError(_RESTART_ERROR)
+
+
+def _repository_fingerprint(value: object) -> bool:
+    """Validate the runtime input from either JSON or direct construction."""
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
 
 
 @dataclass(frozen=True)

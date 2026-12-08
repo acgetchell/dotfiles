@@ -323,7 +323,7 @@ def _worktree_fingerprint(  # noqa: PLR0913 - optional path identities share the
 
 
 @timed_phase("staged_identity")
-def _staged_fingerprint(*, git: str, repo: Path, head: str, pathspecs: Sequence[str], paths: Sequence[str]) -> str:
+def _staged_fingerprint(*, entries: bytes, head: str, pathspecs: Sequence[str], paths: Sequence[str]) -> str:
     """Hash the selected index state from canonical mode and object identities."""
     digest = hashlib.sha256()
     _update_part(digest, "head", head.encode())
@@ -331,7 +331,12 @@ def _staged_fingerprint(*, git: str, repo: Path, head: str, pathspecs: Sequence[
     _update_part(digest, "requested-paths", json.dumps(pathspecs, separators=(",", ":")).encode())
     for relative in sorted(set(paths)):
         _update_part(digest, "path", os.fsencode(relative))
-    entries = _run_git(git, repo, _with_paths(("ls-files", "--stage", "-z"), pathspecs))
+    if pathspecs and "." not in pathspecs:
+        names = {os.fsencode(path) for path in pathspecs}
+        directories = tuple(name + b"/" for name in names)
+        entries = b"".join(
+            record + b"\0" for record in entries.split(b"\0") if record and ((name := record.partition(b"\t")[2]) in names or name.startswith(directories))
+        )
     _update_part(digest, "index-entries", entries)
     return digest.hexdigest()
 
@@ -363,16 +368,15 @@ def _worktree_line_bound(path: Path) -> int | None:
     return newlines + int(bytes_read > 0 and last_byte != b"\n")
 
 
-def _blob_entries(git: str, repo: Path, revision: str) -> dict[str, tuple[bytes, bytes]]:
+def _blob_entries(inventory: bytes, *, staged: bool) -> dict[str, tuple[bytes, bytes]]:
     """Read one tree/index inventory; unresolved index stages have no current blob."""
-    arguments = ("ls-files", "--stage", "-z") if revision == ":index" else ("ls-tree", "-r", "-z", revision)
     entries = {}
-    for record in _run_git(git, repo, arguments).split(b"\0"):
+    for record in inventory.split(b"\0"):
         if not record:
             continue
         metadata, relative = record.split(b"\t", 1)
         mode, second, third = metadata.split()
-        if revision == ":index":
+        if staged:
             if third != b"0":
                 continue
             object_id = second
@@ -442,9 +446,10 @@ def _batch_blob_line_bounds(git: str, repo: Path, object_ids: Sequence[bytes], *
     return bounds
 
 
-def _git_blob_line_bounds(git: str, repo: Path, revision: str, paths: Sequence[str], python_examples: set[str] | None = None) -> dict[str, int]:
+def _git_blob_line_bounds(
+    git: str, repo: Path, entries: dict[str, tuple[bytes, bytes]], paths: Sequence[str], python_examples: set[str] | None = None
+) -> dict[str, int]:
     """Derive path bounds from one inventory and exact immutable blob contents."""
-    entries = _blob_entries(git, repo, revision)
     selected = {path: entries[path] for path in paths if path in entries}
     regular = {path: oid for path, (mode, oid) in selected.items() if mode in {b"100644", b"100755"}}
     markdown = {path: oid for path, oid in regular.items() if python_examples is not None and Path(path).suffix.lower() in MARKDOWN_SUFFIXES}
@@ -456,13 +461,18 @@ def _git_blob_line_bounds(git: str, repo: Path, revision: str, paths: Sequence[s
 
 
 @timed_phase("line_bounds")
-def _captured_path_line_bounds(*, git: str, repo: Path, mode: str, base_revision: str | None, paths: Sequence[str]) -> tuple[dict[str, int], list[str]]:
+def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immutable base independently determine staged line bounds.
+    *, git: str, repo: Path, mode: str, base_revision: str | None, paths: Sequence[str], staged_index: bytes | None
+) -> tuple[dict[str, int], list[str]]:
     """Derive addressable lines and Markdown Python examples from the captured source sides."""
     python_examples: set[str] = set()
-    current_bounds = _git_blob_line_bounds(git, repo, ":index", paths, python_examples) if mode == "staged" and paths else {}
-    base_bounds = (
-        _git_blob_line_bounds(git, repo, base_revision, paths, None if mode == "baseline" else python_examples) if base_revision is not None and paths else {}
+    current_bounds = (
+        _git_blob_line_bounds(git, repo, _blob_entries(staged_index, staged=True), paths, python_examples) if staged_index is not None and paths else {}
     )
+    base_bounds = {}
+    if base_revision is not None and paths:
+        inventory = _run_git(git, repo, ("ls-tree", "-r", "-z", base_revision))
+        base_bounds = _git_blob_line_bounds(git, repo, _blob_entries(inventory, staged=False), paths, None if mode == "baseline" else python_examples)
     bounds: dict[str, int] = {}
     for relative in paths:
         current = current_bounds.get(relative) if mode == "staged" else _worktree_line_bound(repo / relative)
@@ -525,6 +535,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
 
     base_ref: str | None = None
     merge_base: str | None = None
+    staged_index = None
 
     if mode == "branch":
         base_ref = _resolve_base(git, repo, base)
@@ -532,6 +543,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         paths = _diff_paths(repo, pathspecs, base=merge_base)
         paths.extend(selected_untracked)
     elif mode == "staged":
+        staged_index = _run_git(git, repo, ("ls-files", "--stage", "-z"))
         paths = _diff_paths(repo, pathspecs, base="HEAD", cached=True)
         selected_untracked = []
     elif mode == "worktree":
@@ -548,8 +560,8 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         raise RuntimeError(message)
 
     captured_scope_paths = sorted(set(paths))
-    if mode == "staged":
-        scope_fingerprint = _staged_fingerprint(git=git, repo=repo, head=head, pathspecs=pathspecs, paths=captured_scope_paths)
+    if staged_index is not None:
+        scope_fingerprint = _staged_fingerprint(entries=staged_index, head=head, pathspecs=pathspecs, paths=captured_scope_paths)
     else:
         scope_fingerprint = _worktree_fingerprint(
             git=git,
@@ -560,11 +572,11 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         )
 
     captured_path_line_bounds, python_examples = _captured_path_line_bounds(
-        git=git, repo=repo, mode=mode, base_revision=merge_base if mode == "branch" else head, paths=captured_scope_paths
+        git=git, repo=repo, mode=mode, base_revision=merge_base if mode == "branch" else head, paths=captured_scope_paths, staged_index=staged_index
     )
     confirmed_scope_fingerprint = (
-        _staged_fingerprint(git=git, repo=repo, head=head, pathspecs=pathspecs, paths=captured_scope_paths)
-        if mode == "staged"
+        scope_fingerprint
+        if staged_index is not None
         else _worktree_fingerprint(
             git=git,
             identity=(("head", head.encode()), ("mode", mode.encode()), ("base-ref", (base_ref or "").encode()), ("merge-base", (merge_base or "").encode())),
@@ -590,6 +602,11 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     repository_state_fingerprint, repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
         git=git, repo=repo, head=head, branch=branch, captured_paths=captured_scope_paths
     )
+    if staged_index is not None and (
+        index_entries != staged_index or sorted(set(_diff_paths(repo, pathspecs, base="HEAD", cached=True))) != captured_scope_paths
+    ):
+        message = "staged index changed during scope capture"
+        raise RuntimeError(message)
 
     manifest = {
         "base_ref": base_ref,

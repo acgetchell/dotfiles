@@ -69,6 +69,14 @@ def test_direct_lifecycle_construction_preserves_parsed_invariants(fields: dict[
         replace(ReviewLifecycle(), **fields)
 
 
+@pytest.mark.parametrize("invalid", [[], None, 42, "broken"])
+def test_restart_document_rejects_non_fingerprints_consistently(invalid: object) -> None:
+    raw = _history_document()
+    raw["comprehensive_restarts"][0].update(previous_repository_state=invalid, replacement_repository_state="b" * 64)
+    with pytest.raises(ValueError, match="comprehensive restart requires"):
+        lifecycle_from_document(raw)
+
+
 def test_parsed_history_is_detached_and_keeps_the_plan_identity() -> None:
     raw = _history_document()
     expected = {**deepcopy(raw), "interleaved_repair_epochs": []}

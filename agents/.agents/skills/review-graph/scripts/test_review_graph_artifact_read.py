@@ -247,6 +247,13 @@ def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_f
     assert base64.b64decode(result["result"]["data"], validate=True) == original
     receipts = bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
     assert [proof.identity for proof in receipts] == [regular_file_fingerprint(image.name, original)]
+    capture = source_snapshot(_scope_data(git, root, "staged", None, ()))
+    (proof,) = receipts
+    proof.verify_source(capture)
+    changed_identity = regular_file_fingerprint(image.name, b"unrelated Git blob")
+    altered = ArtifactRead.parse({**asdict(proof), "identity": changed_identity})
+    with pytest.raises(ValueError, match="removed file or its comparison changed"):
+        altered.verify_source(capture)
 
 
 def test_staged_archive_reuse_verifies_the_entry_in_each_original_capture(tmp_path: Path) -> None:

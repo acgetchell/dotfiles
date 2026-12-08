@@ -15,10 +15,12 @@ from review_graph_lifecycle import ControlReference, RunControlBinding
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from typing import BinaryIO
 
 
-def read_control_file(path: Path) -> bytes:
-    """Read only canonical regular paths, including their ancestor boundary."""
+@contextmanager
+def open_control_file(path: Path) -> Generator[BinaryIO]:
+    """Open a canonical regular path, including its ancestor boundary."""
     if not path.is_absolute() or path.resolve() != path:
         msg = f"run control path must not traverse symlinks: {path}"
         raise ValueError(msg)
@@ -30,10 +32,16 @@ def read_control_file(path: Path) -> bytes:
         stream = os.fdopen(descriptor, "rb")
         descriptor = -1
         with stream:
-            return stream.read()
+            yield stream
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+
+
+def read_control_file(path: Path) -> bytes:
+    """Read the complete contents of a canonical regular path."""
+    with open_control_file(path) as stream:
+        return stream.read()
 
 
 def _write_control_file(path: Path, document: dict[str, Any]) -> ControlReference:
