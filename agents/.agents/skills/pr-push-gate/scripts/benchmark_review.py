@@ -32,7 +32,8 @@ def _git(repo: Path, *args: str) -> bytes:
 
 def _paths(repo: Path, *args: str) -> list[str]:
     """Read complete literal pathnames, including deletes and both sides of renames."""
-    return [os.fsdecode(path) for path in _git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", *args, "--").split(b"\0") if path]
+    paths = _git(repo, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", *args, "--")
+    return [os.fsdecode(path) for path in paths.split(b"\0") if path]
 
 
 def _selection(args: argparse.Namespace) -> dict[str, Any]:

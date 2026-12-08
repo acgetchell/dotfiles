@@ -67,6 +67,14 @@ def _mock_preflight(monkeypatch: pytest.MonkeyPatch, prep: str, raw: Path, sibli
     monkeypatch.setattr("benchmark_review.preflight_candidate_release", offline_preflight)
 
 
+def _clone_preparation(tree: Path, base: str) -> Path:
+    """Give preflight a separate checkout whose base can move independently."""
+    checkout = tree.parent / "preparation"
+    run_command_bytes("git", ("clone", "--local", str(tree), str(checkout)))
+    run_command_bytes("git", ("-C", str(checkout), "branch", "base", base))
+    return checkout
+
+
 @pytest.mark.parametrize(
     ("change", "error", "invocations"),
     [
@@ -77,6 +85,7 @@ def _mock_preflight(monkeypatch: pytest.MonkeyPatch, prep: str, raw: Path, sibli
         ("checkout-base-during", "comparison base tip changed", 1),
         ("changed-payload", "preflight mismatch", 0),
         ("changed-sibling", "staged review must contain every sibling", 0),
+        ("omitted-gitlink", "staged review must contain every sibling", 0),
         ("hidden-sibling", "index flags", 0),
         ("changed-during", "unstaged or untracked changes", 1),
         ("no-terminal", "terminal branch review lacks complete coverage", 1),
@@ -106,16 +115,16 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     sibling = "report.md"
     (tree / sibling).write_text("Findings\n")
     git("add", ".")
+    if change == "omitted-gitlink":
+        git("config", "diff.ignoreSubmodules", "all")
+        git("update-index", "--add", "--cacheinfo", f"160000,{base},vendor")
     git("commit", "-m", "preparation")
     prep = git("rev-parse", "HEAD")
-    checkout = tmp_path / "preparation"
-    run_command_bytes("git", ("clone", "--local", str(tree), str(checkout)))
-    run_command_bytes("git", ("-C", str(checkout), "branch", "base", base))
+    checkout = _clone_preparation(tree, base)
     git("switch", "--detach", base)
     git("restore", "--source", prep, "--staged", "--worktree", "--", sibling)
-    publication = {"identity": "fixture", "archive": "studies"}
     for name, data in (
-        ("publication.json", json.dumps(publication).encode()),
+        ("publication.json", json.dumps({"identity": "fixture", "archive": "studies"}).encode()),
         ("run.json", b"verified payload"),
         ("policy.json", b"{}"),
         ("evidence.json", b"{}"),
