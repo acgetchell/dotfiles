@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from review_graph_reuse import ReviewSourceSnapshot
 
 ARCHIVE_LIMITS = ArchiveLimits()
+XZ_SIGNATURE = b"\xfd7zXZ\0"
 
 _codec_errors: list[type[Exception]] = []
 _strict_decoders: dict[type, Callable[[], BZ2Decompressor | LZMADecompressor]] = {}
@@ -48,9 +49,11 @@ with suppress(ImportError):
     from compression import zstd
 
     _codec_errors.append(zstd.ZstdError)
-with suppress(ImportError):
+try:
     import lzma
-
+except ImportError:
+    lzma = None
+else:
     _codec_errors.append(lzma.LZMAError)
     _strict_decoders[lzma.LZMAFile] = lzma.LZMADecompressor
 
@@ -127,7 +130,7 @@ def _expand_streams(source: IO[bytes], target: IO[bytes], factory: Callable[[], 
     """Verify every BZ2 or LZMA stream, including the stored suffix that file readers can ignore."""
     source.seek(0)
     pending = source.read(64 * 1024)
-    xz = pending.startswith(b"\xfd7zXZ\0")
+    xz = pending.startswith(XZ_SIGNATURE)
     while pending:
         decoder = factory()
         while not decoder.eof:
@@ -150,10 +153,16 @@ def _expand_streams(source: IO[bytes], target: IO[bytes], factory: Callable[[], 
 
 def _list_verified_archive(stored: IO[bytes]) -> list[str]:
     """List TAR members after accounting for every compressed stream."""
-    with _InspectionTarFile.open(fileobj=stored, mode="r:*") as archive:
-        if archive.strict_decoder is None:
-            return [member.name for member in _archive_members(archive)]
-        factory = archive.strict_decoder
+    signature = stored.read(len(XZ_SIGNATURE))
+    stored.seek(0)
+    if signature == XZ_SIGNATURE and lzma is not None:
+        # XZ padding can occur between streams even inside the first TAR header.
+        factory = _strict_decoders[lzma.LZMAFile]
+    else:
+        with _InspectionTarFile.open(fileobj=stored, mode="r:*") as archive:
+            if archive.strict_decoder is None:
+                return [member.name for member in _archive_members(archive)]
+            factory = archive.strict_decoder
     with tempfile.TemporaryFile() as expanded:
         _expand_streams(stored, expanded, factory)
         expanded.seek(0)

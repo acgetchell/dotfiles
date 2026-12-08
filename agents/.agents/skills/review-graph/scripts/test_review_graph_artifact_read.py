@@ -490,10 +490,10 @@ def test_listing_verifies_all_compressed_streams(tmp_path: Path, monkeypatch: py
         for name in ("first", "second"):
             archive.addfile(tarfile.TarInfo(name))
     stream = raw.getvalue()
-    # Each stream starts at a TAR header. XZ permits four-byte padding between streams.
+    # A stream boundary can fall inside the first TAR header. XZ also permits four-byte padding.
     padding = bytes(4) if codec == "lzma" else b""
     path = root / "study.tar"
-    path.write_bytes(library.compress(stream[:512]) + padding + library.compress(stream[512:]) + padding)
+    path.write_bytes(library.compress(stream[:128]) + padding + library.compress(stream[128:]) + padding)
     dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
     prefix = artifact_command(dispatch)
     command = shlex.join([*prefix, "archive-list", path.name])

@@ -372,7 +372,8 @@ def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple
         if claim.identity == linked:
             continue
         trimmed = trim_prose_doi(match.group())
-        if Doi.parse(trimmed).identity != linked:
+        candidate = Doi.parse(trimmed)
+        if candidate.name.partition("/")[2] and candidate.identity != linked:
             displayed = re.sub("^" + DOI_RESOLVER, "", trimmed, count=1)
             referring_line = text_line + visible.lines[match.start()] + 1
             conflicts.append(f"displayed DOI {displayed} on line {referring_line} differs from linked DOI {destination}")

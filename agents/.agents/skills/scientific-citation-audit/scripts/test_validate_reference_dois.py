@@ -375,6 +375,12 @@ def test_doi_labels_respect_prose_and_encoded_punctuation(link: str) -> None:
     assert encoded[0].label_conflicts == ("displayed DOI 10.1234/paper on line 1 differs from linked DOI 10.1234/paper%3B",)
 
 
+@pytest.mark.parametrize("label", ["See (https://doi.org/10.1234/).", "See (10.1234/)."])
+def test_incomplete_prose_doi_in_label_has_no_conflict(label: str) -> None:
+    (entry,) = MODULE.extract_entries(f"[{label}](https://doi.org/10.1234/work)")
+    assert entry.label_conflicts == ()
+
+
 def test_encoded_destination_matches_literal_punctuation_in_label_and_metadata() -> None:
     (entry,) = MODULE.extract_entries("Shewchuk (1997). Robust predicates. [10.1234/paper;](https://doi.org/10.1234/paper%3B)")
     raw = {**metadata("Robust predicates"), "DOI": "10.1234/paper;"}

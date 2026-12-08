@@ -13,6 +13,8 @@ verify every sibling matches the preparation and the raw path matches the base.
 Materialized siblings must have the exact staged bytes, including line endings,
 and the staged executable bit on POSIX. A checkout filter that changes a sibling's
 bytes requires a fresh byte-preserving projection or a full local review.
+Use full local review for a changed symbolic link. The benchmark projection
+requires each materialized sibling to be a regular file.
 Stop at those staged inventory checks in the supplier's example. Use the helper
 below in place of its `just review` line. Retain the receipt and review log
 before removing the review worktree.

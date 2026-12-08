@@ -314,6 +314,7 @@ def test_supervisor_failure_preserves_both_logs(
         msg = "review interrupted"
         raise failure(msg)
 
+    monkeypatch.setattr("benchmark_review.resolve_executable", lambda *_args, **_kwargs: Path(sys.executable))
     monkeypatch.setattr("benchmark_review.capture_process_tree", fail)
     with pytest.raises(failure, match="review interrupted"):
         _run_review("main", tmp_path, 5)
@@ -323,6 +324,7 @@ def test_supervisor_failure_preserves_both_logs(
 
 
 def test_timeout_releases_descendant_resources_and_preserves_its_output(tmp_path: Path) -> None:
+    """Run with the real just executable installed by the locked RRT tooling environment."""
     shell = json.dumps([sys.executable, "-c"])
     (tmp_path / "justfile").write_text(
         f"set shell := {shell}\nset windows-shell := {shell}\nreview base:\n"
