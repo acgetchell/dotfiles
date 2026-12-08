@@ -571,34 +571,52 @@ def _contains_excerpt(text: str, excerpt: str) -> bool:
 class _PrimaryListings(HTMLParser):
     """Keep evidence from adjacent publisher entries in separate passages."""
 
+    _entries = frozenset({"article", "li", "tr"})
+    _containers = frozenset({"ul", "ol", "menu", "table", "thead", "tbody", "tfoot"})
+
     def __init__(self) -> None:
         super().__init__()
         self.passages: list[list[str]] = [[]]
-        self.entry_depth = 0
+        self.open_elements: list[str] = []
+
+    @property
+    def _in_entry(self) -> bool:
+        return not self._entries.isdisjoint(self.open_elements)
+
+    def _close_element(self, tag: str) -> bool:
+        """Close the matching element and any entries whose end tags were omitted."""
+        for index in reversed(range(len(self.open_elements))):
+            if self.open_elements[index] == tag:
+                ended_entry = not self._entries.isdisjoint(self.open_elements[index:])
+                del self.open_elements[index:]
+                return ended_entry
+        return tag in self._entries  # A stray entry end tag still separates listings.
 
     @override
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in {"article", "li", "tr"}:
-            self.entry_depth += 1
+        if tag in self._entries:
+            if tag in {"li", "tr"} and self.open_elements and self.open_elements[-1] == tag:
+                self.open_elements.pop()
+            self.open_elements.append(tag)
             self.passages.append([])
-        elif not self.entry_depth and tag in {"div", "p", "section", "h1", "h2", "h3", "h4", "h5", "h6"}:
+        elif tag in {"div", "p", "section", "h1", "h2", "h3", "h4", "h5", "h6"} and not self._in_entry:
             self.passages.append([])
         else:
+            if tag in self._containers:
+                self.open_elements.append(tag)
             self.passages[-1].append(" ")
 
     @override
     def handle_endtag(self, tag: str) -> None:
-        if tag in {"article", "li", "tr"}:
-            self.entry_depth = max(0, self.entry_depth - 1)
-            self.passages.append([])
-        elif not self.entry_depth and tag in {"div", "p", "section"}:
+        entry_ended = (tag in self._entries or tag in self._containers) and self._close_element(tag)
+        if entry_ended or (tag in {"div", "p", "section"} and not self._in_entry):
             self.passages.append([])
         else:
             self.passages[-1].append(" ")
 
     @override
     def handle_data(self, data: str) -> None:
-        self.passages[-1].append(re.sub(r"\s+", " ", data) if self.entry_depth else data)
+        self.passages[-1].append(re.sub(r"\s+", " ", data) if self._in_entry else data)
 
 
 def _retained_excerpt(record: dict[str, Any]) -> str:
