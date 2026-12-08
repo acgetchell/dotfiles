@@ -6,14 +6,21 @@ import socket
 import sys
 from argparse import Namespace
 from pathlib import Path
-from subprocess import CompletedProcess, TimeoutExpired
+from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 from typing import Any
 
 import pytest
-from benchmark_review import _completed_review, _run_review, main, reconcile_review
+from benchmark_review import GIT_LOCATION_VARIABLES, _completed_review, _run_review, _verify_worktree, main, reconcile_review
 from research_repo_tools.candidate_reuse import CandidatePreflight
 from research_repo_tools.evidence import sha256
 from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fixture_repositories(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never modify the caller's index or references from a temporary test checkout."""
+    for key in GIT_LOCATION_VARIABLES:
+        monkeypatch.delenv(key, raising=False)
 
 
 def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: Path, sibling: str, change: str) -> list[tuple[str, ...]]:
@@ -95,6 +102,34 @@ def _clone_preparation(tree: Path, base: str) -> Path:
     return checkout
 
 
+def _change_projection(request: Namespace, sibling: str, change: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply the requested change after preparing both checkouts."""
+    tree = request.review_tree
+
+    def git(*args: str) -> None:
+        run_command_bytes("git", ("-C", str(tree), *args))
+
+    match change:
+        case "checkout-line-endings":
+            git("config", "core.autocrlf", "true")
+            (tree / sibling).write_bytes(b"Findings\r\n")
+        case "checkout-base-before":
+            run_command_bytes("git", ("-C", str(request.checkout), "update-ref", "refs/heads/base", request.preparation))
+        case "hidden-sibling":
+            git("update-index", "--assume-unchanged", sibling)
+            (tree / sibling).write_text("hidden")
+        case "changed-base":
+            git("update-ref", "refs/heads/base", request.preparation)
+        case "changed-sibling":
+            (tree / sibling).write_text("changed after review")
+            git("add", sibling)
+        case "changed-payload":
+            (request.owner / "run.json").write_bytes(b"changed acquisition")
+        case "caller-index":
+            monkeypatch.setenv("GIT_INDEX_FILE", str(request.checkout / ".git/index"))
+            monkeypatch.setenv("GIT_DIR", str(request.checkout / ".git"))
+
+
 def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: str) -> str:
     if change not in {"stale-origin-main", "stale-full-origin-main"}:
         return "base"
@@ -109,6 +144,8 @@ def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: st
     ("change", "error", "invocations"),
     [
         ("none", None, 1),
+        ("caller-index", None, 1),
+        ("checkout-line-endings", "worktree bytes or mode differ", 0),
         ("skipped-sibling", "terminal branch review lacks complete coverage", 1),
         ("changed-base", "comparison base tip changed", 0),
         ("stale-origin-main", "differs from the remote main branch", 0),
@@ -141,6 +178,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
         return run_command_bytes("git", ("-c", "commit.gpgSign=false", "-C", str(tree), *args)).stdout.decode().strip()
 
     git("init", "-b", "base")
+    git("config", "core.autocrlf", "false")
     git("config", "user.email", "test@example.org")
     git("config", "user.name", "Fixture")
     git("commit", "--allow-empty", "-m", "base")
@@ -150,7 +188,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     (tree / raw).parent.mkdir(parents=True)
     (tree / raw).write_bytes(b"verified payload")
     sibling = "report.md"
-    (tree / sibling).write_text("Findings\n")
+    (tree / sibling).write_bytes(b"Findings\n")
     git("add", ".")
     if change == "omitted-gitlink":
         git("config", "diff.ignoreSubmodules", "all")
@@ -168,18 +206,6 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     ):
         (owner / name).write_bytes(data)
     calls = _mock_branch_review(monkeypatch, tree, checkout, sibling, change)
-    if change == "checkout-base-before":
-        run_command_bytes("git", ("-C", str(checkout), "update-ref", "refs/heads/base", prep))
-    if change == "hidden-sibling":
-        git("update-index", "--assume-unchanged", sibling)
-        (tree / sibling).write_text("hidden")
-    if change == "changed-base":
-        git("update-ref", "refs/heads/base", prep)
-    if change == "changed-sibling":
-        (tree / sibling).write_text("changed after review")
-        git("add", sibling)
-    if change == "changed-payload":
-        (owner / "run.json").write_bytes(b"changed acquisition")
 
     _mock_preflight(monkeypatch, prep, raw, sibling)
     request = Namespace(
@@ -193,6 +219,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
         acquisition_sha256=sha256(b"assertion"),
         publication_sha256=sha256((owner / "publication.json").read_bytes()),
     )
+    _change_projection(request, sibling, change, monkeypatch)
     if error is not None:
         with pytest.raises(ValueError, match=error):
             reconcile_review(request)
@@ -205,7 +232,15 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     assert len(calls) == invocations
 
 
-@pytest.mark.parametrize("failure", [ExecutableNotFoundError("just is unavailable"), TimeoutExpired("git", 120), RuntimeError("cleanup did not finish")])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ExecutableNotFoundError("just is unavailable"),
+        TimeoutExpired("git", 120),
+        RuntimeError("cleanup did not finish"),
+        CalledProcessError(1, "git", stderr=b"filter failed"),
+    ],
+)
 def test_cli_reports_process_failures(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: Exception) -> None:
     def fail(_args: Namespace) -> None:
         raise failure
@@ -216,7 +251,11 @@ def test_cli_reports_process_failures(monkeypatch: pytest.MonkeyPatch, capsys: p
     assert main() == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.strip() == str(failure)
+    if isinstance(failure, CalledProcessError):
+        assert "exit status 1" in captured.err
+        assert "filter failed" in captured.err
+    else:
+        assert captured.err.strip() == str(failure)
 
 
 @pytest.mark.parametrize("invalid", [{"reviewed_files": "a"}, {"reviewed_files": [1]}, {"findings": True}, {"findings": -1}, {"reused": 1}, {"skipped": True}])
@@ -238,6 +277,15 @@ def test_completed_result_requires_supplier_field_types(invalid: dict[str, Any])
         _completed_review({**terminal, **invalid})
 
 
+def test_ignored_worktree_copy_of_removed_sibling(tmp_path: Path) -> None:
+    run_command_bytes("git", ("-C", str(tmp_path), "init"))
+    (tmp_path / ".git/info/exclude").write_text("old.txt\n")
+    _verify_worktree(tmp_path, ["old.txt"])
+    (tmp_path / "old.txt").write_text("local copy")
+    with pytest.raises(ValueError, match="deleted sibling remains"):
+        _verify_worktree(tmp_path, ["old.txt"])
+
+
 def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr("benchmark_review._selection", lambda _args: {"staged_paths": ["a"]})
 
@@ -254,7 +302,10 @@ def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatc
 
 
 def test_supervisor_cleanup_failure_preserves_both_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    def fail(_tree: Path, command: tuple[str, ...], _env: dict[str, str], _timeout: int) -> None:
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "unrelated-index"))
+
+    def fail(_tree: Path, command: tuple[str, ...], environment: dict[str, str], _timeout: int) -> None:
+        assert "GIT_INDEX_FILE" not in environment
         Path(command[5]).write_bytes(b"partial stdout\n")
         Path(command[6]).write_bytes(b"partial stderr\n")
         msg = "cleanup did not finish"

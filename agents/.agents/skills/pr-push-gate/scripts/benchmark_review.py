@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,10 +16,27 @@ from research_repo_tools._calibration_process import capture as capture_process_
 from research_repo_tools.candidate_reuse import parse_candidate_policy, preflight_candidate_release
 from research_repo_tools.evidence import parse_evidence, sha256
 from research_repo_tools.git_inspect import git_diff_paths_bytes
-from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes
+from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, resolve_executable, run_command_bytes
 from research_repo_tools.review_protocol import CompletedReview
 
 DEFAULT_REVIEW_TIMEOUT = 30 * 60
+GIT_LOCATION_VARIABLES = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+    }
+)
 
 # Keep both streams on disk so a killed review still has diagnostics. The pinned
 # RRT supervisor contains this isolated launcher and all descendants as one job.
@@ -33,6 +51,11 @@ raise SystemExit(result.returncode)
 """
 
 
+def _review_environment() -> dict[str, str]:
+    """Use the selected checkout for all Git operations, including those in the review recipe."""
+    return {**{key: value for key, value in os.environ.items() if key.upper() not in GIT_LOCATION_VARIABLES}, "GIT_NO_REPLACE_OBJECTS": "1"}
+
+
 def _run_review(base: str, tree: Path, timeout: int) -> subprocess.CompletedProcess[bytes]:
     """Run the live recipe under RRT's bounded POSIX group or Windows job."""
     command = (str(resolve_executable("just", cwd=tree)), "review", base)
@@ -42,7 +65,7 @@ def _run_review(base: str, tree: Path, timeout: int) -> subprocess.CompletedProc
         stderr.touch()
         launcher = (sys.executable, "-I", "-S", "-c", _LOGGED_COMMAND, str(stdout), str(stderr), *command)
         try:
-            capture_process_tree(tree, launcher, dict(os.environ), timeout)
+            capture_process_tree(tree, launcher, _review_environment(), timeout)
         except subprocess.TimeoutExpired as error:
             raise subprocess.TimeoutExpired(command, timeout, output=stdout.read_bytes(), stderr=stderr.read_bytes()) from error
         except subprocess.CalledProcessError as error:
@@ -59,7 +82,9 @@ def _git(repo: Path, *args: str) -> bytes:
     if git is None:
         msg = "Git is required"
         raise ValueError(msg)
-    result = run_command_bytes(git, ("--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args), check=False, timeout=120)
+    result = run_command_bytes(
+        git, ("--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args), env=_review_environment(), check=False, timeout=120
+    )
     if result.returncode:
         raise ValueError(result.stderr.decode(errors="replace") or f"Git comparison failed: {args}")
     return result.stdout
@@ -69,6 +94,48 @@ def _paths(repo: Path, *args: str) -> list[str]:
     """Read complete literal pathnames, including deletes and both sides of renames."""
     paths = _git(repo, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", *args, "--")
     return [os.fsdecode(path) for path in paths.split(b"\0") if path]
+
+
+def _verify_deleted_siblings(tree: Path, deleted: set[str]) -> None:
+    """Allow a removed file to be absent or replaced by a directory."""
+    for name in deleted:
+        try:
+            mode = (tree / name).lstat().st_mode
+        except FileNotFoundError, NotADirectoryError:
+            continue
+        if not stat.S_ISDIR(mode):
+            msg = f"deleted sibling remains in the review worktree: {name}"
+            raise ValueError(msg)
+
+
+def _verify_worktree(tree: Path, staged: list[str]) -> None:
+    """Check ordinary Git dirtiness and the unfiltered identity of materialized siblings."""
+    unstaged = git_diff_paths_bytes(tree, env=_review_environment(), timeout=120).stdout
+    if unstaged or _git(tree, "ls-files", "--others", "--exclude-standard", "-z"):
+        msg = "review tree contains unstaged or untracked changes"
+        raise ValueError(msg)
+    selected = set(staged)
+    for record in _git(tree, "ls-files", "-v", "--stage", "-z").split(b"\0")[:-1]:
+        metadata, path_bytes = record.split(b"\t", 1)
+        flag, mode, object_id, stage = metadata.split()
+        if flag.islower() or flag == b"S" or stage != b"0":
+            msg = "review tree has index flags or stages that can hide worktree changes"
+            raise ValueError(msg)
+        name = os.fsdecode(path_bytes)
+        if name not in selected:
+            continue
+        selected.remove(name)
+        file_mode = (tree / name).lstat().st_mode
+        executable = bool(file_mode & stat.S_IXUSR)
+        if (
+            mode not in {b"100644", b"100755"}
+            or not stat.S_ISREG(file_mode)
+            or (os.name != "nt" and executable != (mode == b"100755"))
+            or _git(tree, "hash-object", "--no-filters", "--", name).strip() != object_id
+        ):
+            msg = f"review worktree bytes or mode differ from the staged sibling: {name}"
+            raise ValueError(msg)
+    _verify_deleted_siblings(tree, selected)
 
 
 def _review_stamps(tree: Path, staged: list[str]) -> str:
@@ -144,14 +211,7 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
     if raw not in outgoing or set(staged) != set(outgoing) - {raw} or _paths(tree, "--cached", preflight.commit) != [raw]:
         msg = "staged review must contain every sibling at its exact preparation identity and omit only the verified payload"
         raise ValueError(msg)
-    flags = _git(tree, "ls-files", "-v", "-z").split(b"\0")
-    if any(flag[:1].islower() or flag.startswith(b"S ") for flag in flags):
-        msg = "review tree has index flags that can hide worktree changes"
-        raise ValueError(msg)
-    unstaged = git_diff_paths_bytes(tree, env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}, timeout=120).stdout
-    if unstaged or _git(tree, "ls-files", "--others", "--exclude-standard", "-z"):
-        msg = "review tree contains unstaged or untracked changes"
-        raise ValueError(msg)
+    _verify_worktree(tree, staged)
     canonical_ref, ref_history = _base_history(args.checkout, tree, args.base, args.base_tip)
     return {
         "preparation": preflight.commit,
@@ -255,6 +315,9 @@ def main() -> int:
         parser.add_argument("--" + option, required=True)
     try:
         print(json.dumps(reconcile_review(parser.parse_args()), indent=2))
+    except subprocess.CalledProcessError as error:
+        print(format_exception_diagnostics(error), file=sys.stderr)
+        return 2
     except (ValueError, OSError, RuntimeError, TypeError, KeyError, ExecutableNotFoundError, subprocess.TimeoutExpired) as error:
         print(str(error), file=sys.stderr)
         return 2
