@@ -699,6 +699,22 @@ def test_validation_reports_malformed_fetcher_response() -> None:
     assert result.message == "TypeError: DOI resolver response must be a JSON object"
 
 
+def test_resolver_rejects_invalid_utf8_before_comparing_the_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = MODULE.extract_entries("Shewchuk. Robust predicates. (1997). DOI: https://doi.org/10.1234/test")[0]
+    payload = json.dumps(metadata("Robust predicates")).encode().replace(b"Robust", b"\xffRobust")
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
+    result = MODULE.validate_entry(entry, 1.0, 0.45)
+    assert result.status == MODULE.AuditStatus.FAIL
+    assert "UnicodeDecodeError" in result.message
+
+
+def test_bare_link_retains_a_contradictory_resolver_identity() -> None:
+    entry = MODULE.extract_entries("[DOI](https://doi.org/10.1234/one)")[0]
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: {**metadata("Project"), "DOI": "10.1234/two"})
+    assert result.status == MODULE.AuditStatus.MISMATCH
+    assert result.mismatched_fields == ("doi",)
+
+
 def test_truncated_response_fails_one_occurrence_and_allows_a_retry() -> None:
     entries = [
         MODULE.DoiEntry(MODULE.Doi.parse(doi), line, "Shewchuk. (1997). Robust predicates.")

@@ -77,7 +77,7 @@ def test_checkout_cannot_receive_benchmark_artifacts() -> None:
     assert not output.exists()
 
 
-@pytest.mark.parametrize("failure", ["findings", "source", "jit"])
+@pytest.mark.parametrize("failure", ["findings", "source", "jit", "numeric-jit", "missing-timing"])
 def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     """Semantic drift, source edits, and unavailable JIT are evidence failures."""
     calls = []
@@ -88,20 +88,30 @@ def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatc
         calls.append(mode)
         trial = {
             "jit_available": failure != "jit",
-            "jit_enabled": mode,
+            "jit_enabled": int(mode) if failure == "numeric-jit" else mode,
             "findings": ["changed" if mode and failure == "findings" else "preserved"],
             "planner_seconds": [0.1],
             "cold_replay_seconds": 0.2,
             "warm_replay_seconds": [0.1],
         }
+        if failure == "missing-timing":
+            del trial["planner_seconds"]
         return subprocess.CompletedProcess(argv, 0, json.dumps(trial), "")
 
     monkeypatch.setattr(benchmark.subprocess, "run", subprocess_result)
     monkeypatch.setattr(benchmark, "source_identity", lambda: "after" if calls and failure == "source" else "before")
     output = tmp_path / "results"
-    expected = {"findings": "changed compiled findings", "source": "source changed", "jit": "requested JIT mode"}
+    expected = {
+        "findings": "changed compiled findings",
+        "source": "source changed",
+        "jit": "requested JIT mode",
+        "numeric-jit": "requested JIT mode",
+        "missing-timing": "finite and positive",
+    }
     with pytest.raises(ValueError, match=expected[failure]):
         benchmark.run(output, 2, 1)
+    if failure in {"numeric-jit", "missing-timing"}:
+        assert calls == [False]
     assert not (output / "report.json").exists()
 
 

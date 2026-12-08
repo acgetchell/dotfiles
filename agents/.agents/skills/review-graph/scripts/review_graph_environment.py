@@ -54,8 +54,13 @@ def _installed_package() -> tuple[importlib.metadata.Distribution, Path]:
     except importlib.metadata.PackageNotFoundError as error:
         msg = "review helper import has no installed research-repo-tools distribution metadata"
         raise ValueError(msg) from error
-    direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
-    if direct_url.get("dir_info", {}).get("editable"):
+    direct_url_text = distribution.read_text("direct_url.json")
+    direct_url = {} if direct_url_text is None else json.loads(direct_url_text)
+    directory = direct_url.get("dir_info", {}) if isinstance(direct_url, dict) else None
+    if not isinstance(directory, dict) or not isinstance(directory.get("editable", False), bool):
+        msg = "review helper direct_url.json requires an object with a boolean editable flag when supplied"
+        raise TypeError(msg)
+    if directory.get("editable"):
         msg = "review helper origin is an editable research-repo-tools installation; use an isolated packaged helper"
         raise ValueError(msg)
     origin = Path(spec.origin).resolve()
@@ -109,11 +114,17 @@ def capture_python_origin(repository: Path, helper_version: str | None = None) -
     }
 
 
-def verify_helper_environment(origin: dict[str, Any]) -> None:
+def verify_helper_environment(origin: object) -> None:
     """Keep an isolated run bound to its original environment, even for shared Python binaries."""
+    if not isinstance(origin, dict) or "helper_version" not in origin:
+        msg = "frozen helper origin requires an explicit helper_version"
+        raise ValueError(msg)
     if origin["helper_version"] is None:
         return
-    if str(Path(sys.executable).absolute()) != origin["executable"] or str(Path(sys.prefix).resolve()) != origin["prefix"]:
+    if not isinstance(origin["helper_version"], str) or not origin["helper_version"].strip():
+        msg = "frozen isolated helper requires a nonempty helper_version"
+        raise ValueError(msg)
+    if str(Path(sys.executable).absolute()) != origin.get("executable") or str(Path(sys.prefix).resolve()) != origin.get("prefix"):
         msg = "frozen isolated helper requires its original interpreter invocation and environment"
         raise ValueError(msg)
     if not sys.flags.ignore_environment or not sys.flags.no_user_site:
@@ -126,7 +137,8 @@ def check_retained_origin(destination: Path, helper_version: str | None) -> None
     if helper_version is None:
         return
     path = destination / ORIGIN_FILE
-    if not path.is_file() or json.loads(path.read_bytes())["helper_version"] != helper_version:
+    origin = json.loads(path.read_bytes()) if path.is_file() else None
+    if not isinstance(origin, dict) or origin.get("helper_version") != helper_version:
         msg = "frozen runtime helper origin policy cannot change; retain its evidence and report the setup blocker"
         raise ValueError(msg)
 
@@ -147,7 +159,7 @@ def main() -> int:
             if installed != args.markdown_version:
                 raise ValueError(f"review helper requires markdown-it-py=={args.markdown_version}, found {installed}")
         print(json.dumps(capture_python_origin(args.repository, args.helper_version), sort_keys=True))
-    except (ImportError, OSError, ValueError) as error:
+    except (ImportError, OSError, TypeError, ValueError) as error:
         print(f"review helper origin: {error}", file=sys.stderr)
         return 2
     return 0

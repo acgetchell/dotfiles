@@ -3,7 +3,7 @@
 import json
 from argparse import Namespace
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError, asdict, replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -12,8 +12,9 @@ import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
-from review_graph_control import control_marker_paths, verify_run_control
-from review_graph_lifecycle import lifecycle_from_document
+from review_graph_control import control_marker_paths, issue_run_control, verify_run_control
+from review_graph_integrity import digest_bytes
+from review_graph_lifecycle import ControlReference, lifecycle_from_document
 from review_graph_plan import graph_plan_digest, plan_from_document, plan_graph, validation_requirements_from_document
 from test_support_review_graph import _materialize
 from test_support_review_graph_handoffs import _commit_fixture
@@ -57,6 +58,20 @@ def _ready(result: dict[str, Any]) -> dict[str, Any]:
         journal_events=events,
         dispatch_set=result["dispatch_set"],
     )
+
+
+@pytest.mark.parametrize(
+    ("fields", "diagnostic"), [({"schema_version": True}, "versioned object"), ({"ordinal": 2}, "requires a parent"), ({"parent": {}}, "requires a parent")]
+)
+def test_restored_control_rejects_invalid_version_or_parent(tmp_path: Path, fields: dict[str, Any], diagnostic: str) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    binding = issue_run_control({"review_lifecycle": {}}, repository=repository, root=tmp_path / "control")
+    path = Path(binding.generation.path).with_name("invalid.json")
+    content = json.dumps({**json.loads(Path(binding.generation.path).read_bytes()), **fields}).encode()
+    path.write_bytes(content)
+    with pytest.raises(ValueError, match=diagnostic):
+        verify_run_control(replace(binding, generation=ControlReference(str(path), digest_bytes(content))))
 
 
 def test_original_copy_stays_stopped_without_a_journal_path(tmp_path: Path) -> None:

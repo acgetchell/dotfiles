@@ -6,9 +6,9 @@ from typing import Any
 
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
-from test_review_graph_post_handoff import _report
 from test_support_review_graph import _materialize, _run_test_git
 from test_support_review_graph_evidence import _payload, _save
+from test_support_review_graph_handoffs import _delivery_report
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
 
 
@@ -56,7 +56,7 @@ def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attributio
         }
     )
     assert audit["node_id"] in first["preserved_node_ids"]
-    attribution = _report(first, tmp_path / "first-report.json")["post_handoff_verifications"]
+    attribution = _delivery_report(first, tmp_path / "first-report.json")["post_handoff_verifications"]
     assert attribution[0]["changed_paths"] == ["state.rs"]
     (repository / "state.rs").write_bytes(b"pub fn repaired() {}\n")
     repair = runtime.advance_after_mutation(
@@ -72,7 +72,7 @@ def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attributio
         }
     )
     assert audit["dispatch"]["evidence_id"] in repair["reused_evidence_ids"]
-    assert _report(repair, tmp_path / "repair-report.json")["post_handoff_verifications"] == attribution
+    assert _delivery_report(repair, tmp_path / "repair-report.json")["post_handoff_verifications"] == attribution
     (repository / "tool.py").write_bytes(b"example_value = 1\n")
     second_capture = _scope_data(git, repository, "baseline", None, ())
     second = runtime.verify_post_handoff(
@@ -83,7 +83,7 @@ def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attributio
             "post_handoff_changes": "Maintainer renamed the Python variable.",
         }
     )
-    report = _report(second, tmp_path / "second-report.json")
+    report = _delivery_report(second, tmp_path / "second-report.json")
     assert report["post_handoff_verifications"][:1] == attribution
     (item,) = report["source_history"]
     assert item["findings"][0]["summary"] == "Ambiguous name"
@@ -103,7 +103,7 @@ def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attributio
     after_staging = runtime.resume_after_external_metadata(
         {**_continuation(second, tmp_path / "staging"), "new_capture": _scope_data(git, repository, "baseline", None, ())}
     )
-    (pending,) = _report(after_staging, tmp_path / "staging-report.json")["source_history"]
+    (pending,) = _delivery_report(after_staging, tmp_path / "staging-report.json")["source_history"]
     assert pending["findings"] == item["findings"]
     assert pending["blocked_rechecks"][0]["status"] == "blocked"
     assert pending["current_disposition"] == "awaiting-verification"
@@ -124,7 +124,7 @@ def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attributio
         Path(last["journal_path"]),
         _payload(["tool.py"], dispatch=owner["dispatch"]),
     )
-    (resolved,) = _report(last, tmp_path / "resolved.json")["source_history"]
+    (resolved,) = _delivery_report(last, tmp_path / "resolved.json")["source_history"]
     assert resolved["current_disposition"] == "rechecked"
     assert resolved["current_evidence_id"] == owner["dispatch"]["evidence_id"]
     assert resolved["evidence_source"] == source

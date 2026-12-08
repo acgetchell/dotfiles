@@ -3966,9 +3966,45 @@ def test_synthesis_bundle_binds_compact_routing_and_validation_closure(tmp_path:
     assert changed_bundle["bundle_digest"] != bundle["bundle_digest"]
 
 
+def test_schedule_rejects_incomplete_bootstrap_before_creating_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bundle = tmp_path / "bootstrap.json"
+    bundle.write_text('{"lifecycle_input":{}}')
+    args = [word for flag in ("journal", "dispatches", "current-capture", "output") for word in (f"--{flag}", str(tmp_path / flag))]
+    assert main(["schedule-ready", "--input", str(bundle), *args]) == 2
+    assert "materialization_input" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == [bundle]
+
+
 def test_plan_digest_survives_current_format_round_trip() -> None:
     plan = _sparse_plan()
     assert graph_plan_digest(_graph_plan(_json_plan(plan))) == graph_plan_digest(plan)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("requirement_to_node", ["ab"]),
+        ("requirement_to_node", [{"a": 1, "b": 2}]),
+        ("captured_path_line_bounds", [["src.py", True]]),
+        ("captured_path_line_bounds", [["src.py", -1]]),
+    ],
+)
+def test_restored_plan_rejects_malformed_pairs(field: str, value: object) -> None:
+    saved = {**_json_plan(_sparse_plan()), field: value}
+    with pytest.raises(ValueError, match=field):
+        _graph_plan(saved)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("required", "false"), ("baseline", 1), ("requires_isolation", 0), ("requirement_plans", [["id", {}, "reason", "mutation", "proof", "1s", None]])],
+)
+def test_restored_validation_unit_rejects_malformed_policy(field: str, value: object) -> None:
+    saved = _json_plan(_sparse_plan())
+    units = cast("list[dict[str, Any]]", saved["coalesced_validation_units"])
+    units[0][field] = value
+    with pytest.raises(ValueError, match=field):
+        _graph_plan(saved)
 
 
 def test_validation_requirement_bindings_preserve_legacy_plan_digests() -> None:

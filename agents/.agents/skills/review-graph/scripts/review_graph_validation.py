@@ -22,6 +22,7 @@ from review_graph_plan import (
     validation_environment_digest,
     validation_execution_result_blockers,
 )
+from review_graph_results import parse_json_object
 from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM, ReviewSourceSnapshot, source_snapshot
 from review_graph_validation_contracts import CONTRACT_PATH, ContractBinding, ContractGitInput, object_fields
 
@@ -420,7 +421,7 @@ class VerifiedValidationRecord:
         if not isinstance(self.expectation, ValidationEvidenceExpectation) or not isinstance(self.evidence, ValidationEvidence):
             msg = "verified validation requires typed record, expectation and evidence"
             raise TypeError(msg)
-        record = ValidationRecord.from_raw(json.loads(self.report_json))
+        record = ValidationRecord.from_raw(parse_json_object(self.report_json))
         if not isinstance(self.artifact_bytes, bytes) or digest_bytes(self.artifact_bytes) != record.artifact_digest:
             msg = "verified validation artifact bytes differ from the recorded digest"
             raise ValueError(msg)

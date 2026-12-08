@@ -1826,30 +1826,34 @@ def _string_tuple(raw: dict[str, Any], name: str) -> tuple[str, ...]:
     return tuple(cast("list[str] | tuple[str, ...]", value))
 
 
-def _string_pairs(raw: dict[str, Any], name: str) -> tuple[tuple[str, str], ...]:
-    """Restore an ordered tuple of string pairs from a serialized plan field."""
+def _pairs(raw: dict[str, Any], name: str) -> tuple[tuple[object, object], ...]:
+    """Restore only two-element arrays, preserving their order."""
     value = raw.get(name, [])
     if not isinstance(value, (list, tuple)):
         msg = f"{name} must be an array"
         raise TypeError(msg)
-    pairs = tuple(tuple(item) for item in value)
-    if any(len(item) != 2 or any(not isinstance(part, str) for part in item) for item in pairs):
+    if any(not isinstance(item, (list, tuple)) or len(item) != 2 for item in value):
+        msg = f"{name} must contain two-element arrays"
+        raise ValueError(msg)
+    return tuple((item[0], item[1]) for item in value)
+
+
+def _string_pairs(raw: dict[str, Any], name: str) -> tuple[tuple[str, str], ...]:
+    """Restore an ordered tuple of string pairs from a serialized plan field."""
+    pairs = _pairs(raw, name)
+    if any(not isinstance(part, str) for pair in pairs for part in pair):
         msg = f"{name} must contain string pairs"
         raise ValueError(msg)
-    return tuple((cast("str", item[0]), cast("str", item[1])) for item in pairs)
+    return cast("tuple[tuple[str, str], ...]", pairs)
 
 
 def _path_line_bounds(raw: dict[str, Any], name: str) -> tuple[tuple[str, int], ...]:
     """Restore path and integer line-bound pairs used to verify reported finding locations."""
-    value = raw.get(name, [])
-    if not isinstance(value, (list, tuple)):
-        msg = f"{name} must be an array"
-        raise TypeError(msg)
-    bounds = tuple(tuple(item) for item in value)
-    if any(len(item) != 2 or not isinstance(item[0], str) or not isinstance(item[1], int) for item in bounds):
-        msg = f"{name} must contain path and integer pairs"
+    bounds = _pairs(raw, name)
+    if any(not isinstance(path, str) or type(bound) is not int or bound < 0 for path, bound in bounds):
+        msg = f"{name} must contain path and nonnegative integer pairs"
         raise ValueError(msg)
-    return tuple((cast("str", item[0]), cast("int", item[1])) for item in bounds)
+    return cast("tuple[tuple[str, int], ...]", bounds)
 
 
 def _fingerprint_evidence(raw: dict[str, Any]) -> FingerprintEvidence:
@@ -3040,7 +3044,12 @@ def _graph_plan(raw: dict[str, Any]) -> GraphPlan:
 def _operation_document(document: dict[str, Any], operation: str) -> dict[str, Any]:
     """Accept a bootstrap bundle directly where it owns the operation input."""
     if operation == "schedule-ready" and "lifecycle_input" in document:
-        return {**document["lifecycle_input"], "artifact_store": document["materialization_input"]["artifact_store"]}
+        lifecycle = document["lifecycle_input"]
+        materialization = document.get("materialization_input")
+        if not isinstance(lifecycle, dict) or not isinstance(materialization, dict):
+            msg = "bootstrap scheduling requires lifecycle_input and materialization_input objects"
+            raise ValueError(msg)
+        return {**lifecycle, "artifact_store": _required_text(materialization, "artifact_store")}
     field = {"materialize-dispatches": "materialization_input", "routing-projection": "planning_input", "preflight-validation": "preflight_input"}.get(
         operation
     )
@@ -6076,7 +6085,13 @@ def _verify_stopped_handoff(document: dict[str, Any], retained: dict[str, Any], 
     if supplied != stopped_plan or _current_metadata_state(document) != _current_metadata_state(stopped):
         msg = "post-handoff verification requires the plan and staging history of the authoritative stopped handoff"
         raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
-    if "handoff_journal_head" in retained:
+    if "handoff_source_digests" in retained:
+        # A source-only stop observed these records, but never observed a journal head.
+        sources, _ = _mutation_evidence_sources(document, stopped_plan)
+        observed = {node_id: digest_json(record) for node_id, (_source, record) in sources.items()}
+        expected = retained["handoff_source_digests"]
+        matches = isinstance(expected, dict) and all(isinstance(digest, str) and observed.get(node) == digest for node, digest in expected.items())
+    elif "handoff_journal_head" in retained:
         # Mutation stops mark every node incomplete on the unverified new capture.
         # The sealed head identifies the actual outcomes on the preceding capture.
         matches = journal_head == retained["handoff_journal_head"]
@@ -6100,7 +6115,10 @@ def _publish_post_handoff(  # noqa: PLR0913 - keep the verified authority and it
 ) -> dict[str, Any]:
     """Roll back this generation's unpublished artifacts if issuing the authoritative receipt fails."""
     binding = require_run_control(policy.run_control)
-    existing_parent = next(path for path in (root, *root.parents) if path.is_dir())
+    existing_parent = next((path for path in (root, *root.parents) if path.is_dir()), None)
+    if existing_parent is None:
+        msg = f"verification artifact store has no existing parent directory: {root}"
+        raise ValueError(msg)
     root.mkdir(parents=True, exist_ok=True)
     # A process killed before committing its receipt must not block another attempt.
     store = Path(tempfile.mkdtemp(prefix="verification-", dir=root))
@@ -7111,7 +7129,6 @@ def _exhausted_mutation_locked(document: dict[str, Any], plan: GraphPlan) -> dic
         "graph_proof_status": "partial",
         "review_lifecycle": asdict(replace(plan.review_lifecycle, stop_reason=reason)),
         "lifecycle_input": {key: document[key] for key in ("plan", "source_state", "external_metadata_transitions") if key in document},
-        "handoff_journal_head": journal_head,
         "incomplete_node_ids": [node.node_id for node in plan.actual_worker_nodes],
         "remaining_findings": [
             {"evidence_id": record["evidence_id"], "findings": record.get("findings", [])} for _source, record in sources.values() if record.get("findings")
@@ -7120,6 +7137,10 @@ def _exhausted_mutation_locked(document: dict[str, Any], plan: GraphPlan) -> dic
         "unverified_capture": document["new_capture"],
         "preserved_sources": [source for source, _record in sources.values()],
     }
+    if "journal_path" in document:
+        result["handoff_journal_head"] = journal_head
+    else:
+        result["handoff_source_digests"] = {node_id: digest_json(record) for node_id, (_source, record) in sources.items()}
     stop_path = store / "repair-budget-exhausted.json"
     result.update(stop_path=str(stop_path), control_result_path=str(stop_path))
     request_identity = digest_json(document)

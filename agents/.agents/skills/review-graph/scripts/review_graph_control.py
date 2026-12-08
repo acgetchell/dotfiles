@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from review_graph_files import fsync_directory, open_regular_file, publish_bytes_once
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, RunControlBinding
+from review_graph_results import parse_json_object
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -71,8 +72,8 @@ def _reference_document(reference: ControlReference) -> dict[str, Any]:
     if digest_bytes(content) != reference.digest:
         msg = "run control artifact differs from its immutable reference"
         raise ValueError(msg)
-    document = json.loads(content)
-    if not isinstance(document, dict) or document.get("schema_version") != 1:
+    document = parse_json_object(content)
+    if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
         msg = "run control artifact requires a versioned object"
         raise ValueError(msg)
     return document
@@ -141,15 +142,18 @@ def verify_run_control(
     if type(generation.get("ordinal")) is not int or generation["ordinal"] < 0:
         msg = "run control generation requires a nonnegative ordinal"
         raise ValueError(msg)
-    if generation["parent"] is not None and not pending_generation and binding != _PREPARING_GENERATION.get():
-        parent = ControlReference.from_document(generation["parent"])
+    if "parent" not in generation or (generation["parent"] is None) != (generation["ordinal"] == 0):
+        msg = "run control generation requires a parent exactly when its ordinal is positive"
+        raise ValueError(msg)
+    parent = ControlReference.from_document(generation["parent"]) if generation["parent"] is not None else None
+    if parent is not None and not pending_generation and binding != _PREPARING_GENERATION.get():
         prior = _reference_document(parent)
         marker = Path(parent.path).with_suffix(".extension.json")
-        transition = json.loads(read_control_file(marker))
+        transition = parse_json_object(read_control_file(marker))
         if (
             prior.get("identity") != asdict(binding.identity)
-            or prior.get("ordinal") != generation["ordinal"] - 1
-            or not isinstance(transition, dict)
+            or type(prior.get("ordinal")) is not int
+            or prior["ordinal"] != generation["ordinal"] - 1
             or transition.get("next_generation") != asdict(binding.generation)
         ):
             msg = "run control generation lacks its committed parent extension"

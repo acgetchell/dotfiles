@@ -35,6 +35,13 @@ from test_support_review_graph_reuse import _audit_request
 from test_support_review_graph_sessions import _cli, _fixture as _starter_fixture, _use_historical_views
 
 
+def test_runtime_reference_rejects_ambiguous_manifest_path(tmp_path: Path) -> None:
+    path = tmp_path / "runtime-reference.json"
+    path.write_text('{"path":"/first","path":"/second","digest":"sha256:' + "a" * 64 + '"}')
+    with pytest.raises(ValueError, match="duplicate field 'path'"):
+        session._read_reference(path)
+
+
 def test_bootstrap_freezes_resources_and_recovers_signed_dispatch_publication(tmp_path: Path) -> None:  # noqa: PLR0915 - frozen recovery through capture, publication and final proof.
     """Replace the live schema and catalog after bootstrap to exercise dispatch recovery from frozen resources."""
     _git, _repository, template, capture = _baseline_planning_inputs(tmp_path)

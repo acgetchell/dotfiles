@@ -12,6 +12,7 @@ from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git
 from test_support_review_graph_evidence import _execution_payload, _payload, _save
+from test_support_review_graph_handoffs import _delivery_report
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry, _control_args
 
 CHANGED_PATHS = ("state.rs", "LICENSE", "cliff.toml", ".codecov.yml")
@@ -68,29 +69,6 @@ def _handoff(tmp_path: Path) -> tuple[str, Path, dict[str, Any], dict[str, dict[
     )
 
 
-def _report(result: dict[str, Any], path: Path) -> dict[str, Any]:
-    """Read the routine report through its ordinary journal-bound entry point."""
-    assert (
-        runtime.main(
-            [
-                "report-delivery",
-                "--input",
-                result["lifecycle_input_path"],
-                "--current-capture",
-                result["capture_path"],
-                "--dispatches",
-                result["dispatches_path"],
-                "--journal",
-                result["journal_path"],
-                "--output",
-                str(path),
-            ]
-        )
-        == 0
-    )
-    return json.loads(path.read_bytes())
-
-
 def _assert_historical_outcomes(report: dict[str, Any], source: list[str], *, content: str) -> None:
     """Check both actual execution outcomes and both pending findings at the original source."""
     history = report["source_history"]
@@ -117,11 +95,11 @@ def test_index_transition_keeps_findings_and_validation_history_until_rechecked(
     request["new_capture"] = _scope_data(git, repository, "baseline", None, ())
     resumed = runtime.resume_after_external_metadata(request)
     journal_before = Path(resumed["journal_path"]).read_bytes()
-    _assert_historical_outcomes(_report(resumed, tmp_path / "report.json"), request["source_state"], content="unchanged")
+    _assert_historical_outcomes(_delivery_report(resumed, tmp_path / "report.json"), request["source_state"], content="unchanged")
     assert Path(resumed["journal_path"]).read_bytes() == journal_before
 
 
-@pytest.mark.parametrize("stop_action", [None, "begin-repair", "advance-after-mutation"])
+@pytest.mark.parametrize("stop_action", [None, "begin-repair", "advance-after-mutation", "source-only-mutation"])
 def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synthesis(tmp_path: Path, stop_action: str | None) -> None:
     git, repository, request, entries = _handoff(tmp_path)
     prior = request["plan"]["review_lifecycle"]
@@ -152,18 +130,8 @@ def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synth
         staging_attribution="The maintainer staged the changes.",
         maintainer_reported_ci="The maintainer reports just ci passed on the staged changes.",
     )
-    if stop_action == "advance-after-mutation":
-        stopped = runtime.advance_after_mutation(
-            {
-                **{key: request[key] for key in ("plan", "source_state", "previous_capture", "new_capture", "journal_path", "dispatches_path")},
-                "artifact_store": str(tmp_path / "mutation-stop"),
-                "planning_template": {},
-                "repair_epoch": 3,
-                "authorization_before": "review-and-fix",
-                "authorization_after": "review-and-fix",
-            }
-        )
-        assert stopped["stop_reason"].startswith("repair-budget-exhausted")
+    if stop_action in {"advance-after-mutation", "source-only-mutation"}:
+        _stop_mutation(tmp_path, request, entries, source_only=stop_action == "source-only-mutation")
     if stop_action is not None:
         with pytest.raises(ValueError, match="journal outcomes"):
             runtime.verify_post_handoff({**request, "journal_path": str(tmp_path / "missing.jsonl")})
@@ -183,7 +151,7 @@ def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synth
     unchanged = [entry["node_id"] for entry in entries.values() if entry["dispatch"]["mode"] == "audit" and entry["dispatch"]["owned_paths"] == ["tool.py"]]
     assert unchanged
     assert set(unchanged) <= set(result["preserved_node_ids"])
-    initial_report = _report(result, tmp_path / "pending.json")
+    initial_report = _delivery_report(result, tmp_path / "pending.json")
     _assert_historical_outcomes(initial_report, request["source_state"], content="changed")
     verification = initial_report["post_handoff_verifications"][0]
     assert verification["maintainer_reported_ci"] == request["maintainer_reported_ci"]
@@ -192,12 +160,34 @@ def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synth
     for entry in result["dispatch_set"]["dispatches"]:
         if entry["node_id"] in result["recheck_node_ids"]:
             _compile_repair_fixture_entry(entry, lifecycle, Path(result["journal_path"]))
-    _assert_fresh_synthesis(_report(result, tmp_path / "final.json"))
+    _assert_fresh_synthesis(_delivery_report(result, tmp_path / "final.json"))
     for entry in result["dispatch_set"]["dispatches"]:
         evidence = json.loads(Path(entry["metadata_path"]).read_bytes())["evidence"]
         expected = request["source_state"] if entry["node_id"] in result["preserved_node_ids"] else result["current_source_state"]
         assert evidence["fingerprints"]["after"] == expected
     _cancel_from_parent(tmp_path, request, result)
+
+
+def _stop_mutation(tmp_path: Path, request: dict[str, Any], entries: dict[str, dict[str, Any]], *, source_only: bool) -> None:
+    """Stop an exhausted generation with either an observed journal or one explicitly supplied audit."""
+    entry = next(value for value in entries.values() if value["dispatch"]["mode"] == "audit")
+    history = (
+        {"sources": [{key: entry[key] for key in ("artifact_path", "metadata_path")}]}
+        if source_only
+        else {key: request[key] for key in ("journal_path", "dispatches_path")}
+    )
+    stopped = runtime.advance_after_mutation(
+        {
+            **{key: request[key] for key in ("plan", "source_state", "previous_capture", "new_capture")},
+            **history,
+            "artifact_store": str(tmp_path / "mutation-stop"),
+            "planning_template": {},
+            "repair_epoch": 3,
+            "authorization_before": "review-and-fix",
+            "authorization_after": "review-and-fix",
+        }
+    )
+    assert stopped["stop_reason"].startswith("repair-budget-exhausted")
 
 
 def _verify_through_cli(tmp_path: Path, repository: Path, request: dict[str, Any]) -> dict[str, Any]:

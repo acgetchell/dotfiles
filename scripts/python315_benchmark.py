@@ -138,10 +138,10 @@ def trial_metrics(trial: dict[str, Any]) -> dict[str, float]:
     Cold replay and whole-process time each contribute their single observation.
     """
     return {
-        "planner": _median(_positive_durations(trial["planner_seconds"])),
-        "cold_replay": _positive_durations([trial["cold_replay_seconds"]])[0],
-        "warm_replay": _median(_positive_durations(trial["warm_replay_seconds"])),
-        "whole_process": _positive_durations([trial["process_seconds"]])[0],
+        "planner": _median(_positive_durations(trial.get("planner_seconds"))),
+        "cold_replay": _positive_durations([trial.get("cold_replay_seconds")])[0],
+        "warm_replay": _median(_positive_durations(trial.get("warm_replay_seconds"))),
+        "whole_process": _positive_durations([trial.get("process_seconds")])[0],
     }
 
 
@@ -204,6 +204,18 @@ def write_portable_report(output: Path, report: dict[str, Any]) -> None:
     (output / "report.json").write_text(portable + "\n", encoding="utf-8", errors="backslashreplace")
 
 
+def _worker_trial(output: str, *, jit_enabled: bool) -> dict[str, Any]:
+    """Admit a worker's JSON result only for the requested execution mode."""
+    trial = json.loads(output)
+    if not isinstance(trial, dict) or trial.get("jit_available") is not True or trial.get("jit_enabled") is not jit_enabled:
+        msg = "interpreter did not honor the requested JIT mode"
+        raise ValueError(msg)
+    if not isinstance(trial.get("findings"), list) or not trial["findings"]:
+        msg = "benchmark worker must report its seeded findings"
+        raise ValueError(msg)
+    return trial
+
+
 def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
     """Alternate isolated JIT modes and verify source/semantic preservation."""
     if repeats < 2 or scale < 1:
@@ -213,6 +225,7 @@ def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     before = source_identity()
     trials: dict[str, list[dict[str, Any]]] = {"off": [], "on": []}
+    measurements: dict[str, list[dict[str, float]]] = {"off": [], "on": []}
     pair_order = []
     for index in range(repeats):
         modes = ("off", "on") if index % 2 == 0 else ("on", "off")
@@ -240,12 +253,10 @@ def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
             if result.returncode:
                 msg = f"JIT {mode} worker exited {result.returncode}; diagnostics: {store}"
                 raise ValueError(msg)
-            trial = json.loads(result.stdout)
-            if not trial["jit_available"] or trial["jit_enabled"] != (mode == "on"):
-                msg = "interpreter did not honor the requested JIT mode"
-                raise ValueError(msg)
+            trial = _worker_trial(result.stdout, jit_enabled=mode == "on")
             trial["process_seconds"] = process_seconds
             trial["pair_index"] = index
+            measurements[mode].append(trial_metrics(trial))
             trials[mode].append(trial)
         if trials["off"][-1]["findings"] != trials["on"][-1]["findings"]:
             msg = "JIT modes changed compiled findings"
@@ -254,9 +265,8 @@ def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
         msg = "source changed during benchmark"
         raise ValueError(msg)
     results = {}
-    for mode, samples in trials.items():
-        measurements = [trial_metrics(trial) for trial in samples]
-        results[mode] = {**{metric: summary([row[metric] for row in measurements]) for metric in measurements[0]}, "trials": samples}
+    for mode, samples in measurements.items():
+        results[mode] = {**{metric: summary([row[metric] for row in samples]) for metric in samples[0]}, "trials": trials[mode]}
     report = {
         "schema_version": 2,
         "source_sha256": before,

@@ -1,6 +1,6 @@
 """Record a portable review environment and run explicit, credential-free checks."""
 
-__lazy_modules__ = ("argparse", "hashlib", "platform", "profile_rust", "re", "shutil", "skills_install", "subprocess", "tempfile", "time", "tomllib")
+__lazy_modules__ = ("argparse", "hashlib", "platform", "profile_rust", "re", "shutil", "skills_install", "subprocess", "tempfile", "time")
 
 import argparse
 import hashlib
@@ -13,12 +13,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 from pathlib import Path
 from typing import TypedDict
 
 from profile_rust import pinned_rust_version
-from skills_install import inspect_links, link_skills
+from skills_install import inspect_links, link_skills, locked_versions, uv_pin
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SKILLS = REPOSITORY / "agents/.agents/skills"
@@ -193,8 +192,7 @@ def scanner_inventory() -> ScannerIdentity:
     python = binaries / ("python.exe" if os.name == "nt" else "python")
     semgrep = binaries / ("semgrep.exe" if os.name == "nt" else "semgrep")
     selector = (project / ".python-version").read_text().strip()
-    packages = tomllib.loads((project / "uv.lock").read_text())["package"]
-    expected = next((package["version"] for package in packages if package["name"] == "semgrep"), None)
+    (expected,) = locked_versions(project, "semgrep")
     probe = (
         "import importlib.metadata as metadata, json, platform, sys\n"
         "try: version = metadata.version('semgrep')\n"
@@ -236,8 +234,7 @@ def scanner_inventory() -> ScannerIdentity:
 
 def inventory() -> EnvironmentInventory:
     """Record allowlisted host/tool fields, never the environment or credentials."""
-    versions = tomllib.loads((REPOSITORY / "pyproject.toml").read_text())
-    expected = {"uv": versions["tool"]["uv"]["required-version"].removeprefix("==")}
+    expected = {"uv": uv_pin(REPOSITORY, "review environment")}
     rust_version = pinned_rust_version(REPOSITORY)
     bundled = command_output(["rustup", "run", rust_version, "cargo", "--version"])
     if bundled == "unavailable":

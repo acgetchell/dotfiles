@@ -102,6 +102,17 @@ def test_resolution_requires_one_captured_cff_digest_across_rows(tmp_path: Path,
         validate_software_doi_resolution(resolution, original, records)
 
 
+def test_resolution_rejects_ambiguous_status_in_retained_report(tmp_path: Path) -> None:
+    original, verified, resolution = _fixture(tmp_path)
+    artifact = verified["artifacts"][0]
+    path = Path(artifact["path"])
+    content = path.read_bytes().replace(b'"status": "OK"', b'"status": "MISMATCH", "status": "OK"')
+    path.write_bytes(content)
+    artifact["artifact_digest"] = "sha256:" + sha256(content).hexdigest()
+    with pytest.raises(ValueError, match="duplicate field 'status'"):
+        validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
 def _validate_recheck_path(path: str) -> None:
     """Check a proposed original-report path against the reconciliation input schema."""
     require_schema_definition(

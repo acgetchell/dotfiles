@@ -67,10 +67,11 @@ def _long_selection(capture: dict[str, Any], capture_path: Path, template: dict[
 
 def recapture_selection(command: str, capture: dict[str, Any]) -> CaptureSelection | None:
     """Rebind a compact recapture to its original selection before rebuilding a repair plan."""
-    if "--paths-from-capture" not in command:
+    words = _literal_words(command)
+    if "--paths-from-capture" not in words and "--paths-digest" not in words:
         return None
-    selection = CaptureSelection.from_tail(_literal_words(command))
-    if selection is not None and (command != _capture_command(capture, selection) or selection.read() != capture["requested_paths"]):
+    selection = CaptureSelection.from_tail(words)
+    if selection is None or command != _capture_command(capture, selection) or selection.read() != capture["requested_paths"]:
         msg = "repair recapture differs from the original path selection"
         raise ValueError(msg)
     return selection

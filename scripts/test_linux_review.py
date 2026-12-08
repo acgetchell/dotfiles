@@ -532,6 +532,17 @@ def test_scanner_inventory_marks_a_missing_environment_unavailable(tmp_path: Pat
     assert not scanner["semgrep"]["available"]
 
 
+@pytest.mark.parametrize(
+    "packages", ["", '[[package]]\nname = "semgrep"\n', '[[package]]\nname = "semgrep"\nversion = "1"\n[[package]]\nname = "semgrep"\nversion = "2"\n']
+)
+def test_scanner_inventory_rejects_ambiguous_or_missing_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, packages: str) -> None:
+    monkeypatch.setattr(linux_review, "REPOSITORY", tmp_path)
+    (tmp_path / ".python-version").write_text("3.15", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text(packages, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"uv\.lock"):
+        linux_review.scanner_inventory()
+
+
 @pytest.mark.parametrize("observation", [None, [], "malformed", {"python_version": 314, "python_executable": None, "semgrep_version": 1182}])
 def test_scanner_inventory_rejects_malformed_probe_output(monkeypatch: pytest.MonkeyPatch, observation: object) -> None:
     monkeypatch.setattr(linux_review, "command_output", lambda _argv: "not JSON" if observation == "malformed" else json.dumps(observation))

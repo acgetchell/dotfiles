@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Literal
 
 from linux_review import source_identity
 from profile_rust import RustToolchain, checkout_toolchain
-from skills_install import SELECTORS
+from skills_install import SELECTORS, uv_pin
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -261,17 +261,6 @@ def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: li
             cause = "offline restoration needs missing cache/build inputs; run connected provisioning"
         raise ValueError(f"{profile.name}: {cause} (exit {child.returncode})")
     return stdout
-
-
-def uv_pin(path: Path, name: str) -> str:
-    """Parse the owning repository's exact tool requirement before synchronization."""
-    metadata = tomllib.loads((path / "pyproject.toml").read_text(encoding="utf-8"))
-    tool = metadata.get("tool")
-    uv = tool.get("uv") if isinstance(tool, dict) else None
-    pin = uv.get("required-version") if isinstance(uv, dict) else None
-    if not isinstance(pin, str) or not re.fullmatch(r"==\d+\.\d+\.\d+", pin):
-        raise ValueError(f"{name}: provide its exact [tool.uv] required-version before running this lifecycle")
-    return pin[2:]
 
 
 def profile_uv() -> Path:

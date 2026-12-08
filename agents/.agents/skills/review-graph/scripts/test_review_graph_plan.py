@@ -895,6 +895,27 @@ def test_compact_exclusion_requires_actual_reason_and_evidence(field: str, value
         plan_from_document(document)
 
 
+@pytest.mark.parametrize(("field", "value"), [("owners", "rust"), ("owners", [15]), ("evidence_id", True), ("review_surface", "x")])
+def test_compact_routing_preserves_field_types(field: str, value: object) -> None:
+    document = _sparse_plan_document()
+    document["routing_overrides"][0][field] = value
+    with pytest.raises(ValueError, match=field):
+        plan_from_document(document)
+
+
+def test_routing_handoff_rejects_structured_evidence_in_a_text_field() -> None:
+    document = _sparse_plan_document()
+    document["routing_discoveries"] = [{"handoff_id": "H01", "source_node_id": "A01", "catalog_id": "rust.build", "evidence": {}}]
+    with pytest.raises(ValueError, match="evidence"):
+        plan_from_document(document)
+
+
+@pytest.mark.parametrize("reserve", [-1, 0.25, False])
+def test_invalid_reserves_cannot_extend_dispatch_deadlines(reserve: Any) -> None:
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        TimeBudget(overall_seconds=5, coordinator_reserve_seconds=reserve, validation_reserve_seconds=0)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

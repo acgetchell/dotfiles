@@ -108,16 +108,9 @@ class ReviewSourceSnapshot:
             msg = "audit reuse requires a content-bound v4 source snapshot; recapture required"
             raise ValueError(msg)
         paths = tuple(path for path, _ in self.repository_path_fingerprints)
-        if paths != tuple(sorted(set(paths))) or any(not _repository_path(path) for path in paths):
+        path_set = set(paths)
+        if paths != tuple(sorted(path_set)) or any(not _repository_path(path) for path in paths):
             msg = "source snapshot requires unique sorted canonical repository paths"
-            raise ValueError(msg)
-        selected = self.repository_selection_paths
-        if selected is not None and (selected != tuple(sorted(set(selected))) or not set(selected) <= set(paths)):
-            msg = "source snapshot selection requires unique sorted captured repository paths"
-            raise ValueError(msg)
-        symlinks = self.repository_symlink_paths
-        if symlinks != tuple(sorted(set(symlinks))) or not set(symlinks) <= set(paths):
-            msg = "source snapshot requires unique sorted captured symlink paths"
             raise ValueError(msg)
         hashes = (*self.source_state, self.index_fingerprint)
         if any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for digest in hashes):
@@ -126,6 +119,11 @@ class ReviewSourceSnapshot:
         if self.repository_state_fingerprint != self.computed_fingerprint():
             msg = "source snapshot path identities do not match its repository fingerprint"
             raise ValueError(msg)
+        inventories = (("scope", self.captured_scope_paths), ("selection", self.repository_selection_paths), ("symlinks", self.repository_symlink_paths))
+        for label, inventory in inventories:
+            if inventory is not None and (inventory != tuple(sorted(set(inventory))) or not path_set.issuperset(inventory)):
+                msg = f"source snapshot {label} requires unique sorted captured repository paths"
+                raise ValueError(msg)
         for _path, identity in self.repository_path_fingerprints:
             if identity == "absent" or re.fullmatch(r"submodule:[0-9a-f]{64}", identity):
                 continue

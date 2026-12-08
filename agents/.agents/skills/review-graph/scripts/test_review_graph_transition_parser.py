@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 from typing import Any
 
 import pytest
-from review_graph_reuse import SNAPSHOT_FORMAT, ReviewSourceSnapshot, metadata_transition, regular_file_fingerprint
+from review_graph_reuse import SNAPSHOT_FORMAT, ReviewSourceSnapshot, metadata_transition, regular_file_fingerprint, source_snapshot
 
 
 def _metadata_change() -> dict[str, Any]:
@@ -29,3 +29,11 @@ def test_metadata_parser_does_not_discard_unowned_evidence(extra: dict[str, Any]
 def test_regular_identity_rejects_nul_path() -> None:
     with pytest.raises(ValueError, match="repository path"):
         regular_file_fingerprint("source\0.py", b"source")
+
+
+def test_saved_capture_cannot_claim_scope_without_a_path_identity() -> None:
+    raw = _metadata_change()
+    before = replace(source_snapshot(raw["before"]), captured_scope_paths=("unobserved.py",))
+    raw["before"] = asdict(replace(before, repository_state_fingerprint=before.computed_fingerprint()))
+    with pytest.raises(ValueError, match="scope requires"):
+        metadata_transition(raw)

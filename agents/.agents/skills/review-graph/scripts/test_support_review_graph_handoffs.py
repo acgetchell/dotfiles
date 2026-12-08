@@ -28,6 +28,29 @@ from test_support_review_graph_evidence import (
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 
+def _delivery_report(result: dict[str, Any], path: Path) -> dict[str, Any]:
+    """Read the routine report through its ordinary journal-bound entry point."""
+    assert (
+        runtime.main(
+            [
+                "report-delivery",
+                "--input",
+                result["lifecycle_input_path"],
+                "--current-capture",
+                result["capture_path"],
+                "--dispatches",
+                result["dispatches_path"],
+                "--journal",
+                result["journal_path"],
+                "--output",
+                str(path),
+            ]
+        )
+        == 0
+    )
+    return json.loads(path.read_bytes())
+
+
 def _staging_fixture(
     tmp_path: Path, *, independent: bool = False, staging: str = "subset", mode: str = "baseline"
 ) -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any]]:

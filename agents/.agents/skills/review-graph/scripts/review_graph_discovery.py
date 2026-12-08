@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import digest_bytes
 from review_graph_reads import ledger_commands
+from review_graph_results import parse_json_object
 from review_graph_session import runtime_command, verify_current_snapshot
 
 if TYPE_CHECKING:
@@ -107,7 +108,7 @@ def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...]
     if digest_bytes(content) != digest:
         msg = "source discovery capture changed while reading"
         raise ValueError(msg)
-    snapshot = source_snapshot(json.loads(content))
+    snapshot = source_snapshot(parse_json_object(content))
     snapshot.verify()
     if snapshot.source_state != state:
         msg = "source discovery capture differs from the dispatched source state"

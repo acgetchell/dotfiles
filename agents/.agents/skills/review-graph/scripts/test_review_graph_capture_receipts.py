@@ -96,6 +96,20 @@ def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_
     bound = bind_runtime_reads(audit, {"commands_executed": [observation["capture_command"]]})
     assert bound.commands == (observation["capture_command"],)
     assert dict(bound.inputs)[observation["capture_path"]] == runtime.digest_bytes(Path(observation["capture_path"]).read_bytes())
+    receipt_path = Path(observation["receipt_path"])
+    original_receipt = receipt_path.read_bytes()
+    receipt_path.unlink()
+    receipt_path.write_bytes(original_receipt.replace(b"{", b'{"capture_digest":"conflicting",', 1))
+    with pytest.raises(ValueError, match="duplicate field 'capture_digest'"):
+        bind_runtime_reads(audit, {"commands_executed": [observation["capture_command"]]})
+
+
+def test_protocol_payload_binding_distinguishes_booleans_from_counts(tmp_path: Path) -> None:
+    path = tmp_path / "worker-payload.json"
+    payload = {"nearby_contract_owners": [str(path)], "attempt": 1}
+    path.write_text(json.dumps({**payload, "attempt": True}), encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from the submitted worker payload"):
+        bind_runtime_reads({"repository_root": str(tmp_path / "repository"), "worker_payload_path": str(path)}, payload)
 
 
 def test_invalid_custom_observation_can_be_corrected_before_materialization(tmp_path: Path) -> None:

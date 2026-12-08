@@ -217,6 +217,15 @@ def test_editable_origin_fails_before_freezing(tmp_path: Path) -> None:
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("metadata", [[], {"dir_info": []}, {"dir_info": {"editable": 0}}])
+def test_invalid_installation_metadata_rejected_before_origin_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata: object) -> None:
+    from importlib.metadata import PathDistribution  # noqa: PLC0415 - simulate malformed installed distribution metadata.
+
+    monkeypatch.setattr(PathDistribution, "read_text", lambda _self, _name: json.dumps(metadata))
+    with pytest.raises(TypeError, match=r"direct_url\.json"):
+        capture_python_origin(tmp_path)
+
+
 def test_existing_runtime_cannot_be_relabelled_as_an_isolated_helper(tmp_path: Path) -> None:
     repository, skills, destination = tmp_path / "consumer", _skills(tmp_path / "skills"), tmp_path / "runtime"
     repository.mkdir()

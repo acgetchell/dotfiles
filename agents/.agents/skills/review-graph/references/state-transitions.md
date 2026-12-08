@@ -624,7 +624,8 @@ current journal. Reading the report runs no validation.
 ## Verification requested after handoff
 
 When the maintainer requests verification of fixes already made after handoff,
-run `verify-post-handoff --input request.json --output result.json`. Start
+run `verify-post-handoff --input request.json --output "$proof_dir/result.json"`,
+where `proof_dir` is an absolute directory outside the checkout and run control store. Start
 with the operation's schema and example. Supply the saved lifecycle and its
 journal and dispatches, the last reviewed capture, the actual final capture,
 and a new external artifact store. Record the fix history in
@@ -648,7 +649,10 @@ the reviewed checkout and the run control store. An identical retry on the same
 capture recovers the committed verification even if the parent journal has
 since recorded a blocked worker.
 After an exhausted mutation, use the lifecycle and journal for the last
-reviewed capture. If a historical stop receipt predates the retained handoff
+reviewed capture. When the stop received individual evidence sources without
+a journal, verification checks that the supplied journal and plan reproduce
+each retained record. When the stop received a journal, its head must match.
+If a historical stop receipt predates the retained handoff
 plan, use a comprehensive restart.
 
 ## External source edits

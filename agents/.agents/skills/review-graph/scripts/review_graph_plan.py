@@ -199,6 +199,12 @@ class PlanNode:
     elapsed_seconds: int
     predecessors: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        """Require a whole nonnegative duration for either schedule mode."""
+        if type(self.elapsed_seconds) is not int or self.elapsed_seconds < 0:
+            msg = f"node {self.node_id} requires nonnegative integer elapsed seconds"
+            raise ValueError(msg)
+
 
 @dataclass(frozen=True)
 class BudgetAssessment(Assessment):
@@ -224,6 +230,17 @@ class TimeBudget:
     validation_reserve_seconds: int
     fix_revalidation_reserve_seconds: int = 0
     sequential: bool = True
+
+    def __post_init__(self) -> None:
+        """Establish the deadline and reserves shared by planning and dispatch."""
+        reserves = (self.coordinator_reserve_seconds, self.validation_reserve_seconds, self.fix_revalidation_reserve_seconds)
+        amounts = reserves if self.overall_seconds is None else (*reserves, self.overall_seconds)
+        if any(type(value) is not int or value < 0 for value in amounts):
+            msg = "time budgets and reserves must be nonnegative integer seconds"
+            raise ValueError(msg)
+        if not isinstance(self.sequential, bool):
+            msg = "sequential scheduling must be a boolean"
+            raise TypeError(msg)
 
 
 @dataclass(frozen=True)
@@ -435,6 +452,11 @@ class ValidationRequirement:
         _validate_coverage_product_pins(self.allowed_artifacts)
 
 
+def _valid_requirement_plan(plan: object) -> bool:
+    """Check a restored requirement's six planning fields and optional evidence ID."""
+    return isinstance(plan, tuple) and len(plan) == 7 and all(isinstance(value, str) for value in plan[:6]) and (plan[6] is None or isinstance(plan[6], str))
+
+
 @dataclass(frozen=True)
 class ValidationUnit:
     """One fresh validator worker satisfying compatible requirements."""
@@ -471,7 +493,13 @@ class ValidationUnit:
     isolation_root: str | None = None
 
     def __post_init__(self) -> None:
-        """Check coverage pins on coalesced, directly constructed, and restored units."""
+        """Check the execution flags, immutable requirement records, and coverage pins."""
+        if any(type(flag) is not bool for flag in (self.required, self.baseline, self.requires_isolation)):
+            msg = "validation unit required, baseline, and requires_isolation flags must be booleans"
+            raise ValueError(msg)
+        if not isinstance(self.requirement_plans, tuple) or not all(map(_valid_requirement_plan, self.requirement_plans)):
+            msg = "validation unit requirement_plans must contain six strings and an optional evidence ID"
+            raise ValueError(msg)
         _validate_coverage_product_pins(self.allowed_artifacts)
 
 
@@ -1234,8 +1262,8 @@ def is_whole_repository(document: Mapping[str, Any]) -> bool:
 
 def load_routing_catalog(path: Path, *, skill_roots: Sequence[Path] = (DEFAULT_SKILL_ROOT,), whole_repository: bool = False) -> tuple[RoutingCatalogEntry, ...]:
     """Load and validate the portable machine-readable routing catalog."""
-    document = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(document, Mapping) or document.get("version") != 1 or not isinstance(document.get("entries"), list):
+    document = read_json_object(path)
+    if type(document.get("version")) is not int or document["version"] != 1 or not isinstance(document.get("entries"), list):
         msg = "routing catalog must be an object with version 1 and an entries list"
         raise ValueError(msg)
     entries: list[RoutingCatalogEntry] = []
@@ -1667,7 +1695,7 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
     normalized_paths = tuple(str(PurePosixPath(path)) for path in captured_paths)
     classified = _repository_signals(normalized_paths, release_readiness=release_readiness, python_example_paths=python_example_paths)
     signals = _signal_evidence(classified)
-    override_ids = tuple(str(item.get("catalog_id", "")) for item in overrides)
+    override_ids = tuple(_text_field(item, "catalog_id") for item in overrides)
     _validate_unique_ids(override_ids, label="compact routing overrides")
     catalog_by_id = {entry.catalog_id: entry for entry in catalog}
     active_entries = tuple(entry for entry in catalog if entry.router_id in consulted)
@@ -1677,12 +1705,12 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = "compact routing overrides reference unconsulted or unknown catalog IDs: " + ", ".join(unknown)
         raise ValueError(msg)
     overrides_by_id: dict[str, Mapping[str, Any]] = {}
-    for item in overrides:
+    for catalog_id, item in zip(override_ids, overrides, strict=True):
         unexpected = sorted(set(item) - _COMPACT_ROUTING_OVERRIDE_FIELDS)
         if unexpected:
             msg = f"compact routing override {item.get('catalog_id', '<unknown>')} contains catalog-owned fields: {', '.join(unexpected)}"
             raise ValueError(msg)
-        overrides_by_id[str(item["catalog_id"])] = item
+        overrides_by_id[catalog_id] = item
 
     matches = {entry.catalog_id: _catalog_matched_paths(entry, normalized_paths, signals, python_example_paths) for entry in active_entries}
     examples_only = bool(python_example_paths) and set(matches.get("python.style", ())).issubset(python_example_paths)
@@ -1710,7 +1738,7 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
         selected_independent = entry.target_kind == "independent" and bool(change_target)
         selected_synthesis = entry.target_kind == "synthesis"
         default_selected = selected_by_classifier or selected_independent or selected_synthesis or (entry.catalog_id == "python.style" and examples_only)
-        disposition = str(override.get("disposition")) if override is not None else ("selected" if default_selected else "not-applicable")
+        disposition = _text_field(override, "disposition") if override is not None else ("selected" if default_selected else "not-applicable")
 
         if override is not None:
             reason = _text_field(override, "reason")
@@ -1738,18 +1766,18 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
             default_surface = matched_paths
         elif selected_independent:
             default_surface = normalized_paths
-        review_surface = tuple(str(value) for value in override.get("review_surface", default_surface)) if override is not None else default_surface
+        review_surface = texts(override.get("review_surface", default_surface), "review_surface") if override is not None else default_surface
         entry_instruction_paths = tuple(instruction_paths)
         if override is not None and disposition in {"selected", "exact-evidence-reused"}:
-            entry_instruction_paths = tuple(str(value) for value in override.get("instruction_paths", instruction_paths))
-        extra_references = tuple(str(value) for value in override.get("static_references", ())) if override is not None else ()
+            entry_instruction_paths = texts(override.get("instruction_paths", instruction_paths), "instruction_paths")
+        extra_references = texts(override.get("static_references", ()), "static_references") if override is not None else ()
         static_references = tuple(dict.fromkeys((*entry.required_static_references, *extra_references)))
         default_owner = "repository" if entry.target_kind == "independent" else entry.surface
         owners = (default_owner,) if default_surface else ()
         if override is not None:
-            owners = tuple(str(value) for value in override.get("owners", (default_owner,)))
-        validation_requirement_ids = tuple(str(value) for value in override.get("validation_requirement_ids", ())) if override is not None else ()
-        evidence_id = str(override["evidence_id"]) if override is not None and override.get("evidence_id") is not None else None
+            owners = texts(override.get("owners", (default_owner,)), "owners")
+        validation_requirement_ids = texts(override.get("validation_requirement_ids", ()), "validation_requirement_ids") if override is not None else ()
+        evidence_id = _text_field(override, "evidence_id") if override is not None and override.get("evidence_id") is not None else None
         decisions.append(
             RoutingDecision(
                 catalog_id=entry.catalog_id,
@@ -5115,7 +5143,7 @@ def _optional_lifetime_metadata_blocker(metadata: Mapping[str, Any]) -> str | No
     lifecycle = metadata["lifecycle_semantics"]
     if not isinstance(remaining, int) or isinstance(remaining, bool) or remaining < 0:
         return "fresh total-worker creation capacity is invalid"
-    if lifecycle not in {"bounded-total", "release-on-completion"}:
+    if not isinstance(lifecycle, str) or lifecycle not in {"bounded-total", "release-on-completion"}:
         return "worker lifecycle semantics are invalid"
     return None
 
@@ -5149,7 +5177,12 @@ def _blocked_capacity(reason: str, *, required_fresh_worker_creations: int, requ
 
 def assess_worker_capacity(metadata: Mapping[str, Any], *, required_fresh_worker_creations: int, required_peak_workers: int = 1) -> CapacityAssessment:
     """Require known lifetime capacity to cover the already-bounded plan."""
-    if required_fresh_worker_creations < 0 or required_peak_workers < 1:
+    if (
+        type(required_fresh_worker_creations) is not int
+        or required_fresh_worker_creations < 0
+        or type(required_peak_workers) is not int
+        or required_peak_workers < 1
+    ):
         msg = "worker requirements must be nonnegative with a positive peak"
         raise ValueError(msg)
 
@@ -5305,9 +5338,6 @@ def _validate_nodes(nodes: Sequence[PlanNode]) -> dict[str, PlanNode]:
         msg = "node IDs must be unique"
         raise ValueError(msg)
     for node in nodes:
-        if node.elapsed_seconds < 0:
-            msg = f"node {node.node_id} has a negative elapsed budget"
-            raise ValueError(msg)
         missing = sorted(set(node.predecessors) - set(by_id))
         if missing:
             msg = f"node {node.node_id} has missing predecessors: {', '.join(missing)}"
@@ -5344,9 +5374,6 @@ def critical_path_seconds(nodes: Sequence[PlanNode], *, sequential: bool) -> int
 def assess_time_budget(nodes: Sequence[PlanNode], budget: TimeBudget) -> BudgetAssessment:
     """Report worst-case deadline risk while allowing incremental dispatch."""
     values = (budget.coordinator_reserve_seconds, budget.validation_reserve_seconds, budget.fix_revalidation_reserve_seconds)
-    if min(values) < 0 or (budget.overall_seconds is not None and budget.overall_seconds < 0):
-        msg = "time budgets and reserves must be nonnegative"
-        raise ValueError(msg)
     critical_path = critical_path_seconds(nodes, sequential=budget.sequential)
     reserves = sum(values)
     required = critical_path + reserves
@@ -5377,8 +5404,8 @@ def assess_time_budget(nodes: Sequence[PlanNode], budget: TimeBudget) -> BudgetA
 
 def bounded_node_dispatch_seconds(*, node_cap_seconds: int, elapsed_seconds: int, budget: TimeBudget) -> int:
     """Return the node timeout allowed by the remaining hard deadline."""
-    if node_cap_seconds < 0 or elapsed_seconds < 0:
-        msg = "node cap and elapsed time must be nonnegative"
+    if any(type(value) is not int or value < 0 for value in (node_cap_seconds, elapsed_seconds)):
+        msg = "node cap and elapsed time must be nonnegative integer seconds"
         raise ValueError(msg)
     if budget.overall_seconds is None:
         return node_cap_seconds
@@ -5945,23 +5972,23 @@ def _routing_decisions_from_document(document: Mapping[str, Any], repository_roo
     """Parse explicit routing decisions and bind their skill, instruction, and reference paths."""
     return tuple(
         RoutingDecision(
-            catalog_id=str(item["catalog_id"]),
-            requirement_id=str(item.get("requirement_id", item["catalog_id"])),
-            router_id=str(item["router_id"]),
-            rule_id=str(item["rule_id"]),
-            skill_id=str(item["skill_id"]),
-            skill_path=str(_resolve_checked_skill_path(str(item["skill_path"]), str(item["skill_id"]), skill_roots)),
-            disposition=str(item["disposition"]),
+            catalog_id=_text_field(item, "catalog_id"),
+            requirement_id=_text_field(item, "requirement_id" if "requirement_id" in item else "catalog_id"),
+            router_id=_text_field(item, "router_id"),
+            rule_id=_text_field(item, "rule_id"),
+            skill_id=_text_field(item, "skill_id"),
+            skill_path=str(_resolve_checked_skill_path(_text_field(item, "skill_path"), _text_field(item, "skill_id"), skill_roots)),
+            disposition=_text_field(item, "disposition"),
             reason=_text_field(item, "reason"),
             applicability_evidence=required_routing_texts(item, "applicability_evidence"),
             review_surface=_tuple_field(item, "review_surface"),
             instruction_paths=_resolved_instruction_tuple(item, "instruction_paths", repository_root, skill_roots),
             static_references=_resolved_reference_tuple(item, "static_references", skill_roots),
             validation_requirement_ids=_tuple_field(item, "validation_requirement_ids"),
-            synthesis_dependency=(str(item["synthesis_dependency"]) if item.get("synthesis_dependency") is not None else None),
-            priority=(str(item["priority"]) if item.get("priority") is not None else None),
+            synthesis_dependency=(_text_field(item, "synthesis_dependency") if item.get("synthesis_dependency") is not None else None),
+            priority=(_text_field(item, "priority") if item.get("priority") is not None else None),
             owners=_tuple_field(item, "owners"),
-            evidence_id=(str(item["evidence_id"]) if item.get("evidence_id") is not None else None),
+            evidence_id=(_text_field(item, "evidence_id") if item.get("evidence_id") is not None else None),
         )
         for item in document.get("routing_decisions", [])
     )
@@ -5971,7 +5998,10 @@ def _routing_discoveries_from_document(document: Mapping[str, Any]) -> tuple[Rou
     """Recover handoff discoveries in the order supplied by the planning document."""
     return tuple(
         RoutingDiscovery(
-            handoff_id=str(item["handoff_id"]), source_node_id=str(item["source_node_id"]), catalog_id=str(item["catalog_id"]), evidence=str(item["evidence"])
+            handoff_id=_text_field(item, "handoff_id"),
+            source_node_id=_text_field(item, "source_node_id"),
+            catalog_id=_text_field(item, "catalog_id"),
+            evidence=_text_field(item, "evidence"),
         )
         for item in document.get("routing_discoveries", [])
     )
@@ -6304,15 +6334,15 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         routed_additional_nodes = ()
         review_requirements = tuple(
             ReviewRequirement(
-                requirement_id=str(item["requirement_id"]),
-                skill_id=str(item["skill_id"]),
-                skill_path=str(_resolve_checked_skill_path(str(item["skill_path"]), str(item["skill_id"]), skill_roots)),
-                router_id=str(item.get("router_id", "legacy-fixture")),
-                rule_id=str(item.get("rule_id", item["requirement_id"])),
+                requirement_id=_text_field(item, "requirement_id"),
+                skill_id=_text_field(item, "skill_id"),
+                skill_path=str(_resolve_checked_skill_path(_text_field(item, "skill_path"), _text_field(item, "skill_id"), skill_roots)),
+                router_id=_text_field(item, "router_id") if "router_id" in item else "legacy-fixture",
+                rule_id=_text_field(item, "rule_id" if "rule_id" in item else "requirement_id"),
                 review_surface=_tuple_field(item, "review_surface"),
-                reason=str(item["reason"]),
-                priority=str(item["priority"]),
-                synthesis_dependency=(str(item["synthesis_dependency"]) if item.get("synthesis_dependency") is not None else None),
+                reason=_text_field(item, "reason"),
+                priority=_text_field(item, "priority"),
+                synthesis_dependency=(_text_field(item, "synthesis_dependency") if item.get("synthesis_dependency") is not None else None),
                 required=True,
                 static_references=_resolved_reference_tuple(item, "static_references", skill_roots),
                 instruction_paths=_resolved_instruction_tuple(item, "instruction_paths", repository_root, skill_roots),
@@ -6327,9 +6357,9 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         if compact_routing and document.get("synthesis_nodes") is None
         else tuple(
             WorkerNode(
-                node_id=str(item["node_id"]),
-                skill_id=str(item["skill_id"]),
-                skill_path=str(_resolve_checked_skill_path(str(item["skill_path"]), str(item["skill_id"]), skill_roots)),
+                node_id=_text_field(item, "node_id"),
+                skill_id=_text_field(item, "skill_id"),
+                skill_path=str(_resolve_checked_skill_path(_text_field(item, "skill_path"), _text_field(item, "skill_id"), skill_roots)),
                 mode="synthesis",
                 priority="required-routing-synthesis",
                 required=True,
@@ -6362,8 +6392,8 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
             raise ValueError(msg)
     declared_additional_nodes: list[WorkerNode] = []
     for item in document.get("additional_nodes", []):
-        node_id = str(item["node_id"])
-        mode = str(item["mode"])
+        node_id = _text_field(item, "node_id")
+        mode = _text_field(item, "mode")
         coverage = _tuple_field(item, "coverage")
         if exhaustive_routing:
             if captured_paths is None:
@@ -6377,18 +6407,18 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         declared_additional_nodes.append(
             WorkerNode(
                 node_id=node_id,
-                skill_id=str(item["skill_id"]),
-                skill_path=str(_resolve_checked_skill_path(str(item["skill_path"]), str(item["skill_id"]), skill_roots)),
+                skill_id=_text_field(item, "skill_id"),
+                skill_path=str(_resolve_checked_skill_path(_text_field(item, "skill_path"), _text_field(item, "skill_id"), skill_roots)),
                 mode=mode,
-                priority=str(item["priority"]),
+                priority=_text_field(item, "priority"),
                 required=_boolean_field(item, "required", default=False, label=f"additional node {node_id} required"),
                 requirement_ids=_tuple_field(item, "requirement_ids"),
                 coverage=coverage,
                 predecessors=_tuple_field(item, "predecessors"),
-                synthesis_dependency=(str(item["synthesis_dependency"]) if item.get("synthesis_dependency") is not None else None),
+                synthesis_dependency=(_text_field(item, "synthesis_dependency") if item.get("synthesis_dependency") is not None else None),
                 instruction_paths=_resolved_instruction_tuple(item, "instruction_paths", repository_root, skill_roots),
                 static_references=_resolved_reference_tuple(item, "static_references", skill_roots),
-                change_target=(str(item["change_target"]) if item.get("change_target") is not None else None),
+                change_target=(_text_field(item, "change_target") if item.get("change_target") is not None else None),
             )
         )
     plan = plan_graph(
@@ -6435,7 +6465,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             materialization_input = document.get("materialization_input")
             lifecycle_input = document.get("lifecycle_input")
             if (
-                document.get("schema_version") != 1
+                type(document["schema_version"]) is not int
+                or document["schema_version"] != 1
                 or not isinstance(plan_document, Mapping)
                 or not isinstance(planning_input, Mapping)
                 or not isinstance(materialization_input, Mapping)

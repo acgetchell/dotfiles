@@ -2,7 +2,6 @@
 
 import base64
 import html
-import json
 import re
 import runpy
 import shlex
@@ -14,6 +13,7 @@ from typing import Any, override
 
 from review_graph_git_objects import GitPathIdentity
 from review_graph_integrity import digest_bytes
+from review_graph_results import EvaluationBoundaryError, parse_json_object, parse_json_value
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
 from review_graph_schema import require_schema_definition
 
@@ -156,8 +156,8 @@ def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, mar
             msg = "report bytes changed after validation"
             raise _reject(msg)
         expected = {"path": str(markdown), "digest": record.get("captured_doi_inputs", {}).get(str(markdown))} if markdown is not None else None
-        rows = _report_rows(json.loads(content), expected)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        rows = _report_rows(parse_json_value(content), expected)
+    except (OSError, EvaluationBoundaryError) as exc:
         raise _UnusableReportError(f"software DOI reconciliation: cannot verify report: {exc}") from exc
     if not rows:
         msg = "report must contain DOI results"
@@ -796,7 +796,7 @@ def _retained_bibliography(binding: dict[str, Any], markdown: Path, original: di
             msg = "historical source evidence bytes changed"
             raise _reject(msg)
         contents.append(content)
-    snapshot = source_snapshot(json.loads(contents[0]))
+    snapshot = source_snapshot(parse_json_object(contents[0]))
     snapshot.verify()
     relative = markdown.relative_to(snapshot.repository_root).as_posix()
     fingerprints = dict(snapshot.repository_path_fingerprints)

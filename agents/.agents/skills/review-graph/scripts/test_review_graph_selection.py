@@ -10,11 +10,22 @@ import pytest
 from capture_scope import _run_git, _scope_data
 from review_graph_bootstrap import main as bootstrap, recapture_selection
 from review_graph_git import covers_captured_worktree, fixed_branch_comparison, refresh_comparison_scope
+from review_graph_integrity import digest_json
 from review_graph_read_provenance import _capture_output
 from review_graph_runtime import advance_after_mutation, materialize_dispatches, resume_after_authorized_commit
+from review_graph_selection import CaptureSelection
 from review_graph_starter import starter_template
 from test_support_review_graph import SKILL_ROOT, _run_test_git
 from test_support_review_graph_sessions import _cli, _fixture, _invoke
+
+
+def test_selection_rejects_ambiguous_saved_paths_and_incomplete_command(tmp_path: Path) -> None:
+    capture = tmp_path / "capture.json"
+    capture.write_bytes(b'{"requested_paths":["first"],"requested_paths":["last"]}')
+    with pytest.raises(ValueError, match="duplicate"):
+        CaptureSelection(capture, digest_json(["last"])).read()
+    with pytest.raises(ValueError, match="repair recapture"):
+        recapture_selection("capture_scope.py --paths-from-capture capture.json", {})
 
 
 @pytest.fixture

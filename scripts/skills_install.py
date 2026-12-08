@@ -104,12 +104,23 @@ def link_skills(source: Path, destination: Path) -> None:
         raise
 
 
-def locked_helper_versions() -> tuple[str, str]:
-    """Read the locked research-repo-tools and markdown-it-py versions."""
-    packages = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8")).get("package")
+def uv_pin(path: Path, name: str) -> str:
+    """Parse the owning repository's exact uv requirement before using the tool."""
+    metadata = tomllib.loads((path / "pyproject.toml").read_text(encoding="utf-8"))
+    tool = metadata.get("tool")
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    pin = uv.get("required-version") if isinstance(uv, dict) else None
+    if not isinstance(pin, str) or not re.fullmatch(r"==\d+\.\d+\.\d+", pin):
+        raise ValueError(f"{name}: provide its exact [tool.uv] required-version before running this lifecycle")
+    return pin[2:]
+
+
+def locked_versions(project: Path, *names: str) -> tuple[str, ...]:
+    """Read one unambiguous version per requested dependency from the repository lock."""
+    packages = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8")).get("package")
     if not isinstance(packages, list):
         msg = "uv.lock must contain a package list"
-        raise TypeError(msg)
+        raise ValueError(msg)  # noqa: TRY004 - malformed lockfile data
 
     def pinned_version(name: str) -> str:
         """Require one unambiguous, path-safe version for each helper dependency."""
@@ -124,7 +135,13 @@ def locked_helper_versions() -> tuple[str, str]:
             raise ValueError(f"uv.lock must pin exactly one version of {name}")
         return versions.pop()
 
-    return pinned_version("research-repo-tools"), pinned_version("markdown-it-py")
+    return tuple(pinned_version(name) for name in names)
+
+
+def locked_helper_versions() -> tuple[str, str]:
+    """Read the locked research-repo-tools and markdown-it-py versions."""
+    helper, markdown = locked_versions(ROOT, "research-repo-tools", "markdown-it-py")
+    return helper, markdown
 
 
 def default_helper_directory() -> Path:

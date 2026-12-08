@@ -519,7 +519,7 @@ def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:
     )
     context = ssl.create_default_context()
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:  # noqa: S310
-        payload = response.read().decode("utf-8", "replace")
+        payload = response.read().decode("utf-8")
     parsed = json.loads(payload)
     if not isinstance(parsed, dict):
         msg = f"DOI metadata response was not a JSON object for {doi.value}"
@@ -659,21 +659,26 @@ def _validate_destination(
         )
 
     publication_dates = {year for field, year in metadata.date_provenance if field in PUBLICATION_DATE_FIELDS}
-    conflict = "resolver publication date fields disagree; inspect primary publication records" if len(publication_dates) > 1 else ""
+    conflicts: dict[str, str] = {}
+    if len(publication_dates) > 1:
+        conflicts["year"] = "resolver publication date fields disagree; inspect primary publication records"
+    if metadata.contradicts_doi(entry.doi):
+        conflicts["doi"] = "resolved DOI differs from linked DOI"
     if entry.context_only or (citation is not None and entry.canonical_pointer_context(citation)):
         result = DoiResult(
             doi=entry.doi.value,
             line=entry.line,
-            status=AuditStatus.MISMATCH if conflict else AuditStatus.INSUFFICIENT_CONTEXT,
+            status=AuditStatus.MISMATCH if conflicts else AuditStatus.INSUFFICIENT_CONTEXT,
             title_score=None,
             author_score=None,
             resolved_title=metadata.title,
             resolved_year=metadata.year,
             resolved_container=metadata.container,
             resolved_authors=metadata.author_families,
-            message=conflict or "DOI resolves, but this link supplies no bibliographic context; compare its identity with CITATION.cff or primary metadata",
+            message="; ".join(conflicts.values())
+            or "DOI resolves, but this link supplies no bibliographic context; compare its identity with CITATION.cff or primary metadata",
             date_provenance=metadata.date_provenance,
-            mismatched_fields=("year",) if conflict else (),
+            mismatched_fields=tuple(conflicts),
         )
         return _reconcile_software(result, metadata, citation) if citation is not None else result
 
@@ -692,13 +697,7 @@ def _validate_destination(
     if metadata.year is not None and local_years and metadata.year not in local_years:
         problems.append("resolved year does not appear in local entry; reconcile the cited edition or print issue with primary publication records")
         fields.append("year")
-    if conflict:
-        problems.append(conflict)
-        if "year" not in fields:
-            fields.append("year")
-    if metadata.contradicts_doi(entry.doi):
-        problems.append("resolved DOI differs from linked DOI")
-        fields.append("doi")
+    problems.extend(conflicts.values())
 
     status = AuditStatus.OK if not problems else AuditStatus.MISMATCH
     message = "metadata matches local entry" if not problems else "; ".join(problems)
@@ -717,7 +716,7 @@ def _validate_destination(
         resolved_authors=metadata.author_families,
         message=message,
         date_provenance=metadata.date_provenance,
-        mismatched_fields=tuple(fields),
+        mismatched_fields=tuple(dict.fromkeys((*fields, *conflicts))),
         local_years=local_years,
     )
 
