@@ -398,6 +398,27 @@ def _synthesis_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], 
     return entry, bundle, payload
 
 
+def test_synthesis_publication_reports_the_single_line_rationale_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entry, bundle, payload = _synthesis_fixture(tmp_path)
+    capsys.readouterr()
+    shapes = entry["dispatch"]["payload_schema"]["required_shape"]["validation_requirements"][0]["oneOf"]
+    assert all(shape["reason"] == shape["expected_evidence"] == "one nonblank line" for shape in shapes)
+    inherited = [need for record in bundle["records"] for need in record.get("validation_requirements", [])]
+    requirement = payload["validation_requirements"][0]
+    full = {key: value for key, value in requirement.items() if key != "planned_validation_digest"}
+    full.update(commands=["printf 'first\nsecond'"], working_directory=".", environment="native", dependency_policy="stop-on-failure")
+    for variant in (requirement, full):
+        invalid = {**variant, **{field: "\n".join(need[field] for need in inherited) for field in ("reason", "expected_evidence")}}
+        assert _publish_cli(entry, json.dumps({**payload, "validation_requirements": [invalid]}).encode(), monkeypatch) == 2
+        error = json.loads(capsys.readouterr().err)
+        assert error["rejection"]["kind"] == "malformed-input"
+        assert {item["path"] for item in error["diagnostics"]} == {"$.validation_requirements[0].reason", "$.validation_requirements[0].expected_evidence"}
+        assert not Path(entry["worker_payload_path"]).exists()
+    _publish(entry, payload)
+
+
 def test_shared_validator_and_inherited_needs_publish_once(tmp_path: Path) -> None:
     entry, bundle, payload = _synthesis_fixture(tmp_path)
     assert len(payload["validation_reconciliation"]) == 1

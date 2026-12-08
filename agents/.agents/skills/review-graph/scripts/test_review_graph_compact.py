@@ -1,11 +1,11 @@
 """Compact transport must retain complete, verifiable evidence on disk."""
 
-import hashlib
 import json
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import review_graph_runtime as runtime
@@ -14,12 +14,8 @@ from review_graph_independent import CHECK_LABELS, SCHEMA
 from review_graph_schema import require_schema
 from test_support_review_graph import _prepare_all_fixture_timing, _publish
 from test_support_review_graph_evidence import _compact_audit_payload, _compact_independent_payload, _execution_payload
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _continuation_fixture
-
-
-def _digest(content: bytes) -> str:
-    """Return a SHA-256 digest with the prefix expected by the evidence contract."""
-    return "sha256:" + hashlib.sha256(content).hexdigest()
 
 
 @pytest.fixture
@@ -77,7 +73,7 @@ def test_source_packets_reserve_owned_text_in_mixed_repository(tmp_path: Path) -
         assert sum(len(item["text"].encode()) for item in excerpts) <= 65536
         assert record["source_excerpt_status"] == "available"
         for item in excerpts:
-            assert item["content_digest"] == _digest((repository / item["path"]).read_bytes())
+            assert item["content_digest"] == fixture_digest((repository / item["path"]).read_bytes())
 
 
 def test_large_rust_group_indexes_late_methods_within_shared_budget(tmp_path: Path) -> None:
@@ -100,7 +96,7 @@ def test_large_rust_group_indexes_late_methods_within_shared_budget(tmp_path: Pa
     assert len(packet["excerpts"]) == 119
     for excerpt in packet["excerpts"]:
         assert not excerpt["complete"]
-        assert excerpt["content_digest"] == _digest((prefix + body).encode())
+        assert excerpt["content_digest"] == fixture_digest((prefix + body).encode())
         navigation = excerpt["navigation"]
         assert not navigation["complete"]
         assert navigation["omitted_candidates"] > 0
@@ -116,7 +112,7 @@ def test_large_rust_group_indexes_late_methods_within_shared_budget(tmp_path: Pa
                 "dispatch": {
                     "mode": "audit",
                     "owned_paths": paths,
-                    "shared_inspection_evidence": {"source_packet_path": str(packet_path), "source_packet_digest": _digest(packet_path.read_bytes())},
+                    "shared_inspection_evidence": {"source_packet_path": str(packet_path), "source_packet_digest": fixture_digest(packet_path.read_bytes())},
                 }
             }
         ],
@@ -145,7 +141,7 @@ def test_dispatch_provenance_examples_publish_and_compile_first_time(materialize
     ]
     receipt = _publish(entry, payload)
     sealed = Path(entry["worker_payload_path"]).read_bytes()
-    assert receipt["worker_payload_digest"] == _digest(sealed)
+    assert receipt["worker_payload_digest"] == fixture_digest(sealed)
     assert json.loads(sealed) == payload
     compiler = runtime.compile_independent_payload if mode == "independent-review" else runtime.compile_review
     content, metadata = compiler(
@@ -193,7 +189,7 @@ def test_independent_commandless_metadata_dependency_remains_valid(materialized:
     payload = _compact_independent_payload(entry["dispatch"])
     payload["git_dependencies"] = [{"kind": kind, "reason": "The judgment depends on supplied Git metadata."}]
     receipt = _publish(entry, payload)
-    assert receipt["worker_payload_digest"] == _digest(Path(entry["worker_payload_path"]).read_bytes())
+    assert receipt["worker_payload_digest"] == fixture_digest(Path(entry["worker_payload_path"]).read_bytes())
     dispatch = {**entry["dispatch"], "before_state": materialized["source_state"], "after_state": materialized["source_state"]}
     _, metadata = runtime.compile_independent_payload({"dispatch": dispatch, "payload": payload})
     assert metadata["evidence"]["status"] == "no-findings"
@@ -228,7 +224,7 @@ def test_default_cli_receipt_binds_full_artifact_and_explicit_full_output(tmp_pa
     assert runtime.main(args) == 0
     stdout = capsys.readouterr().out
     receipt = json.loads(stdout)
-    assert receipt["output"] == {"path": str(output), "digest": _digest(output.read_bytes())}
+    assert receipt["output"] == {"path": str(output), "digest": fixture_digest(output.read_bytes())}
     assert receipt["next_operation_inputs"] == {"dispatches": str(output)}
     assert receipt["output_fields"] == sorted(json.loads(output.read_bytes()))
     assert receipt["node_count"] == len(document["plan"]["actual_worker_nodes"])
@@ -237,7 +233,7 @@ def test_default_cli_receipt_binds_full_artifact_and_explicit_full_output(tmp_pa
     assert "launch_manifest" not in receipt
     reference = receipt["launch_manifest_reference"]
     manifest_bytes = Path(reference["path"]).read_bytes()
-    assert reference["digest"] == _digest(manifest_bytes)
+    assert reference["digest"] == fixture_digest(manifest_bytes)
     manifest = json.loads(manifest_bytes)
     assert manifest["next_operation_inputs"] == receipt["next_operation_inputs"]
     assert len(manifest["nodes"]) == receipt["node_count"]
@@ -251,7 +247,7 @@ def test_default_cli_receipt_binds_full_artifact_and_explicit_full_output(tmp_pa
         canonical = json.loads(Path(json.loads(Path(entry["execution_view"]["path"]).read_bytes())["canonical_input"]["path"]).read_bytes())
         for key in ("skill_id", "skill_path", "mode", "execution_location"):
             assert entry[key] == canonical["dispatch"][key]
-        assert entry["execution_view"]["digest"] == _digest(Path(entry["execution_view"]["path"]).read_bytes())
+        assert entry["execution_view"]["digest"] == fixture_digest(Path(entry["execution_view"]["path"]).read_bytes())
     saved = output.read_bytes()
     assert runtime.main([*args, "--full-output"]) == 0
     assert json.loads(capsys.readouterr().out) == json.loads(saved)
@@ -310,7 +306,13 @@ def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Pa
     assert state[entry["node_id"]] == "accepted"
 
 
-def test_planned_validation_identity_is_shared(materialized: dict[str, Any]) -> None:
+def test_planned_validation_identity_is_shared(tmp_path: Path) -> None:
+    document = benchmark_fixture(tmp_path / "repository")
+    with patch.object(runtime, "_planned_validation_identity", wraps=runtime._planned_validation_identity) as build_identity:
+        materialized = runtime.materialize_dispatches({**document, "artifact_store": str(tmp_path / "proof")})
+    assert sorted(call.args[0].node_id for call in build_identity.call_args_list) == sorted(
+        unit["node_id"] for unit in document["plan"]["coalesced_validation_units"]
+    )
     audits = [entry for entry in materialized["dispatches"] if entry["dispatch"].get("mode") == "audit"]
     paths: set[str] = set()
     for entry in audits:
@@ -321,7 +323,7 @@ def test_planned_validation_identity_is_shared(materialized: dict[str, Any]) -> 
             ref = record["execution_identity_reference"]
             path = Path(ref["path"])
             assert path.stat().st_mode & 0o777 == 0o444
-            assert _digest(path.read_bytes()) == ref["digest"] == record["planned_validation_digest"]
+            assert fixture_digest(path.read_bytes()) == ref["digest"] == record["planned_validation_digest"]
             paths.add(ref["path"])
     assert len(paths) == 3  # Every audit references the same three validation units.
 
@@ -355,7 +357,7 @@ def test_invalid_validation_reference_rejected_before_publication(materialized: 
         worker_input.write_text(json.dumps(entry), encoding="utf-8")
         contract_path = Path(entry["worker_payload_contract_path"])
         contract = json.loads(contract_path.read_bytes())
-        contract["compiler_preflight"]["digest"] = _digest(worker_input.read_bytes())
+        contract["compiler_preflight"]["digest"] = fixture_digest(worker_input.read_bytes())
         contract_path.chmod(0o644)
         contract_path.write_text(json.dumps(contract), encoding="utf-8")
     with pytest.raises((ValueError, OSError), match=r"planned validation|symbolic link|Too many levels|regular.*file|No such file"):
@@ -382,7 +384,7 @@ def test_structured_independent_compiles_and_verifies(materialized: dict[str, An
             }
         ]
     receipt = _publish(entry, payload)
-    assert receipt["worker_payload_digest"] == _digest(Path(entry["worker_payload_path"]).read_bytes())
+    assert receipt["worker_payload_digest"] == fixture_digest(Path(entry["worker_payload_path"]).read_bytes())
     content, metadata = runtime.compile_independent_payload({"dispatch": dispatch, "payload": payload})
     for check in payload["adversarial_checks"]:
         assert f"- Inspected: {CHECK_LABELS[check['check_id']]}".encode() in content
@@ -456,7 +458,7 @@ def test_independent_template_is_valid_but_cannot_claim_completed_review(materia
     entry = _independent_entry(materialized)
     reference = entry["dispatch"]["payload_schema"]["template"]
     content = Path(reference["path"]).read_bytes()
-    assert reference["digest"] == _digest(content)
+    assert reference["digest"] == fixture_digest(content)
     payload = json.loads(content)
     require_schema(payload, SCHEMA)
     assert payload["status"] == "blocked"
@@ -492,14 +494,14 @@ def test_independent_canonical_binding_cannot_be_bypassed(materialized: dict[str
         del metadata["payload_digest"]
     elif damage == "rendered-text":
         content = content.replace(b"- Branches: Captured change and adjacent control flow inspected.", b"- Branches: Different observations.")
-        metadata["artifact_digest"] = metadata["evidence"]["raw_result_digest"] = _digest(content)
-        metadata["normalized_record"]["artifact_digest"] = _digest(content)
+        metadata["artifact_digest"] = metadata["evidence"]["raw_result_digest"] = fixture_digest(content)
+        metadata["normalized_record"]["artifact_digest"] = fixture_digest(content)
     else:
         payload["branches"] = "Different observations."
         content_bytes = json.dumps(payload).encode()
         Path(entry["worker_payload_path"]).write_bytes(content_bytes)
         metadata.update(
-            worker_payload_path=entry["worker_payload_path"], worker_payload_digest=_digest(content_bytes), worker_payload_byte_count=len(content_bytes)
+            worker_payload_path=entry["worker_payload_path"], worker_payload_digest=fixture_digest(content_bytes), worker_payload_byte_count=len(content_bytes)
         )
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")

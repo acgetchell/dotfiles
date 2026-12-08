@@ -14,12 +14,12 @@ from review_graph_runtime import JournalEventRequest, advance_after_mutation, ap
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git, _set_fixture_routing
 from test_support_review_graph_evidence import _accept, _discovery_payload, _payload
 from test_support_review_graph_handoffs import _staging_fixture
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 
 @pytest.mark.parametrize("absolute", [False, True])
 def test_symlink_target_change_must_recheck_source_read(tmp_path: Path, absolute: bool) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "tool.py").write_text("value = 2\n")
     dependency = tmp_path / "external.toml"
     dependency.write_text('version = "1"\n')
@@ -77,7 +77,7 @@ def test_incomplete_or_obsolete_capture_requires_recapture(tmp_path: Path, chang
 
 def _partial_audit(tmp_path: Path, kind: str, *, stage_before_repair: bool = False) -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Advance a real Git fixture to a partial audit with previously inspected coverage."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "pyproject.toml").write_text('[project]\nname = "example"\nversion = "0.1.0"\n')
     _run_test_git(git, "-C", str(repository), "add", "pyproject.toml")
     _run_test_git(git, "-C", str(repository), "commit", "-m", "manifest")

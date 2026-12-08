@@ -12,12 +12,12 @@ from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _finalize_fixture_proof, _materialize, _prepare_all_fixture_timing, _run_test_git
 from test_support_review_graph_evidence import _compact_independent_payload, _discovery_payload, _payload, _publish_worker_bytes
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry
 
 
 def _staged_repair(tmp_path: Path, dependency: str = "source") -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[Path, bytes]]:
     """Build a repair request with staged changes and retain historical evidence for comparison."""
-    git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     template.update(concrete_change_target=True, change_target="fixture repair")
     template["validation_requirements"][0].update(commands=["just check-fast > ci-final.log"], canonical_recipe=None)
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)

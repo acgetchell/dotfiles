@@ -10,6 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+from research_repo_tools.process import run_command
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -26,11 +27,7 @@ def test_python_environment_uses_repository_just_pin() -> None:
 
 def run_shared(root: Path, action: str) -> subprocess.CompletedProcess[str]:
     """Exercise the installed distribution's supported CLI in a consumer fixture."""
-    command = shutil.which("research-repo-tools")
-    assert command is not None
-    return subprocess.run(  # noqa: S603
-        [command, "--root", str(root), "deps", action], check=True, capture_output=True, text=True, cwd=root, timeout=60
-    )
+    return run_command("research-repo-tools", ("--root", str(root), "deps", action), cwd=root, timeout=60)
 
 
 def test_shared_updater_reconciles_dotfiles_mapping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

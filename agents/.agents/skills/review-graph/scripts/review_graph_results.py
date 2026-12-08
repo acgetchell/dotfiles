@@ -154,3 +154,8 @@ def parse_json_object(content: str | bytes) -> dict[str, Any]:
     if nonfinite:
         _reject_nonfinite(value)
     return value
+
+
+def read_json_object(path: Path) -> dict[str, Any]:
+    """Read a strict JSON object from the original file bytes."""
+    return parse_json_object(path.read_bytes())

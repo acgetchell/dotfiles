@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from review_graph_environment import ORIGIN_FILE, capture_python_origin, check_retained_origin, verify_helper_environment
-from review_graph_execution import CONTEXT_FILE, capture_execution_context, command_prefix, verify_execution_context
+from review_graph_execution import CONTEXT_FILE, capture_execution_context, command_prefix, interpreter_identity, verify_execution_context
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -167,12 +167,6 @@ def _files(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in _resource_paths(root)}
 
 
-def _interpreter() -> InterpreterIdentity:
-    """Identify the running interpreter by its resolved executable, file digest, and Python version."""
-    executable = Path(sys.executable).resolve()
-    return InterpreterIdentity(str(executable), _digest(executable.read_bytes()), sys.version)
-
-
 def _read_reference(path: Path) -> RuntimeReference:
     """Read the saved JSON reference and parse it before using the snapshot path."""
     return RuntimeReference.parse(json.loads(path.read_bytes()))
@@ -187,7 +181,7 @@ def verify_snapshot(reference: object) -> RuntimeManifest:
         msg = "frozen runtime manifest digest changed"
         raise ValueError(msg)
     manifest = RuntimeManifest.parse(json.loads(content))
-    if manifest.interpreter != _interpreter():
+    if manifest.interpreter != InterpreterIdentity.parse(interpreter_identity()):
         msg = "frozen runtime requires its original Python interpreter and version"
         raise ValueError(msg)
     root = path.parent
@@ -256,7 +250,7 @@ def freeze_runtime(  # noqa: PLR0913 - optional operator bindings are independen
     if skills != _files(root) or support != _files(dependency) or origin != capture_python_origin(repository, helper_version):
         msg = "runtime resources changed during capture; retry startup"
         raise ValueError(msg)
-    manifest = RuntimeManifest(_interpreter(), tuple(sorted((path, _digest(data)) for path, data in content.items())))
+    manifest = RuntimeManifest(InterpreterIdentity.parse(interpreter_identity()), tuple(sorted((path, _digest(data)) for path, data in content.items())))
     manifest_bytes = (json.dumps(manifest.as_raw(), sort_keys=True, indent=2) + "\n").encode()
     reference = RuntimeReference(destination / _MANIFEST, _digest(manifest_bytes))
     destination.parent.mkdir(parents=True, exist_ok=True)

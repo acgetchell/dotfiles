@@ -2,14 +2,18 @@
 
 import os
 import shutil
-import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 from research_repo_tools.just_inspect import inspect_justfile
+from research_repo_tools.process import run_command
+
+if TYPE_CHECKING:
+    from subprocess import CompletedProcess
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -24,16 +28,13 @@ def _consumer(tmp_path: Path) -> Path:
     return root
 
 
-def _check(root: Path) -> subprocess.CompletedProcess[str]:
+def _check(root: Path) -> CompletedProcess[str]:
     """Run the consumer's recipe offline with the current Python environment and a checkout-local uv cache."""
-    just = shutil.which("just")
-    assert just is not None
-    return subprocess.run(  # noqa: S603 - actual consumer recipe against copied policy/workflows and the installed package.
-        [just, "actions-check"],
+    return run_command(
+        "just",
+        ["actions-check"],
         cwd=root,
         env={**os.environ, "UV_PROJECT_ENVIRONMENT": sys.prefix, "UV_CACHE_DIR": str(root / ".uv-cache"), "UV_OFFLINE": "1"},
-        capture_output=True,
-        text=True,
         check=False,
         timeout=30,
     )
@@ -78,14 +79,10 @@ def test_partial_workflow_bump_fails_with_locations(tmp_path: Path, workflow: st
 
 
 def test_pin_gate_reaches_ci_and_matches_dependabot_scope() -> None:
-    just = shutil.which("just")
-    assert just is not None
     recipes = inspect_justfile(REPOSITORY).recipes
     for parent, child in (("ci", "check"), ("check", "_check-policy"), ("_check-policy", "github-actions-check"), ("github-actions-check", "actions-check")):
         assert any(dependency["recipe"] == child for dependency in recipes[parent]["dependencies"])
-    scope = subprocess.run(  # noqa: S603
-        [just, "--evaluate", "actions_inputs"], cwd=REPOSITORY, capture_output=True, text=True, check=True, timeout=30
-    ).stdout.strip()
+    scope = run_command("just", ["--evaluate", "actions_inputs"], cwd=REPOSITORY, timeout=30).stdout.strip()
     assert scope == "'.github/workflows'"
     assert not list((REPOSITORY / ".github/actions").rglob("action.y*ml"))
     policy = tomllib.loads((REPOSITORY / ".github/action-updates.toml").read_text())

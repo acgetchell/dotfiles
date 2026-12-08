@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from capture_scope import _scope_data
-from review_graph_discovery import SourceDiscovery, bind_discovery
+from review_graph_discovery import SourceDiscovery, bind_discovery, changed_discovery
 from review_graph_eligibility import reuse_eligibility
 from review_graph_read_provenance import bind_runtime_reads
 from review_graph_reuse import source_snapshot
@@ -28,23 +28,25 @@ def _shell(command: str, repository: Path) -> bytes:
 def _instruction_commands(dispatch: dict[str, Any]) -> list[str]:
     """Construct one shell-quoted read command for every chunk in the instruction manifest."""
     context = dispatch["instruction_context"]
-    manifest = json.loads(Path(context["manifest"]["path"]).read_bytes())
+    assert [record["path"] for record in context["chunk_counts"]] == sorted(set(dispatch["instruction_paths"]))
     return [
         shlex.join([*context["read_command"], "--path", record["path"], "--chunk", str(index)])
-        for record in manifest["files"]
-        for index in range(len(record["chunks"]))
+        for record in context["chunk_counts"]
+        for index in range(record["chunk_count"])
     ]
 
 
 @pytest.mark.parametrize("change", ["unrelated", "selected-path-added", "dependency"])
 def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Path, change: str) -> None:
-    git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(tmp_path, early=False)
+    git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(tmp_path, early=False, checkout="with-instructions")
     audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"].get("skill_id") == "python-cli-review")
     dispatch = audit["dispatch"]
     payload = _compact_audit_payload(audit)
-    commands = ["\n".join([*_instruction_commands(dispatch), dispatch["audit_observations"]["before"]["capture_command"]])]
-    _shell(commands[0], repository)
-    discovery = shlex.join([*dispatch["source_discovery"]["command"], "--path", ".", "--glob", "*.py"])
+    execution = json.loads(Path(audit["worker_execution_path"]).read_bytes())["dispatch"]
+    commands = ["\n".join([*_instruction_commands(execution), dispatch["audit_observations"]["before"]["capture_command"]])]
+    assert _shell(commands[0], repository).startswith((repository / "AGENTS.md").read_bytes())
+    globs = ["line one\nline two", "*.py"]
+    discovery = shlex.join([*dispatch["source_discovery"]["command"], "--path", ".", "--glob", globs[0], "--glob", globs[1]])
     observed = json.loads(_shell(discovery, repository))
     assert observed["selected_paths"] == ["tool.py"]
     commands.append(discovery)
@@ -82,7 +84,7 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
     assert json.loads(compiled.read_bytes())["journal_event"]["status"] == "accepted"
     metadata = json.loads(Path(audit["metadata_path"]).read_bytes())
     assert metadata["normalized_record"]["commands_executed"] == payload["commands_executed"]
-    assert metadata["expectation"]["audit_input_identity"]["source_discoveries"] == [{"paths": ["."], "globs": ["*.py"], "selected_paths": ["tool.py"]}]
+    assert metadata["expectation"]["audit_input_identity"]["source_discoveries"] == [{"paths": ["."], "globs": globs, "selected_paths": ["tool.py"]}]
     protected = {Path(audit[key]): Path(audit[key]).read_bytes() for key in ("worker_payload_path", "artifact_path", "metadata_path")}
     changed = "new.py" if change == "selected-path-added" else "tool.py" if change == "dependency" else "state.rs"
     (repository / changed).write_text("value = 2\n" if changed.endswith(".py") else "pub fn state() { let value = 2; }\n")
@@ -92,6 +94,9 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
         owner = next(item for item in bundle["planning_input"]["routing_overrides"] if item["catalog_id"] == "python.api-design")
         owner["review_surface"].append(changed)
     current = _scope_data(git, repository, "baseline", None, ())
+    before, after = source_snapshot(bundle["capture"]), source_snapshot(current)
+    assert changed_discovery(discovery, before, after) is (change == "selected-path-added")
+    assert changed_discovery(discovery, after, before) is (change == "selected-path-added")
     request = {
         **bundle["lifecycle_input"],
         "previous_capture": bundle["capture"],
@@ -117,7 +122,7 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
 @pytest.fixture
 def discovered_audit(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str, Any], str]:
     """Prepare exact captures and bound commands without claiming an accepted audit."""
-    _git, repository, _bundle, dispatches, _frozen, _path = _frozen_run(tmp_path, early=False)
+    _git, repository, _bundle, dispatches, _frozen, _path = _frozen_run(tmp_path, early=False, checkout="with-instructions")
     entry = next(item for item in dispatches["dispatches"] if item["dispatch"].get("skill_id") == "python-cli-review")
     dispatch = entry["dispatch"]
     _shell(dispatch["audit_observations"]["before"]["capture_command"], repository)
@@ -174,10 +179,15 @@ def test_mixed_protocol_reads_preserve_hidden_external_dependencies(discovered_a
     assert diagnostic["blockers"][0]["path"] == str(outside)
 
 
-def test_changed_bound_arguments_remain_unclassified(discovered_audit: tuple[Path, dict[str, Any], dict[str, Any], str]) -> None:
+def test_changed_bound_arguments_remain_unclassified(discovered_audit: tuple[Path, dict[str, Any], dict[str, Any], str], tmp_path: Path) -> None:
     _repository, dispatch, payload, command = discovered_audit
     other = "/unbound/protocol.json"
+    context = dispatch["instruction_context"]
+    manifest_copy = tmp_path / "other-manifest.json"
+    manifest_copy.write_bytes(Path(context["manifest"]["path"]).read_bytes())
+    unrelated_read = _instruction_commands(dispatch)[0].replace(shlex.quote(context["manifest"]["path"]), shlex.quote(str(manifest_copy)))
     payload["commands_executed"] = [
+        unrelated_read,
         command.replace(dispatch["source_discovery"]["capture_path"], other),
         command.replace(",".join(dispatch["source_state"]), "changed-state"),
         dispatch["audit_observations"]["before"]["capture_command"].replace(dispatch["audit_observations"]["before"]["capture_path"], other),

@@ -15,6 +15,25 @@ if TYPE_CHECKING:
     from review_graph_artifact_read import ArtifactRead
 
 
+def rust_style_candidates(paths: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Suggest whole-file groups by Cargo target and module layout for a fresh audit."""
+    groups: dict[str, list[str]] = {}
+    roles = {"fixtures": "fixture", "benches": "benchmark", "tests": "integration-test", "examples": "example", "src": "module"}
+    for path in sorted(paths):
+        parts = PurePosixPath(path).parts
+        directory = next((name for name in roles if name in parts[:-1]), None)
+        if directory is None:
+            role = "module" if path.endswith(".rs") else "other"
+            target = path
+        else:
+            role = roles[directory]
+            # The crate prefix distinguishes targets with the same name across a workspace.
+            target = "/".join(parts[: parts.index(directory) + 2])
+        unit_id = role + ":" + target.removesuffix(".rs")
+        groups.setdefault(unit_id, []).append(path)
+    return [{"unit_id": name, "owned_paths": group} for name, group in groups.items()]
+
+
 def coverage_execution_view(context: dict[str, Any], reference: dict[str, str]) -> dict[str, Any]:
     """Project verified work and inherited obligations without capture arrays."""
     return {

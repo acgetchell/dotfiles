@@ -69,28 +69,11 @@ def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     sys.path.insert(0, str(GRAPH))
     benchmark = importlib.import_module("review_graph_benchmark")
     runtime = importlib.import_module("review_graph_runtime")
-    planner = benchmark.plan_graph
-    invocation: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    def capture(*args: Any, **kwargs: Any) -> Any:
-        """Record each planner invocation before forwarding its arguments to the original planner."""
-        invocation.append((args, kwargs))
-        return planner(*args, **kwargs)
-
-    # Reuse the fixture's exact planner inputs rather than inventing another workload.
-    benchmark.__dict__["plan_graph"] = capture
-    try:
-        document = benchmark.benchmark_fixture(root / "repository", scale=scale)
-    finally:
-        benchmark.__dict__["plan_graph"] = planner
-    if len(invocation) != 1:
-        msg = "canonical fixture must provide exactly one planner invocation"
-        raise ValueError(msg)
-    args, kwargs = invocation[0]
+    document, build_plan = benchmark.prepare_benchmark_fixture(root / "repository", scale=scale)
     plan_samples = []
     for index in range(21):
         started = time.perf_counter()
-        plan = planner(*args, **kwargs)
+        plan = build_plan()
         elapsed = time.perf_counter() - started
         if index:
             plan_samples.append(elapsed)

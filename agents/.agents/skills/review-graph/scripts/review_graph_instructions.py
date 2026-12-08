@@ -82,11 +82,12 @@ def instruction_context(paths: tuple[str, ...], store: Path) -> tuple[dict[str, 
     return {
         "manifest": {"path": str(path), "digest": digest},
         "file_count": len(files),
+        "chunk_counts": [{"path": item["path"], "chunk_count": len(item["chunks"])} for item in files],
         "bytes": sum(item["bytes"] for item in files),
         "lines": sum(item["lines"] for item in files),
         "model_availability": "unknown",
         "read_command": runtime_command(Path(__file__), "--manifest", str(path), "--digest", digest),
-        "read_arguments": "Append --path <original instruction path> --chunk <zero-based index> for every chunk of every file.",
+        "read_arguments": "For each entry in chunk_counts, append --path <path> --chunk <index> to read_command for indices 0 through chunk_count - 1.",
         "reload_policy": RELOAD_POLICY,
     }, writes
 

@@ -16,7 +16,7 @@ from review_graph_session import runtime_command
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git, _sparse_plan, _worker_input_document, _worker_input_fixture
 from test_support_review_graph_evidence import _accept, _compact_audit_payload, _discovery_payload, _publish_worker_bytes
 from test_support_review_graph_handoffs import _staging_fixture
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _mutation_with_audit_source
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _mutation_with_audit_source
 
 
 @pytest.mark.parametrize("paths", [["tool.py", "added.txt"], ["tool.py"]])
@@ -192,7 +192,7 @@ def test_live_staging_span_keeps_actual_reader_ledger(tmp_path: Path, reader: st
 
 @pytest.mark.parametrize("operation", ["schedule-ready", "fallback-to-coordinator"])
 def test_relocated_coordinator_reads_remain_bound_across_staging(tmp_path: Path, operation: str) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "tool.py").write_text("value = 2\n")
     capture = _scope_data(git, repository, "baseline", None, ())
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)

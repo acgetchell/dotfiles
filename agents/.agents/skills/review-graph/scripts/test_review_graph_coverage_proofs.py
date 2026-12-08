@@ -57,6 +57,8 @@ def test_changed_validation_contract_requires_fresh_partitioned_audit(tmp_path: 
 
 def test_fixed_partial_recheck_dispatch_bytes_and_seeded_findings(tmp_path: Path) -> None:
     fresh, partial, result, payload = _proof_fixture(tmp_path, unrelated_paths=92)
+    assert set(fresh["dispatch"]["payload_schema"]["optional_shapes"]) == {"coverage_units"}
+    assert partial["dispatch"]["payload_schema"]["optional_shapes"] == {}
     view = partial["dispatch"]["coverage_reuse"]
     proof_path = Path(view["proof_reference"]["path"])
     proof = runtime._coverage_proof(view)

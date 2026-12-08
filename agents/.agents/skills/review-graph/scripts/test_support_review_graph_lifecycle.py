@@ -34,8 +34,8 @@ from test_support_review_graph import (
 from test_support_review_graph_evidence import _compact_independent_payload, _compile_materialized_evidence, _source_by_node, _typed_synthesis_payload
 
 
-def _baseline_mutation_fixture(tmp_path: Path, *, instructions: bool = False) -> tuple[str, Path, dict[str, Any], dict[str, Any], GraphPlan]:
-    """Initialize a real Git checkout, capture its baseline, and parse the matching review plan."""
+def _baseline_repository(tmp_path: Path, *, instructions: bool = False) -> tuple[str, Path]:
+    """Create the committed checkout used by mutation and provenance tests."""
     git = shutil.which("git")
     assert git is not None
     repository = tmp_path / "repository"
@@ -52,6 +52,18 @@ def _baseline_mutation_fixture(tmp_path: Path, *, instructions: bool = False) ->
         (repository / "AGENTS.md").write_text("Baseline review instructions.\n", encoding="utf-8")
     _run_test_git(git, "-C", str(repository), "add", ".")
     _run_test_git(git, "-C", str(repository), "commit", "-m", "initial")
+    return git, repository
+
+
+def _captured_baseline_repository(tmp_path: Path, *, instructions: bool = False) -> tuple[str, Path, dict[str, Any]]:
+    """Capture the initial checkout before a test changes files or Git state."""
+    git, repository = _baseline_repository(tmp_path, instructions=instructions)
+    return git, repository, _scope_data(git, repository, "baseline", None, ())
+
+
+def _baseline_planning_inputs(tmp_path: Path, *, instructions: bool = False) -> tuple[str, Path, dict[str, Any], dict[str, Any]]:
+    """Prepare the routing template and source capture for the committed fixture."""
+    git, repository, capture = _captured_baseline_repository(tmp_path, instructions=instructions)
     template = _sparse_plan_document()
     # These literal placeholders have no active license/configuration semantics;
     # retain them as unowned transport history for mutation and provenance tests.
@@ -69,8 +81,13 @@ def _baseline_mutation_fixture(tmp_path: Path, *, instructions: bool = False) ->
     for override in template["routing_overrides"]:
         override["review_surface"] = ["state.rs"]
     template["validation_requirements"][0]["working_directories"] = [str(repository)]
-    capture = _scope_data(git, repository, "baseline", None, ())
     _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    return git, repository, template, capture
+
+
+def _baseline_mutation_fixture(tmp_path: Path, *, instructions: bool = False) -> tuple[str, Path, dict[str, Any], dict[str, Any], GraphPlan]:
+    """Build the baseline plan for tests that exercise its workers or lifecycle."""
+    git, repository, template, capture = _baseline_planning_inputs(tmp_path, instructions=instructions)
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
     return git, repository, template, capture, plan
 

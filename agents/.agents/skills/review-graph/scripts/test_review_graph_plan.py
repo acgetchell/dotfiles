@@ -4,7 +4,7 @@ import hashlib
 import json
 import shutil
 import subprocess
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
@@ -19,6 +19,7 @@ from review_graph_plan import (
     ArtifactPayload,
     CompletionEvidence,
     CreationFailure,
+    EvidenceBundleAssessment,
     ExecutionLedger,
     FingerprintEvidence,
     MigrationTrial,
@@ -2019,7 +2020,7 @@ def test_completion_api_has_no_caller_assertable_bundle_assessment() -> None:
 
 def _complete_evidence(*, execution_profile: str, isolation_failures: tuple[str, ...], include_independent: bool = False) -> CompletionEvidence:
     """Build completion evidence bound to the fixture's records, manifest, and verifier."""
-    expectation, proof, review_records, validation_records, manifest, verifier = _completion_binding(execution_profile, include_independent=include_independent)
+    fixture = _completion_binding(execution_profile, include_independent=include_independent)
     return CompletionEvidence(
         required_requirement_ids=("R01",),
         completed_requirement_ids=("R01",),
@@ -2037,12 +2038,12 @@ def _complete_evidence(*, execution_profile: str, isolation_failures: tuple[str,
         isolation_failures=isolation_failures,
         final_report_synthesized=True,
         findings_deduplicated=True,
-        repository_review_expectation=expectation,
-        repository_review_proof=proof,
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_artifact_verifier=verifier,
+        repository_review_expectation=fixture.expectation,
+        repository_review_proof=fixture.proof,
+        review_records=fixture.review_records,
+        validation_records=fixture.validation_records,
+        artifact_manifest=fixture.manifest,
+        trusted_artifact_verifier=fixture.verifier,
         independent_review_required=include_independent,
         independent_review_accepted=include_independent,
     )
@@ -3427,16 +3428,55 @@ def _repository_review_proof(expectation: RepositoryReviewProofExpectation | Non
     )
 
 
-def _completion_binding(
-    execution_profile: str, *, include_independent: bool = False
-) -> tuple[
-    RepositoryReviewProofExpectation,
-    RepositoryReviewProof,
-    tuple[tuple[ReviewEvidenceExpectation, ReviewEvidence], ...],
-    tuple[tuple[ValidationEvidenceExpectation, ValidationEvidence], ...],
-    ArtifactManifest,
-    TrustedArtifactVerifier,
-]:
+@dataclass(frozen=True)
+class _EvidenceBundle:
+    """The proof, typed records, and artifact bindings assessed together in these tests."""
+
+    expectation: RepositoryReviewProofExpectation
+    proof: RepositoryReviewProof
+    review_records: tuple[tuple[ReviewEvidenceExpectation, ReviewEvidence], ...]
+    validation_records: tuple[tuple[ValidationEvidenceExpectation, ValidationEvidence], ...]
+    manifest: ArtifactManifest
+    verifier: TrustedArtifactVerifier
+
+    def assess(self) -> EvidenceBundleAssessment:
+        """Assess these exact records and artifacts using the production verifier."""
+        return assess_evidence_bundle(
+            self.expectation,
+            self.proof,
+            review_records=self.review_records,
+            validation_records=self.validation_records,
+            artifact_manifest=self.manifest,
+            trusted_verifier=self.verifier,
+        )
+
+    def _artifact_id(self, evidence_id: str) -> str:
+        return next(entry.artifact_id for entry in self.manifest.entries if entry.evidence_id == evidence_id)
+
+    def artifact_content(self, evidence_id: str) -> bytes:
+        """Read the fixture's original bytes for one evidence record."""
+        artifact_id = self._artifact_id(evidence_id)
+        return next(artifact.content for artifact in self.verifier.artifacts if artifact.artifact_id == artifact_id)
+
+    def assess_replacement(self, evidence_id: str, content: bytes) -> EvidenceBundleAssessment:
+        """Rebind the proof and manifest to replacement bytes before testing their meaning."""
+        artifact_id = self._artifact_id(evidence_id)
+        artifacts = tuple(replace(artifact, content=content) if artifact.artifact_id == artifact_id else artifact for artifact in self.verifier.artifacts)
+        content_by_artifact = {artifact.artifact_id: artifact.content for artifact in artifacts}
+        manifest = create_artifact_manifest(
+            manifest_id=self.manifest.manifest_id,
+            verifier_id=self.manifest.verifier_id,
+            artifacts=tuple((entry.evidence_id, entry.artifact_id, content_by_artifact[entry.artifact_id]) for entry in self.manifest.entries),
+        )
+        return replace(
+            self,
+            proof=replace(self.proof, artifact_manifest_digest=manifest.manifest_digest),
+            manifest=manifest,
+            verifier=replace(self.verifier, artifacts=artifacts),
+        ).assess()
+
+
+def _completion_binding(execution_profile: str, *, include_independent: bool = False) -> _EvidenceBundle:
     """Build verified completion inputs with the requested profile and independent review policy."""
     expectation = _repository_review_expectation(execution_profile=execution_profile, include_independent=include_independent)
     return _verified_binding(expectation)
@@ -3451,16 +3491,7 @@ def _predecessor_evidence_ids(expectation: RepositoryReviewProofExpectation, pro
     )
 
 
-def _verified_binding(
-    expectation: RepositoryReviewProofExpectation,
-) -> tuple[
-    RepositoryReviewProofExpectation,
-    RepositoryReviewProof,
-    tuple[tuple[ReviewEvidenceExpectation, ReviewEvidence], ...],
-    tuple[tuple[ValidationEvidenceExpectation, ValidationEvidence], ...],
-    ArtifactManifest,
-    TrustedArtifactVerifier,
-]:
+def _verified_binding(expectation: RepositoryReviewProofExpectation) -> _EvidenceBundle:
     """Build matching proof, typed records, manifest, and verifier for a plan expectation."""
     execution_profile = expectation.plan.execution_profile
     proof = _repository_review_proof(expectation)
@@ -3600,23 +3631,15 @@ def _verified_binding(
                 ),
             )
         )
-    typed_review_records = tuple(review_records)
-    typed_validation_records = tuple(validation_records)
-    proof, manifest, verifier, typed_review_records, typed_validation_records = _artifact_verification(proof, typed_review_records, typed_validation_records)
-    return expectation, proof, typed_review_records, typed_validation_records, manifest, verifier
+    return _bind_artifacts(expectation, proof, tuple(review_records), tuple(validation_records))
 
 
-def _artifact_verification(
+def _bind_artifacts(
+    expectation: RepositoryReviewProofExpectation,
     proof: RepositoryReviewProof,
     review_records: tuple[tuple[ReviewEvidenceExpectation, ReviewEvidence], ...],
     validation_records: tuple[tuple[ValidationEvidenceExpectation, ValidationEvidence], ...],
-) -> tuple[
-    RepositoryReviewProof,
-    ArtifactManifest,
-    TrustedArtifactVerifier,
-    tuple[tuple[ReviewEvidenceExpectation, ReviewEvidence], ...],
-    tuple[tuple[ValidationEvidenceExpectation, ValidationEvidence], ...],
-]:
+) -> _EvidenceBundle:
     """Hash the rendered artifacts and bind their records and proof to the resulting manifest."""
     finalized_review_records = tuple(
         (expectation, replace(evidence, raw_result_digest="sha256:" + hashlib.sha256(_review_result_payload(expectation, evidence)).hexdigest()))
@@ -3646,7 +3669,14 @@ def _artifact_verification(
         artifacts=tuple((evidence_id, artifact.artifact_id, artifact.content) for evidence_id, artifact in zip(accepted_ids, artifacts, strict=True)),
     )
     verifier = TrustedArtifactVerifier(verifier_id=proof.verifier_id, digest_algorithm="sha256", artifacts=artifacts)
-    return (replace(proof, artifact_manifest_digest=manifest.manifest_digest), manifest, verifier, finalized_review_records, finalized_validation_records)
+    return _EvidenceBundle(
+        expectation=expectation,
+        proof=replace(proof, artifact_manifest_digest=manifest.manifest_digest),
+        review_records=finalized_review_records,
+        validation_records=finalized_validation_records,
+        manifest=manifest,
+        verifier=verifier,
+    )
 
 
 def _replace_native_block(content: bytes, payload: str) -> bytes:
@@ -3690,29 +3720,7 @@ def _all_none_native_sections(content: bytes, sections: tuple[str, ...]) -> byte
     return changed
 
 
-def _rebase_artifact_payload(
-    proof: RepositoryReviewProof, manifest: ArtifactManifest, verifier: TrustedArtifactVerifier, *, evidence_id: str, content: bytes
-) -> tuple[RepositoryReviewProof, ArtifactManifest, TrustedArtifactVerifier]:
-    """Update the artifact, manifest, verifier, and proof to agree on replacement bytes."""
-    artifact_id = next(entry.artifact_id for entry in manifest.entries if entry.evidence_id == evidence_id)
-    artifacts = tuple(replace(artifact, content=content) if artifact.artifact_id == artifact_id else artifact for artifact in verifier.artifacts)
-    content_by_artifact = {artifact.artifact_id: artifact.content for artifact in artifacts}
-    rebased_manifest = create_artifact_manifest(
-        manifest_id=manifest.manifest_id,
-        verifier_id=manifest.verifier_id,
-        artifacts=tuple((entry.evidence_id, entry.artifact_id, content_by_artifact[entry.artifact_id]) for entry in manifest.entries),
-    )
-    return (replace(proof, artifact_manifest_digest=rebased_manifest.manifest_digest), rebased_manifest, replace(verifier, artifacts=artifacts))
-
-
-def _evidence_bundle_fixture() -> tuple[
-    RepositoryReviewProofExpectation,
-    RepositoryReviewProof,
-    tuple[tuple[ReviewEvidenceExpectation, ReviewEvidence], ...],
-    tuple[tuple[ValidationEvidenceExpectation, ValidationEvidence], ...],
-    ArtifactManifest,
-    TrustedArtifactVerifier,
-]:
+def _evidence_bundle_fixture() -> _EvidenceBundle:
     """Assemble consistent review and validation records with their artifact verification inputs."""
     expectation = _repository_review_expectation()
     proof = _repository_review_proof(expectation)
@@ -3747,20 +3755,10 @@ def _evidence_bundle_fixture() -> tuple[
     validation_expectation, validation_evidence = _validation_evidence(expectation.plan.coalesced_validation_units[0])
     review_records = ((audit_expectation, audit_evidence), (synthesis_expectation, synthesis_evidence))
     validation_records = ((validation_expectation, validation_evidence),)
-    proof, manifest, verifier, review_records, validation_records = _artifact_verification(proof, review_records, validation_records)
-    return expectation, proof, review_records, validation_records, manifest, verifier
+    return _bind_artifacts(expectation, proof, review_records, validation_records)
 
 
-def _routed_reuse_binding(
-    catalog_id: str, capture: dict[str, Any]
-) -> tuple[
-    RepositoryReviewProofExpectation,
-    RepositoryReviewProof,
-    tuple[tuple[ReviewEvidenceExpectation, ReviewEvidence], ...],
-    tuple[tuple[ValidationEvidenceExpectation, ValidationEvidence], ...],
-    ArtifactManifest,
-    TrustedArtifactVerifier,
-]:
+def _routed_reuse_binding(catalog_id: str, capture: dict[str, Any]) -> _EvidenceBundle:
     """Build a verified Rust plan whose synthesis includes routed reuse evidence."""
     document = _exhaustive_rust_document(capture)
     decisions = cast("list[dict[str, object]]", document["routing_decisions"])
@@ -3775,17 +3773,17 @@ def _routed_reuse_binding(
 
 @pytest.mark.parametrize("catalog_id", ["rust.tests", "repo.independent"])
 def test_exact_routed_reuse_satisfies_only_its_requirement_without_execution(catalog_id: str, rust_capture: dict[str, Any]) -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _routed_reuse_binding(catalog_id, rust_capture)
-    planned_nodes = expectation.planned_evidence_nodes
+    fixture = _routed_reuse_binding(catalog_id, rust_capture)
+    planned_nodes = fixture.expectation.planned_evidence_nodes
     validation_nodes = tuple(node.node_id for node in planned_nodes if node.mode == "validation")
     synthesis_nodes = tuple(node.node_id for node in planned_nodes if node.mode == "synthesis")
-    reused_requirement_ids = tuple(requirement_id for requirement_id, _ in expectation.exact_reused_review_evidence)
+    reused_requirement_ids = tuple(requirement_id for requirement_id, _ in fixture.expectation.exact_reused_review_evidence)
     independent_required = any(node.mode == "independent-review" for node in planned_nodes) or any(
-        item.mode == "independent-review" for item in expectation.reused_review_identities
+        item.mode == "independent-review" for item in fixture.expectation.reused_review_identities
     )
     completion = CompletionEvidence(
-        required_requirement_ids=expectation.required_review_requirement_ids,
-        completed_requirement_ids=expectation.plan.selected_review_requirements,
+        required_requirement_ids=fixture.expectation.required_review_requirement_ids,
+        completed_requirement_ids=fixture.expectation.plan.selected_review_requirements,
         meaningful_skip_requirement_ids=(),
         required_documentation_ids=(),
         completed_documentation_ids=(),
@@ -3796,16 +3794,16 @@ def test_exact_routed_reuse_satisfies_only_its_requirement_without_execution(cat
         unaccepted_node_ids=(),
         undispatched_node_ids=(),
         fingerprints_matched=True,
-        execution_profile=expectation.plan.execution_profile,
+        execution_profile=fixture.expectation.plan.execution_profile,
         isolation_failures=(),
         final_report_synthesized=True,
         findings_deduplicated=True,
-        repository_review_expectation=expectation,
-        repository_review_proof=proof,
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_artifact_verifier=verifier,
+        repository_review_expectation=fixture.expectation,
+        repository_review_proof=fixture.proof,
+        review_records=fixture.review_records,
+        validation_records=fixture.validation_records,
+        artifact_manifest=fixture.manifest,
+        trusted_artifact_verifier=fixture.verifier,
         exact_reused_requirement_ids=reused_requirement_ids,
         independent_review_required=independent_required,
         independent_review_accepted=independent_required,
@@ -3814,53 +3812,45 @@ def test_exact_routed_reuse_satisfies_only_its_requirement_without_execution(cat
     result = assess_completion(completion)
 
     assert result.feasible
-    assert not ({item.requirement_id for item in expectation.reused_review_identities} & set(expectation.plan.selected_review_requirements))
-    assert all(item.planned_paths == (RUST_FIXTURE_PATH,) for item in expectation.reused_review_identities)
+    assert not ({item.requirement_id for item in fixture.expectation.reused_review_identities} & set(fixture.expectation.plan.selected_review_requirements))
+    assert all(item.planned_paths == (RUST_FIXTURE_PATH,) for item in fixture.expectation.reused_review_identities)
     if catalog_id == "repo.independent":
-        (reuse,) = tuple(item for item in expectation.reused_review_identities if item.mode == "independent-review")
+        (reuse,) = tuple(item for item in fixture.expectation.reused_review_identities if item.mode == "independent-review")
         assert reuse.change_target == f"git diff origin/main...HEAD -- {RUST_FIXTURE_PATH}"
         assert reuse.planned_paths == (RUST_FIXTURE_PATH,)
 
 
 def test_exact_routed_reuse_rejects_substitution_missing_record_and_tampered_identity(rust_capture: dict[str, Any]) -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _routed_reuse_binding("rust.tests", rust_capture)
-    requirement_id, evidence_id = expectation.exact_reused_review_evidence[0]
+    fixture = _routed_reuse_binding("rust.tests", rust_capture)
+    requirement_id, evidence_id = fixture.expectation.exact_reused_review_evidence[0]
     substituted = replace(
-        proof,
+        fixture.proof,
         exact_reused_review_evidence=((requirement_id, "review:substituted"),),
         review_requirement_evidence=tuple(
             (mapped_requirement, "review:substituted" if mapped_requirement == requirement_id else mapped_evidence)
-            for mapped_requirement, mapped_evidence in proof.review_requirement_evidence
+            for mapped_requirement, mapped_evidence in fixture.proof.review_requirement_evidence
         ),
     )
-    missing_records = tuple(record for record in review_records if record[1].evidence_id != evidence_id)
+    missing_records = tuple(record for record in fixture.review_records if record[1].evidence_id != evidence_id)
     tampered_records = tuple(
         (replace(record_expectation, skill_id="different-skill"), replace(envelope, skill_id="different-skill"))
         if envelope.evidence_id == evidence_id
         else (record_expectation, envelope)
-        for record_expectation, envelope in review_records
+        for record_expectation, envelope in fixture.review_records
     )
-    reused_artifact_id = next(envelope.raw_result_artifact_id for _, envelope in review_records if envelope.evidence_id == evidence_id)
+    reused_artifact_id = next(envelope.raw_result_artifact_id for _, envelope in fixture.review_records if envelope.evidence_id == evidence_id)
     tampered_verifier = replace(
-        verifier,
+        fixture.verifier,
         artifacts=tuple(
             replace(artifact, content=b"tampered reused artifact") if artifact.artifact_id == reused_artifact_id else artifact
-            for artifact in verifier.artifacts
+            for artifact in fixture.verifier.artifacts
         ),
     )
 
-    substitution_result = assess_evidence_bundle(
-        expectation, substituted, review_records=review_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
-    missing_result = assess_evidence_bundle(
-        expectation, proof, review_records=missing_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
-    tampered_result = assess_evidence_bundle(
-        expectation, proof, review_records=tampered_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
-    artifact_result = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=tampered_verifier
-    )
+    substitution_result = replace(fixture, proof=substituted).assess()
+    missing_result = replace(fixture, review_records=missing_records).assess()
+    tampered_result = replace(fixture, review_records=tampered_records).assess()
+    artifact_result = replace(fixture, verifier=tampered_verifier).assess()
 
     assert not substitution_result.feasible
     assert "repository review proof exact reused review evidence do not match the planner-derived expectation" in substitution_result.blockers
@@ -3989,13 +3979,11 @@ def test_routed_independent_review_evidence_passes_assessment_and_bundle_verific
         captured_path_line_bounds=((RUST_FIXTURE_PATH, 3),),
     )
     expectation = repository_review_proof_expectation(independent_plan, source_state=("scope", "worktree", "repository"))
-    expectation, proof, independent_records, validation_records, manifest, verifier = _verified_binding(expectation)
-    independent_expectation, independent_evidence = next(record for record in independent_records if record[0].node_id == independent_node.node_id)
+    fixture = _verified_binding(expectation)
+    independent_expectation, independent_evidence = next(record for record in fixture.review_records if record[0].node_id == independent_node.node_id)
 
     assessment = assess_review_evidence(independent_expectation, independent_evidence)
-    bundle = assess_evidence_bundle(
-        expectation, proof, review_records=independent_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    bundle = fixture.assess()
 
     assert assessment.feasible
     assert assessment.satisfies_requirements
@@ -4004,18 +3992,16 @@ def test_routed_independent_review_evidence_passes_assessment_and_bundle_verific
 
 def test_evidence_bundle_binds_independent_expectation_provenance_to_the_planned_node() -> None:
     expectation = _repository_review_expectation(include_independent=True)
-    expectation, proof, review_records, validation_records, _, _ = _verified_binding(expectation)
+    fixture = _verified_binding(expectation)
     forged_records = tuple(
         (replace(record_expectation, change_target="git diff -- unrelated.txt", planned_paths=("unrelated.txt",)), evidence)
         if record_expectation.mode == "independent-review"
         else (record_expectation, evidence)
-        for record_expectation, evidence in review_records
+        for record_expectation, evidence in fixture.review_records
     )
-    proof, manifest, verifier, forged_records, validation_records = _artifact_verification(proof, forged_records, validation_records)
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, forged_records, fixture.validation_records)
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=forged_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert not result.feasible
     assert "independent-review evidence provenance does not match planned node independent-001" in result.blockers
@@ -4023,33 +4009,24 @@ def test_evidence_bundle_binds_independent_expectation_provenance_to_the_planned
 
 def test_evidence_bundle_rejects_completed_independent_review_without_findings() -> None:
     expectation = _repository_review_expectation(include_independent=True)
-    expectation, proof, review_records, validation_records, _, _ = _verified_binding(expectation)
+    fixture = _verified_binding(expectation)
     completed_records = tuple(
         (record_expectation, replace(evidence, status="completed")) if record_expectation.mode == "independent-review" else (record_expectation, evidence)
-        for record_expectation, evidence in review_records
+        for record_expectation, evidence in fixture.review_records
     )
-    proof, manifest, verifier, completed_records, validation_records = _artifact_verification(proof, completed_records, validation_records)
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, completed_records, fixture.validation_records)
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=completed_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert not result.feasible
     assert any("completed independent-review evidence must contain at least one finding ID" in blocker for blocker in result.blockers)
 
 
 def test_synthesis_evidence_requires_accepted_mapped_predecessor_evidence() -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
-    without_audit_mapping = replace(proof, planned_node_evidence=tuple(item for item in proof.planned_node_evidence if item[0] != "audit-001"))
+    fixture = _evidence_bundle_fixture()
+    without_audit_mapping = replace(fixture.proof, planned_node_evidence=tuple(item for item in fixture.proof.planned_node_evidence if item[0] != "audit-001"))
 
-    result = assess_evidence_bundle(
-        expectation,
-        without_audit_mapping,
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
+    result = replace(fixture, proof=without_audit_mapping).assess()
 
     assert not result.feasible
     assert "synthesis node repository-synthesis lacks accepted mapped predecessor evidence: audit-001" in result.blockers
@@ -4083,16 +4060,14 @@ def test_repository_review_proof_rejects_plan_identity_and_required_id_omissions
 
 
 def test_evidence_bundle_rejects_review_evidence_from_an_unplanned_node() -> None:
-    expectation, proof, review_records, validation_records, _, _ = _evidence_bundle_fixture()
-    audit_expectation, audit_evidence = review_records[0]
+    fixture = _evidence_bundle_fixture()
+    audit_expectation, audit_evidence = fixture.review_records[0]
     unplanned_expectation = replace(audit_expectation, node_id="audit-unplanned")
     unplanned_evidence = replace(audit_evidence, node_id="audit-unplanned")
-    records = ((unplanned_expectation, unplanned_evidence), review_records[1])
-    proof, manifest, verifier, records, validation_records = _artifact_verification(proof, records, validation_records)
+    records = ((unplanned_expectation, unplanned_evidence), fixture.review_records[1])
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, records, fixture.validation_records)
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert not result.feasible
     assert any("review proof requirement evidence does not match its planner-derived node" in blocker for blocker in result.blockers)
@@ -4101,19 +4076,12 @@ def test_evidence_bundle_rejects_review_evidence_from_an_unplanned_node() -> Non
 
 
 def test_evidence_bundle_reverifies_every_claimed_accepted_evidence() -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
 
-    accepted = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
-    fabricated = assess_evidence_bundle(
-        expectation,
-        replace(proof, accepted_review_evidence_ids=(*proof.accepted_review_evidence_ids, "review:missing")),
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
+    accepted = fixture.assess()
+    fabricated = replace(
+        fixture, proof=replace(fixture.proof, accepted_review_evidence_ids=(*fixture.proof.accepted_review_evidence_ids, "review:missing"))
+    ).assess()
 
     assert accepted.feasible
     assert not fabricated.feasible
@@ -4122,56 +4090,36 @@ def test_evidence_bundle_reverifies_every_claimed_accepted_evidence() -> None:
 
 @pytest.mark.parametrize("status", ["failed", "blocked"])
 def test_validation_proof_accepts_completed_failures_but_rejects_blocked_execution(status: str) -> None:
-    expectation, proof, review_records, validation_records, _, _ = _evidence_bundle_fixture()
-    validation_records = tuple((record_expectation, replace(evidence, status=status)) for record_expectation, evidence in validation_records)
-    proof, manifest, verifier, review_records, validation_records = _artifact_verification(proof, review_records, validation_records)
+    fixture = _evidence_bundle_fixture()
+    validation_records = tuple((record_expectation, replace(evidence, status=status)) for record_expectation, evidence in fixture.validation_records)
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, fixture.review_records, validation_records)
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert result.feasible is (status == "failed")
-    for record_expectation, evidence in validation_records:
+    for record_expectation, evidence in fixture.validation_records:
         assessment = assess_validation_evidence(record_expectation, evidence)
         assert assessment.feasible
         assert not assessment.satisfies_requirements
 
 
 def test_final_synthesis_evidence_must_have_the_repository_synthesis_identity() -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
 
-    result = assess_evidence_bundle(
-        expectation,
-        replace(proof, final_synthesis_evidence_id="review:audit-001:repository"),
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
+    result = replace(fixture, proof=replace(fixture.proof, final_synthesis_evidence_id="review:audit-001:repository")).assess()
 
     assert not result.feasible
     assert any("final synthesis evidence expectation identity must be" in blocker for blocker in result.blockers)
 
 
 def test_artifact_manifest_rejects_missing_tampered_and_unknown_verifier_claims() -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
-    missing = replace(manifest, entries=manifest.entries[:-1])
-    tampered = replace(manifest, entries=(replace(manifest.entries[0], artifact_digest="sha256:tampered"), *manifest.entries[1:]))
+    fixture = _evidence_bundle_fixture()
+    missing = replace(fixture.manifest, entries=fixture.manifest.entries[:-1])
+    tampered = replace(fixture.manifest, entries=(replace(fixture.manifest.entries[0], artifact_digest="sha256:tampered"), *fixture.manifest.entries[1:]))
 
-    missing_result = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=missing, trusted_verifier=verifier
-    )
-    tampered_result = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=tampered, trusted_verifier=verifier
-    )
-    unknown_verifier_result = assess_evidence_bundle(
-        expectation,
-        replace(proof, verifier_id="unknown-verifier"),
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
+    missing_result = replace(fixture, manifest=missing).assess()
+    tampered_result = replace(fixture, manifest=tampered).assess()
+    unknown_verifier_result = replace(fixture, proof=replace(fixture.proof, verifier_id="unknown-verifier")).assess()
 
     assert not missing_result.feasible
     assert any("artifact manifest does not cover accepted evidence exactly" in blocker for blocker in missing_result.blockers)
@@ -4182,11 +4130,10 @@ def test_artifact_manifest_rejects_missing_tampered_and_unknown_verifier_claims(
 
 
 def test_native_artifact_gate_rejects_arbitrary_malformed_truncated_duplicate_and_incomplete_markdown() -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
     evidence_id = "review:audit-001:repository"
-    artifact_id = next(entry.artifact_id for entry in manifest.entries if entry.evidence_id == evidence_id)
-    original = next(artifact.content for artifact in verifier.artifacts if artifact.artifact_id == artifact_id)
-    header = _review_header(review_records[0][0], review_records[0][1])
+    original = fixture.artifact_content(evidence_id)
+    header = _review_header(fixture.review_records[0][0], fixture.review_records[0][1])
     variants = (
         (b"review:audit-001:repository", "native result top heading must be exactly # Review Node Result"),
         (_replace_native_block(original, "{"), "native result evidence block is not valid JSON"),
@@ -4205,15 +4152,7 @@ def test_native_artifact_gate_rejects_arbitrary_malformed_truncated_duplicate_an
     )
 
     for content, expected_blocker in variants:
-        rebased_proof, rebased_manifest, rebased_verifier = _rebase_artifact_payload(proof, manifest, verifier, evidence_id=evidence_id, content=content)
-        result = assess_evidence_bundle(
-            expectation,
-            rebased_proof,
-            review_records=review_records,
-            validation_records=validation_records,
-            artifact_manifest=rebased_manifest,
-            trusted_verifier=rebased_verifier,
-        )
+        result = fixture.assess_replacement(evidence_id, content)
 
         assert not result.feasible
         assert any(expected_blocker in blocker for blocker in result.blockers)
@@ -4222,17 +4161,16 @@ def test_native_artifact_gate_rejects_arbitrary_malformed_truncated_duplicate_an
 def test_evidence_bundle_rejects_independent_native_semantic_adversaries() -> None:
     """Start from accepted independent evidence and vary its native report while keeping the associated artifact bindings consistent."""
     expectation = _repository_review_expectation(include_independent=True)
-    expectation, proof, review_records, validation_records, _, _ = _verified_binding(expectation)
+    fixture = _verified_binding(expectation)
     review_records = tuple(
         (record_expectation, replace(evidence, status="completed", finding_ids=("independent-1", "independent-2")))
         if record_expectation.mode == "independent-review"
         else (record_expectation, evidence)
-        for record_expectation, evidence in review_records
+        for record_expectation, evidence in fixture.review_records
     )
-    proof, manifest, verifier, review_records, validation_records = _artifact_verification(proof, review_records, validation_records)
-    evidence_id = next(evidence.evidence_id for record_expectation, evidence in review_records if record_expectation.mode == "independent-review")
-    artifact_id = next(entry.artifact_id for entry in manifest.entries if entry.evidence_id == evidence_id)
-    original = next(artifact.content for artifact in verifier.artifacts if artifact.artifact_id == artifact_id)
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, review_records, fixture.validation_records)
+    evidence_id = next(evidence.evidence_id for record_expectation, evidence in fixture.review_records if record_expectation.mode == "independent-review")
+    original = fixture.artifact_content(evidence_id)
     independent_sections = (
         "## Scope Inspected",
         "## Findings",
@@ -4296,20 +4234,10 @@ def test_evidence_bundle_rejects_independent_native_semantic_adversaries() -> No
         original.replace(b"  - Location: src/state.rs:1", b"  - Location: src/state.rs:999999999", 1),
     )
 
-    accepted = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    accepted = fixture.assess()
     assert accepted.feasible
     for ordinal, content in enumerate(variants):
-        rebased_proof, rebased_manifest, rebased_verifier = _rebase_artifact_payload(proof, manifest, verifier, evidence_id=evidence_id, content=content)
-        result = assess_evidence_bundle(
-            expectation,
-            rebased_proof,
-            review_records=review_records,
-            validation_records=validation_records,
-            artifact_manifest=rebased_manifest,
-            trusted_verifier=rebased_verifier,
-        )
+        result = fixture.assess_replacement(evidence_id, content)
 
         assert not result.feasible
         assert any("native" in blocker for blocker in result.blockers), (ordinal, result.blockers)
@@ -4317,52 +4245,35 @@ def test_evidence_bundle_rejects_independent_native_semantic_adversaries() -> No
 
 def test_evidence_bundle_requires_proof_to_preserve_accepted_independent_handoffs() -> None:
     expectation = _repository_review_expectation(include_independent=True)
-    expectation, proof, review_records, validation_records, _, _ = _verified_binding(expectation)
+    fixture = _verified_binding(expectation)
     handoff_id = "independent-001-handoff-1"
-    independent = next(evidence for record_expectation, evidence in review_records if record_expectation.mode == "independent-review")
+    independent = next(evidence for record_expectation, evidence in fixture.review_records if record_expectation.mode == "independent-review")
     discovery = RoutingDiscovery(handoff_id, independent.node_id, "rust.errors", "new typed error contract discovered")
     handoff_records = tuple(
         (record_expectation, replace(evidence, handoff_ids=(handoff_id,), routing_discoveries=(discovery,)))
         if record_expectation.mode == "independent-review"
         else (record_expectation, evidence)
-        for record_expectation, evidence in review_records
+        for record_expectation, evidence in fixture.review_records
     )
-    proof, manifest, verifier, handoff_records, validation_records = _artifact_verification(proof, handoff_records, validation_records)
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, handoff_records, fixture.validation_records)
 
-    omitted = assess_evidence_bundle(
-        expectation, proof, review_records=handoff_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
-    preserved = assess_evidence_bundle(
-        expectation,
-        replace(proof, unresolved_handoff_ids=(handoff_id,), routing_discoveries=(discovery,)),
-        review_records=handoff_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
+    omitted = fixture.assess()
+    preserved = replace(fixture, proof=replace(fixture.proof, unresolved_handoff_ids=(handoff_id,), routing_discoveries=(discovery,))).assess()
 
     assert not omitted.feasible
     assert "repository review proof resolved and unresolved handoffs do not equal accepted review evidence handoffs" in omitted.blockers
     assert not preserved.feasible
     assert f"repository review proof has unresolved routing handoffs: {handoff_id}" in preserved.blockers
 
-    forged_resolution = assess_evidence_bundle(
-        expectation,
-        replace(proof, resolved_handoff_ids=(handoff_id,), routing_discoveries=(discovery,)),
-        review_records=handoff_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
+    forged_resolution = replace(fixture, proof=replace(fixture.proof, resolved_handoff_ids=(handoff_id,), routing_discoveries=(discovery,))).assess()
     assert not forged_resolution.feasible
     assert "repository review proof resolved handoffs do not match verified current routing decisions" in forged_resolution.blockers
 
 
 def test_evidence_bundle_rejects_all_none_ordinary_review_sections() -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
     evidence_id = "review:audit-001:repository"
-    artifact_id = next(entry.artifact_id for entry in manifest.entries if entry.evidence_id == evidence_id)
-    original = next(artifact.content for artifact in verifier.artifacts if artifact.artifact_id == artifact_id)
+    original = fixture.artifact_content(evidence_id)
     sections = (
         "## Skill Loading",
         "## State Verification",
@@ -4377,48 +4288,29 @@ def test_evidence_bundle_rejects_all_none_ordinary_review_sections() -> None:
         "## Machine Evidence",
     )
     content = _all_none_native_sections(original, sections)
-    rebased_proof, rebased_manifest, rebased_verifier = _rebase_artifact_payload(proof, manifest, verifier, evidence_id=evidence_id, content=content)
-
-    result = assess_evidence_bundle(
-        expectation,
-        rebased_proof,
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=rebased_manifest,
-        trusted_verifier=rebased_verifier,
-    )
+    result = fixture.assess_replacement(evidence_id, content)
 
     assert not result.feasible
     assert any("native result Review Skill Loading" in blocker for blocker in result.blockers)
 
 
 def test_evidence_bundle_rejects_forged_ordinary_review_references_after_rebinding() -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
     evidence_id = "review:audit-001:repository"
-    artifact_id = next(entry.artifact_id for entry in manifest.entries if entry.evidence_id == evidence_id)
-    original = next(artifact.content for artifact in verifier.artifacts if artifact.artifact_id == artifact_id)
-    review_expectation = next(record_expectation for record_expectation, evidence in review_records if evidence.evidence_id == evidence_id)
+    original = fixture.artifact_content(evidence_id)
+    review_expectation = next(record_expectation for record_expectation, evidence in fixture.review_records if evidence.evidence_id == evidence_id)
     reference_path, reference_digest = review_expectation.reference_digests[0]
     forged = original.replace(f"- References loaded: {reference_path}".encode(), b"- References loaded: /forged/ref.md", 1).replace(
         f"- Reference digests: {reference_path}={reference_digest}".encode(), b"- Reference digests: /forged/ref.md=sha256:forged", 1
     )
-    rebased_proof, rebased_manifest, rebased_verifier = _rebase_artifact_payload(proof, manifest, verifier, evidence_id=evidence_id, content=forged)
-
-    result = assess_evidence_bundle(
-        expectation,
-        rebased_proof,
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=rebased_manifest,
-        trusted_verifier=rebased_verifier,
-    )
+    result = fixture.assess_replacement(evidence_id, forged)
 
     assert not result.feasible
     assert any("native result Review Skill Loading" in blocker for blocker in result.blockers)
 
 
 def test_evidence_bundle_rejects_consistently_rebound_ordinary_review_provenance() -> None:
-    expectation, proof, review_records, validation_records, _, _ = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
     rebound_records = tuple(
         (
             replace(record_expectation, skill_digest="sha256:forged-review", reference_digests=(("/forged/review.md", "sha256:forged"),)),
@@ -4426,13 +4318,11 @@ def test_evidence_bundle_rejects_consistently_rebound_ordinary_review_provenance
         )
         if evidence.evidence_id == "review:audit-001:repository"
         else (record_expectation, evidence)
-        for record_expectation, evidence in review_records
+        for record_expectation, evidence in fixture.review_records
     )
-    proof, manifest, verifier, rebound_records, validation_records = _artifact_verification(proof, rebound_records, validation_records)
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, rebound_records, fixture.validation_records)
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=rebound_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert not result.feasible
     assert "review evidence expectation identity does not match planned node audit-001" in result.blockers
@@ -4440,15 +4330,13 @@ def test_evidence_bundle_rejects_consistently_rebound_ordinary_review_provenance
 
 
 def test_evidence_bundle_rejects_consistently_rebound_validator_provenance() -> None:
-    expectation, proof, review_records, validation_records, _, _ = _evidence_bundle_fixture()
-    record_expectation, evidence = validation_records[0]
+    fixture = _evidence_bundle_fixture()
+    record_expectation, evidence = fixture.validation_records[0]
     rebound_expectation = replace(record_expectation, skill_digest="sha256:forged-validator", reference_digests=(("/forged/validator.md", "sha256:forged"),))
     rebound_evidence = replace(evidence, skill_digest=rebound_expectation.skill_digest, reference_digests=rebound_expectation.reference_digests)
-    proof, manifest, verifier, review_records, validation_records = _artifact_verification(proof, review_records, ((rebound_expectation, rebound_evidence),))
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, fixture.review_records, ((rebound_expectation, rebound_evidence),))
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert not result.feasible
     assert "planned validation evidence identity does not match node validation-001" in result.blockers
@@ -4456,8 +4344,8 @@ def test_evidence_bundle_rejects_consistently_rebound_validator_provenance() -> 
 
 
 def test_evidence_bundle_rejects_consistently_rebound_validator_dispatch() -> None:
-    expectation, proof, review_records, validation_records, _, _ = _evidence_bundle_fixture()
-    record_expectation, evidence = validation_records[0]
+    fixture = _evidence_bundle_fixture()
+    record_expectation, evidence = fixture.validation_records[0]
     forged_unit = replace(
         record_expectation.validation_unit,
         commands=("forged-validator-command",),
@@ -4475,22 +4363,19 @@ def test_evidence_bundle_rejects_consistently_rebound_validator_dispatch() -> No
     rebound_evidence = replace(
         evidence, command_identity_digest=rebound_expectation.command_identity_digest, environment_digest=rebound_expectation.environment_digest
     )
-    proof, manifest, verifier, review_records, validation_records = _artifact_verification(proof, review_records, ((rebound_expectation, rebound_evidence),))
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, fixture.review_records, ((rebound_expectation, rebound_evidence),))
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert not result.feasible
     assert "planned validation evidence identity does not match node validation-001" in result.blockers
 
 
 def test_evidence_bundle_rejects_validation_native_semantic_adversaries() -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
     evidence_id = "review-validator:validation-001:repository"
-    artifact_id = next(entry.artifact_id for entry in manifest.entries if entry.evidence_id == evidence_id)
-    original = next(artifact.content for artifact in verifier.artifacts if artifact.artifact_id == artifact_id)
-    validation_expectation, _ = validation_records[0]
+    original = fixture.artifact_content(evidence_id)
+    validation_expectation, _ = fixture.validation_records[0]
     reference_path, reference_digest = validation_expectation.reference_digests[0]
     forged_provenance = (
         original.replace(f"- Skill file: {validation_expectation.skill_path}".encode(), b"- Skill file: /forged/skill.md", 1)
@@ -4528,33 +4413,23 @@ def test_evidence_bundle_rejects_validation_native_semantic_adversaries() -> Non
     )
 
     for content in variants:
-        rebased_proof, rebased_manifest, rebased_verifier = _rebase_artifact_payload(proof, manifest, verifier, evidence_id=evidence_id, content=content)
-        result = assess_evidence_bundle(
-            expectation,
-            rebased_proof,
-            review_records=review_records,
-            validation_records=validation_records,
-            artifact_manifest=rebased_manifest,
-            trusted_verifier=rebased_verifier,
-        )
+        result = fixture.assess_replacement(evidence_id, content)
 
         assert not result.feasible
         assert any("native validation result" in blocker or "native result" in blocker for blocker in result.blockers)
 
 
 def test_native_artifact_structure_not_report_complete_boolean_proves_completeness() -> None:
-    expectation, proof, review_records, validation_records, _, _ = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
     review_records = tuple(
         (record_expectation, replace(evidence, report_complete=False))
         if evidence.evidence_id == "review:audit-001:repository"
         else (record_expectation, evidence)
-        for record_expectation, evidence in review_records
+        for record_expectation, evidence in fixture.review_records
     )
-    proof, manifest, verifier, review_records, validation_records = _artifact_verification(proof, review_records, validation_records)
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, review_records, fixture.validation_records)
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=review_records, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert result.feasible
 
@@ -4572,43 +4447,31 @@ def test_native_artifact_structure_not_report_complete_boolean_proves_completene
     ],
 )
 def test_native_artifact_payload_must_match_review_and_validation_envelopes(evidence_id: str, field: str, value: object, expected_blocker: str) -> None:
-    expectation, proof, review_records, validation_records, manifest, verifier = _evidence_bundle_fixture()
-    artifact_id = next(entry.artifact_id for entry in manifest.entries if entry.evidence_id == evidence_id)
-    original = next(artifact.content for artifact in verifier.artifacts if artifact.artifact_id == artifact_id)
+    fixture = _evidence_bundle_fixture()
+    original = fixture.artifact_content(evidence_id)
     text = original.decode()
     start = text.index(NATIVE_EVIDENCE_BLOCK_OPEN) + len(NATIVE_EVIDENCE_BLOCK_OPEN)
     end = text.index(NATIVE_EVIDENCE_BLOCK_CLOSE, start)
     payload = json.loads(text[start:end])
     payload[field] = value
     changed = _replace_native_block(original, json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
-    rebased_proof, rebased_manifest, rebased_verifier = _rebase_artifact_payload(proof, manifest, verifier, evidence_id=evidence_id, content=changed)
-
-    result = assess_evidence_bundle(
-        expectation,
-        rebased_proof,
-        review_records=review_records,
-        validation_records=validation_records,
-        artifact_manifest=rebased_manifest,
-        trusted_verifier=rebased_verifier,
-    )
+    result = fixture.assess_replacement(evidence_id, changed)
 
     assert not result.feasible
     assert any(expected_blocker in blocker for blocker in result.blockers)
 
 
 def test_synthesis_native_payload_and_typed_evidence_require_planner_predecessor_coverage() -> None:
-    expectation, proof, review_records, validation_records, _, _ = _evidence_bundle_fixture()
+    fixture = _evidence_bundle_fixture()
     missing_predecessors = tuple(
         (replace(record_expectation, predecessor_evidence_ids=()), replace(evidence, predecessor_evidence_ids=()))
-        if evidence.evidence_id == proof.final_synthesis_evidence_id
+        if evidence.evidence_id == fixture.proof.final_synthesis_evidence_id
         else (record_expectation, evidence)
-        for record_expectation, evidence in review_records
+        for record_expectation, evidence in fixture.review_records
     )
-    proof, manifest, verifier, missing_predecessors, validation_records = _artifact_verification(proof, missing_predecessors, validation_records)
+    fixture = _bind_artifacts(fixture.expectation, fixture.proof, missing_predecessors, fixture.validation_records)
 
-    result = assess_evidence_bundle(
-        expectation, proof, review_records=missing_predecessors, validation_records=validation_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    result = fixture.assess()
 
     assert not result.feasible
     assert "synthesis expectation predecessor evidence does not match planner mappings: repository-synthesis" in result.blockers
@@ -4616,8 +4479,8 @@ def test_synthesis_native_payload_and_typed_evidence_require_planner_predecessor
 
 
 def test_review_proof_mappings_reject_mismatched_empty_and_swapped_ownership() -> None:
-    _, _, review_records, validation_records, _, _ = _evidence_bundle_fixture()
-    audit_expectation, audit_evidence = review_records[0]
+    fixture = _evidence_bundle_fixture()
+    audit_expectation, audit_evidence = fixture.review_records[0]
     second_expectation = replace(
         audit_expectation, node_id="audit-002", requirement_ids=("R02",), skill_id="specialist-02", skill_path="/skills/specialist-02/SKILL.md"
     )
@@ -4631,42 +4494,21 @@ def test_review_proof_mappings_reject_mismatched_empty_and_swapped_ownership() -
         raw_result_artifact_id="artifact://audit-002",
         raw_result_digest=_result_digest("review:audit-002:repository"),
     )
-    complete_records = (review_records[0], (second_expectation, second_evidence), review_records[1])
+    complete_records = (fixture.review_records[0], (second_expectation, second_evidence), fixture.review_records[1])
     complete_expectation = _repository_review_expectation(review_count=2)
     complete_proof = _repository_review_proof(complete_expectation)
-    complete_proof, manifest, verifier, complete_records, validation_records = _artifact_verification(complete_proof, complete_records, validation_records)
-    mismatched_records = ((replace(audit_expectation, requirement_ids=()), audit_evidence), *complete_records[1:])
+    fixture = _bind_artifacts(complete_expectation, complete_proof, complete_records, fixture.validation_records)
+    mismatched_records = ((replace(audit_expectation, requirement_ids=()), audit_evidence), *fixture.review_records[1:])
     empty_proof = replace(
-        complete_proof,
+        fixture.proof,
         required_review_requirement_ids=("", "R02"),
         review_requirement_evidence=(("", "review:audit-001:repository"), ("R02", "review:audit-002:repository")),
     )
-    swapped_proof = replace(complete_proof, review_requirement_evidence=(("R01", "review:audit-002:repository"), ("R02", "review:audit-001:repository")))
+    swapped_proof = replace(fixture.proof, review_requirement_evidence=(("R01", "review:audit-002:repository"), ("R02", "review:audit-001:repository")))
 
-    mismatch = assess_evidence_bundle(
-        complete_expectation,
-        replace(complete_proof, plan_digest=complete_expectation.plan_digest),
-        review_records=mismatched_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
-    empty = assess_evidence_bundle(
-        complete_expectation,
-        replace(empty_proof, plan_digest=complete_expectation.plan_digest),
-        review_records=complete_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
-    swapped = assess_evidence_bundle(
-        complete_expectation,
-        replace(swapped_proof, plan_digest=complete_expectation.plan_digest),
-        review_records=complete_records,
-        validation_records=validation_records,
-        artifact_manifest=manifest,
-        trusted_verifier=verifier,
-    )
+    mismatch = replace(fixture, proof=replace(fixture.proof, plan_digest=fixture.expectation.plan_digest), review_records=mismatched_records).assess()
+    empty = replace(fixture, proof=replace(empty_proof, plan_digest=fixture.expectation.plan_digest)).assess()
+    swapped = replace(fixture, proof=replace(swapped_proof, plan_digest=fixture.expectation.plan_digest)).assess()
 
     assert not mismatch.feasible
     assert any("review proof requirement is not owned by its evidence expectation" in blocker for blocker in mismatch.blockers)
@@ -4677,8 +4519,8 @@ def test_review_proof_mappings_reject_mismatched_empty_and_swapped_ownership() -
 
 
 def test_validation_proof_mappings_reject_mismatched_empty_and_swapped_ownership() -> None:
-    expectation, proof, review_records, validation_records, _, _ = _evidence_bundle_fixture()
-    first_expectation, first_evidence = validation_records[0]
+    fixture = _evidence_bundle_fixture()
+    first_expectation, first_evidence = fixture.validation_records[0]
     first_expectation = replace(first_expectation, requirement_ids=("V01",))
     first_evidence = replace(first_evidence, requirement_ids=("V01",))
     second_expectation = replace(first_expectation, node_id="validation-002", requirement_ids=("V02",))
@@ -4692,31 +4534,25 @@ def test_validation_proof_mappings_reject_mismatched_empty_and_swapped_ownership
     )
     complete_records = ((first_expectation, first_evidence), (second_expectation, second_evidence))
     complete_proof = replace(
-        proof,
+        fixture.proof,
         validation_requirement_evidence=(("V01", "review-validator:validation-001:repository"), ("V02", "review-validator:validation-002:repository")),
         accepted_validation_evidence_ids=("review-validator:validation-001:repository", "review-validator:validation-002:repository"),
     )
-    complete_proof, manifest, verifier, review_records, complete_records = _artifact_verification(complete_proof, review_records, complete_records)
-    mismatched_records = ((replace(first_expectation, requirement_ids=()), first_evidence), complete_records[1])
+    fixture = _bind_artifacts(fixture.expectation, complete_proof, fixture.review_records, complete_records)
+    mismatched_records = ((replace(first_expectation, requirement_ids=()), first_evidence), fixture.validation_records[1])
     empty_proof = replace(
-        complete_proof,
+        fixture.proof,
         required_validation_requirement_ids=("", "V02"),
         validation_requirement_evidence=(("", "review-validator:validation-001:repository"), ("V02", "review-validator:validation-002:repository")),
     )
     swapped_proof = replace(
-        complete_proof,
+        fixture.proof,
         validation_requirement_evidence=(("V01", "review-validator:validation-002:repository"), ("V02", "review-validator:validation-001:repository")),
     )
 
-    mismatch = assess_evidence_bundle(
-        expectation, complete_proof, review_records=review_records, validation_records=mismatched_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
-    empty = assess_evidence_bundle(
-        expectation, empty_proof, review_records=review_records, validation_records=complete_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
-    swapped = assess_evidence_bundle(
-        expectation, swapped_proof, review_records=review_records, validation_records=complete_records, artifact_manifest=manifest, trusted_verifier=verifier
-    )
+    mismatch = replace(fixture, validation_records=mismatched_records).assess()
+    empty = replace(fixture, proof=empty_proof).assess()
+    swapped = replace(fixture, proof=swapped_proof).assess()
 
     assert not mismatch.feasible
     assert any("validation proof requirement is not owned by its evidence expectation" in blocker for blocker in mismatch.blockers)

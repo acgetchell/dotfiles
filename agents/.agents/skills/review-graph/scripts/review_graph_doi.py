@@ -8,13 +8,16 @@ import runpy
 import shlex
 from datetime import date
 from functools import cache
-from hashlib import sha256
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, override
 
 from review_graph_git_objects import GitPathIdentity
+from review_graph_integrity import digest_bytes
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
+from review_graph_schema import require_schema_definition
+
+SYNTHESIS_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/synthesis-payload-v1.schema.json"
 
 
 class _UnusableReportError(ValueError):
@@ -122,7 +125,7 @@ def _verify_captures(captures: dict[str, Any]) -> None:
     """Check every capture against its key, including any unused input."""
     for digest, encoded in captures.items():
         try:
-            if isinstance(encoded, str) and digest == "sha256:" + sha256(base64.b64decode(encoded, validate=True)).hexdigest():
+            if isinstance(encoded, str) and digest == digest_bytes(base64.b64decode(encoded, validate=True)):
                 continue
         except ValueError as exc:
             raise _UnusableReportError(f"software DOI reconciliation: invalid base64 for {digest}") from exc
@@ -149,7 +152,7 @@ def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, mar
         raise _reject(msg)
     try:
         content = Path(path).read_bytes()
-        if "sha256:" + sha256(content).hexdigest() != artifact["artifact_digest"]:
+        if digest_bytes(content) != artifact["artifact_digest"]:
             msg = "report bytes changed after validation"
             raise _reject(msg)
         expected = {"path": str(markdown), "digest": record.get("captured_doi_inputs", {}).get(str(markdown))} if markdown is not None else None
@@ -220,7 +223,7 @@ def _captured_cff_digest(canonical: dict[str, Any], cff: Path, capture: ReviewSo
     if captured not in {regular_file_fingerprint(relative, content, executable=executable, algorithm=algorithm) for executable in (False, True)}:
         msg = "retained CFF bytes do not match the captured source"
         raise _reject(msg)
-    return "sha256:" + sha256(content).hexdigest()
+    return digest_bytes(content)
 
 
 def _canonical_report_path(record: dict[str, Any], execution: dict[str, Any]) -> str | None:
@@ -440,8 +443,9 @@ def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
     """Verify the primary record and apply the disposition for this resolver defect."""
     primary = occurrence["primary_record"]
     authorities = {"year": {"publisher", "journal-archive"}, "family-name": {"publisher", "author"}, "issuer-year": {"standards-body"}}
-    if not primary["url"].startswith("https://") or primary["authority"] not in authorities.get(occurrence["field"], set()):
-        msg = "primary evidence requires HTTPS and an authority appropriate to the disputed field"
+    require_schema_definition(primary["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
+    if primary["authority"] not in authorities.get(occurrence["field"], set()):
+        msg = "primary evidence requires an authority appropriate to the disputed field"
         raise _reject(msg)
     date.fromisoformat(primary["retrieved_on"])
     if primary["doi"].casefold() != row["doi"].casefold() or _identity(primary["title"]) != _identity(row["resolved_title"]):
@@ -626,7 +630,7 @@ def _retained_excerpt(record: dict[str, Any]) -> str:
         msg = "primary evidence must be an absolute regular file"
         raise _reject(msg)
     content = path.read_bytes()
-    if "sha256:" + sha256(content).hexdigest() != record["digest"]:
+    if digest_bytes(content) != record["digest"]:
         msg = "primary evidence bytes changed"
         raise _reject(msg)
     listings = _PrimaryListings()
@@ -667,8 +671,9 @@ def _issuer_anchor(row: dict[str, Any], primary: dict[str, Any], excerpt: str, p
     if printed:
         return printed == {expected}
     crossref = primary.get("edition_record")
-    if not crossref or crossref.get("authority") not in {"standards-body", "publisher"} or not crossref["url"].startswith("https://"):
+    if not crossref or crossref.get("authority") not in {"standards-body", "publisher"}:
         return False
+    require_schema_definition(crossref["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
     citation = _retained_excerpt(crossref)
     return _printed_dois(citation) == {expected} and _standard_editions(citation) == local
 
@@ -744,7 +749,7 @@ def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any], r
         msg = "scholarly report is not bound to captured bibliography bytes"
         raise _reject(msg)
     content = retained if retained is not None else base64.b64decode(source["content_base64"], validate=True)
-    if source and (source.get("path") != str(markdown) or "sha256:" + sha256(content).hexdigest() != source.get("digest")):
+    if source and (source.get("path") != str(markdown) or digest_bytes(content) != source.get("digest")):
         msg = "retained bibliography bytes changed"
         raise _reject(msg)
     lines = content.decode("utf-8").splitlines()
@@ -759,7 +764,7 @@ def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any], r
     ):
         msg = "DOI occurrence is absent from captured bibliography line"
         raise _reject(msg)
-    entry = parser["collect_claims"](lines, index, parsed).text
+    entry = parser["collect_claims"](lines, index, parsed)
     years = list(parser["publication_years"](entry, row["doi"]))
     if "local_years" in row and row["local_years"] != years:
         msg = "local publication year differs from captured bibliography context"
@@ -787,7 +792,7 @@ def _retained_bibliography(binding: dict[str, Any], markdown: Path, original: di
             msg = "historical source evidence requires absolute regular files"
             raise _reject(msg)
         content = path.read_bytes()
-        if "sha256:" + sha256(content).hexdigest() != binding[f"{prefix}_digest"]:
+        if digest_bytes(content) != binding[f"{prefix}_digest"]:
             msg = "historical source evidence bytes changed"
             raise _reject(msg)
         contents.append(content)

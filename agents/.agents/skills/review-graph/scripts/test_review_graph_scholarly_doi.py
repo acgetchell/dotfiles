@@ -30,7 +30,7 @@ from review_graph_runtime import (
     main,
     materialize_dispatches,
 )
-from review_graph_schema import schema_diagnostics
+from review_graph_schema import load_schema, schema_diagnostics
 from review_graph_synthesis import validate_synthesis
 from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, _json_plan, _sparse_plan_document
 from test_support_review_graph_doi import _fixture, _requirement, _save_report, _source_capture
@@ -363,7 +363,8 @@ def test_primary_year_resolution_retains_failed_history_and_mixed_software(tmp_p
             "platform": "native",
             "scholarly_doi_resolution": bound,
         }
-        schema = json.loads((SCHEMA_ROOT / "synthesis-payload-v1.schema.json").read_text())["properties"]["validation_reconciliation"]["items"]
+        root = load_schema(SCHEMA_ROOT / "synthesis-payload-v1.schema.json")
+        schema = {"$defs": root["$defs"], **root["properties"]["validation_reconciliation"]["items"]}
         assert not schema_diagnostics(row, schema)
         payload["validation_reconciliation"].append(row)
     predecessors = tuple(record["evidence_id"] for record in records)
@@ -673,6 +674,7 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
             "*Discrete & Computational Geometry* 18.3 (1997): 305-363.",
             "Also: Technical Report, May 1996.",
             ["1996", "1997"],
+            "https://www.cs.cmu.edu/~quake/robust.html",
         ),
         (
             "10.1109/IEEESTD.2019.8766229",
@@ -681,13 +683,30 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
             "*IEEE Std 754-2019* (Revision of IEEE 754-2008), 2019.",
             "Parameters include bias 1023.",
             ["1023", "2008", "2019"],
+            "https://standards.ieee.org/ieee/754/6210/",
         ),
-        ("10.1109/IEEESTD.2015.7140721", "IEEE Standard for Interval Arithmetic", "2015", "*IEEE Std 1788-2015*, 2015: 1-97.", "", ["1788", "2015"]),
-        ("10.1109/fixture.1788.1", "IEEE Standard for Interval Arithmetic", "2017", "*IEEE Std 1788.1-2017*, 2017: 1-97.", "", ["1788", "2017"]),
+        (
+            "10.1109/IEEESTD.2015.7140721",
+            "IEEE Standard for Interval Arithmetic",
+            "2015",
+            "*IEEE Std 1788-2015*, 2015: 1-97.",
+            "",
+            ["1788", "2015"],
+            "https://standards.ieee.org/ieee/1788/4431/",
+        ),
+        (
+            "10.1109/IEEESTD.2018.8277144",
+            "IEEE Standard for Interval Arithmetic (Simplified)",
+            "2017",
+            "*IEEE Std 1788.1-2017*, 2017: 1-97.",
+            "",
+            ["1788", "2017"],
+            "https://standards.ieee.org/ieee/400/6074/",
+        ),
     ],
 )
-def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path, citation: tuple[str, str, str, str, str, list[str]]) -> None:
-    doi, title, year, publication, annotation, years = citation
+def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path, citation: tuple[str, str, str, str, str, list[str], str]) -> None:
+    doi, title, year, publication, annotation, years, primary_url = citation
     original, _verified, resolution, capture = _scholarly_fixture(tmp_path)
     corporate = doi.startswith("10.1109/")
     kind = "issuer-year" if corporate else "family-name"
@@ -717,7 +736,7 @@ def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path
     original["captured_doi_inputs"] = captured_doi_inputs(original, capture)
     occurrence = resolution["checks"][0]["occurrences"][0]
     primary = occurrence["primary_record"]
-    primary.update(doi=doi, title=title, authors=[author], publication_year=year, authority="standards-body" if corporate else "author")
+    primary.update(url=primary_url, doi=doi, title=title, authors=[author], publication_year=year, authority="standards-body" if corporate else "author")
     edition = {"2019": "754", "2015": "1788", "2017": "1788.1"}.get(year, "")
     excerpt = (
         f"IEEE {edition}-{year}. {title}. Published: {year}-06-30. Society: {author}."
@@ -860,11 +879,40 @@ def test_primary_excerpt_cannot_end_partway_through_the_retained_doi(tmp_path: P
         validate_scholarly_doi_resolution(resolution, original, {})
 
 
+@pytest.mark.parametrize(
+    ("url", "accepted"),
+    [
+        ("https://publisher.example/article/15", True),
+        ("https://publisher.example?article=15&edition=2", True),
+        ("https://[2001:db8::1]:443/article", True),
+        ("https://[:::]/article", False),
+        ("https://publisher.example\n", False),
+        ("https://publisher.example/article\x00", False),
+        ("https:///article", False),
+        ("https://?article=15", False),
+        ("https://:443/article", False),
+        ("https://.../", False),
+    ],
+)
+def test_primary_and_edition_records_require_https_hostname(tmp_path: Path, url: str, accepted: bool) -> None:
+    _original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    primary["url"] = url
+    primary["edition_record"] = {**{key: primary[key] for key in ("path", "digest", "url", "excerpt")}, "authority": "publisher"}
+    root = load_schema(SCHEMA_ROOT / "synthesis-payload-v1.schema.json")
+    row = root["properties"]["validation_reconciliation"]["items"]
+    schema = {"$defs": root["$defs"], **row["properties"]["scholarly_doi_resolution"]}
+    paths = [item.path for item in schema_diagnostics(resolution, schema)]
+    prefix = "$.checks[0].occurrences[0].primary_record."
+    assert paths == ([] if accepted else [prefix + "edition_record.url", prefix + "url"])
+
+
 def test_missing_resolver_field_cannot_clear_publication_disagreement(tmp_path: Path) -> None:
     original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
     occurrence = resolution["checks"][0]["occurrences"][0]
-    row = json.loads((SCHEMA_ROOT / "synthesis-payload-v1.schema.json").read_text())["properties"]["validation_reconciliation"]["items"]
-    schema = row["properties"]["scholarly_doi_resolution"]
+    root = load_schema(SCHEMA_ROOT / "synthesis-payload-v1.schema.json")
+    row = root["properties"]["validation_reconciliation"]["items"]
+    schema = {"$defs": root["$defs"], **row["properties"]["scholarly_doi_resolution"]}
     assert not schema_diagnostics(resolution, schema)
     occurrence["resolver_field"] = "created"
     assert any(item.path.endswith(".resolver_field") and item.code == "enum" for item in schema_diagnostics(resolution, schema))

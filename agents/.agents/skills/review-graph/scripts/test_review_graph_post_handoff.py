@@ -1,0 +1,291 @@
+"""Routine delivery preserves observed evidence while verifying post-handoff changes."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+import review_graph_runtime as runtime
+from capture_scope import _scope_data
+from review_graph_bootstrap import bootstrap_document
+from review_graph_plan import plan_from_document
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git
+from test_support_review_graph_evidence import _execution_payload, _payload, _save
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry, _control_args
+
+CHANGED_PATHS = ("state.rs", "LICENSE", "cliff.toml", ".codecov.yml")
+
+
+def _handoff(tmp_path: Path) -> tuple[str, Path, dict[str, Any], dict[str, dict[str, Any]]]:
+    """Record two findings and two distinct validator executions in a real journal."""
+    git, repository, template, _before = _baseline_planning_inputs(tmp_path)
+    (repository / "state.rs").write_bytes(b"pub fn state() { }\n")
+    capture = _scope_data(git, repository, "baseline", None, ())
+    local = template["validation_requirements"][0]
+    template["validation_requirements"].append(
+        {**local, "requirement_id": "doi-metadata", "commands": ["check-doi"], "canonical_recipe": None, "baseline": False}
+    )
+    plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
+    plan = replace(plan, review_lifecycle=replace(plan.review_lifecycle, repairs_completed=2))
+    lifecycle, materialized, dispatches = _materialize(tmp_path, capture, plan)
+    journal = tmp_path / "original.jsonl"
+    entries = {entry["node_id"]: entry for entry in materialized["dispatches"]}
+    for entry in entries.values():
+        dispatch = entry["dispatch"]
+        if dispatch["mode"] == "validation":
+            failed = "doi-metadata" in dispatch["validation_unit"]["requirement_ids"]
+            payload = _execution_payload(entry, "failed" if failed else "passed", int(failed), "1s")
+            if failed:
+                payload["failure_kind"] = "source"
+        elif dispatch["mode"] == "audit":
+            payload = _payload(dispatch["owned_paths"], dispatch=dispatch)
+            if dispatch["skill_id"] == "rust-invariant-state-transitions":
+                command = "git diff --cached -- state.rs"
+                payload.update(
+                    status="completed",
+                    commands_executed=[command],
+                    git_dependencies=[{"kind": "index", "command": command, "reason": "Inspect the staged Rust style."}],
+                    findings=[
+                        {
+                            "severity": "P3",
+                            "location": "state.rs:1",
+                            "summary": summary,
+                            "evidence": "Current source contains this style defect.",
+                            "remediation": "Fix the affected source.",
+                        }
+                        for summary in ("Function spelling", "Import spelling")
+                    ],
+                )
+        else:
+            continue
+        _save(entry, {**lifecycle, "capture": capture}, journal, payload)
+    return (
+        git,
+        repository,
+        {**lifecycle, "previous_capture": capture, "journal_path": str(journal), "dispatches_path": str(dispatches), "artifact_store": str(tmp_path / "next")},
+        entries,
+    )
+
+
+def _report(result: dict[str, Any], path: Path) -> dict[str, Any]:
+    """Read the routine report through its ordinary journal-bound entry point."""
+    assert (
+        runtime.main(
+            [
+                "report-delivery",
+                "--input",
+                result["lifecycle_input_path"],
+                "--current-capture",
+                result["capture_path"],
+                "--dispatches",
+                result["dispatches_path"],
+                "--journal",
+                result["journal_path"],
+                "--output",
+                str(path),
+            ]
+        )
+        == 0
+    )
+    return json.loads(path.read_bytes())
+
+
+def _assert_historical_outcomes(report: dict[str, Any], source: list[str], *, content: str) -> None:
+    """Check both actual execution outcomes and both pending findings at the original source."""
+    history = report["source_history"]
+    assert {item["status"] for item in history if item["mode"] == "validation"} == {"passed", "failed"}
+    findings = [finding["summary"] for item in history for finding in item["findings"]]
+    assert sorted(findings) == ["Function spelling", "Import spelling"]
+    for item in history:
+        assert item["observed_source_state"] == source
+        assert item["source_content"] == content
+        assert item["current_disposition"] == "awaiting-verification"
+        assert item["reasons"]
+        assert Path(item["evidence_source"]["metadata_path"]).is_file()
+    assert all(item["status"] == "pending-or-unavailable" for item in report["validation"])
+    assert report["graph_proof_status"] == "not-certified"
+    assert report["repository_readiness"] == "blocked"
+
+
+def test_index_transition_keeps_findings_and_validation_history_until_rechecked(tmp_path: Path) -> None:
+    git, repository, request, entries = _handoff(tmp_path)
+    # Synthesis may already be working from the previous sources.
+    synthesis = next(entry for entry in entries.values() if entry["dispatch"]["mode"] == "synthesis")
+    runtime.append_journal_event(Path(request["journal_path"]), request, runtime.JournalEventRequest(synthesis["node_id"], "in-flight"))
+    _run_test_git(git, "-C", str(repository), "add", "state.rs")
+    request["new_capture"] = _scope_data(git, repository, "baseline", None, ())
+    resumed = runtime.resume_after_external_metadata(request)
+    journal_before = Path(resumed["journal_path"]).read_bytes()
+    _assert_historical_outcomes(_report(resumed, tmp_path / "report.json"), request["source_state"], content="unchanged")
+    assert Path(resumed["journal_path"]).read_bytes() == journal_before
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synthesis(tmp_path: Path, exhausted: bool) -> None:
+    git, repository, request, entries = _handoff(tmp_path)
+    prior = request["plan"]["review_lifecycle"]
+    if exhausted:
+        capture_path = tmp_path / "handoff-capture.json"
+        capture_path.write_text(json.dumps(request["previous_capture"]))
+        stop = runtime.review_control(
+            {
+                "plan": request["plan"],
+                "source_state": request["source_state"],
+                "action": "begin-repair",
+                "authorization": "review-and-fix",
+                "artifact_store": str(tmp_path / "stopped"),
+            },
+            _control_args(tmp_path, {**request, "capture_path": str(capture_path)}),
+        )
+        assert stop["stop_reason"].startswith("repair-budget-exhausted")
+        request.update(stop["lifecycle_input"], dispatches_path=stop["dispatches_path"], journal_path=stop["journal_path"])
+    protected = Path(request["journal_path"]).read_bytes()
+    for path in CHANGED_PATHS:
+        with (repository / path).open("ab") as stream:
+            stream.write(b"\n")
+    _run_test_git(git, "-C", str(repository), "add", "--", *CHANGED_PATHS)
+    request.update(
+        new_capture=_scope_data(git, repository, "baseline", None, ()),
+        verification_request="After reviewing and staging the fixes the maintainer requested final verification.",
+        post_handoff_changes="After handoff the requested lint fixes were made in four files.",
+        staging_attribution="The maintainer staged the changes.",
+        maintainer_reported_ci="The maintainer reports just ci passed on the staged changes.",
+    )
+    if exhausted:
+        with pytest.raises(ValueError, match="journal outcomes"):
+            runtime.verify_post_handoff({**request, "journal_path": str(tmp_path / "missing.jsonl")})
+    request_path = tmp_path / "request.json"
+    output = tmp_path / "verified.json"
+    request_path.write_text(json.dumps(request))
+    assert runtime.main(["verify-post-handoff", "--input", str(request_path), "--output", str(output)]) == 0
+    result = json.loads(output.read_bytes())
+    assert result["transition_kind"] == "post-handoff-verification"
+    assert Path(request["journal_path"]).read_bytes() == protected
+    policy = result["lifecycle_input"]["plan"]["review_lifecycle"]
+    assert (policy["repairs_completed"], policy["repair_budget"], policy["budget_extensions"]) == (2, 2, prior["budget_extensions"])
+    assert policy["run_control"]["identity"] == prior["run_control"]["identity"]
+    assert policy["run_control"]["generation"] != prior["run_control"]["generation"]
+    assert runtime.verify_post_handoff(request) == result
+    with pytest.raises(ValueError, match="already superseded"):
+        runtime.verify_post_handoff({**request, "artifact_store": str(tmp_path / "competing")})
+    assert not (tmp_path / "competing").exists()
+    unchanged = [entry["node_id"] for entry in entries.values() if entry["dispatch"]["mode"] == "audit" and entry["dispatch"]["owned_paths"] == ["tool.py"]]
+    assert unchanged
+    assert set(unchanged) <= set(result["preserved_node_ids"])
+    initial_report = _report(result, tmp_path / "pending.json")
+    _assert_historical_outcomes(initial_report, request["source_state"], content="changed")
+    verification = initial_report["post_handoff_verifications"][0]
+    assert verification["maintainer_reported_ci"] == request["maintainer_reported_ci"]
+    assert verification["after_state"] == result["current_source_state"]
+    lifecycle = {**result["lifecycle_input"], "current_source_state": result["current_source_state"]}
+    for entry in result["dispatch_set"]["dispatches"]:
+        if entry["node_id"] in result["recheck_node_ids"]:
+            _compile_repair_fixture_entry(entry, lifecycle, Path(result["journal_path"]))
+    _assert_fresh_synthesis(_report(result, tmp_path / "final.json"))
+    for entry in result["dispatch_set"]["dispatches"]:
+        evidence = json.loads(Path(entry["metadata_path"]).read_bytes())["evidence"]
+        expected = request["source_state"] if entry["node_id"] in result["preserved_node_ids"] else result["current_source_state"]
+        assert evidence["fingerprints"]["after"] == expected
+    _cancel_from_parent(tmp_path, request, result)
+
+
+def _assert_fresh_synthesis(final_report: dict[str, Any]) -> None:
+    """The final report requires fresh judgments and validator-owned current results."""
+    assert final_report["incomplete_node_ids"] == []
+    assert final_report["remaining_findings"] == []
+    assert all(item["current_disposition"] == "rechecked" for item in final_report["source_history"])
+    assert all(item["status"] == "passed" for item in final_report["validation"])
+
+
+def _cancel_from_parent(tmp_path: Path, request: dict[str, Any], result: dict[str, Any]) -> None:
+    """Cancellation from the original handoff remains authoritative for the child."""
+    runtime.review_control(
+        {
+            "plan": request["plan"],
+            "source_state": request["source_state"],
+            "action": "stop",
+            "reason": "Stop verification.",
+            "artifact_store": str(tmp_path / "cancelled"),
+        },
+        _control_args(tmp_path, {**request, "capture_path": result["capture_path"]}),
+    )
+    with pytest.raises(ValueError, match="Stop verification"):
+        runtime._require_running_review(result["lifecycle_input"])
+    with pytest.raises(ValueError, match="Stop verification"):
+        runtime.verify_post_handoff(request)
+
+
+@pytest.mark.parametrize("failure", [OSError, RuntimeError])
+def test_failed_verification_publication_preserves_parent_and_allows_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]) -> None:
+    git, repository, request, _entries = _handoff(tmp_path)
+    (repository / "state.rs").write_bytes(b"pub fn corrected() {}\n")
+    request.update(
+        new_capture=_scope_data(git, repository, "baseline", None, ()),
+        post_handoff_changes="Corrected the function after handoff.",
+        verification_request="Please verify the repair.",
+    )
+    store = Path(request["artifact_store"])
+    store.mkdir()
+    unrelated = store / "another-run.txt"
+    unrelated.write_bytes(b"another proof")
+    original_write = runtime._write_review_control_output
+
+    def fail_commit(path: Path, result: dict[str, Any]) -> None:
+        """Simulate a persistence failure at the final generation commit."""
+        if path.name.endswith(".extension.json"):
+            msg = "marker persistence failed"
+            raise failure(msg)
+        original_write(path, result)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_write_review_control_output", fail_commit)
+        with pytest.raises(failure, match="marker persistence failed"):
+            runtime.verify_post_handoff(request)
+    assert list(store.iterdir()) == [unrelated]
+    runtime._require_running_review(request)
+    result = runtime.verify_post_handoff(request)
+    assert result["transition_kind"] == "post-handoff-verification"
+    assert unrelated.read_bytes() == b"another proof"
+
+
+@pytest.mark.parametrize("boundary", ["branch", "scope", "user-stop", "missing-grant", "missing-staging"])
+def test_verification_requires_authority_and_a_stable_review_boundary(tmp_path: Path, boundary: str) -> None:
+    git, repository, request, _entries = _handoff(tmp_path)
+    capture_path = tmp_path / "before.json"
+    capture_path.write_text(json.dumps(request["previous_capture"]))
+    if boundary == "user-stop":
+        runtime.review_control(
+            {
+                "plan": request["plan"],
+                "source_state": request["source_state"],
+                "action": "stop",
+                "reason": "User cancelled this run.",
+                "artifact_store": str(tmp_path / "stop"),
+            },
+            _control_args(tmp_path, {**request, "capture_path": str(capture_path)}),
+        )
+    if boundary == "branch":
+        _run_test_git(git, "-C", str(repository), "switch", "-c", "another-review")
+    (repository / "state.rs").write_bytes(b"pub fn renamed() {}\n")
+    _run_test_git(git, "-C", str(repository), "add", "state.rs")
+    request.update(
+        new_capture=_scope_data(git, repository, "baseline", None, ("state.rs",) if boundary == "scope" else ()),
+        verification_request="Please verify the lint fixes.",
+        post_handoff_changes="The requested lint fixes followed the original handoff.",
+        staging_attribution="The maintainer staged state.rs.",
+    )
+    if boundary == "missing-grant":
+        del request["verification_request"]
+    if boundary == "missing-staging":
+        del request["staging_attribution"]
+    expected = {
+        "branch": "branch",
+        "scope": "requested_paths",
+        "user-stop": "user-stop",
+        "missing-grant": "verification_request",
+        "missing-staging": "staging attribution",
+    }
+    with pytest.raises(ValueError, match=expected[boundary]):
+        runtime.verify_post_handoff(request)
+    assert not Path(request["artifact_store"]).exists()

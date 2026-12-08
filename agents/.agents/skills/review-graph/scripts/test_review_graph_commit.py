@@ -18,7 +18,7 @@ from review_graph_reuse import metadata_transition, source_snapshot
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _prepare_fixture_timing, _run_test_git
 from test_support_review_graph_evidence import _compact_independent_payload, _payload, _publish_worker_bytes, _save, _synthesis_payload, _validation_payload
 from test_support_review_graph_handoffs import _commit_fixture
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _baseline_repository, _captured_baseline_repository
 
 
 def _assert_original_comparison(request: dict[str, Any], dispatch: dict[str, Any]) -> None:
@@ -34,7 +34,7 @@ def _assert_original_comparison(request: dict[str, Any], dispatch: dict[str, Any
 
 def test_reused_audit_native_requirement_survives_a_repair_then_commit(tmp_path: Path) -> None:
     """Trace a reused audit's native validation requirement from its original evidence to the commit that must satisfy it."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     native = deepcopy(template["validation_requirements"][0])
     native.update(
         requirement_id="native-ci", commands=["native-ci-pending"], canonical_recipe=None, baseline=False, environment="native Linux", platform="linux"
@@ -366,7 +366,7 @@ def test_malformed_retained_handoff_history_is_rejected(tmp_path: Path, damage: 
 
 
 def test_committed_symlink_identity_and_executable_mode(tmp_path: Path) -> None:
-    git, repository, _template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository = _baseline_repository(tmp_path)
     (repository / "link").symlink_to("tool.py")
     (repository / "tool.py").chmod(0o755)
     before = _scope_data(git, repository, "baseline", None, ())
@@ -378,7 +378,7 @@ def test_committed_symlink_identity_and_executable_mode(tmp_path: Path) -> None:
 
 
 def test_committed_branch_deletion_preserves_absent_path_identity(tmp_path: Path) -> None:
-    git, repository, _template, initial, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, initial = _captured_baseline_repository(tmp_path)
     (repository / "tool.py").unlink()
     before = _scope_data(git, repository, "branch", initial["head"], ())
     _run_test_git(git, "-C", str(repository), "add", "-u")
@@ -391,7 +391,7 @@ def test_committed_branch_deletion_preserves_absent_path_identity(tmp_path: Path
 
 
 def test_missing_tracked_path_is_not_a_committed_deletion(tmp_path: Path) -> None:
-    git, repository, _template, initial, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, initial = _captured_baseline_repository(tmp_path)
     (repository / "state.rs").write_text("pub fn changed() {}\n")
     before = _scope_data(git, repository, "branch", initial["head"], ())
     _run_test_git(git, "-C", str(repository), "add", "state.rs")

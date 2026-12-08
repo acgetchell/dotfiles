@@ -1,6 +1,5 @@
 """Snapshot verification reads content once and retains every integrity boundary."""
 
-import hashlib
 import json
 import os
 import sys
@@ -9,11 +8,7 @@ from pathlib import Path
 
 import pytest
 from review_graph_session import verify_snapshot
-
-
-def _digest(content: bytes) -> str:
-    """Compute the tagged content digest used in fixture snapshots."""
-    return "sha256:" + hashlib.sha256(content).hexdigest()
+from test_support_review_graph_integrity import fixture_digest
 
 
 @pytest.fixture
@@ -28,13 +23,13 @@ def snapshot(tmp_path: Path) -> dict[str, str]:
     executable = Path(sys.executable).resolve()
     manifest = {
         "format": "review-graph-runtime-v1",
-        "interpreter": {"path": str(executable), "digest": _digest(executable.read_bytes()), "version": sys.version},
-        "files": {name: _digest(content) for name, content in files.items()},
+        "interpreter": {"path": str(executable), "digest": fixture_digest(executable.read_bytes()), "version": sys.version},
+        "files": {name: fixture_digest(content) for name, content in files.items()},
     }
     content = json.dumps(manifest).encode()
     path = root / "runtime-manifest.json"
     path.write_bytes(content)
-    return {"path": str(path), "digest": _digest(content)}
+    return {"path": str(path), "digest": fixture_digest(content)}
 
 
 def test_snapshot_verification_reads_each_resource_once_and_rechecks_changed_bytes(snapshot: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:

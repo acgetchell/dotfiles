@@ -15,7 +15,7 @@ from review_graph_read_provenance import bind_runtime_reads
 from review_graph_session import runtime_command
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _sparse_plan, _worker_input_document
 from test_support_review_graph_capture import _commit_all, _init_repo
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 
 def test_large_audit_captures_persist_before_compact_receipts(tmp_path: Path) -> None:
@@ -60,7 +60,7 @@ def test_large_audit_captures_persist_before_compact_receipts(tmp_path: Path) ->
 @pytest.mark.parametrize("option", ["separate", "equals"])
 def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_path: Path, option: str) -> None:
 
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     old = tmp_path / "old.capture.json"
     base = runtime_command(Path(capture_scope.__file__), "--repo", str(repository), "--mode", "baseline")
     subprocess.run([*base, "--output", str(old)], check=True, capture_output=True)  # noqa: S603 - framework capture in a fixture.

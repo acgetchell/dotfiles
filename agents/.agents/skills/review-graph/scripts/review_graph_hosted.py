@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from capture_scope import _committed_gitlink, _committed_tree, _run_git
+from capture_scope import _run_git, committed_path_identities
 from research_repo_tools.process import ExecutableNotFoundError
 
 if TYPE_CHECKING:
@@ -16,11 +16,7 @@ def _matches_committed_source(git: str, snapshot: ReviewSourceSnapshot, tree_id:
     """Compare opaque gitlinks against clean committed identities when needed."""
     if snapshot.git_tree_id is not None:
         return snapshot.git_tree_id == tree_id
-    repository = Path(snapshot.repository_root)
-    committed = {
-        path: _committed_gitlink(git, repository, path, identity)[0] if identity.mode == "160000" else identity.serialize()
-        for path, identity in _committed_tree(git, repository, snapshot.head).items()
-    }
+    committed = committed_path_identities(git, Path(snapshot.repository_root), snapshot.head)
     return committed == {path: identity for path, identity in snapshot.repository_path_fingerprints if identity != "absent"}
 
 

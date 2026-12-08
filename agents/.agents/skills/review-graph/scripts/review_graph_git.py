@@ -59,6 +59,8 @@ def _source_discovery_command(command: str) -> bool:
         return False
     if words[:2] == ["git", "--no-pager"]:
         words.pop(1)
+    if words[:3] == ["git", "-c", "diff.autoRefreshIndex=false"]:
+        del words[1:3]
     literal = words[:2] == ["git", "--literal-pathspecs"]
     if literal:
         words.pop(1)

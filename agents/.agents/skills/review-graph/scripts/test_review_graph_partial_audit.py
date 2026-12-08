@@ -12,7 +12,7 @@ from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _publish, _set_fixture_routing
 from test_support_review_graph_evidence import _payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry
 from test_support_review_graph_sessions import _use_historical_views
 
 ACTIVE = ["docs/current.md", "docs/remaining.md"]
@@ -21,7 +21,7 @@ ARCHIVES = ["docs/archive/history.md", "docs/archive/CHANGELOG.md"]
 
 @pytest.mark.parametrize("mode", ["baseline", "worktree"])
 def test_rust_style_coverage_is_per_skill_and_focused_scope_stays_focused(tmp_path: Path, mode: str) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     conventional = ["src/lib.rs", "tests/smoke.rs", "benches/common/helpers.rs", "examples/demo.rs"]
     nested_module = "crates/helper/src/geometry/predicates.rs"
     other_rust = ["build.rs", nested_module, "tools/fixtures/input.rs"]
@@ -73,7 +73,7 @@ def _fixture(
     tmp_path: Path, *, exclude_before: bool = False, citation_only_archives: bool = False
 ) -> tuple[dict[str, Any], Namespace, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Prepare a partial inspection request with scope exclusions attributed to repository instructions."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path, instructions=True)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path, instructions=True)
     (repository / "AGENTS.md").write_text("Historical archives and generated changelog archives are excluded from citation maintenance.\n")
     for path in [*ACTIVE, *ARCHIVES]:
         target = repository / path

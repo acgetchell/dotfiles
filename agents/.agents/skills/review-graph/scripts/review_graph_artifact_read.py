@@ -26,6 +26,7 @@ from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import digest_bytes
+from review_graph_results import parse_json_object
 from review_graph_session import runtime_command, verify_current_snapshot
 
 if TYPE_CHECKING:
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from review_graph_reuse import ReviewSourceSnapshot
 
 ARCHIVE_LIMITS = ArchiveLimits()
+REMOVED_DISPLAY_BYTES = 64 * 1024
 XZ_SIGNATURE = b"\xfd7zXZ\0"
 
 _codec_errors: list[type[Exception]] = []
@@ -282,15 +284,23 @@ def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str, 
     if path not in paths or (operation != "cargo-manifest" and path not in snapshot.captured_scope_paths):
         msg = "artifact read requires a captured path in scope"
         raise ValueError(msg)
-    if snapshot.capture_mode != "staged":
-        if path in snapshot.repository_symlink_paths:
-            msg = "artifact read requires a captured path without symlink traversal"
-            raise ValueError(msg)
-        return paths[path]
+    if snapshot.capture_mode == "staged":
+        return _staged_path_identity(snapshot, path, live_index=live_index)
+    if path in snapshot.repository_symlink_paths:
+        msg = "artifact read requires a captured path without symlink traversal"
+        raise ValueError(msg)
+    return paths[path]
 
+
+def _staged_path_identity(snapshot: ReviewSourceSnapshot, path: str, *, live_index: bool) -> str:
+    """Use the retained capture for replay and verify any live fallback against its digest."""
     index = None if live_index else snapshot.retained_index()
     if index is None:
-        index = _git_bytes(Path(snapshot.repository_root), "ls-files", "--stage", "-z")
+        try:
+            index = _git_bytes(Path(snapshot.repository_root), "ls-files", "--stage", "-z")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            msg = f"could not verify staged index for {path}: {error}"
+            raise ValueError(msg) from error
         if sha256(index).hexdigest() != snapshot.index_fingerprint:
             msg = "index no longer matches the staged capture"
             raise ValueError(msg)
@@ -318,9 +328,9 @@ def _check_archive_size(size: int) -> None:
         raise ValueError(msg)
 
 
-def _regular_artifact(snapshot: ReviewSourceSnapshot, operation: str, path: str) -> tuple[ArtifactRead, GitPathIdentity]:
+def _regular_artifact(snapshot: ReviewSourceSnapshot, operation: str, path: str, *, live_index: bool = True) -> tuple[ArtifactRead, GitPathIdentity]:
     """Require a captured regular Git blob before choosing how to read it."""
-    proof = ArtifactRead(operation, path, _source_identity(snapshot, operation, path))
+    proof = ArtifactRead(operation, path, _source_identity(snapshot, operation, path, live_index=live_index))
     entry = GitPathIdentity.parse(proof.identity)
     if entry.mode not in {"100644", "100755"}:
         msg = "artifact read requires a captured regular file"
@@ -339,29 +349,47 @@ def _captured_bytes(snapshot: ReviewSourceSnapshot, operation: str, path: str) -
     return proof, data
 
 
-def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, list[str]]:
-    """Verify the compressed input on disk before reading any archive metadata."""
+def _write_git_blob(root: Path, entry: GitPathIdentity, spool: IO[bytes]) -> None:
+    """Stream an immutable object to disk under the capture's Git selection and deadline."""
     from capture_scope import capture_git_environment  # noqa: PLC0415 - use the same Git selection that created the capture.
+
+    git = shutil.which("git")
+    if git is None:
+        msg = "artifact inspection requires Git"
+        raise ValueError(msg)
+    subprocess.run(  # noqa: S603 - resolved executable and immutable object ID, without a shell.
+        [git, "--no-replace-objects", "-C", str(root), "cat-file", "blob", entry.object_id],
+        stdin=subprocess.DEVNULL,
+        stdout=spool,
+        env=capture_git_environment(),
+        stderr=subprocess.PIPE,
+        check=True,
+        timeout=30,
+    )
+
+
+def _verify_blob(spool: IO[bytes], entry: GitPathIdentity, size: int) -> None:
+    """Verify the full Git object in bounded blocks, then rewind for display."""
+    spool.seek(0)
+    digest = hashlib.new(entry.algorithm, f"blob {size}\0".encode(), usedforsecurity=False)
+    while chunk := spool.read(1024 * 1024):
+        digest.update(chunk)
+    if digest.hexdigest() != entry.object_id:
+        msg = "artifact bytes differ from captured regular file"
+        raise ValueError(msg)
+    spool.seek(0)
+
+
+def _archive_listing(snapshot: ReviewSourceSnapshot, path: str, *, live_index: bool) -> tuple[ArtifactRead, list[str]]:
+    """Verify the compressed input on disk before reading any archive metadata."""
     from review_graph_control import open_control_file  # noqa: PLC0415 - use the runtime's regular-file boundary.
 
     root = Path(snapshot.repository_root)
-    proof, entry = _regular_artifact(snapshot, "archive-list", path)
+    proof, entry = _regular_artifact(snapshot, "archive-list", path, live_index=live_index)
     with tempfile.TemporaryFile() as spool:
         if snapshot.capture_mode == "staged":
             _check_archive_size(int(_git_bytes(root, "cat-file", "-s", entry.object_id)))
-            git = shutil.which("git")
-            if git is None:
-                msg = "artifact inspection requires Git"
-                raise ValueError(msg)
-            subprocess.run(  # noqa: S603 - resolved executable and immutable object ID, without a shell.
-                [git, "--no-replace-objects", "-C", str(root), "cat-file", "blob", entry.object_id],
-                stdin=subprocess.DEVNULL,
-                stdout=spool,
-                env=capture_git_environment(),
-                stderr=subprocess.PIPE,
-                check=True,
-                timeout=30,
-            )
+            _write_git_blob(root, entry, spool)
         else:
             with open_control_file(root / path) as source:
                 remaining = os.fstat(source.fileno()).st_size
@@ -374,14 +402,7 @@ def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[Artifac
                     raise ValueError(msg)
         size = spool.seek(0, os.SEEK_END)
         _check_archive_size(size)
-        spool.seek(0)
-        digest = hashlib.new(entry.algorithm, f"blob {size}\0".encode(), usedforsecurity=False)
-        while chunk := spool.read(1024 * 1024):
-            digest.update(chunk)
-        if digest.hexdigest() != entry.object_id:
-            msg = "artifact bytes differ from captured regular file"
-            raise ValueError(msg)
-        spool.seek(0)
+        _verify_blob(spool, entry, size)
         return proof, _list_verified_archive(spool)
 
 
@@ -461,42 +482,50 @@ def _comparison_blob(snapshot: ReviewSourceSnapshot, path: str) -> tuple[str, Gi
     raise ValueError(msg)
 
 
-def _removed(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, bytes]:
+def _removed(snapshot: ReviewSourceSnapshot, path: str, *, replay: bool) -> tuple[ArtifactRead, str | dict[str, Any] | None]:
     """Read comparison bytes only after observing absence in the selected source."""
-    if _source_identity(snapshot, "removed-blob", path) != "absent":
+    if _source_identity(snapshot, "removed-blob", path, live_index=not replay) != "absent":
         msg = "removed file or its comparison changed"
         raise ValueError(msg)
     comparison, entry = _comparison_blob(snapshot, path)
-    content = _git_bytes(Path(snapshot.repository_root), "cat-file", "blob", entry.object_id)
-    if git_object_id("blob", content, entry.algorithm) != entry.object_id:
-        msg = "comparison blob bytes differ from its object ID"
-        raise ValueError(msg)
-    return ArtifactRead("removed-blob", path, entry.serialize(), comparison), content
+    proof = ArtifactRead("removed-blob", path, entry.serialize(), comparison)
+    with tempfile.TemporaryFile() as spool:
+        _write_git_blob(Path(snapshot.repository_root), entry, spool)
+        size = spool.seek(0, os.SEEK_END)
+        _verify_blob(spool, entry, size)
+        if replay:
+            return proof, None
+        content = spool.read(REMOVED_DISPLAY_BYTES)
+    if size > len(content):
+        return proof, {"encoding": "base64", "data": base64.b64encode(content).decode("ascii"), "truncated": True, "total_bytes": size}
+    try:
+        return proof, content.decode("utf-8")
+    except UnicodeDecodeError:
+        return proof, {"encoding": "base64", "data": base64.b64encode(content).decode("ascii")}
 
 
-def inspect_artifact(capture: str, state: str, operation: str, path: str) -> tuple[ArtifactRead, dict[str, str], str | list[str] | dict[str, str]]:
+def inspect_artifact(
+    capture: str, state: str, operation: str, path: str, *, replay: bool = False
+) -> tuple[ArtifactRead, dict[str, str], str | list[str] | dict[str, Any] | None]:
     """Use a verified capture for both display and compiler-side reconstruction."""
     from review_graph_reuse import source_snapshot  # noqa: PLC0415 - source identities carry these proofs.
 
     data = _regular_bytes(Path(capture))
-    snapshot = source_snapshot(json.loads(data))
+    snapshot = source_snapshot(parse_json_object(data))
     snapshot.verify()
     if ",".join(snapshot.source_state) != state:
         msg = "artifact reader capture differs from dispatch"
         raise ValueError(msg)
     bindings = {capture: digest_bytes(data)}
     if operation == "removed-blob":
-        proof, content = _removed(snapshot, path)
-        try:
-            return proof, bindings, content.decode("utf-8")
-        except UnicodeDecodeError:
-            return proof, bindings, {"encoding": "base64", "data": base64.b64encode(content).decode("ascii")}
-    elif operation == "cargo-manifest":
+        proof, display = _removed(snapshot, path, replay=replay)
+        return proof, bindings, display
+    if operation == "cargo-manifest":
         proof, lock = _captured_bytes(snapshot, operation, "Cargo.lock")
         content, external = _cargo_manifest(lock, Path(path))
         bindings.update(external)
     elif operation == "archive-list":
-        proof, listing = _archive_listing(snapshot, path)
+        proof, listing = _archive_listing(snapshot, path, live_index=not replay)
         return proof, bindings, listing
     else:
         msg = "unsupported artifact operation"
@@ -535,7 +564,7 @@ def bind_artifact_read(command: str, dispatch: dict[str, Any]) -> tuple[Artifact
             operands = parser.parse_args(words[len(prefix) :])
         except argparse.ArgumentError:
             return None
-        proof, inputs, _ = inspect_artifact(prefix[-3], prefix[-1], operands.operation, operands.path)
+        proof, inputs, _ = inspect_artifact(prefix[-3], prefix[-1], operands.operation, operands.path, replay=True)
     except _ARTIFACT_ERRORS:
         return None
     return proof, inputs

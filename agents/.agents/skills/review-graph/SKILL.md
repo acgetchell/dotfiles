@@ -142,6 +142,8 @@ nodes, and materialize the replacement graph.
 For unchanged-content Git edits, use `resume-after-external-metadata`.
 Interleaved repair/staging: [attributed continuation](references/state-transitions.md#interleaved-repairs-and-staging).
 External edits: [resume-after-external-source](references/state-transitions.md#external-source-edits).
+For explicitly requested verification after handoff, use
+[verify-post-handoff](references/state-transitions.md#verification-requested-after-handoff).
 Declare semantic `git_dependencies` to preserve source-discovery audits; follow
 its continuation and [state transitions](references/state-transitions.md).
 Retain both Git captures and the user's index.

@@ -10,7 +10,7 @@ from review_graph_artifact_read import ArtifactRead, bind_artifact_read
 from review_graph_discovery import SourceDiscovery, bind_discovery
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import digest_bytes
-from review_graph_reads import shell_words, source_read_operands
+from review_graph_reads import ledger_commands, shell_words, source_read_operands
 from review_graph_selection import CaptureSelection
 from review_graph_user_instruction import user_read_identity
 
@@ -299,7 +299,7 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     artifacts: list[ArtifactRead] = []
     protocol_used = False
     for command in payload.get("commands_executed", []):
-        lines = [line for line in command.split("\n") if line.strip()]
+        lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
         for line in lines:
             if (operation := _operation_inputs(line, dispatch, payload)) is not None:

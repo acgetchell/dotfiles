@@ -35,8 +35,11 @@ provider tokens, actual model reads, latency, cost, or quality measurements.
 
 Every execution view's `instruction_context` names a digest-bound manifest with
 original paths, SHA-256 identities, byte/line sizes, immutable full-text copies,
-and zero-based chunk ranges. Append `--path <original path> --chunk <index>` to
-its `read_command` for each chunk. Reads verify the manifest, retained copy,
+and zero-based chunk ranges. The execution view lists each original path and its
+`chunk_count` in `instruction_context.chunk_counts`, sorted by path. For each
+entry, append `--path <path> --chunk <index>` to `read_command` for indices zero
+through `chunk_count - 1`. An empty file has zero chunks. These reads need no
+separate manifest query. Each read verifies the manifest, retained copy,
 and current original identity. Each output is at most 16 KiB and preserves UTF-8
 boundaries, including files with exceptionally long lines. Read all chunks;
 increase the tool output budget or use a smaller direct read if output truncates.

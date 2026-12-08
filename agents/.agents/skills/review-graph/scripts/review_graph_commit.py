@@ -8,9 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from capture_scope import _run_git, _scope_data, _status
+from capture_scope import _run_git, _scope_data, _status, committed_tree_entries
 from review_graph_git import _source_discovery_command, fixed_branch_comparison, metadata_audit_blockers
-from review_graph_git_objects import GitPathIdentity
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_reuse import CommitHandoffTransition, source_snapshot
@@ -165,17 +164,11 @@ def verify_live_commit(previous: dict[str, Any], current: dict[str, Any]) -> str
 def _committed_path_fingerprints(git: str, root: Path, head: str) -> dict[str, str]:
     """Reuse Git's committed blob IDs and modes without rereading their bytes."""
     committed = {}
-    algorithm = _run_git(git, root, ("rev-parse", "--show-object-format")).decode().strip()
-    for entry in _run_git(git, root, ("ls-tree", "-r", "-z", head)).split(b"\0"):
-        if not entry:
-            continue
-        metadata, raw_path = entry.split(b"\t", 1)
-        mode, kind, oid = metadata.split()
-        path = raw_path.decode("utf-8", "surrogateescape")
-        if kind != b"blob" or mode not in {b"100644", b"100755", b"120000"}:
+    for raw_path, kind, identity in committed_tree_entries(git, root, head):
+        if kind != b"blob" or identity.mode not in {"100644", "100755", "120000"}:
             msg = "commit handoff cannot prove submodule tree identities; replan required"
             raise ValueError(msg)
-        committed[path] = GitPathIdentity(algorithm, mode.decode(), oid.decode()).serialize()
+        committed[raw_path.decode("utf-8", "surrogateescape")] = identity.serialize()
     return committed
 
 

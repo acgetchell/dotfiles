@@ -25,7 +25,7 @@ from test_support_review_graph import (
 )
 from test_support_review_graph_evidence import _compile_materialized_evidence, _payload, _source_by_node
 from test_support_review_graph_lifecycle import (
-    _baseline_mutation_fixture,
+    _baseline_planning_inputs,
     _compile_repair_fixture_entry,
     _late_validation_plan,
     _late_validation_requirement,
@@ -221,7 +221,7 @@ def test_planned_validation_reference_survives_two_repairs_with_fresh_validation
 
 def test_restoring_unowned_file_to_head_rebinds_paths_without_reexecuting_audit(tmp_path: Path) -> None:
     """Restore an unowned file to shrink the captured scope, then verify that only the current validator needs to execute."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "tool.py").write_text("value = 2\n")
     (repository / "state.rs").write_text("pub fn state() { assert!(true); }\n")
     before = _scope_data(git, repository, "worktree", None, ())

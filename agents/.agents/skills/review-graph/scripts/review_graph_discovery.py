@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import digest_bytes
+from review_graph_reads import ledger_commands
 from review_graph_session import runtime_command, verify_current_snapshot
 
 if TYPE_CHECKING:
@@ -157,7 +158,7 @@ def _selectors(args: list[str]) -> SourceDiscovery | None:
 
 def changed_discovery(command: str, before: ReviewSourceSnapshot, after: ReviewSourceSnapshot) -> bool:
     """Re-evaluate a compiler-bound native ledger entry when Git membership changes."""
-    for line in command.split("\n"):
+    for line in ledger_commands(command):
         if "review_graph_discovery.py" not in line:
             continue
         try:

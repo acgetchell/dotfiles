@@ -20,7 +20,7 @@ from typing import Any, cast
 import pytest
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document, main as bootstrap_main
-from review_graph_lifecycle import ReviewLifecycle
+from review_graph_lifecycle import ControlReference, ReviewLifecycle
 from review_graph_plan import (
     GraphPlan,
     ValidationArtifact,
@@ -100,7 +100,7 @@ from test_support_review_graph_evidence import (
     _typed_synthesis_payload,
 )
 from test_support_review_graph_lifecycle import (
-    _baseline_mutation_fixture,
+    _baseline_planning_inputs,
     _compile_repair_fixture_entry,
     _continuation_fixture,
     _late_validation_fixture,
@@ -534,7 +534,7 @@ def test_bootstrap_plan_edits_are_local_to_each_field() -> None:
 
 
 def test_bootstrap_binds_capture_and_validation_fingerprints_without_field_renaming(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    _git, _repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, _repository, template, capture = _baseline_planning_inputs(tmp_path)
 
     document = bootstrap_document(capture, template)
     require_schema(document, SCHEMA_ROOT / "planning-input-v1.schema.json")
@@ -851,7 +851,7 @@ def test_mutation_does_not_carry_stale_exact_reuse_assertions_into_new_plan(tmp_
 
 
 def test_mutation_accepts_removal_from_the_previous_untracked_scope(tmp_path: Path) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     scratch = repository / "scratch.py"
     scratch.write_text("value = 2\n", encoding="utf-8")
     previous_capture = _scope_data(git, repository, "baseline", None, ())
@@ -3984,6 +3984,7 @@ def test_validation_requirement_bindings_preserve_legacy_plan_digests() -> None:
         "commit_handoffs",
         "pre_review_validation_nodes",
         "validation_recoveries",
+        "delivery_history",
         "audit_replacements",
         "audit_continuations",
         "review_scope_exclusions",
@@ -4006,6 +4007,7 @@ def test_graph_plan_preserves_legacy_positional_constructor_tail() -> None:
     plan = replace(_sparse_plan(), captured_path_inventory={})
     additions = {
         "validation_requirement_bindings",
+        "delivery_history",
         "audit_replacements",
         "captured_path_inventory",
         "audit_continuations",
@@ -4029,6 +4031,7 @@ def test_path_inventory_preserves_legacy_plan_digests() -> None:
         "commit_handoffs",
         "pre_review_validation_nodes",
         "validation_recoveries",
+        "delivery_history",
         "audit_replacements",
         "audit_continuations",
         "review_scope_exclusions",
@@ -4068,6 +4071,7 @@ def test_plan_digest_retains_nonempty_reuse_fields(tmp_path: Path) -> None:
     document.pop("commit_handoffs")
     document.pop("pre_review_validation_nodes")
     document.pop("validation_recoveries")
+    assert document.pop("delivery_history") == []
     document.pop("audit_replacements")
     document.pop("audit_continuations")
     document.pop("review_scope_exclusions")
@@ -4086,6 +4090,8 @@ def test_plan_digest_retains_nonempty_reuse_fields(tmp_path: Path) -> None:
     assert plan.audit_reuse_transitions
     assert plan.reuse_source_snapshots
     assert graph_plan_digest(plan) == expected
+    history = ControlReference(str(tmp_path / "delivery-history.json"), "sha256:" + "a" * 64)
+    assert not graph_plan_digest_matches(replace(plan, delivery_history=(history,)), expected)
     assert graph_plan_digest(replace(plan, audit_reuse_transitions=())) != expected
     assert graph_plan_digest(replace(plan, reuse_source_snapshots=())) != expected
     with_history = replace(plan, review_lifecycle=replace(plan.review_lifecycle, interleaved_repair_epochs=(1,)))

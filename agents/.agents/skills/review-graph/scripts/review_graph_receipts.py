@@ -205,6 +205,8 @@ def stage_receipt(operation: str, output_path: Path, output: dict[str, Any]) -> 
         "hosted_ci",
         "outstanding_hosted_ci",
         "remaining_findings",
+        "source_history",
+        "post_handoff_verifications",
         "incomplete_node_ids",
         "verification_followup",
         "permitted_paths",

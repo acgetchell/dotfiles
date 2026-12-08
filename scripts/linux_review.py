@@ -141,6 +141,21 @@ def _source_content(path: Path, *, gitlink: bytes | None, include_untracked: boo
     return kind, content
 
 
+def git_source_names(git: str, repository: Path, *, include_untracked: bool, timeout: int) -> list[bytes]:
+    """List unique Git filenames in byte order without decoding or quoting them."""
+    listing = subprocess.run(  # noqa: S603 - fixed, read-only Git enumeration.
+        [git, "ls-files", "--cached", *(["--others", "--exclude-standard"] if include_untracked else []), "-z"],
+        check=True,
+        capture_output=True,
+        timeout=timeout,
+        cwd=repository,
+    ).stdout
+    if listing and not listing.endswith(b"\0"):
+        msg = "Source identity unavailable; Git file listing is incomplete."
+        raise ValueError(msg)
+    return sorted(set(listing.split(b"\0")) - {b""})
+
+
 def source_identity(repository: Path | None = None, *, include_untracked: bool = True) -> SourceIdentity:
     """Bind evidence to HEAD and selected checkout bytes without Git writes."""
     repository = repository or REPOSITORY
@@ -149,13 +164,7 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
         msg = "Source identity unavailable; Git is required."
         raise ValueError(msg)
     try:
-        result = subprocess.run(  # noqa: S603 - fixed, read-only Git enumeration; preserve raw filename bytes.
-            [git, "ls-files", "--cached", *(["--others", "--exclude-standard"] if include_untracked else []), "-z"],
-            check=True,
-            capture_output=True,
-            timeout=10,
-            cwd=repository,
-        )
+        names = git_source_names(git, repository, include_untracked=include_untracked, timeout=10)
         head = subprocess.run(  # noqa: S603 - read HEAD from the same checkout as the file enumeration.
             [git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10, cwd=repository
         )
@@ -163,15 +172,12 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
     except OSError, subprocess.SubprocessError:
         msg = "Source identity unavailable; Git file enumeration or HEAD read failed."
         raise ValueError(msg) from None
-    if result.stdout and not result.stdout.endswith(b"\0"):
-        msg = "Source identity unavailable; Git file listing is incomplete."
-        raise ValueError(msg)
     commit = head.stdout.strip()
     if not commit or commit == "unavailable":
         msg = "Source identity unavailable; Git HEAD could not be read."
         raise ValueError(msg)
     digest = hashlib.sha256(b"dotfiles/linux-source/v2\0")
-    for name in sorted(set(result.stdout.split(b"\0")) - {b""}):
+    for name in names:
         path = repository / os.fsdecode(name)
         digest.update(name + b"\0")
         kind, content = _source_content(path, gitlink=gitlinks.get(name), include_untracked=include_untracked)

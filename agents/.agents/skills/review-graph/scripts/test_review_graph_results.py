@@ -125,6 +125,7 @@ def test_interleaved_history_is_detached_and_missing_legacy_field_preserves_plan
     legacy = asdict(plan)
     for key in (
         "independent_review_after_audits",
+        "delivery_history",
         "commit_handoffs",
         "pre_review_validation_nodes",
         "software_doi_rechecks",

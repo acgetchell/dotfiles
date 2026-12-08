@@ -48,7 +48,7 @@ from bibliography_context import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
-    from bibliography_context import CitationClaims, InlineLink, ReferenceDefinition
+    from bibliography_context import InlineLink, ReferenceDefinition
 
 STOPWORDS = {"a", "an", "and", "are", "as", "by", "for", "from", "in", "into", "is", "it", "of", "on", "or", "the", "to", "using", "with"}
 _CONTRIBUTOR_ROLE = re.compile(
@@ -77,13 +77,13 @@ class DoiEntry:
     line: int
     entry: str
     badge_only: bool = False
-    claims: CitationClaims | None = None
+    claims: str | None = None
     label_conflicts: tuple[str, ...] = ()
 
     @property
     def bibliographic_claims(self) -> str:
         """Use parsed visible claims while retaining raw entries for provenance."""
-        return self.entry if self.claims is None else self.claims.text
+        return self.entry if self.claims is None else self.claims
 
     @property
     def context_only(self) -> bool:
@@ -414,36 +414,31 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
     """
     lines = markdown.splitlines()
     entries: list[DoiEntry] = []
-    seen: set[tuple[str, int]] = set()
     parsed = reference_definitions(lines)
     definition_content = _definition_dois(parsed)
     link_content, residual_lines, conflicts = _linked_dois(lines, parsed)
 
     for idx, residual in enumerate(residual_lines):
         candidates = definition_content[idx] if idx in definition_content else [*link_content.get(idx, []), *doi_candidates_from_line(residual)]
+        line_dois: dict[str, Doi] = {}
         for raw in candidates:
             try:
                 doi = Doi.parse(raw, trim_punctuation=True)
             except ValueError:
                 continue
-            key = (doi.identity, idx)
-            if key in seen:
-                continue
-            seen.add(key)
-            paragraph = collect_entry(lines, idx, parsed)
-            # Identify image-only badges while preserving ordinary citation text.
-            without_badges = mask_images(paragraph, parsed, include_links=True)
-            badge_only = without_badges != paragraph and not re.search(r"\w", without_badges)
-            entries.append(
-                DoiEntry(
-                    doi=doi,
-                    line=idx + 1,
-                    entry=paragraph,
-                    badge_only=badge_only,
-                    claims=collect_claims(lines, idx, parsed),
-                    label_conflicts=tuple(conflicts.get(key, ())),
-                )
+            line_dois.setdefault(doi.identity, doi)
+        if not line_dois:
+            continue
+        paragraph = collect_entry(lines, idx, parsed)
+        without_badges = mask_images(paragraph, parsed, include_links=True)
+        badge_only = without_badges != paragraph and not re.search(r"\w", without_badges)
+        claims = collect_claims(lines, idx, parsed, masked_entry=without_badges)
+        entries.extend(
+            DoiEntry(
+                doi=doi, line=idx + 1, entry=paragraph, badge_only=badge_only, claims=claims, label_conflicts=tuple(conflicts.get((doi.identity, idx), ()))
             )
+            for doi in line_dois.values()
+        )
 
     return entries
 

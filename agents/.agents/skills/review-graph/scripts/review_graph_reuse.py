@@ -295,30 +295,20 @@ class ExternalMetadataTransition(_TransitionEndpoints):
 
 
 @dataclass(frozen=True)
-class ExternalSourceTransition(_TransitionEndpoints):
-    """Attributed content edits within an existing review boundary, without agent repairs."""
-
-    external_source_actor: str
-    external_source_attribution: str
-
-    def verify(self) -> None:
-        """Preserve Git, selection and scope while exposing actual content deltas."""
-        self._verify_source_change(preserve_index=True)
+class ScopedSourceChange(_TransitionEndpoints):
+    """Two observed content states within a stable review scope."""
 
     def _verify_source_change(self, *, preserve_index: bool) -> tuple[str, ...]:
         """Verify both snapshots and return sorted captured changes, optionally requiring the index to match."""
         self.before.verify()
         self.after.verify()
-        _external_source_text(self.external_source_actor)
-        _external_source_text(self.external_source_attribution)
         stable = ("repository_root", "capture_mode", "head", "branch", "base_ref", "merge_base", "requested_paths", "captured_scope_paths")
-        if (
-            any(getattr(self.before, field) != getattr(self.after, field) for field in stable)
-            or self.before.repository_selection_paths != self.after.repository_selection_paths
-            or (preserve_index and self.before.index_fingerprint != self.after.index_fingerprint)
-        ):
-            msg = "external source continuation requires unchanged Git and review selection; report partial evidence when new scope requires replanning"
-            raise ValueError(msg)
+        changed_fields = [field for field in (*stable, "repository_selection_paths") if getattr(self.before, field) != getattr(self.after, field)]
+        if preserve_index and self.before.index_fingerprint != self.after.index_fingerprint:
+            changed_fields.append("index_fingerprint")
+        if changed_fields:
+            msg = "external source continuation requires unchanged Git and review selection; replan changed inputs: " + ", ".join(changed_fields)
+            raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
         before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
         changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
         if not changed or not changed <= set(self.before.captured_scope_paths):
@@ -326,21 +316,8 @@ class ExternalSourceTransition(_TransitionEndpoints):
             raise ValueError(msg)
         return tuple(sorted(changed))
 
-
-@dataclass(frozen=True)
-class StagedExternalSourceTransition(ExternalSourceTransition):
-    """Attributed maintainer edits and staging between two actual captures."""
-
-    external_staging_attribution: str
-
-    @override
-    def verify(self) -> None:
-        """Derive source and index deltas without inventing an intermediate state."""
-        changed = self._verify_source_change(preserve_index=False)
-        _external_source_text(self.external_staging_attribution)
-        if self.before.index_fingerprint == self.after.index_fingerprint:
-            msg = "external staging attribution requires an observed index change; use the source-only continuation"
-            raise ValueError(msg)
+    def _verify_regular_changes(self, changed: tuple[str, ...]) -> None:
+        """Require proven ordinary file identities on each side of a limited verification."""
         before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
         if (
             self.before.capture_mode not in {"baseline", "worktree", "branch"}
@@ -352,7 +329,7 @@ class StagedExternalSourceTransition(ExternalSourceTransition):
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
         for path in changed:
             if PurePosixPath(path).name == "AGENTS.md":
-                msg = "staged external source continuation cannot reconcile changed repository instructions"
+                msg = f"staged external source continuation cannot reconcile changed repository instructions: {path}"
                 raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
             identities = (before[path], after[path])
             if any(not identity.startswith("git:") for identity in identities):
@@ -360,8 +337,65 @@ class StagedExternalSourceTransition(ExternalSourceTransition):
                 raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
             old, new = (GitPathIdentity.parse(identity) for identity in identities)
             if old.mode not in {"100644", "100755"} or old.mode != new.mode:
-                msg = "staged external source continuation cannot reconcile file type or mode changes"
+                msg = f"staged external source continuation cannot reconcile file type or mode changes: {path}"
                 raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+
+
+@dataclass(frozen=True)
+class ExternalSourceTransition(ScopedSourceChange):
+    """Attributed content edits within an existing review boundary, without agent repairs."""
+
+    external_source_actor: str
+    external_source_attribution: str
+
+    def verify(self) -> None:
+        """Preserve Git, selection and scope while exposing actual content deltas."""
+        _external_source_text(self.external_source_actor)
+        _external_source_text(self.external_source_attribution)
+        self._verify_source_change(preserve_index=True)
+
+
+@dataclass(frozen=True)
+class StagedExternalSourceTransition(ExternalSourceTransition):
+    """Attributed maintainer edits and staging between two actual captures."""
+
+    external_staging_attribution: str
+
+    @override
+    def verify(self) -> None:
+        """Derive source and index deltas without inventing an intermediate state."""
+        _external_source_text(self.external_source_actor)
+        _external_source_text(self.external_source_attribution)
+        changed = self._verify_source_change(preserve_index=False)
+        _external_source_text(self.external_staging_attribution)
+        if self.before.index_fingerprint == self.after.index_fingerprint:
+            msg = "external staging attribution requires an observed index change; use the source-only continuation"
+            raise ValueError(msg)
+        self._verify_regular_changes(changed)
+
+
+@dataclass(frozen=True)
+class PostHandoffVerification(ScopedSourceChange):
+    """An explicit request to verify edits already made after a routine review."""
+
+    verification_request: str
+    post_handoff_changes: str
+    staging_attribution: str | None = None
+    maintainer_reported_ci: str | None = None
+
+    def verify(self) -> None:
+        """Prove the scope and preserve the sequence without granting a repair epoch."""
+        for value in (self.verification_request, self.post_handoff_changes, self.staging_attribution, self.maintainer_reported_ci):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                msg = "post-handoff verification requires substantive descriptions"
+                raise ValueError(msg)
+        if not self.verification_request or not self.post_handoff_changes:
+            msg = "post-handoff verification requires the explicit request and the earlier change description"
+            raise ValueError(msg)
+        if (self.before.index_fingerprint != self.after.index_fingerprint) != (self.staging_attribution is not None):
+            msg = "post-handoff staging attribution must match the observed index change"
+            raise ValueError(msg)
+        self._verify_regular_changes(self._verify_source_change(preserve_index=False))
 
 
 @dataclass(frozen=True)
@@ -497,6 +531,7 @@ type MetadataTransition = (
     ExternalMetadataTransition
     | ExternalSourceTransition
     | StagedExternalSourceTransition
+    | PostHandoffVerification
     | ObservedSourceTransition
     | InterleavedRepairTransition
     | AuthorizedGitContextTransition
@@ -582,7 +617,11 @@ def metadata_transition(raw: dict[str, Any]) -> MetadataTransition:
         raise ValueError(msg)
     before, after = source_snapshot(raw["before"]), source_snapshot(raw["after"])
     result: MetadataTransition
-    if "observed_source_only" in raw:
+    if "verification_request" in raw:
+        result = PostHandoffVerification(
+            before, after, raw["verification_request"], raw.get("post_handoff_changes", ""), raw.get("staging_attribution"), raw.get("maintainer_reported_ci")
+        )
+    elif "observed_source_only" in raw:
         result = _observed_source_transition(raw, before, after)
     elif "repair_epoch" in raw:
         result = _interleaved_transition(raw, before, after)

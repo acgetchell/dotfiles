@@ -1,0 +1,141 @@
+"""Exercise source-bound handoff history across repairs and subsequent verification."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import review_graph_runtime as runtime
+from capture_scope import _scope_data
+from test_review_graph_post_handoff import _report
+from test_support_review_graph import _materialize, _run_test_git
+from test_support_review_graph_evidence import _payload, _save
+from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+
+
+def _continuation(result: dict[str, Any], store: Path) -> dict[str, Any]:
+    return {
+        **result["lifecycle_input"],
+        "previous_capture": json.loads(Path(result["capture_path"]).read_bytes()),
+        "dispatches_path": result["dispatches_path"],
+        "journal_path": result["journal_path"],
+        "artifact_store": str(store),
+    }
+
+
+def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attribution(tmp_path: Path) -> None:
+    git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
+    audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"].get("owned_paths") == ["tool.py"])
+    original = _payload(["tool.py"], dispatch=audit["dispatch"])
+    original.update(
+        status="completed",
+        findings=[
+            {
+                "severity": "P3",
+                "location": "tool.py:1",
+                "summary": "Ambiguous name",
+                "evidence": "The public example uses an ambiguous name.",
+                "remediation": "Rename the variable.",
+            }
+        ],
+    )
+    journal = tmp_path / "original.jsonl"
+    source = _save(audit, {**lifecycle, "capture": capture}, journal, original)
+    (repository / "state.rs").write_bytes(b"pub fn renamed() {}\n")
+    first = runtime.verify_post_handoff(
+        {
+            **lifecycle,
+            "previous_capture": capture,
+            "new_capture": _scope_data(git, repository, "baseline", None, ()),
+            "verification_request": "Verify the Rust example edit.",
+            "post_handoff_changes": "Maintainer renamed the Rust example.",
+            "maintainer_reported_ci": "Maintainer observed passing CI.",
+            "dispatches_path": str(dispatch_file),
+            "journal_path": str(journal),
+            "artifact_store": str(tmp_path / "first"),
+        }
+    )
+    assert audit["node_id"] in first["preserved_node_ids"]
+    attribution = _report(first, tmp_path / "first-report.json")["post_handoff_verifications"]
+    assert attribution[0]["changed_paths"] == ["state.rs"]
+    (repository / "state.rs").write_bytes(b"pub fn repaired() {}\n")
+    repair = runtime.advance_after_mutation(
+        {
+            **_continuation(first, tmp_path / "repair"),
+            "new_capture": _scope_data(git, repository, "baseline", None, ()),
+            "changed_paths": ["state.rs"],
+            "repair_epoch": 1,
+            "authorization_before": "review-only",
+            "authorization_after": "review-and-fix",
+            "state_verification_command": audit["dispatch"]["state_verification_command"],
+            "planning_template": template,
+        }
+    )
+    assert audit["dispatch"]["evidence_id"] in repair["reused_evidence_ids"]
+    assert _report(repair, tmp_path / "repair-report.json")["post_handoff_verifications"] == attribution
+    (repository / "tool.py").write_bytes(b"example_value = 1\n")
+    second_capture = _scope_data(git, repository, "baseline", None, ())
+    second = runtime.verify_post_handoff(
+        {
+            **_continuation(repair, tmp_path / "second"),
+            "new_capture": second_capture,
+            "verification_request": "Check the Python naming fix.",
+            "post_handoff_changes": "Maintainer renamed the Python variable.",
+        }
+    )
+    report = _report(second, tmp_path / "second-report.json")
+    assert report["post_handoff_verifications"][:1] == attribution
+    (item,) = report["source_history"]
+    assert item["findings"][0]["summary"] == "Ambiguous name"
+    assert item["evidence_source"] == source
+    assert item["observed_source_state"] == lifecycle["source_state"]
+    fresh = next(entry for entry in second["dispatch_set"]["dispatches"] if entry["node_id"] in item["replacement_node_ids"])
+    assert fresh["node_id"] != audit["node_id"]
+    blocked = _payload(["tool.py"], dispatch=fresh["dispatch"])
+    blocked.update(status="blocked", limitations=["The naming check could not finish."])
+    _save(
+        fresh,
+        {**second["lifecycle_input"], "current_source_state": second["current_source_state"], "capture": second_capture},
+        Path(second["journal_path"]),
+        blocked,
+    )
+    _run_test_git(git, "-C", str(repository), "add", "tool.py")
+    after_staging = runtime.resume_after_external_metadata(
+        {**_continuation(second, tmp_path / "staging"), "new_capture": _scope_data(git, repository, "baseline", None, ())}
+    )
+    (pending,) = _report(after_staging, tmp_path / "staging-report.json")["source_history"]
+    assert pending["findings"] == item["findings"]
+    assert pending["blocked_rechecks"][0]["status"] == "blocked"
+    assert pending["current_disposition"] == "awaiting-verification"
+    (repository / "tool.py").write_bytes(b"final_example_value = 1\n")
+    last_capture = _scope_data(git, repository, "baseline", None, ())
+    last = runtime.verify_post_handoff(
+        {
+            **_continuation(after_staging, tmp_path / "last"),
+            "new_capture": last_capture,
+            "verification_request": "Verify the revised public name.",
+            "post_handoff_changes": "Maintainer updated the public example.",
+        }
+    )
+    owner = next(entry for entry in last["dispatch_set"]["dispatches"] if entry["node_id"] == fresh["node_id"])
+    _save(
+        owner,
+        {**last["lifecycle_input"], "current_source_state": last["current_source_state"], "capture": last_capture},
+        Path(last["journal_path"]),
+        _payload(["tool.py"], dispatch=owner["dispatch"]),
+    )
+    (resolved,) = _report(last, tmp_path / "resolved.json")["source_history"]
+    assert resolved["current_disposition"] == "rechecked"
+    assert resolved["current_evidence_id"] == owner["dispatch"]["evidence_id"]
+    assert resolved["evidence_source"] == source
+
+
+def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rechecked() -> None:
+    observation = {"artifact_digest": "original"}
+    complete = {"node_id": "epoch-a", "evidence_id": "a", "artifact_digest": "fresh-a", "status": "no-findings"}
+    blocked = {**complete, "node_id": "epoch-b", "evidence_id": "b", "artifact_digest": "fresh-b", "status": "blocked"}
+    assert runtime._history_resolution(observation, [complete, None])["current_disposition"] == "awaiting-verification"
+    assert runtime._history_resolution(observation, [complete, blocked])["current_disposition"] == "awaiting-verification"
+    result = runtime._history_resolution(observation, [complete, {**blocked, "status": "no-findings"}])
+    assert result["current_disposition"] == "rechecked"
+    assert [owner["evidence_id"] for owner in result["current_owners"]] == ["a", "b"]

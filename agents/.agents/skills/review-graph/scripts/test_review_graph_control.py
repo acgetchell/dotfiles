@@ -17,7 +17,14 @@ from review_graph_lifecycle import lifecycle_from_document
 from review_graph_plan import graph_plan_digest, plan_from_document, plan_graph, validation_requirements_from_document
 from test_support_review_graph import _materialize
 from test_support_review_graph_handoffs import _commit_fixture
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _control_args, _control_cli, _control_fixture, _two_repairs
+from test_support_review_graph_lifecycle import (
+    _baseline_mutation_fixture,
+    _baseline_planning_inputs,
+    _control_args,
+    _control_cli,
+    _control_fixture,
+    _two_repairs,
+)
 
 
 def test_accounting_respects_bound_checkout_before_appending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -246,7 +253,7 @@ def test_control_references_are_immutable_and_bound_to_the_repository(tmp_path: 
 
 @pytest.mark.parametrize("constructor", ["document", "graph"])
 def test_initialization_does_not_infer_repository_from_validation_directory(tmp_path: Path, constructor: str) -> None:
-    _git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     document = bootstrap_document(capture, template)
     validation_directory = tmp_path / "validation-workspace"
     validation_directory.mkdir()
@@ -262,7 +269,7 @@ def test_initialization_does_not_infer_repository_from_validation_directory(tmp_
 
 @pytest.mark.parametrize("constructor", ["document", "graph"])
 def test_initialization_binds_explicit_repository_with_external_validation_directory(tmp_path: Path, constructor: str) -> None:
-    _git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     document = bootstrap_document(capture, template)
     validation_directory = tmp_path / "validation-workspace"
     validation_directory.mkdir()
@@ -281,7 +288,7 @@ def test_initialization_binds_explicit_repository_with_external_validation_direc
 
 @pytest.mark.parametrize("constructor", ["document", "graph"])
 def test_initialization_rejects_repository_control_store_before_writes(tmp_path: Path, constructor: str) -> None:
-    _git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     document = bootstrap_document(capture, template)
     inside = repository / "control-store"
     if constructor == "document":

@@ -20,7 +20,7 @@ from review_graph_runtime import (
 )
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _prepare_all_fixture_timing, _run_test_git
 from test_support_review_graph_evidence import _discovery_payload, _payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry, _mutation_with_audit_source
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry, _mutation_with_audit_source
 
 
 def _git_payload(entry: dict[str, Any], kind: str) -> dict[str, Any]:
@@ -107,7 +107,7 @@ def test_staging_after_whole_audit_reuse_completes_with_current_evidence(tmp_pat
 
 @pytest.mark.parametrize(("kind", "fresh"), [("index", False), ("source-discovery", False), ("index", True)])
 def test_repair_after_staging_reuses_only_valid_metadata_judgments(tmp_path: Path, kind: str, fresh: bool) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "tool.py").write_text("value = 2\n")
     capture = _scope_data(git, repository, "baseline", None, ())
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)

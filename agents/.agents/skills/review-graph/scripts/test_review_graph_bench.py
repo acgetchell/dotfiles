@@ -2,12 +2,11 @@
 
 import json
 import shlex
-import shutil
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from research_repo_tools.just_inspect import dry_run
 from review_graph_bench import benchmark_identity, benchmark_recipes, equivalent_recipe
 from review_graph_plan import ValidationRequirement
 from review_graph_runtime import _expanded_validation_plan, _late_validation_quality_blockers
@@ -81,17 +80,14 @@ def test_raw_just_forwarding_rejects_arguments_that_need_shell_quoting(tmp_path:
 
 
 def test_forwarding_equivalence_matches_real_just_expansion(tmp_path: Path) -> None:
-    just = shutil.which("just")
-    assert just is not None
     path = tmp_path / "justfile"
     path.write_text("bench-interval *args:\n    cargo bench --bench interval -- {{args}}\n")
     requested = benchmark_identity("cargo bench --bench interval -- --test --sample-size 10")
     assert requested is not None
     equivalent = equivalent_recipe(requested, benchmark_recipes(tmp_path)["bench-interval"], "bench-interval")
     assert equivalent is not None
-    result = subprocess.run(  # noqa: S603 - installed Just only prints the fixed fixture's expansion.
-        [just, "--justfile", str(path), "--dry-run", *shlex.split(equivalent)[1:]], capture_output=True, text=True, check=True
-    )
+    _, recipe, *arguments = shlex.split(equivalent)
+    result = dry_run(tmp_path, recipe, arguments)
     assert benchmark_identity(result.stderr.strip()) == requested
 
 

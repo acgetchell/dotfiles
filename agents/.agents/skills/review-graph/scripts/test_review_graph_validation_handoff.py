@@ -14,12 +14,12 @@ from review_graph_validation import ValidationPayload, ValidationRecord, Validat
 from test_support_review_graph import _materialize, _run_test_git
 from test_support_review_graph_evidence import _execution_payload
 from test_support_review_graph_handoffs import _handoff
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _baseline_repository
 
 
 @pytest.mark.parametrize(("before_mode", "after_mode"), [("staged", "staged"), ("staged", "baseline"), ("baseline", "staged")])
 def test_authorized_git_context_rejects_either_staged_capture(tmp_path: Path, before_mode: str, after_mode: str) -> None:
-    git, repository, _template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository = _baseline_repository(tmp_path)
     before = source_snapshot(_scope_data(git, repository, before_mode, None, ()))
     _run_test_git(git, "-C", str(repository), "commit", "--allow-empty", "-m", "Authorized context change")
     after = source_snapshot(_scope_data(git, repository, after_mode, None, ()))

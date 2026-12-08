@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import review_graph_runtime as runtime
 from capture_scope import _scope_data, persist_capture
@@ -15,7 +15,7 @@ from review_graph_reuse import source_snapshot
 from review_graph_session import freeze_runtime
 from review_graph_starter import STARTER_EXAMPLE
 from test_support_review_graph import SKILL_ROOT, _assessed_fixture_candidates, _captured_rust_repository, _complete_structural_fixture_routing, _run_test_git
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 lazy import pytest
 
 
@@ -79,11 +79,16 @@ def _use_historical_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
 
 
 def _frozen_run(
-    tmp_path: Path, *, early: bool, input_selection: bool = False, log_kind: str = "file", large_scope: bool = False
+    tmp_path: Path,
+    *,
+    early: bool,
+    input_selection: bool = False,
+    log_kind: str = "file",
+    checkout: Literal["minimal", "large", "with-instructions"] = "minimal",
 ) -> tuple[str, Path, dict[str, Any], dict[str, Any], Path, Path]:
     """Prepare a Git repository and materialize its workers with a frozen copy of the runtime."""
-    git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
-    if large_scope:
+    git, repository, template, capture = _baseline_planning_inputs(tmp_path, instructions=checkout == "with-instructions")
+    if checkout == "large":
         for index in range(200):
             (repository / f"long_baseline_document_name_{index:04d}.txt").write_text("unchanged baseline evidence\n")
         template["captured_path_dispositions"].append(
@@ -144,7 +149,7 @@ def _frozen_run(
     template.update(
         authorization="review-and-fix",
         concrete_change_target=True,
-        change_target=shlex.join(["git", "diff", snapshot.head, "--", *(["."] if large_scope else snapshot.captured_scope_paths)]),
+        change_target=shlex.join(["git", "diff", snapshot.head, "--", *(["."] if checkout == "large" else snapshot.captured_scope_paths)]),
     )
     if early:
         template["pre_review_validation_requirement_ids"] = [requirement["requirement_id"]]

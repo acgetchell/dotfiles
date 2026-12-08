@@ -23,16 +23,16 @@ from review_graph_executor import executor_permissions
 from review_graph_frontmatter import frontmatter_text, parse_frontmatter
 from review_graph_git import covers_captured_worktree
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, canonical_json, digest_bytes, digest_json
-from review_graph_lifecycle import ReviewLifecycle, SourceRestart, lifecycle_from_document
+from review_graph_lifecycle import ControlReference, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_path_inventory import captured_path_inventory
 from review_graph_provenance import audit_input_reference, metadata_transition_reference, review_scope_body
-from review_graph_results import EvaluationRejection, parse_json_object
+from review_graph_results import EvaluationRejection, read_json_object
 from review_graph_reuse import (
     AuditInputIdentity,
     AuditReuseTransition,
-    ExternalSourceTransition,
     MetadataTransition,
     ReviewSourceSnapshot,
+    ScopedSourceChange,
     audit_inputs_document,
     metadata_states,
     source_snapshot,
@@ -583,6 +583,7 @@ class GraphPlan:
     validation_exclusions: tuple[ValidationExclusion, ...] = ()
     validation_requirement_bindings: tuple[ValidationRequirementBinding, ...] = field(default=(), kw_only=True)
     audit_delta_reviews: tuple[dict[str, Any], ...] = ()
+    delivery_history: tuple[ControlReference, ...] = field(default=(), kw_only=True)
     validation_recoveries: tuple[dict[str, Any], ...] = ()
     audit_replacements: tuple[dict[str, Any], ...] = field(default=(), kw_only=True)
     audit_continuations: tuple[dict[str, Any], ...] = field(default=(), kw_only=True)
@@ -608,7 +609,7 @@ class FingerprintEvidence:
         states = metadata_states(self.expected, self.metadata_transitions)
         # Source edits end the old equivalence class. Historical accepted bytes
         # retain their original proof; new execution must observe current content.
-        boundary = max((index + 1 for index, transition in enumerate(self.metadata_transitions) if isinstance(transition, ExternalSourceTransition)), default=0)
+        boundary = max((index + 1 for index, transition in enumerate(self.metadata_transitions) if isinstance(transition, ScopedSourceChange)), default=0)
         return observed in states[boundary:]
 
 
@@ -2361,7 +2362,7 @@ def _partition_execution_epochs(nodes: Sequence[WorkerNode], budget: WorkerBudge
     )
 
 
-def plan_graph(  # noqa: C901, PLR0913, PLR0915
+def plan_graph(  # noqa: PLR0913
     review_requirements: Sequence[ReviewRequirement],
     validation_requirements: Sequence[ValidationRequirement],
     synthesis_nodes: Sequence[WorkerNode],
@@ -2396,17 +2397,7 @@ def plan_graph(  # noqa: C901, PLR0913, PLR0915
         msg = "independent_review_after_audits must be a boolean"
         raise ValueError(msg)
     budget.require_planning_capacity()
-    normalized_line_bounds: dict[str, int] = {}
-    for path, bound in captured_path_line_bounds:
-        normalized_path = _normalize_repository_path(path, label="captured_path_line_bounds")
-        if normalized_path in normalized_line_bounds:
-            msg = "captured_path_line_bounds must not contain duplicate normalized paths"
-            raise ValueError(msg)
-        if not isinstance(bound, int) or isinstance(bound, bool) or bound < 0:
-            msg = f"captured_path_line_bounds value for {normalized_path} must be a nonnegative integer"
-            raise ValueError(msg)
-        normalized_line_bounds[normalized_path] = bound
-    captured_path_line_bounds = tuple(sorted(normalized_line_bounds.items()))
+    captured_path_line_bounds = _normalized_line_bounds(captured_path_line_bounds)
 
     reused_evidence_ids = tuple(evidence_id for _requirement_id, evidence_id in (routing_assessment.exact_reused_review_evidence if routing_assessment else ()))
     reserved_node_ids = _reserved_node_ids(reused_evidence_ids)
@@ -2591,15 +2582,13 @@ def _drop_empty_plan_fields(document: dict[str, Any], fields: tuple[str, ...]) -
             document.pop(name)
 
 
-def graph_plan_digest(plan: GraphPlan) -> str:
-    """Hash a plan without empty optional fields absent from legacy identities."""
+def _plan_digest_document(plan: GraphPlan) -> dict[str, Any]:
+    """Omit optional fields shared by the current and historical digest formats."""
     document = asdict(plan)
     if not plan.independent_review_after_audits:
         document.pop("independent_review_after_audits")
     if plan.review_lifecycle == ReviewLifecycle():
         document.pop("review_lifecycle")
-    elif not plan.review_lifecycle.interleaved_repair_epochs:
-        document["review_lifecycle"].pop("interleaved_repair_epochs")
     _drop_empty_plan_fields(
         document,
         (
@@ -2608,16 +2597,23 @@ def graph_plan_digest(plan: GraphPlan) -> str:
             "pre_review_validation_nodes",
             "software_doi_rechecks",
             "validation_recoveries",
+            "delivery_history",
             "audit_replacements",
             "audit_continuations",
             "review_scope_exclusions",
-            "audit_delta_reviews",
             "validation_exclusions",
             "validation_requirement_bindings",
-            "audit_reuse_transitions",
-            "reuse_source_snapshots",
         ),
     )
+    return document
+
+
+def graph_plan_digest(plan: GraphPlan) -> str:
+    """Hash a plan without empty optional fields absent from legacy identities."""
+    document = _plan_digest_document(plan)
+    if "review_lifecycle" in document and not plan.review_lifecycle.interleaved_repair_epochs:
+        document["review_lifecycle"].pop("interleaved_repair_epochs")
+    _drop_empty_plan_fields(document, ("audit_delta_reviews", "audit_reuse_transitions", "reuse_source_snapshots"))
     return digest_json(document)
 
 
@@ -2625,26 +2621,7 @@ def graph_plan_digest_matches(plan: GraphPlan, digest: str) -> bool:
     """Verify canonical and previously emitted empty-reuse-field representations."""
     if digest == graph_plan_digest(plan):
         return True
-    legacy = asdict(plan)
-    if not plan.independent_review_after_audits:
-        legacy.pop("independent_review_after_audits")
-    if plan.review_lifecycle == ReviewLifecycle():
-        legacy.pop("review_lifecycle")
-    _drop_empty_plan_fields(
-        legacy,
-        (
-            "captured_path_inventory",
-            "commit_handoffs",
-            "pre_review_validation_nodes",
-            "software_doi_rechecks",
-            "validation_recoveries",
-            "audit_replacements",
-            "audit_continuations",
-            "review_scope_exclusions",
-            "validation_exclusions",
-            "validation_requirement_bindings",
-        ),
-    )
+    legacy = _plan_digest_document(plan)
     if digest == digest_json(legacy):
         return True
     if not plan.audit_delta_reviews:
@@ -3503,27 +3480,28 @@ def _validation_ledger_expected_fields(expectation: ValidationEvidenceExpectatio
     )
 
 
+def _validation_command_fields(unit: ValidationUnit) -> dict[str, object]:
+    """Select the command and working directory fields bound to a validation dispatch."""
+    return {"canonical_recipe": unit.canonical_recipe, "commands": unit.commands, "working_directories": unit.working_directories}
+
+
+def _validation_environment_fields(unit: ValidationUnit) -> dict[str, object]:
+    """Select the environment and shared resources bound to a validation dispatch."""
+    return {
+        "allowed_artifacts": [asdict(artifact) for artifact in unit.allowed_artifacts],
+        "artifact_owner": unit.artifact_owner,
+        "environment": unit.environment,
+        "features": unit.features,
+        "isolation_root": unit.isolation_root,
+        "mutation_lock": unit.mutation_lock,
+        "platform": unit.platform,
+        "toolchain": unit.toolchain,
+    }
+
+
 def _validation_coalescing_identity(unit: ValidationUnit) -> str:
-    """Serialize the fields that determine whether validation requests can share an execution."""
-    return json.dumps(
-        {
-            "allowed_artifacts": [asdict(artifact) for artifact in unit.allowed_artifacts],
-            "artifact_owner": unit.artifact_owner,
-            "canonical_recipe": unit.canonical_recipe,
-            "commands": unit.commands,
-            "environment": unit.environment,
-            "features": unit.features,
-            "isolation_root": unit.isolation_root,
-            "mutation_lock": unit.mutation_lock,
-            "platform": unit.platform,
-            "source_state": unit.source_state,
-            "toolchain": unit.toolchain,
-            "working_directories": unit.working_directories,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
+    """Serialize the source, command, and environment identities shown in the validation plan."""
+    return canonical_json({"source_state": unit.source_state, **_validation_command_fields(unit), **_validation_environment_fields(unit)})
 
 
 def _validation_plan_expected_body(expectation: ValidationEvidenceExpectation) -> str:
@@ -3950,23 +3928,12 @@ def repository_review_proof_expectation(plan: GraphPlan, *, source_state: tuple[
 
 def validation_command_identity_digest(unit: ValidationUnit) -> str:
     """Hash the exact command-selection portion of a validator dispatch."""
-    return digest_json({"canonical_recipe": unit.canonical_recipe, "commands": unit.commands, "working_directories": unit.working_directories})
+    return digest_json(_validation_command_fields(unit))
 
 
 def validation_environment_digest(unit: ValidationUnit) -> str:
     """Hash the exact environment and shared-resource validator identity."""
-    return digest_json(
-        {
-            "artifact_owner": unit.artifact_owner,
-            "allowed_artifacts": [asdict(artifact) for artifact in unit.allowed_artifacts],
-            "environment": unit.environment,
-            "features": unit.features,
-            "isolation_root": unit.isolation_root,
-            "mutation_lock": unit.mutation_lock,
-            "platform": unit.platform,
-            "toolchain": unit.toolchain,
-        }
-    )
+    return digest_json(_validation_environment_fields(unit))
 
 
 def validation_evidence_expectation(  # noqa: PLR0913
@@ -4007,17 +3974,19 @@ def _manifest_digest(manifest: ArtifactManifest) -> str:
 
 def create_artifact_manifest(*, manifest_id: str, verifier_id: str, artifacts: Sequence[tuple[str, str, bytes]]) -> ArtifactManifest:
     """Create canonical manifest metadata; acceptance still recomputes every digest."""
-    entries = tuple(
-        ArtifactManifestEntry(
-            evidence_id=evidence_id,
-            artifact_id=artifact_id,
-            artifact_digest=digest_bytes(content),
-            entry_digest=_manifest_entry_digest(evidence_id=evidence_id, artifact_id=artifact_id, artifact_digest=digest_bytes(content)),
+    entries = []
+    for evidence_id, artifact_id, content in artifacts:
+        artifact_digest = digest_bytes(content)
+        entries.append(
+            ArtifactManifestEntry(
+                evidence_id=evidence_id,
+                artifact_id=artifact_id,
+                artifact_digest=artifact_digest,
+                entry_digest=_manifest_entry_digest(evidence_id=evidence_id, artifact_id=artifact_id, artifact_digest=artifact_digest),
+            )
         )
-        for evidence_id, artifact_id, content in artifacts
-    )
     manifest = ArtifactManifest(
-        schema_version=EVIDENCE_SCHEMA_VERSION, manifest_id=manifest_id, verifier_id=verifier_id, entries=entries, manifest_digest="pending"
+        schema_version=EVIDENCE_SCHEMA_VERSION, manifest_id=manifest_id, verifier_id=verifier_id, entries=tuple(entries), manifest_digest="pending"
     )
     return replace(manifest, manifest_digest=_manifest_digest(manifest))
 
@@ -5720,16 +5689,10 @@ def _normalized_repository_paths(values: Sequence[str], *, label: str) -> tuple[
     return normalized
 
 
-def _captured_path_line_bounds_from_document(document: Mapping[str, Any], captured_paths: Sequence[str] | None) -> tuple[tuple[str, int], ...]:
-    """Parse declared maximum addressable lines before independent verification."""
-    raw_bounds = document.get("captured_path_line_bounds")
-    if raw_bounds is None:
-        return ()
-    if captured_paths is None or not isinstance(raw_bounds, Mapping):
-        msg = "captured_path_line_bounds requires captured_paths and a JSON object"
-        raise ValueError(msg)
+def _normalized_line_bounds(pairs: Iterable[tuple[object, object]]) -> tuple[tuple[str, int], ...]:
+    """Normalize and order captured line bounds, rejecting collisions before building the lookup."""
     normalized: dict[str, int] = {}
-    for raw_path, raw_bound in raw_bounds.items():
+    for raw_path, raw_bound in pairs:
         if not isinstance(raw_path, str):
             msg = "captured_path_line_bounds keys must be repository-relative path strings"
             raise ValueError(msg)  # noqa: TRY004 - JSON schema violations use one public ValueError contract.
@@ -5741,11 +5704,24 @@ def _captured_path_line_bounds_from_document(document: Mapping[str, Any], captur
             msg = f"captured_path_line_bounds value for {path} must be a nonnegative integer"
             raise ValueError(msg)
         normalized[path] = raw_bound
-    outside = tuple(sorted(set(normalized) - set(captured_paths)))
+    return tuple(sorted(normalized.items()))
+
+
+def _captured_path_line_bounds_from_document(document: Mapping[str, Any], captured_paths: Sequence[str] | None) -> tuple[tuple[str, int], ...]:
+    """Parse declared maximum addressable lines before independent verification."""
+    raw_bounds = document.get("captured_path_line_bounds")
+    if raw_bounds is None:
+        return ()
+    if captured_paths is None or not isinstance(raw_bounds, Mapping):
+        msg = "captured_path_line_bounds requires captured_paths and a JSON object"
+        raise ValueError(msg)
+    bounds = _normalized_line_bounds(raw_bounds.items())
+    captured = set(captured_paths)
+    outside = [path for path, _ in bounds if path not in captured]
     if outside:
         msg = "captured_path_line_bounds contains paths outside captured_paths: " + ", ".join(outside)
         raise ValueError(msg)
-    return tuple(sorted(normalized.items()))
+    return bounds
 
 
 def _capture_pathspecs_from_document(document: Mapping[str, Any]) -> tuple[str, ...]:
@@ -6451,7 +6427,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repository-root", type=Path, help="trusted repository root used to recapture independent-review source")
     args = parser.parse_args(argv)
     try:
-        document = parse_json_object(args.input.read_bytes())
+        document = read_json_object(args.input)
         bundle_fields = {"lifecycle_input", "materialization_input", "plan", "planning_input", "schema_version"}
         if bundle_fields <= set(document):
             plan_document = document.get("plan")

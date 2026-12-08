@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from review_graph_doi import _canonical_report_path, inspect_canonical_recheck, validate_software_doi_resolution
 from review_graph_integrity import digest_bytes, digest_json
-from review_graph_results import parse_json_object
+from review_graph_results import parse_json_object, read_json_object
 from review_graph_validation_contracts import object_fields
 
 if TYPE_CHECKING:
@@ -174,7 +174,7 @@ def journal_resolutions(plan: GraphPlan, state: dict[str, str], latest: dict[str
         if not isinstance(source, dict) or set(source) != {"metadata_path", "artifact_path"}:
             msg = "invalid canonical DOI journal source"
             raise ValueError(msg)
-        metadata = parse_json_object(Path(source["metadata_path"]).read_bytes())
+        metadata = read_json_object(Path(source["metadata_path"]))
         record = metadata["normalized_record"]
         if (
             digest_json(record) != evidence["normalized_record_digest"]

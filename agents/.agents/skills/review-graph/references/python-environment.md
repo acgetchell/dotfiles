@@ -32,6 +32,13 @@ The artifact reader uses RRT's `ArchiveLimits` for captured TAR listings and
 Cargo archives. The defaults allow 256 MiB stored, 1 GiB expanded, and 100,000
 members. Expanded bytes include TAR headers and padding. An over-limit read
 returns a diagnostic and remains ineligible for reuse.
+
+For a removed regular Git blob, the reader verifies the full object ID and
+displays up to 64 KiB of the original bytes. Larger objects produce a base64
+prefix with `truncated: true` and `total_bytes`. Record the display limit when
+it prevents a complete inspection. Compiler replay verifies the full object
+against its comparison commit and mode without rendering the prefix.
+
 Capture, bootstrap, and the helper probe check these APIs before setup or fanout;
 an incompatible helper reports the documented replacement pin. Create a new
 helper before a new run; never upgrade an existing frozen run in place.

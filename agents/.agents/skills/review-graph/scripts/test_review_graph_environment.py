@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from review_graph_environment import ORIGIN_FILE, REQUIRED_APIS, STANDALONE_HELPER_VERSION, capture_python_origin
 from review_graph_session import freeze_runtime
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 SCRIPTS = Path(__file__).resolve().parent
 VERSION = "0.2.3"
@@ -239,7 +239,7 @@ def test_package_origin_shadowing_is_rejected(tmp_path: Path, monkeypatch: pytes
 
 @pytest.mark.parametrize("wrong_version", [False, True])
 def test_bootstrap_checks_origin_before_fanout_and_preserves_flags(tmp_path: Path, wrong_version: bool) -> None:
-    _git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     capture_path, input_path, output = (tmp_path / name for name in ("capture.json", "input.json", "bootstrap.json"))
     capture_path.write_text(json.dumps(capture))
     input_path.write_text(json.dumps(template))
@@ -326,7 +326,7 @@ def _assert_markdown_pin(python: Path, repository: Path, environment: dict[str, 
 @pytest.mark.parametrize("supported", [True, False])
 def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path: Path, supported: bool) -> None:
     """Install the documented registry package from the cache populated by locked setup."""
-    _git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     uv = shutil.which("uv")
     assert uv is not None
     cache = os.environ.get("UV_CACHE_DIR")

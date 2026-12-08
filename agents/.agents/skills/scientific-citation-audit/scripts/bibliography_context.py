@@ -142,13 +142,6 @@ class InlineLink:
 
 
 @dataclass(frozen=True, slots=True)
-class CitationClaims:
-    """Visible identity and pointer text derived from retained source context."""
-
-    text: str
-
-
-@dataclass(frozen=True, slots=True)
 class _LinkMatch:
     start: int
     end: int
@@ -670,17 +663,17 @@ def replace_html_breaks(text: str) -> str:
     return "".join([*parts, text[start:]])
 
 
-def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDefinition, ...]) -> CitationClaims:
+def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDefinition, ...], *, masked_entry: str | None = None) -> str:
     """Derive citation claims separately from raw source and hidden identifiers."""
     for definition in parsed:
         if definition.start <= doi_idx < definition.end:
-            return CitationClaims(definition.title)
-    text = mask_images(collect_entry(lines, doi_idx, parsed), parsed, include_links=True)
+            return definition.title
+    text = masked_entry if masked_entry is not None else mask_images(collect_entry(lines, doi_idx, parsed), parsed, include_links=True)
     matches = (match for match in _link_matches(text, _definition_destinations(parsed)) if not match.image)
     for match in sorted(matches, key=lambda match: match.start, reverse=True):
         visible = text[match.start + 1 : match.start + 1 + len(match.text)]
         text = text[: match.start] + visible + text[match.end :]
-    return CitationClaims(text)
+    return text
 
 
 def publication_years(entry: str, doi: str) -> tuple[str, ...]:

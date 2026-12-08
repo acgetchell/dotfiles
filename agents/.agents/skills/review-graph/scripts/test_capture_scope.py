@@ -234,6 +234,24 @@ def test_baseline_capture_retains_staged_deletions(tmp_path: Path) -> None:
     assert captured_head_changes(git, repo, capture) == ("removed.txt",)
 
 
+def test_baseline_uses_staged_bounds_only_when_head_and_worktree_have_no_source(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tracked = repo / "tracked.md"
+    draft = repo / "draft.md"
+    tracked.write_bytes(b"original\n")
+    _commit_all(repo)
+    for path in (tracked, draft):
+        path.write_bytes(b"```python\npass\n```\n")
+        _git(repo, "add", path.name)
+        path.unlink()
+    manifest = _capture(repo, "baseline")
+    assert manifest["captured_scope_paths"] == ["draft.md", "tracked.md"]
+    assert manifest["captured_path_line_bounds"] == {"draft.md": 3, "tracked.md": 1}
+    assert manifest["captured_python_example_paths"] == ["draft.md"]
+    assert manifest["repository_path_fingerprints"] == {"draft.md": "absent", "tracked.md": "absent"}
+
+
 def test_path_boundary_excludes_unrelated_changes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
@@ -523,6 +541,31 @@ def test_branch_capture_keeps_staged_and_committed_edits_hidden_by_worktree(tmp_
     manifest = _capture(repo, "branch", "--base", base)
     assert manifest["captured_scope_paths"] == [committed.name, staged.name]
     assert manifest["captured_path_line_bounds"] == {committed.name: 3, staged.name: 2}
+
+
+@pytest.mark.parametrize("mode", ["baseline", "branch", "staged", "worktree"])
+def test_capture_rechecks_membership_after_the_last_content_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    (repo / "first.py").write_bytes(b"first = 1\n")
+    git = shutil.which("git") or "git"
+    base = "HEAD" if mode == "branch" else None
+    fingerprint = capture_scope._worktree_fingerprint
+
+    def create_during_confirmation(**kwargs: Any) -> str:
+        result = fingerprint(**kwargs)
+        if "path_fingerprints" not in kwargs:
+            (repo / "second.py").write_bytes(b"second = 2\n")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture_scope, "_worktree_fingerprint", create_during_confirmation)
+        with pytest.raises(RuntimeError, match="path membership changed"):
+            _scope_data(git, repo, mode, base, ())
+    stable = _scope_data(git, repo, mode, base, ())
+    assert stable["repository_selection_paths"] == ["first.py", "second.py"]
+    assert stable["captured_scope_paths"] == ([] if mode == "staged" else ["first.py", "second.py"])
 
 
 @pytest.mark.parametrize("mode", ["branch", "staged"])

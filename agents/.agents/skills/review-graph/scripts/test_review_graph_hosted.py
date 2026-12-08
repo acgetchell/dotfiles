@@ -12,7 +12,7 @@ from review_graph_reuse import source_snapshot
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _prepare_fixture_timing, _run_test_git
 from test_support_review_graph_capture import _commit_all, _git, _init_repo
 from test_support_review_graph_evidence import _save, _validation_payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _captured_baseline_repository
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     ],
 )
 def test_hosted_coverage_preserves_outcomes_and_source_gap(tmp_path: Path, mutation: str, status: str, conclusion: str, expected_status: str) -> None:
-    git, repository, _template, initial, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, initial = _captured_baseline_repository(tmp_path)
     if mutation == "dirty":
         (repository / "tool.py").write_text("value = 2\n")
     elif mutation == "untracked":
@@ -72,7 +72,7 @@ def test_unstructured_hosted_observation_cannot_claim_delivered_coverage() -> No
 
 
 def test_delivery_capture_can_bind_hosted_results_without_an_evidence_snapshot(tmp_path: Path) -> None:
-    _git, _repository, _template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, _repository, capture = _captured_baseline_repository(tmp_path)
     state = source_snapshot(capture).source_state
     snapshot = runtime._delivery_snapshot({"delivery_capture": capture, "source_state": list(state)}, [])
     assert snapshot == source_snapshot(capture)
@@ -129,7 +129,7 @@ def test_hosted_coverage_compares_submodules_and_paths_outside_review_scope(tmp_
 
 @pytest.mark.parametrize("dirty", [False, True])
 def test_delivery_reports_baseline_result_and_outstanding_repair_ci(tmp_path: Path, dirty: bool) -> None:
-    git, repository, template, baseline, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, baseline = _baseline_planning_inputs(tmp_path)
     if dirty:
         (repository / "tool.py").write_text("value = 2\n")
     capture = _scope_data(git, repository, "baseline", None, ())

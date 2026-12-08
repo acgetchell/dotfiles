@@ -1849,6 +1849,26 @@
         }
       }
     },
+    "verify-post-handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_store", "dispatches_path", "journal_path", "plan", "source_state", "previous_capture", "new_capture", "verification_request", "post_handoff_changes"],
+      "properties": {
+        "artifact_store": {"type": "string", "minLength": 1},
+        "dispatches_path": {"type": "string", "minLength": 1},
+        "journal_path": {"type": "string", "minLength": 1},
+        "routing_catalog_path": {"type": "string", "minLength": 1},
+        "plan": {"type": "object"},
+        "source_state": {"$ref": "#/$defs/sourceState"},
+        "previous_capture": {"type": "object"},
+        "new_capture": {"type": "object"},
+        "external_metadata_transitions": {"type": "array", "items": {"type": "object"}},
+        "verification_request": {"type": "string", "minLength": 1},
+        "post_handoff_changes": {"type": "string", "minLength": 1},
+        "staging_attribution": {"type": "string", "minLength": 1},
+        "maintainer_reported_ci": {"type": "string", "minLength": 1}
+      }
+    },
     "resume-after-external-source": {
       "type": "object",
       "additionalProperties": false,

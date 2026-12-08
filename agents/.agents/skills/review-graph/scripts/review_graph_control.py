@@ -5,11 +5,13 @@ import json
 import os
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from review_graph_files import fsync_directory, open_regular_file, publish_bytes_once
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, RunControlBinding
 
@@ -18,24 +20,28 @@ if TYPE_CHECKING:
     from typing import BinaryIO
 
 
+_PREPARING_GENERATION: ContextVar[RunControlBinding | None] = ContextVar("preparing_review_generation", default=None)
+
+
+@contextmanager
+def preparing_generation(binding: RunControlBinding) -> Generator[None]:
+    """Materialize a child under its parent's admission lock before committing its marker."""
+    verify_run_control(binding, pending_generation=True)
+    token = _PREPARING_GENERATION.set(binding)
+    try:
+        yield
+    finally:
+        _PREPARING_GENERATION.reset(token)
+
+
 @contextmanager
 def open_control_file(path: Path) -> Generator[BinaryIO]:
     """Open a canonical regular path, including its ancestor boundary."""
     if not path.is_absolute() or path.resolve() != path:
         msg = f"run control path must not traverse symlinks: {path}"
         raise ValueError(msg)
-    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            msg = f"run control path must be a regular file: {path}"
-            raise ValueError(msg)
-        stream = os.fdopen(descriptor, "rb")
-        descriptor = -1
-        with stream:
-            yield stream
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+    with open_regular_file(path, requirement="run control path must be a regular file") as stream:
+        yield stream
 
 
 def read_control_file(path: Path) -> bytes:
@@ -51,33 +57,11 @@ def _write_control_file(path: Path, document: dict[str, Any]) -> ControlReferenc
     """
     content = (canonical_json(document) + "\n").encode()
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(prefix=".control.", dir=path.parent)
-    temporary = Path(name)
-    created = False
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fchmod(stream.fileno(), 0o444)
-            os.fsync(stream.fileno())
-        try:
-            path.hardlink_to(temporary)
-            created = True
-        except FileExistsError:
-            if read_control_file(path) != content:
-                msg = f"refusing to overwrite non-identical run control identity: {path}"
-                raise ValueError(msg) from None
-        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-    except OSError, ValueError:
-        if created:
-            path.unlink(missing_ok=True)
-        raise
-    finally:
-        temporary.unlink(missing_ok=True)
+    with publish_bytes_once(path, content, mode=0o444) as created:
+        if not created and read_control_file(path) != content:
+            msg = f"refusing to overwrite non-identical run control identity: {path}"
+            raise ValueError(msg)
+        fsync_directory(path.parent)
     return ControlReference(str(path), digest_bytes(content))
 
 
@@ -157,7 +141,7 @@ def verify_run_control(
     if type(generation.get("ordinal")) is not int or generation["ordinal"] < 0:
         msg = "run control generation requires a nonnegative ordinal"
         raise ValueError(msg)
-    if generation["parent"] is not None and not pending_generation:
+    if generation["parent"] is not None and not pending_generation and binding != _PREPARING_GENERATION.get():
         parent = ControlReference.from_document(generation["parent"])
         prior = _reference_document(parent)
         marker = Path(parent.path).with_suffix(".extension.json")
@@ -195,7 +179,9 @@ def control_marker_paths(binding: RunControlBinding) -> tuple[Path, Path]:
     return Path(binding.identity.path).with_name("user-stop.json"), Path(binding.generation.path).with_suffix(".stop.json")
 
 
-def extend_run_control(binding: RunControlBinding, policy: dict[str, Any], *, parent_result: str | None) -> RunControlBinding:
+def extend_run_control(
+    binding: RunControlBinding, policy: dict[str, Any], *, parent_result: str | None, verification_request: str | None = None
+) -> RunControlBinding:
     """Issue an explicitly extended generation while retaining root stop authority."""
     original = verify_run_control(binding)
     generation = {
@@ -204,6 +190,7 @@ def extend_run_control(binding: RunControlBinding, policy: dict[str, Any], *, pa
         "ordinal": original["ordinal"] + 1,
         "parent": asdict(binding.generation),
         "parent_result": parent_result,
+        **({"verification_request": verification_request} if verification_request is not None else {}),
         "policy": {key: value for key, value in policy.items() if key != "run_control"},
     }
     name = "generation-" + digest_json(generation)[7:23] + ".json"
@@ -212,11 +199,19 @@ def extend_run_control(binding: RunControlBinding, policy: dict[str, Any], *, pa
 
 
 @contextmanager
-def run_control_lock(binding: RunControlBinding | None) -> Generator[None]:
-    """Order terminal publication and admission across every journal of the run."""
+def run_control_lock(binding: RunControlBinding | None, *, journal: Path | None = None) -> Generator[None]:
+    """Order admission across the run and optionally freeze one journal while changing control."""
     verify_run_control(binding)
     binding = require_run_control(binding)
-    path = Path(binding.identity.path).with_name("admission.lock")
+    admission = Path(binding.identity.path).with_name("admission.lock")
+    journal_lock = _exclusive_regular_lock(journal.with_name(journal.name + ".lock")) if journal is not None else nullcontext()
+    with _exclusive_regular_lock(admission), journal_lock:
+        yield
+
+
+@contextmanager
+def _exclusive_regular_lock(path: Path) -> Generator[None]:
+    """Lock at a stable file identity without following symlinks or blocking on special files."""
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.close(descriptor)

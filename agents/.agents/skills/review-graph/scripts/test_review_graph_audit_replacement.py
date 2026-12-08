@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import review_graph_runtime as runtime
+from review_graph_plan import graph_plan_digest
 from test_support_review_graph import _late_handoff_replan, _prepare_all_fixture_timing, _publish
 from test_support_review_graph_evidence import _compact_audit_payload
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _continuation_fixture
@@ -174,7 +175,7 @@ def test_replacement_rejects_symlinked_history_before_writing(tmp_path: Path) ->
         "requirement_ids": old["dispatch"]["requirement_ids"],
         "reason": request["reason"],
         "source_state": request["source_state"],
-        "previous_plan_digest": runtime._plan_digest(plan),
+        "previous_plan_digest": graph_plan_digest(plan),
         "previous_journal_head": head,
         "invalidated_evidence_id": accepted["evidence"]["evidence_id"],
     }

@@ -121,12 +121,11 @@ def _fixture(root: Path, *, reduced: bool) -> dict[str, Any]:
 
 
 def _read_context(context: dict[str, Any]) -> dict[str, bytes]:
-    """Reassemble each instruction file from the chunks referenced by its manifest."""
+    """Reassemble every file using only the chunk inventory exposed to the worker."""
     reference = context["manifest"]
-    manifest = json.loads(Path(reference["path"]).read_bytes())
     return {
-        item["path"]: b"".join(read_chunk(Path(reference["path"]), reference["digest"], item["path"], index) for index in range(len(item["chunks"])))
-        for item in manifest["files"]
+        item["path"]: b"".join(read_chunk(Path(reference["path"]), reference["digest"], item["path"], index) for index in range(item["chunk_count"]))
+        for item in context["chunk_counts"]
     }
 
 
@@ -221,7 +220,9 @@ def test_bounded_reader_is_lossless_and_rejects_changed_identities(tmp_path: Pat
     path = tmp_path / "unicode.md"
     original = ("Scientific λ🙂 " * 4000 + "\nlast line").encode()
     path.write_bytes(original)
-    context, writes = instruction_context((str(path),), tmp_path)
+    empty = tmp_path / "z-empty.md"
+    empty.touch()
+    context, writes = instruction_context((str(empty), str(path), str(path)), tmp_path)
     for target, content in writes.items():
         target.write_bytes(content)
     reference = context["manifest"]
@@ -229,7 +230,9 @@ def test_bounded_reader_is_lossless_and_rejects_changed_identities(tmp_path: Pat
     chunks = manifest["files"][0]["chunks"]
     assert all(end - start <= CHUNK_BYTES for start, end in chunks)
     if damage is None:
-        assert _read_context(context)[str(path)] == original
+        assert len(chunks) > 1
+        assert context["chunk_counts"] == [{"path": str(path), "chunk_count": len(chunks)}, {"path": str(empty), "chunk_count": 0}]
+        assert _read_context(context) == {str(path): original, str(empty): b""}
         assert all(original[start:end].decode("utf-8") for start, end in chunks)
         return
     target = path if damage == "live" else Path(manifest["files"][0]["snapshot_path"] if damage == "snapshot" else reference["path"])

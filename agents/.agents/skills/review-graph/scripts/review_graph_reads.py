@@ -44,6 +44,31 @@ _SED_RANGE = r"[1-9][0-9]*(?:,[1-9][0-9]*)?p"
 _SED_PRINT = re.compile(rf"(?:{_SED_RANGE};)*(?:{_SED_RANGE}|[1-9][0-9]*,\$p)")
 
 
+def ledger_commands(entry: str) -> list[str]:
+    """Split independent commands at unquoted newlines, preserving the original shell text."""
+    if "\n" not in entry:
+        return [entry] if entry.strip() else []
+    commands = []
+    start = 0
+    quote = ""
+    escaped = False
+    for index, char in enumerate(entry):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in {"'", '"'}:
+            quote = char
+        elif char == "\n":
+            commands.append(entry[start:index])
+            start = index + 1
+    commands.append(entry[start:])
+    return [command for command in commands if command.strip()]
+
+
 def shell_words(command: str) -> list[str] | None:
     """Reject substitution, compounds, redirects and ambiguous shell syntax."""
     if "\n" in command or "\r" in command:
@@ -134,7 +159,7 @@ def source_read_operands(command: str) -> tuple[str, ...] | None:
     newlines, continuations, shell control flow and mixed protocol commands fail
     closed. The original execution remains one immutable ledger entry.
     """
-    lines = [line for line in command.split("\n") if line.strip()]
+    lines = ledger_commands(command)
     if not lines:
         return None
     operands = [_single_source_read_operands(line) for line in lines]
@@ -147,7 +172,7 @@ def bound_read_operands(command: str, protocol_commands: tuple[str, ...] | list[
     """Retain reader dependencies inside an entirely compiler-classified execution."""
     if command not in protocol_commands:
         return source_read_operands(command) or ()
-    return tuple(path for line in command.split("\n") for path in source_read_operands(line) or ())
+    return tuple(path for line in ledger_commands(command) for path in _single_source_read_operands(line) or ())
 
 
 def _single_source_read_operands(command: str) -> tuple[str, ...] | None:  # noqa: C901, PLR0912, PLR0911 - finite command grammars fail closed.

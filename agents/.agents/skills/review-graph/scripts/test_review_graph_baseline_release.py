@@ -15,12 +15,12 @@ from review_graph_schema import require_schema
 from review_graph_starter import RELEASE_EXAMPLE, STARTER_SCHEMA, main as prepare_main, starter_template
 from test_support_review_graph import _prepare_all_fixture_timing, _run_test_git
 from test_support_review_graph_evidence import _accept, _compact_audit_payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry
+from test_support_review_graph_lifecycle import _baseline_repository, _compile_repair_fixture_entry
 
 
 def _setup(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Materialize a review of the temporary repository and retain the sizes of its on-disk artifacts."""
-    git, repository, _template, _capture, _plan = _baseline_mutation_fixture(tmp_path, instructions=True)
+    git, repository = _baseline_repository(tmp_path, instructions=True)
     for path, content in {
         "state.rs": "pub fn square(value: f64) -> f64 { value * value }\n",
         "untouched.rs": "pub fn identity(value: f64) -> f64 { value }\n",

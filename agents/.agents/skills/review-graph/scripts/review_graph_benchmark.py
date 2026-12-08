@@ -3,7 +3,6 @@
 import argparse
 import io
 import json
-import shutil
 import statistics
 import subprocess
 import sys
@@ -12,11 +11,12 @@ import tempfile
 import time
 from contextlib import redirect_stdout
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import review_graph_runtime as runtime
-from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes
+from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes, run_git_bytes
 from review_graph_independent import CHECK_LABELS, render_independent_payload
 from review_graph_integrity import digest_bytes
 from review_graph_metrics import projected_waves, source_demand
@@ -35,14 +35,17 @@ from review_graph_plan import (
 
 if TYPE_CHECKING:
     import types
+    from collections.abc import Callable
+
+    from review_graph_plan import GraphPlan
 
 RUNTIME_PATH = Path(runtime.__file__).resolve()
 RUNTIME_INPUT_SCHEMA = RUNTIME_PATH.parents[1] / "references/schemas/runtime-operation-inputs-v1.schema.json"
 BASELINE_REF = "da0e045d420a890d53a1e0993a0ecdfee5057c72"
 
 
-def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
-    """Write a mixed Python, tooling, and documentation fixture and return its dispatch plan."""
+def prepare_benchmark_fixture(root: Path, *, scale: int = 1) -> tuple[dict[str, Any], Callable[[], GraphPlan]]:
+    """Prepare the replay document and bind the same planner inputs for repeated measurements."""
     if scale < 1:
         msg = "fixture scale must be positive"
         raise ValueError(msg)
@@ -139,7 +142,8 @@ def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
         overrides=document["routing_overrides"],
         change_target=document["change_target"],
     )
-    plan = plan_graph(
+    build_plan = partial(
+        plan_graph,
         review_requirements_from_routing(catalog, decisions),
         validation_requirements_from_document(document, root),
         synthesis_nodes_from_routing(catalog, decisions),
@@ -149,14 +153,21 @@ def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
         captured_path_line_bounds=tuple(document["captured_path_line_bounds"].items()),
         repository_root=root,
     )
-    return {
-        "plan": json.loads(json.dumps(asdict(plan))),
+    dispatch = {
+        "plan": json.loads(json.dumps(asdict(build_plan()))),
         "source_state": state,
         "repository_root": str(root),
         "authorization": "review-only",
         "state_verification_command": "synthetic-fixture-identity",
         "concurrent_worker_limit": 4,
     }
+    return dispatch, build_plan
+
+
+def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
+    """Write a mixed Python, tooling, and documentation fixture and return its dispatch plan."""
+    dispatch, _build_plan = prepare_benchmark_fixture(root, scale=scale)
+    return dispatch
 
 
 def _snapshot_baseline(skill: Path, ref: str, destination: Path) -> str:
@@ -164,15 +175,14 @@ def _snapshot_baseline(skill: Path, ref: str, destination: Path) -> str:
     if not ref or ref.startswith("-"):
         msg = "baseline-ref must be a nonempty Git revision, not an option"
         raise ValueError(msg)
-    git = shutil.which("git")
-    if git is None:
-        msg = "benchmark comparison requires Git to read the baseline runtime"
-        raise ValueError(msg)
-
+    directory = ("-C", str(skill.resolve()))
     try:
-        commit = run_command_bytes(git, ("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"), cwd=skill).stdout.decode("ascii").strip()
-        archive = run_command_bytes(git, ("archive", "--format=tar", commit, "scripts", "references", ":(exclude)scripts/test_*.py"), cwd=skill).stdout
-    except (ExecutableNotFoundError, OSError, subprocess.SubprocessError) as error:
+        commit = run_git_bytes((*directory, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")).stdout.decode("ascii").strip()
+        archive = run_git_bytes((*directory, "archive", "--format=tar", commit, "scripts", "references", ":(exclude)scripts/test_*.py")).stdout
+    except ExecutableNotFoundError as error:
+        msg = "benchmark comparison requires Git to read the baseline runtime"
+        raise ValueError(msg) from error
+    except (OSError, subprocess.SubprocessError) as error:
         msg = f"cannot read benchmark baseline {ref} from local Git history: {format_exception_diagnostics(error)}"
         raise ValueError(msg) from error
     destination.mkdir()
