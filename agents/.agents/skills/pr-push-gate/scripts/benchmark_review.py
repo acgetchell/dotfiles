@@ -26,6 +26,8 @@ import subprocess
 import sys
 with open(sys.argv[1], "wb") as stdout, open(sys.argv[2], "wb") as stderr:
     result = subprocess.run(sys.argv[3:], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+    if result.returncode < 0:
+        stderr.write(f"Review process terminated by signal {-result.returncode}.\\n".encode())
 raise SystemExit(result.returncode)
 """
 

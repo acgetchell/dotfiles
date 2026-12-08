@@ -79,13 +79,13 @@ class SourceDiscovery:
             raise ValueError(msg)
 
 
-def discovery_context(dispatch: dict[str, Any]) -> dict[str, Any] | None:
+def discovery_context(dispatch: dict[str, Any], *, current_state: tuple[str, str, str] | None = None) -> dict[str, Any] | None:
     """Supply the bound command before workers choose discovery operations."""
     before = dispatch.get("audit_observations", {}).get("before")
     if before is None:
         return None
     return {
-        "command": runtime_command(Path(__file__), "--capture", before["capture_path"], "--source-state", ",".join(dispatch["source_state"])),
+        "command": runtime_command(Path(__file__), "--capture", before["capture_path"], "--source-state", ",".join(current_state or dispatch["source_state"])),
         "capture_path": before["capture_path"],
         "policy": (
             "Run audit_observations.before.capture_command first. Append --path <literal repository-relative root> (repeatable) "
@@ -113,6 +113,26 @@ def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...]
         raise ValueError(msg)
     query = SourceDiscovery(paths or (".",), globs, ())
     return SourceDiscovery(query.paths, query.globs, query.select(snapshot)), digest
+
+
+def reader_state(dispatch: dict[str, Any], encoded: str) -> tuple[str, str, str]:
+    """Accept an issued reader command only for the original or a verified successor state."""
+    from review_graph_reuse import metadata_states, metadata_transition  # noqa: PLC0415 - source identity stores discovery dependencies.
+
+    match dispatch["source_state"]:
+        case [str() as scope, str() as worktree, str() as repository]:
+            origin = (scope, worktree, repository)
+        case _:
+            msg = "reader dispatch requires three source fingerprints"
+            raise ValueError(msg)
+    if ",".join(origin) == encoded:
+        return origin
+    transitions = tuple(metadata_transition(item) for item in dispatch.get("external_metadata_transitions", ()))
+    for state in metadata_states(origin, transitions)[1:]:
+        if ",".join(state) == encoded:
+            return state
+    msg = "reader command source state is outside the dispatch metadata chain"
+    raise ValueError(msg)
 
 
 def _selectors(args: list[str]) -> SourceDiscovery | None:
@@ -172,7 +192,7 @@ def bind_discovery(command: str, dispatch: dict[str, Any]) -> tuple[SourceDiscov
     if not isinstance(capture_path, str):
         msg = "source discovery capture_path must be a string"
         raise TypeError(msg)
-    query, digest = load_discovery(Path(capture_path), tuple(dispatch["source_state"]), selectors.paths, selectors.globs)
+    query, digest = load_discovery(Path(capture_path), reader_state(dispatch, context["command"][-1]), selectors.paths, selectors.globs)
     return query, (capture_path, digest)
 
 

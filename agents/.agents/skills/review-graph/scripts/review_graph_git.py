@@ -131,19 +131,26 @@ def _inherited_metadata_context(record: dict[str, Any], root: PurePosixPath) -> 
     if not units:
         return None
     original = context.get("original_git_context", {})
-    declared = {root / path for unit in context["units"] for path in (*unit["owned_paths"], *unit["dependency_paths"])}
-    inherited = {root / path for unit in units for path in (*unit["owned_paths"], *unit["dependency_paths"])}
+    rechecked = rechecked_only_paths(context["units"], root)
     return {
         **original,
         **(
-            {"artifact_reads": [proof for proof in original["artifact_reads"] if root / proof["path"] in inherited or root / proof["path"] not in declared]}
-            if "artifact_reads" in original
-            else {}
+            {"artifact_reads": [proof for proof in original["artifact_reads"] if root / proof["path"] not in rechecked]} if "artifact_reads" in original else {}
         ),
         "evidence_id": context["evidence_id"],
         "files_inspected": sorted({*unit["owned_paths"] for unit in units}),
         "nearby_contract_owners": sorted({*unit["dependency_paths"] for unit in units}),
     }
+
+
+def rechecked_only_paths(units: Sequence[dict[str, Any]], root: PurePosixPath) -> set[PurePosixPath]:
+    """Identify dependencies exclusive to fresh units, keeping shared and unassigned reads."""
+    rechecked: set[PurePosixPath] = set()
+    inherited: set[PurePosixPath] = set()
+    for unit in units:
+        selected = inherited if unit["disposition"] == "reused" else rechecked
+        selected.update(root / path for path in (*unit["owned_paths"], *unit["dependency_paths"]))
+    return rechecked - inherited
 
 
 def _artifact_blockers(record: dict[str, Any], transition: MetadataTransition) -> list[dict[str, str]]:

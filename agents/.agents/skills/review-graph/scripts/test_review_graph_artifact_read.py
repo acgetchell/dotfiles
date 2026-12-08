@@ -17,9 +17,10 @@ from typing import Any, cast
 import pytest
 from capture_scope import _scope_data
 from research_repo_tools.process import run_command_bytes
-from review_graph_artifact_read import ArtifactRead, artifact_command, bind_artifact_read, inspect_artifact, main as artifact_main
+from review_graph_artifact_read import ArtifactRead, _archive_members, artifact_command, bind_artifact_read, inspect_artifact, main as artifact_main
 from review_graph_bootstrap import _capture_command, bootstrap_document
-from review_graph_coverage import coverage_decisions
+from review_graph_coverage import coverage_decisions, merge_artifact_reads
+from review_graph_discovery import bind_discovery
 from review_graph_eligibility import reuse_eligibility
 from review_graph_git import metadata_audit_blockers
 from review_graph_integrity import digest_bytes
@@ -31,6 +32,7 @@ from review_graph_scope import capture_summary
 from review_graph_views import execution_view_bytes
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _json_plan, _run_test_git
 from test_support_review_graph_evidence import _accept, _payload
+from test_support_review_graph_handoffs import _staging_fixture
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
 
 
@@ -81,6 +83,50 @@ def test_archive_and_removed_blob_bind_distinct_source_inputs(tmp_path: Path) ->
             (root / path).unlink()
     for tail in (["extract", "run.tar.gz"], ["archive-list", "../outside.tar"], ["archive-list", "LICENSE"]):
         assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join([*prefix, *tail])]}).commands
+
+
+def test_listing_rejects_repeated_member_offsets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    archive_path = tmp_path / "fixture.tar.gz"
+    _archive(archive_path, "member.txt", b"contents")
+    with tarfile.open(archive_path) as archive:
+        member = archive.getmember("member.txt")
+        monkeypatch.setattr(tarfile.TarFile, "__iter__", lambda _archive: iter((member, member)))
+        members = _archive_members(archive)
+        assert next(members) is member
+        with pytest.raises(tarfile.ReadError, match="header offset"):
+            next(members)
+
+
+def test_materialized_readers_use_the_verified_post_staging_capture(tmp_path: Path) -> None:
+    _, root, request, _, _ = _staging_fixture(tmp_path, staging="deletion", mode="branch")
+    origin, current = request["previous_capture"], request["new_capture"]
+    transition = {"before": origin, "after": current}
+    entries = materialize_dispatches(
+        {
+            "plan": request["plan"],
+            "source_state": request["source_state"],
+            "external_metadata_transitions": [transition],
+            "repository_root": str(root),
+            "authorization": "review-and-fix",
+            "state_verification_command": _capture_command(origin),
+            "artifact_store": str(tmp_path / "after-staging"),
+        }
+    )
+    dispatch = next(entry["dispatch"] for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "audit")
+    Path(dispatch["audit_observations"]["before"]["capture_path"]).write_text(json.dumps(current))
+    assert dispatch["source_state"] == list(source_snapshot(origin).source_state)
+    discovery = dispatch["source_discovery"]["command"]
+    assert discovery[-1] == ",".join(source_snapshot(current).source_state)
+    bound = bind_discovery(shlex.join([*discovery, "--glob", "*.py"]), dispatch)
+    assert bound is not None
+    assert bound[0].selected_paths == ("tool.py",)
+    command = [*dispatch["artifact_read_command"], "removed-blob", "LICENSE"]
+    assert "unchanged baseline fixture" in json.loads(run_command_bytes(command[0], command[1:]).stdout)["result"]
+    assert bind_artifact_read(shlex.join(command), dispatch) is not None
+    disconnected = {**dispatch, "external_metadata_transitions": []}
+    assert bind_artifact_read(shlex.join(command), disconnected) is None
+    with pytest.raises(ValueError, match="outside the dispatch metadata chain"):
+        bind_discovery(shlex.join(discovery), disconnected)
 
 
 def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> None:
@@ -492,3 +538,7 @@ def test_archive_dependency_rechecks_only_its_coverage_units(tmp_path: Path, *, 
     }
     blockers = metadata_audit_blockers({"coverage_reuse": context}, staging, fresh_current=True)
     assert [blocker["path"] for blocker in blockers] == ([] if assigned else [archive.name])
+    fresh_prefix = artifact_command(_dispatch(tmp_path, _scope_data(git, root, "baseline", None, ())))
+    fresh, _, _ = inspect_artifact(fresh_prefix[-3], fresh_prefix[-1], "archive-list", archive.name)
+    assert fresh != proof
+    assert merge_artifact_reads((fresh,), (proof,), context, str(root)) == ((fresh,) if assigned else (fresh, proof))

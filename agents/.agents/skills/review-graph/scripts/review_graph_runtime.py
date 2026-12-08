@@ -56,6 +56,7 @@ from review_graph_coverage import (
     coverage_decisions,
     coverage_diagnostics,
     coverage_execution_view,
+    merge_artifact_reads,
     reused_dependency_paths,
     reused_paths,
     validate_coverage_units,
@@ -1047,7 +1048,8 @@ def _compiled_audit_inputs(dispatch: dict[str, Any], payload: dict[str, Any]) ->
         if isinstance(original, ReviewEvidenceExpectation) and original.audit_input_identity is not None:
             runtime_inputs = tuple(sorted(set(runtime_inputs) | set(original.audit_input_identity.runtime_inputs)))
             discoveries = tuple(dict.fromkeys((*discoveries, *original.audit_input_identity.source_discoveries)))
-            artifact_reads = tuple(dict.fromkeys((*artifact_reads, *original.audit_input_identity.artifact_reads)))
+            if previous_reads := original.audit_input_identity.artifact_reads:
+                artifact_reads = merge_artifact_reads(artifact_reads, previous_reads, context, dispatch["repository_root"])
     instruction_paths = _text_list(dispatch, "instruction_paths")
     instruction_digests = tuple((path, _file_identity_digest(path)) for path in instruction_paths)
     if "instruction_digests" in dispatch and instruction_digests != _string_pairs(dispatch, "instruction_digests"):
@@ -4578,7 +4580,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             raise ValueError(msg)
         if planned_states:
             source_state = planned_states.pop()
-    _current_metadata_state({**document, "source_state": list(source_state)})
+    current_state = _current_metadata_state({**document, "source_state": list(source_state)})
     _verified_reused_sources(plan, source_state)
     repository_root_path = Path(_required_text(document, "repository_root"))
     if not repository_root_path.is_absolute() or not repository_root_path.is_dir():
@@ -4813,7 +4815,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         if node.mode in {"audit", "independent-review"}:
             if observations := audit_observations(common, worker_payload_contract_path):
                 common["audit_observations"] = observations
-                common["source_discovery"] = discovery_context(common)
+                common["source_discovery"] = discovery_context(common, current_state=current_state)
                 common["artifact_read_command"] = artifact_command(common)
             common["fresh_context_forbidden_artifacts"] = sorted(
                 {

@@ -3,13 +3,16 @@
 from contextlib import suppress
 from dataclasses import asdict
 from pathlib import PurePosixPath
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from review_graph_git import intervening_metadata_blockers
+from review_graph_git import intervening_metadata_blockers, rechecked_only_paths
 from review_graph_instruction_delta import effective_units, instruction_delta_candidate
 from review_graph_integrity import canonical_json, digest_json
 from review_graph_read_provenance import normalized_read_provenance
 from review_graph_reuse import AuditInputIdentity, AuditReuseTransition, ReuseInputError, ReviewSourceSnapshot, verify_reuse_inputs
+
+if TYPE_CHECKING:
+    from review_graph_artifact_read import ArtifactRead
 
 
 def coverage_execution_view(context: dict[str, Any], reference: dict[str, str]) -> dict[str, Any]:
@@ -275,6 +278,13 @@ def reused_dependency_paths(context: dict[str, Any] | None) -> tuple[str, ...]:
     if context is None:
         return ()
     return tuple(sorted({cast("str", path) for unit in effective_units(context) if unit["disposition"] == "reused" for path in unit["dependency_paths"]}))
+
+
+def merge_artifact_reads(current: tuple[ArtifactRead, ...], previous: tuple[ArtifactRead, ...], context: dict[str, Any], root: str) -> tuple[ArtifactRead, ...]:
+    """Combine fresh reads with proofs supporting the units this audit inherited."""
+    repository = PurePosixPath(root)
+    rechecked = rechecked_only_paths(effective_units(context), repository)
+    return tuple(dict.fromkeys((*current, *(read for read in previous if repository / read.path not in rechecked))))
 
 
 def combined_findings(payload: dict[str, Any], context: dict[str, Any] | None) -> list[dict[str, Any]]:

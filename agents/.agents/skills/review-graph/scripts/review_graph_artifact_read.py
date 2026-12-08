@@ -20,6 +20,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import digest_bytes
@@ -57,7 +58,13 @@ _ARTIFACT_ERRORS = (
 
 def _archive_members(archive: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
     """Require iteration to finish at a zero block or physical end of file."""
-    yield from archive
+    previous_offset = -1
+    for member in archive:
+        if member.size < 0 or member.offset <= previous_offset:
+            msg = "invalid TAR member size or header offset"
+            raise tarfile.ReadError(msg)
+        previous_offset = member.offset
+        yield member
     # tarfile can silently stop at a damaged header after the first member.
     archive.fileobj.seek(archive.offset)
     if archive.fileobj.read(tarfile.BLOCKSIZE) not in (b"", bytes(tarfile.BLOCKSIZE)):
@@ -351,6 +358,7 @@ def bind_artifact_read(command: str, dispatch: dict[str, Any]) -> tuple[Artifact
         prefix = artifact_command(dispatch)
         if prefix != dispatch["artifact_read_command"] or words[: len(prefix)] != prefix:
             return None
+        reader_state(dispatch, prefix[-1])
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
         _add_operands(parser)
         try:
