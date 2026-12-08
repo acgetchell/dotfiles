@@ -29,7 +29,9 @@ from review_graph_integrity import digest_bytes
 from review_graph_session import runtime_command, verify_current_snapshot
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from bz2 import BZ2Decompressor
+    from collections.abc import Callable, Iterator
+    from lzma import LZMADecompressor
     from typing import IO, Literal
 
     from review_graph_reuse import ReviewSourceSnapshot
@@ -37,6 +39,11 @@ if TYPE_CHECKING:
 ARCHIVE_LIMITS = ArchiveLimits()
 
 _codec_errors: list[type[Exception]] = []
+_strict_decoders: dict[type, Callable[[], BZ2Decompressor | LZMADecompressor]] = {}
+with suppress(ImportError):
+    import bz2
+
+    _strict_decoders[bz2.BZ2File] = bz2.BZ2Decompressor
 with suppress(ImportError):
     from compression import zstd
 
@@ -45,6 +52,7 @@ with suppress(ImportError):
     import lzma
 
     _codec_errors.append(lzma.LZMAError)
+    _strict_decoders[lzma.LZMAFile] = lzma.LZMADecompressor
 
 _ARTIFACT_ERRORS = (
     ValueError,
@@ -98,7 +106,59 @@ class _InspectionTarFile(tarfile.TarFile):
     """Install the expansion bound before tarfile parses its first member."""
 
     def __init__(self, name: str | None, mode: Literal["r"], fileobj: IO[bytes], **kwargs: Any) -> None:
+        self.strict_decoder = _strict_decoders.get(type(fileobj))
         super().__init__(name, mode, cast("IO[bytes]", _ExpandedTarInput(fileobj)), stream=True, **kwargs)
+
+
+def _after_xz_padding(source: IO[bytes], pending: bytes) -> bytes:
+    """Consume the optional groups of four zero bytes between or after XZ streams."""
+    padding = 0
+    while pending.startswith(b"\0"):
+        following = pending.lstrip(b"\0")
+        padding += len(pending) - len(following)
+        pending = following or source.read(64 * 1024)
+    if padding % 4:
+        msg = "invalid XZ stream padding"
+        raise ValueError(msg)
+    return pending
+
+
+def _expand_streams(source: IO[bytes], target: IO[bytes], factory: Callable[[], BZ2Decompressor | LZMADecompressor]) -> None:
+    """Verify every BZ2 or LZMA stream, including the stored suffix that file readers can ignore."""
+    source.seek(0)
+    pending = source.read(64 * 1024)
+    xz = pending.startswith(b"\xfd7zXZ\0")
+    while pending:
+        decoder = factory()
+        while not decoder.eof:
+            if decoder.needs_input and not pending:
+                pending = source.read(64 * 1024)
+                if not pending:
+                    msg = "incomplete compressed TAR stream"
+                    raise ValueError(msg)
+            remaining = ARCHIVE_LIMITS.content_bytes - target.tell()
+            data = decoder.decompress(pending, max_length=min(remaining + 1, 64 * 1024))
+            if len(data) > remaining:
+                msg = f"TAR exceeds the expanded byte limit of {ARCHIVE_LIMITS.content_bytes}"
+                raise ValueError(msg)
+            target.write(data)
+            pending = b""
+        pending = decoder.unused_data or source.read(64 * 1024)
+        if xz:
+            pending = _after_xz_padding(source, pending)
+
+
+def _list_verified_archive(stored: IO[bytes]) -> list[str]:
+    """List TAR members after accounting for every compressed stream."""
+    with _InspectionTarFile.open(fileobj=stored, mode="r:*") as archive:
+        if archive.strict_decoder is None:
+            return [member.name for member in _archive_members(archive)]
+        factory = archive.strict_decoder
+    with tempfile.TemporaryFile() as expanded:
+        _expand_streams(stored, expanded, factory)
+        expanded.seek(0)
+        with _InspectionTarFile.open(fileobj=expanded, mode="r:") as archive:
+            return [member.name for member in _archive_members(archive)]
 
 
 def _archive_members(archive: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
@@ -290,8 +350,7 @@ def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[Artifac
             msg = "artifact bytes differ from captured regular file"
             raise ValueError(msg)
         spool.seek(0)
-        with _InspectionTarFile.open(fileobj=spool, mode="r:*") as archive:
-            return proof, [member.name for member in _archive_members(archive)]
+        return proof, _list_verified_archive(spool)
 
 
 def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:

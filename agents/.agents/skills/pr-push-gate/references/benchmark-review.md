@@ -44,6 +44,11 @@ Set `tooling_python` to the absolute Python executable in a trusted, already
 installed environment outside both worktrees with RRT 0.3.6. Set `SKILLS_ROOT`
 to the trusted installed skills directory. The helper still invokes the
 consumer's own review recipe in its review worktree.
+Prepare the consumer recipe's dependencies before starting the helper. For a
+uv-based recipe, set `UV_PROJECT_ENVIRONMENT` to a dedicated absolute path
+outside both worktrees and sync the recipe's locked dependency group there.
+This keeps first-run environment creation from changing a directory timestamp
+that the helper records for a staged deletion.
 
 ```sh
 checkout=$(git rev-parse --show-toplevel)  # Run from the preparation checkout.

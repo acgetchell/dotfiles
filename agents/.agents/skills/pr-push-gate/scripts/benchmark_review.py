@@ -70,7 +70,7 @@ def _run_review(base: str, tree: Path, timeout: int) -> subprocess.CompletedProc
             raise subprocess.TimeoutExpired(command, timeout, output=stdout.read_bytes(), stderr=stderr.read_bytes()) from error
         except subprocess.CalledProcessError as error:
             return subprocess.CompletedProcess(command, error.returncode, stdout.read_bytes(), stderr.read_bytes() + (error.stderr or b""))
-        except RuntimeError, OSError:
+        except RuntimeError, OSError, KeyboardInterrupt:
             _review_log(stderr.read_bytes(), stdout.read_bytes())
             raise
         return subprocess.CompletedProcess(command, 0, stdout.read_bytes(), stderr.read_bytes())

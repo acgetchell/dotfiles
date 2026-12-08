@@ -301,18 +301,21 @@ def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatc
     assert captured.err.splitlines() == ["waiting", "review started"]
 
 
-def test_supervisor_cleanup_failure_preserves_both_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_supervisor_failure_preserves_both_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: type[BaseException]
+) -> None:
     monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "unrelated-index"))
 
     def fail(_tree: Path, command: tuple[str, ...], environment: dict[str, str], _timeout: int) -> None:
         assert "GIT_INDEX_FILE" not in environment
         Path(command[5]).write_bytes(b"partial stdout\n")
         Path(command[6]).write_bytes(b"partial stderr\n")
-        msg = "cleanup did not finish"
-        raise RuntimeError(msg)
+        msg = "review interrupted"
+        raise failure(msg)
 
     monkeypatch.setattr("benchmark_review.capture_process_tree", fail)
-    with pytest.raises(RuntimeError, match="cleanup did not finish"):
+    with pytest.raises(failure, match="review interrupted"):
         _run_review("main", tmp_path, 5)
     result = capsys.readouterr()
     assert result.out == ""

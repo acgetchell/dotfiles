@@ -22,6 +22,7 @@ from review_graph_artifact_read import (
     ArtifactRead,
     _archive_members,
     _cargo_manifest,
+    _strict_decoders,
     artifact_command,
     bind_artifact_read,
     inspect_artifact,
@@ -478,6 +479,46 @@ def test_damaged_compressed_member_fails_through_cli_and_binding(tmp_path: Path,
     assert result.stderr
     assert b"Traceback" not in result.stderr
     assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
+
+
+@pytest.mark.parametrize("codec", ["bz2", "lzma"])
+def test_listing_verifies_all_compressed_streams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], codec: str) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    library = pytest.importorskip(codec)
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as archive:
+        for name in ("first", "second"):
+            archive.addfile(tarfile.TarInfo(name))
+    stream = raw.getvalue()
+    # Each stream starts at a TAR header. XZ permits four-byte padding between streams.
+    padding = bytes(4) if codec == "lzma" else b""
+    path = root / "study.tar"
+    path.write_bytes(library.compress(stream[:512]) + padding + library.compress(stream[512:]) + padding)
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
+    prefix = artifact_command(dispatch)
+    command = shlex.join([*prefix, "archive-list", path.name])
+    monkeypatch.setattr(sys, "argv", [*prefix[-5:], "archive-list", path.name])
+    assert artifact_main() == 0
+    assert json.loads(capsys.readouterr().out)["result"] == ["first", "second"]
+    assert bind_artifact_read(command, dispatch) is not None
+
+    # Simulate a decoder error at the final stream boundary without changing the captured file.
+    reader, decoder = (library.LZMAFile, library.LZMADecompressor) if codec == "lzma" else (library.BZ2File, library.BZ2Decompressor)
+
+    def final_stream_failure() -> Any:
+        return next(decoders)()
+
+    def fail() -> None:
+        msg = "second stream could not be decoded"
+        raise OSError(msg)
+
+    decoders = iter((decoder, fail, decoder, fail))
+    monkeypatch.setitem(_strict_decoders, reader, final_stream_failure)
+    assert artifact_main() == 2
+    output = capsys.readouterr()
+    assert "second stream" in output.err
+    assert not output.out
+    assert bind_artifact_read(command, dispatch) is None
 
 
 def test_archive_cli_and_replay_agree_on_negative_numeric_names(tmp_path: Path) -> None:
