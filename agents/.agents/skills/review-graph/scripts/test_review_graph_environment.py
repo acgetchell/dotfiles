@@ -91,7 +91,7 @@ def _skills(directory: Path) -> Path:
     """Write a probe skill that reports its import origin and the runtime command it resolved."""
     scripts = directory / "review-graph/scripts"
     scripts.mkdir(parents=True)
-    for name in ("review_graph_session.py", "review_graph_environment.py", "review_graph_execution.py"):
+    for name in ("review_graph_session.py", "review_graph_environment.py", "review_graph_execution.py", "review_graph_results.py", "review_graph_schema.py"):
         shutil.copyfile(SCRIPTS / name, scripts / name)
     (scripts / "capture_scope.py").write_text(
         "import json\nfrom pathlib import Path\nimport research_repo_tools\n"

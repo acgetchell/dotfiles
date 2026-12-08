@@ -119,11 +119,7 @@ class ReviewSourceSnapshot:
         if self.repository_state_fingerprint != self.computed_fingerprint():
             msg = "source snapshot path identities do not match its repository fingerprint"
             raise ValueError(msg)
-        inventories = (("scope", self.captured_scope_paths), ("selection", self.repository_selection_paths), ("symlinks", self.repository_symlink_paths))
-        for label, inventory in inventories:
-            if inventory is not None and (inventory != tuple(sorted(set(inventory))) or not path_set.issuperset(inventory)):
-                msg = f"source snapshot {label} requires unique sorted captured repository paths"
-                raise ValueError(msg)
+        self._verify_inventories(path_set)
         for _path, identity in self.repository_path_fingerprints:
             if identity == "absent" or re.fullmatch(r"submodule:[0-9a-f]{64}", identity):
                 continue
@@ -132,6 +128,20 @@ class ReviewSourceSnapshot:
             except ValueError as error:
                 msg = "source snapshot contains an unsupported Git path identity"
                 raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg) from error
+
+    def _verify_inventories(self, path_set: set[str]) -> None:
+        """Distinguish missing scope evidence from invalid inventory declarations."""
+        inventories = (("scope", self.captured_scope_paths), ("selection", self.repository_selection_paths), ("symlinks", self.repository_symlink_paths))
+        for label, inventory in inventories:
+            if inventory is None:
+                continue
+            msg = f"source snapshot {label} requires unique sorted captured repository paths"
+            if inventory != tuple(sorted(set(inventory))) or any(not _repository_path(path) for path in inventory):
+                raise ValueError(msg)
+            if not path_set.issuperset(inventory):
+                if label == "scope":
+                    raise EvaluationBoundaryError(RejectionKind.MISSING_EVIDENCE, msg)
+                raise ValueError(msg)
 
 
 @dataclass(frozen=True)

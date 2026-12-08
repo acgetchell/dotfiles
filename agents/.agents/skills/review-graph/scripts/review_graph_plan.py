@@ -26,7 +26,7 @@ from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, canonical_json,
 from review_graph_lifecycle import ControlReference, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_path_inventory import captured_path_inventory
 from review_graph_provenance import audit_input_reference, metadata_transition_reference, review_scope_body
-from review_graph_results import EvaluationRejection, read_json_object
+from review_graph_results import EvaluationRejection, parse_json_value, read_json_object
 from review_graph_reuse import (
     AuditInputIdentity,
     AuditReuseTransition,
@@ -1262,8 +1262,8 @@ def is_whole_repository(document: Mapping[str, Any]) -> bool:
 
 def load_routing_catalog(path: Path, *, skill_roots: Sequence[Path] = (DEFAULT_SKILL_ROOT,), whole_repository: bool = False) -> tuple[RoutingCatalogEntry, ...]:
     """Load and validate the portable machine-readable routing catalog."""
-    document = read_json_object(path)
-    if type(document.get("version")) is not int or document["version"] != 1 or not isinstance(document.get("entries"), list):
+    document = parse_json_value(path.read_bytes())
+    if not isinstance(document, dict) or type(document.get("version")) is not int or document["version"] != 1 or not isinstance(document.get("entries"), list):
         msg = "routing catalog must be an object with version 1 and an entries list"
         raise ValueError(msg)
     entries: list[RoutingCatalogEntry] = []

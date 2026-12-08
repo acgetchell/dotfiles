@@ -13,7 +13,7 @@ from typing import Any, override
 
 from review_graph_git_objects import GitPathIdentity
 from review_graph_integrity import digest_bytes
-from review_graph_results import EvaluationBoundaryError, parse_json_object, parse_json_value
+from review_graph_results import EvaluationBoundaryError, RejectionKind, parse_json_object, parse_json_value
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
 from review_graph_schema import require_schema_definition
 
@@ -270,10 +270,15 @@ def captured_software_inputs(record: dict[str, Any], capture: dict[str, Any]) ->
     if not rows:
         return {}
     snapshot = source_snapshot(capture)
-    snapshot.verify()
     if list(snapshot.source_state) != record["observed_source_state"]:
         msg = "CFF capture differs from the validator's observed source state"
         raise _reject(msg)
+    try:
+        snapshot.verify()
+    except EvaluationBoundaryError as error:
+        if error.kind == RejectionKind.MISSING_EVIDENCE:
+            return {}
+        raise
     bindings: dict[str, str] = {}
     unproven: set[str] = set()
     for cff, canonical in rows:
