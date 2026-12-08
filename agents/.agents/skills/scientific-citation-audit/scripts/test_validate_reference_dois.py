@@ -154,6 +154,12 @@ def test_cff_pointer_above_concept_doi_has_insufficient_context(resolver: str) -
     assert not bibliographic.context_only
 
 
+@pytest.mark.parametrize(("claim", "is_pointer"), [("<br>", True), ('<br class="break">', True), ("`<br>`", False), (r"\<br>", False)])
+def test_only_rendered_line_breaks_are_pointer_context(claim: str, is_pointer: bool) -> None:
+    (entry,) = MODULE.extract_entries(f"{claim} DOI: https://doi.org/10.1234/test")
+    assert entry.context_only is is_pointer
+
+
 def test_extracts_doi_label_with_parentheses_and_angle_tokens() -> None:
     """DOI labels preserve full DOI text even when URLs are Markdown-hostile."""
     markdown = (

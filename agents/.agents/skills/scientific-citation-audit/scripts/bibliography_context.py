@@ -641,6 +641,22 @@ def reference_uses(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]
     )
 
 
+def replace_html_breaks(text: str) -> str:
+    """Remove actual HTML line breaks while retaining literal Markdown claims."""
+    if "<br" not in text.lower():
+        return text
+    parts = []
+    start = 0
+    cursor = 0
+    while cursor < len(text):
+        end = _literal_inline_end(text, cursor)
+        if end is not None and _HTML_BREAK.match(text, cursor):
+            parts.extend((text[start:cursor], " "))
+            start = end
+        cursor = end if end is not None else cursor + 1
+    return "".join([*parts, text[start:]])
+
+
 def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDefinition, ...]) -> CitationClaims:
     """Derive citation claims separately from raw source and hidden identifiers."""
     for definition in parsed:

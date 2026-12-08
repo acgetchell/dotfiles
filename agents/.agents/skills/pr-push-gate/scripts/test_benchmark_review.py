@@ -33,7 +33,7 @@ def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: P
     def recorded_run(base: str, working_tree: Path, timeout: int) -> CompletedProcess[bytes]:
         args = ("review", base)
         calls.append(args)
-        assert args == ("review", "base")
+        assert base == run_command_bytes("git", ("-C", str(tree), "rev-parse", "HEAD")).stdout.decode().strip()
         assert working_tree == tree
         assert timeout == 240
         if change == "checkout-base-during":
@@ -78,12 +78,23 @@ def _clone_preparation(tree: Path, base: str) -> Path:
     return checkout
 
 
+def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: str) -> str:
+    if change != "stale-origin-main":
+        return "base"
+    run_command_bytes("git", ("-C", str(tree), "remote", "add", "origin", str(checkout)))
+    run_command_bytes("git", ("-C", str(checkout), "branch", "main", prep))
+    for repository in (tree, checkout):
+        run_command_bytes("git", ("-C", str(repository), "update-ref", "refs/remotes/origin/main", base))
+    return "origin/main"
+
+
 @pytest.mark.parametrize(
     ("change", "error", "invocations"),
     [
         ("none", None, 1),
         ("skipped-sibling", "terminal branch review lacks complete coverage", 1),
         ("changed-base", "comparison base tip changed", 0),
+        ("stale-origin-main", "differs from the remote main branch", 0),
         ("checkout-base-before", "comparison base tip changed", 0),
         ("checkout-base-during", "comparison base tip changed", 1),
         ("changed-payload", "preflight mismatch", 0),
@@ -154,7 +165,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
         review_tree=tree,
         owner=owner,
         review_timeout=240,
-        base="base",
+        base=_comparison_ref(tree, checkout, base, prep, change),
         base_tip=base,
         preparation=prep,
         acquisition_sha256=sha256(b"assertion"),
@@ -172,7 +183,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     assert len(calls) == invocations
 
 
-@pytest.mark.parametrize("failure", [ExecutableNotFoundError("just is unavailable"), TimeoutExpired("git", 120)])
+@pytest.mark.parametrize("failure", [ExecutableNotFoundError("just is unavailable"), TimeoutExpired("git", 120), RuntimeError("cleanup did not finish")])
 def test_cli_reports_process_failures(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: Exception) -> None:
     def fail(_args: Namespace) -> None:
         raise failure
@@ -213,11 +224,26 @@ def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr("benchmark_review._run_review", timeout)
     with pytest.raises(TimeoutExpired) as error:
-        reconcile_review(Namespace(review_timeout=17, review_tree=tmp_path, base="main"))
+        reconcile_review(Namespace(review_timeout=17, review_tree=tmp_path, base_tip="0" * 40))
     assert error.value.timeout == 17
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.splitlines() == ["waiting", "review started"]
+
+
+def test_supervisor_cleanup_failure_preserves_both_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def fail(_tree: Path, command: tuple[str, ...], _env: dict[str, str], _timeout: int) -> None:
+        Path(command[5]).write_bytes(b"partial stdout\n")
+        Path(command[6]).write_bytes(b"partial stderr\n")
+        msg = "cleanup did not finish"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr("benchmark_review.capture_process_tree", fail)
+    with pytest.raises(RuntimeError, match="cleanup did not finish"):
+        _run_review("main", tmp_path, 5)
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err.splitlines() == ["partial stderr", "partial stdout"]
 
 
 def test_timeout_releases_descendant_resources_and_preserves_its_output(tmp_path: Path) -> None:

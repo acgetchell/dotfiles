@@ -39,6 +39,7 @@ from bibliography_context import (
     reference_definition,
     reference_definitions,
     reference_uses,
+    replace_html_breaks,
     trim_prose_doi,
     trim_raw_url_doi,
     visible_label,
@@ -103,7 +104,7 @@ class DoiEntry:
         else:
             text = entry
         if definition is None:
-            text = re.sub(r"(?<!\\)<br\s*/?>", " ", text, flags=re.IGNORECASE)
+            text = replace_html_breaks(text)
             text = re.sub(
                 r"^If you use this library in academic work, please cite it using\s+CITATION\.cff"
                 r"(?:\s+\(or GitHub's \"Cite this repository\" feature\))?\.\s*",

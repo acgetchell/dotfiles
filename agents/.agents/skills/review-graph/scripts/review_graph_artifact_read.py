@@ -59,6 +59,9 @@ def _archive_members(archive: tarfile.TarFile) -> list[tarfile.TarInfo]:
     if archive.fileobj.read(tarfile.BLOCKSIZE) not in (b"", bytes(tarfile.BLOCKSIZE)):
         msg = "invalid TAR header after the last readable member"
         raise tarfile.ReadError(msg)
+    # A compressed trailer can follow many blocks of TAR padding.
+    while archive.fileobj.read(64 * 1024):
+        pass
     return members
 
 
@@ -270,6 +273,11 @@ def artifact_command(dispatch: dict[str, Any]) -> list[str]:
     return runtime_command(Path(__file__), "--capture", path, "--source-state", ",".join(dispatch["source_state"]))
 
 
+def _add_operands(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("operation", choices=("archive-list", "removed-blob", "cargo-manifest"))
+    parser.add_argument("path")
+
+
 def bind_artifact_read(command: str, dispatch: dict[str, Any]) -> tuple[ArtifactRead, dict[str, str]] | None:
     """Unknown or unverifiable inspection attempts remain conservative ledger entries."""
     if "review_graph_artifact_read.py" not in command or not dispatch.get("artifact_read_command"):
@@ -279,14 +287,13 @@ def bind_artifact_read(command: str, dispatch: dict[str, Any]) -> tuple[Artifact
         prefix = artifact_command(dispatch)
         if prefix != dispatch["artifact_read_command"] or words[: len(prefix)] != prefix:
             return None
-        match words[len(prefix) :]:
-            case ["--", operation, path] | [operation, "--", path]:
-                pass
-            case [operation, path] if not path.startswith("-") or path == "-":
-                pass
-            case _:
-                return None
-        proof, inputs, _ = inspect_artifact(prefix[-3], prefix[-1], operation, path)
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        _add_operands(parser)
+        try:
+            operands = parser.parse_args(words[len(prefix) :])
+        except argparse.ArgumentError:
+            return None
+        proof, inputs, _ = inspect_artifact(prefix[-3], prefix[-1], operands.operation, operands.path)
     except _ARTIFACT_ERRORS:
         return None
     return proof, inputs
@@ -297,8 +304,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--capture", required=True)
     parser.add_argument("--source-state", required=True)
-    parser.add_argument("operation", choices=("archive-list", "removed-blob", "cargo-manifest"))
-    parser.add_argument("path")
+    _add_operands(parser)
     args = parser.parse_args()
     try:
         verify_current_snapshot()

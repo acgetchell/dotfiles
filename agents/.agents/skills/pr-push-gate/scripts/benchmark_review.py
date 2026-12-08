@@ -44,6 +44,9 @@ def _run_review(base: str, tree: Path, timeout: int) -> subprocess.CompletedProc
             raise subprocess.TimeoutExpired(command, timeout, output=stdout.read_bytes(), stderr=stderr.read_bytes()) from error
         except subprocess.CalledProcessError as error:
             return subprocess.CompletedProcess(command, error.returncode, stdout.read_bytes(), stderr.read_bytes() + (error.stderr or b""))
+        except RuntimeError, OSError:
+            _review_log(stderr.read_bytes(), stdout.read_bytes())
+            raise
         return subprocess.CompletedProcess(command, 0, stdout.read_bytes(), stderr.read_bytes())
 
 
@@ -122,6 +125,14 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
         if _git(repository, "rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip() != args.base_tip:
             msg = f"comparison base tip changed in {repository}"
             raise ValueError(msg)
+    # The normal RRT review of origin/main checks its remote tip. Retain that
+    # check when supplying the pinned commit as the live review comparison.
+    if args.base == "origin/main" and _git(tree, "ls-remote", "--exit-code", "origin", "refs/heads/main").split() != [
+        args.base_tip.encode(),
+        b"refs/heads/main",
+    ]:
+        msg = "origin/main differs from the remote main branch"
+        raise ValueError(msg)
     return {
         "preparation": preflight.commit,
         "base_ref": args.base,
@@ -175,7 +186,7 @@ def reconcile_review(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(msg)
     selection = _selection(args)
     try:
-        result = _run_review(args.base, args.review_tree, timeout)
+        result = _run_review(args.base_tip, args.review_tree, timeout)
     except subprocess.TimeoutExpired as error:
         _review_log(error.stderr, error.stdout)
         raise
@@ -204,7 +215,7 @@ def main() -> int:
         parser.add_argument("--" + option, required=True)
     try:
         print(json.dumps(reconcile_review(parser.parse_args()), indent=2))
-    except (ValueError, OSError, TypeError, KeyError, ExecutableNotFoundError, subprocess.TimeoutExpired) as error:
+    except (ValueError, OSError, RuntimeError, TypeError, KeyError, ExecutableNotFoundError, subprocess.TimeoutExpired) as error:
         print(str(error), file=sys.stderr)
         return 2
     return 0

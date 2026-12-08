@@ -10,14 +10,20 @@ run identity. Stop if preflight fails.
 Record the preparation SHA, base ref, base tip and unique merge base before
 starting the local review. Use the supplier's staged inventory comparisons to
 verify every sibling matches the preparation and the raw path matches the base.
+Stop at those staged inventory checks in the supplier's example. Use the helper
+below in place of its `just review` line. Retain the receipt and review log
+before removing the review worktree.
 Use a review worktree only where the consumer's local worktree policy permits
 it. If that setup is unavailable, use full local review or hold the push.
+RRT 0.3.6 rejects submodules anywhere in the index or HEAD during its own
+preflight, including unchanged submodules. Such a checkout requires another
+supported full-review path or the push must wait.
 Keep the review tree exclusive for the whole invocation. The helper checks
 file and index change timestamps as well as Git identities to catch ordinary
 edits that are reverted during review. The provider reports the reviewed paths;
 it does not attest the uploaded bytes or freeze a shared checkout.
 Run the helper below once in the trusted pinned tooling environment. It runs
-the consumer's normal `just review` on the verified staged selection and
+the consumer's normal `just review` against the recorded full base commit on the verified staged selection and
 captures its terminal result and exit status directly. Preserve its stderr as
 the review log. The review timeout defaults to 30 minutes. Set
 `--review-timeout SECONDS` to change it. A timeout retains available diagnostics

@@ -1,6 +1,7 @@
 """Exercise compiler-derived inspection identities against actual Git and Cargo contents."""
 
 import base64
+import gzip
 import io
 import json
 import shlex
@@ -299,6 +300,35 @@ def test_damaged_compressed_member_fails_through_cli_and_binding(tmp_path: Path,
     assert result.stderr
     assert b"Traceback" not in result.stderr
     assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
+
+
+def test_archive_cli_and_replay_agree_on_negative_numeric_names(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    _archive(root / "-1", "data", b"x")
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
+    prefix = artifact_command(dispatch)
+    for operands in (["archive-list", "-1"], ["archive-list", "--", "-1"], ["--", "archive-list", "-1"]):
+        command = [*prefix, *operands]
+        assert json.loads(run_command_bytes(command[0], command[1:]).stdout)["result"] == ["data"]
+        assert bind_artifact_read(shlex.join(command), dispatch) is not None
+    assert bind_artifact_read(shlex.join([*prefix, "archive-list", "--help"]), dispatch) is None
+
+
+def test_listing_checks_the_gzip_trailer_after_tar_padding(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    path = root / "padded.tgz"
+    tar = io.BytesIO()
+    with tarfile.open(fileobj=tar, mode="w") as archive:
+        archive.addfile(tarfile.TarInfo("member"))
+    compressed = gzip.compress(tar.getvalue() + bytes(128 * 1024))
+    path.write_bytes(compressed)
+    prefix = artifact_command(_dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ())))
+    assert inspect_artifact(prefix[-3], prefix[-1], "archive-list", path.name)[2] == ["member"]
+    path.write_bytes(compressed[:-4])
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
+    command = [*artifact_command(dispatch), "archive-list", path.name]
+    assert run_command_bytes(command[0], command[1:], check=False).returncode == 2
+    assert bind_artifact_read(shlex.join(command), dispatch) is None
 
 
 def test_listing_rejects_a_corrupt_second_header(tmp_path: Path) -> None:
