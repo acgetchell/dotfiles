@@ -255,3 +255,19 @@ def test_mismatch_receipt_distinguishes_stale_and_fresh_capture(tmp_path: Path, 
     assert rejection["recovery"]["automatic_retry"] is False
     assert (root / ".git/index").read_bytes() == index
     assert not journal.exists()
+
+
+def test_delivery_rejects_a_plan_matching_capture_after_the_checkout_changes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _git, root, _template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, _entries, dispatches = _materialize(tmp_path, capture, plan)
+    request, current, output = [tmp_path / name for name in ("lifecycle.json", "current.json", "delivery.json")]
+    request.write_text(json.dumps(lifecycle))
+    current.write_text(json.dumps(capture))
+    args = ["report-delivery", "--input", str(request), "--dispatches", str(dispatches), "--journal", str(tmp_path / "journal.jsonl")]
+    args.extend(["--current-capture", str(current), "--output", str(output)])
+    assert runtime.main(args) == 0
+    successful_report = output.read_bytes()
+    (root / "new.rs").write_bytes(b"pub fn added() {}\n")
+    assert runtime.main(args) == 2
+    assert json.loads(capsys.readouterr().err)["rejection"]["kind"] == "stale-capture"
+    assert output.read_bytes() == successful_report

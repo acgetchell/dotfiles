@@ -9214,15 +9214,17 @@ def _proof_limitations(plan: GraphPlan) -> list[dict[str, Any]]:
     return [{**asdict(MissingIntermediateCapture()), "repair_epochs": list(epochs)}] if epochs else []
 
 
-def _delivery_scope(document: dict[str, Any], snapshot: ReviewSourceSnapshot | None, records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Report implementation coverage against the verified current repository inventory."""
+def _delivery_snapshot(document: dict[str, Any], snapshots: Sequence[ReviewSourceSnapshot]) -> ReviewSourceSnapshot | None:
+    """Use one verified inventory for review scope and hosted validation coverage."""
+    current = _current_metadata_state(document)
     if capture := document.get("delivery_capture"):
+        verify_live_source(capture)
         snapshot = source_snapshot(capture)
-        snapshot.verify()
-        if snapshot.source_state != _current_metadata_state(document):
+        if snapshot.source_state != current:
             msg = "delivery scope differs from the current reviewed capture"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
-    return {"review_scope": capture_summary(asdict(snapshot), specialist_inspections(records))} if snapshot is not None else {}
+        return snapshot
+    return next((snapshot for snapshot in snapshots if snapshot.source_state == current), None)
 
 
 def report_delivery(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, PLR0915 - preserve separate typed evidence, source and plan admission gates.
@@ -9288,7 +9290,7 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, 
     ]
     snapshots = [*plan.reuse_source_snapshots, *(transition.after for transition in transitions)]
     snapshots.extend(source_snapshot(record["source_inputs"]) for record in records if record.get("source_inputs"))
-    current_snapshot = next((snapshot for snapshot in snapshots if snapshot.source_state == _current_metadata_state(document)), None)
+    current_snapshot = _delivery_snapshot(document, snapshots)
     validations = [_delivery_validation_coverage(item, accepted, current_snapshot) for item in validations]
     blockers.extend(
         f"required validation {item['node_id']}: {item.get('delivered_source_status', item['status'])}"
@@ -9305,7 +9307,7 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, 
     return {
         "schema_version": 1,
         "status": "reported",
-        **_delivery_scope(document, current_snapshot, records),
+        **({"review_scope": capture_summary(asdict(current_snapshot), specialist_inspections(records))} if current_snapshot is not None else {}),
         "delivery_profile": "routine",
         "graph_proof_status": "not-certified",
         "proof_limitations": _proof_limitations(plan),
