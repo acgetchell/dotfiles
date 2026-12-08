@@ -643,7 +643,13 @@ original observations. Changed contracts and repository synthesis receive fresh
 judgments. Follow the returned lifecycle, capture, dispatches and journal for
 scheduling and routine reporting. Repair counters and earlier stage history
 remain available. The new verification generation retains the prior repair counters and shares
-run-wide cancellation with every earlier generation.
+run-wide cancellation with every earlier generation. Write the CLI result outside
+the reviewed checkout and the run control store. An identical retry on the same
+capture recovers the committed verification even if the parent journal has
+since recorded a blocked worker.
+After an exhausted mutation, use the lifecycle and journal for the last
+reviewed capture. If a historical stop receipt predates the retained handoff
+plan, use a comprehensive restart.
 
 ## External source edits
 

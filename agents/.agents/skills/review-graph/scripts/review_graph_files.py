@@ -38,6 +38,17 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def sync_artifact_tree(directory: Path) -> None:
+    """Flush the private generation's files and directories before committing its receipt."""
+    for path in directory.iterdir():
+        if path.is_dir(follow_symlinks=False):
+            sync_artifact_tree(path)
+        else:
+            with open_regular_file(path, requirement="expected a regular generation artifact") as stream:
+                os.fsync(stream.fileno())
+    fsync_directory(directory)
+
+
 @contextmanager
 def publish_bytes_once(path: Path, content: bytes, *, mode: int) -> Generator[bool]:
     """Link complete bytes at an absent path and roll back a new link if the caller fails.
@@ -59,10 +70,12 @@ def publish_bytes_once(path: Path, content: bytes, *, mode: int) -> Generator[bo
             created = True
         except FileExistsError:
             pass
+        # Finish the private-name cleanup before the caller commits the link.
+        temporary.unlink()
         yield created
     except BaseException:
-        if created:
+        # A signal can arrive between link(2) succeeding and setting created.
+        if created or (temporary.exists() and path.exists() and not path.is_symlink() and temporary.samefile(path)):
             path.unlink(missing_ok=True)
-        raise
-    finally:
         temporary.unlink(missing_ok=True)
+        raise

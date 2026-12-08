@@ -121,11 +121,11 @@ def test_index_transition_keeps_findings_and_validation_history_until_rechecked(
     assert Path(resumed["journal_path"]).read_bytes() == journal_before
 
 
-@pytest.mark.parametrize("exhausted", [False, True])
-def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synthesis(tmp_path: Path, exhausted: bool) -> None:
+@pytest.mark.parametrize("stop_action", [None, "begin-repair", "advance-after-mutation"])
+def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synthesis(tmp_path: Path, stop_action: str | None) -> None:
     git, repository, request, entries = _handoff(tmp_path)
     prior = request["plan"]["review_lifecycle"]
-    if exhausted:
+    if stop_action == "begin-repair":
         capture_path = tmp_path / "handoff-capture.json"
         capture_path.write_text(json.dumps(request["previous_capture"]))
         stop = runtime.review_control(
@@ -152,20 +152,30 @@ def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synth
         staging_attribution="The maintainer staged the changes.",
         maintainer_reported_ci="The maintainer reports just ci passed on the staged changes.",
     )
-    if exhausted:
+    if stop_action == "advance-after-mutation":
+        stopped = runtime.advance_after_mutation(
+            {
+                **{key: request[key] for key in ("plan", "source_state", "previous_capture", "new_capture", "journal_path", "dispatches_path")},
+                "artifact_store": str(tmp_path / "mutation-stop"),
+                "planning_template": {},
+                "repair_epoch": 3,
+                "authorization_before": "review-and-fix",
+                "authorization_after": "review-and-fix",
+            }
+        )
+        assert stopped["stop_reason"].startswith("repair-budget-exhausted")
+    if stop_action is not None:
         with pytest.raises(ValueError, match="journal outcomes"):
             runtime.verify_post_handoff({**request, "journal_path": str(tmp_path / "missing.jsonl")})
-    request_path = tmp_path / "request.json"
-    output = tmp_path / "verified.json"
-    request_path.write_text(json.dumps(request))
-    assert runtime.main(["verify-post-handoff", "--input", str(request_path), "--output", str(output)]) == 0
-    result = json.loads(output.read_bytes())
+    result = _verify_through_cli(tmp_path, repository, request)
     assert result["transition_kind"] == "post-handoff-verification"
     assert Path(request["journal_path"]).read_bytes() == protected
     policy = result["lifecycle_input"]["plan"]["review_lifecycle"]
     assert (policy["repairs_completed"], policy["repair_budget"], policy["budget_extensions"]) == (2, 2, prior["budget_extensions"])
     assert policy["run_control"]["identity"] == prior["run_control"]["identity"]
     assert policy["run_control"]["generation"] != prior["run_control"]["generation"]
+    pending = next(entry["node_id"] for entry in entries.values() if entry["dispatch"]["mode"] == "synthesis")
+    runtime.append_journal_event(Path(request["journal_path"]), request, runtime.JournalEventRequest(pending, "blocked", reason="Parent worker cancelled."))
     assert runtime.verify_post_handoff(request) == result
     with pytest.raises(ValueError, match="already superseded"):
         runtime.verify_post_handoff({**request, "artifact_store": str(tmp_path / "competing")})
@@ -188,6 +198,21 @@ def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synth
         expected = request["source_state"] if entry["node_id"] in result["preserved_node_ids"] else result["current_source_state"]
         assert evidence["fingerprints"]["after"] == expected
     _cancel_from_parent(tmp_path, request, result)
+
+
+def _verify_through_cli(tmp_path: Path, repository: Path, request: dict[str, Any]) -> dict[str, Any]:
+    """Reject output inside the checkout before admitting the request with an external destination."""
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(request))
+    checkout_link = tmp_path / "checkout-link"
+    checkout_link.symlink_to(repository, target_is_directory=True)
+    assert runtime.main(["verify-post-handoff", "--input", str(request_path), "--output", str(checkout_link / "result.json")]) == 2
+    assert not (repository / "result.json").exists()
+    generation = request["plan"]["review_lifecycle"]["run_control"]["generation"]
+    assert not Path(generation["path"]).with_suffix(".extension.json").exists()
+    output = tmp_path / "verified.json"
+    assert runtime.main(["verify-post-handoff", "--input", str(request_path), "--output", str(output)]) == 0
+    return json.loads(output.read_bytes())
 
 
 def _assert_fresh_synthesis(final_report: dict[str, Any]) -> None:
@@ -216,8 +241,13 @@ def _cancel_from_parent(tmp_path: Path, request: dict[str, Any], result: dict[st
         runtime.verify_post_handoff(request)
 
 
-@pytest.mark.parametrize("failure", [OSError, RuntimeError])
-def test_failed_verification_publication_preserves_parent_and_allows_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]) -> None:
+@pytest.mark.parametrize(
+    ("phase", "failure"),
+    [("marker", OSError), ("marker", RuntimeError), ("marker", KeyboardInterrupt), ("child-sync", OSError), ("after-commit", KeyboardInterrupt)],
+)
+def test_failed_verification_publication_preserves_parent_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, failure: type[BaseException]
+) -> None:
     git, repository, request, _entries = _handoff(tmp_path)
     (repository / "state.rs").write_bytes(b"pub fn corrected() {}\n")
     request.update(
@@ -233,20 +263,51 @@ def test_failed_verification_publication_preserves_parent_and_allows_retry(tmp_p
 
     def fail_commit(path: Path, result: dict[str, Any]) -> None:
         """Simulate a persistence failure at the final generation commit."""
+        if phase == "after-commit" or not path.name.endswith(".extension.json"):
+            original_write(path, result)
         if path.name.endswith(".extension.json"):
-            msg = "marker persistence failed"
-            raise failure(msg)
-        original_write(path, result)
+            raise failure(phase)
+
+    def fail_child_sync(path: Path) -> None:
+        """Fail while the new child's resume files still belong to this attempt."""
+        assert (path / "capture.json").is_file()
+        raise failure(phase)
 
     with monkeypatch.context() as patch:
-        patch.setattr(runtime, "_write_review_control_output", fail_commit)
-        with pytest.raises(failure, match="marker persistence failed"):
+        if phase == "child-sync":
+            patch.setattr(runtime, "sync_artifact_tree", fail_child_sync)
+        else:
+            patch.setattr(runtime, "_write_review_control_output", fail_commit)
+        with pytest.raises(failure, match=phase):
             runtime.verify_post_handoff(request)
-    assert list(store.iterdir()) == [unrelated]
-    runtime._require_running_review(request)
+    if phase == "after-commit":
+        with pytest.raises(ValueError, match="superseded"):
+            runtime._require_running_review(request)
+    else:
+        assert list(store.iterdir()) == [unrelated]
+        runtime._require_running_review(request)
     result = runtime.verify_post_handoff(request)
     assert result["transition_kind"] == "post-handoff-verification"
     assert unrelated.read_bytes() == b"another proof"
+
+
+def test_marker_temp_cleanup_failure_rolls_back_before_directory_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = tmp_path / "generation.extension.json"
+    unlink = Path.unlink
+
+    def fail_first_cleanup(path: Path, *, missing_ok: bool = False) -> None:
+        if path.suffix == ".tmp" and marker.exists():
+            msg = "temporary link removal failed"
+            raise OSError(msg)
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_first_cleanup)
+        with pytest.raises(OSError, match="temporary link removal failed"):
+            runtime._write_review_control_output(marker, {"schema_version": 1})
+    assert not list(tmp_path.iterdir())
+    runtime._write_review_control_output(marker, {"schema_version": 1})
+    assert json.loads(marker.read_bytes()) == {"schema_version": 1}
 
 
 @pytest.mark.parametrize("boundary", ["branch", "scope", "user-stop", "missing-grant", "missing-staging"])

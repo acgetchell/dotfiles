@@ -396,6 +396,22 @@ def test_staged_archive_cli_and_replay_read_only_the_captured_index(tmp_path: Pa
         receipts[0].verify_source(source_snapshot(_scope_data(git, root, "staged", None, ())))
 
 
+def test_removed_blob_cli_preserves_git_diagnostic(tmp_path: Path) -> None:
+    git, root = _baseline_repository(tmp_path)
+    oid = run_command_bytes(git, ("rev-parse", "HEAD:tool.py"), cwd=root).stdout.decode().strip()
+    _run_test_git(git, "-C", str(root), "rm", "--", "tool.py")
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, ()))
+    command = [*artifact_command(dispatch), "removed-blob", "--", "tool.py"]
+    (root / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+    failed_git = run_command_bytes(git, ("cat-file", "blob", oid), cwd=root, check=False)
+    result = run_command_bytes(command[0], command[1:], check=False)
+    assert failed_git.returncode != 0
+    assert failed_git.stderr.strip()
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert failed_git.stderr.strip() in result.stderr
+
+
 @pytest.mark.parametrize("size", [8, REMOVED_DISPLAY_BYTES, REMOVED_DISPLAY_BYTES + 1])
 def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int) -> None:
     git, root = _baseline_repository(tmp_path)

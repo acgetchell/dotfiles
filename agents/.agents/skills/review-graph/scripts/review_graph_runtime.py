@@ -68,7 +68,7 @@ from review_graph_doi import captured_doi_inputs, captured_software_inputs, insp
 from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resolved_records
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
 from review_graph_executor import executor_permissions, remedied_features
-from review_graph_files import fsync_directory as _fsync_directory, open_regular_file, publish_bytes_once
+from review_graph_files import fsync_directory as _fsync_directory, open_regular_file, publish_bytes_once, sync_artifact_tree
 from review_graph_git import (
     audit_git_context,
     discovery_reconciliation,
@@ -5119,14 +5119,15 @@ def _unique_mutation_sources(sources: tuple[dict[str, Any], ...]) -> tuple[dict[
     return tuple(unique.values())
 
 
-def _mutation_evidence_sources(document: dict[str, Any], plan: GraphPlan) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
-    """Verify historical evidence without relabeling it as final-state evidence."""
+def _mutation_evidence_sources(document: dict[str, Any], plan: GraphPlan) -> tuple[dict[str, tuple[dict[str, Any], dict[str, Any]]], str | None]:
+    """Return verified historical evidence and the journal head used to select it."""
     if ("journal_path" in document) != ("dispatches_path" in document):
         msg = "repair history requires journal_path and dispatches_path together"
         raise EvaluationBoundaryError(RejectionKind.MISSING_INPUT, msg)
+    journal_head = None
     if document.get("journal_path") and document.get("dispatches_path"):
         state = _state(document, "source_state")
-        events, statuses, _head = read_execution_journal(Path(document["journal_path"]), plan=plan, source_state=state)
+        events, statuses, journal_head = read_execution_journal(Path(document["journal_path"]), plan=plan, source_state=state)
         if any(status == "in-flight" for status in statuses.values()):
             msg = "repair transition requires quiescent execution"
             raise ValueError(msg)
@@ -5155,7 +5156,7 @@ def _mutation_evidence_sources(document: dict[str, Any], plan: GraphPlan) -> dic
             msg = f"mutation source lacks normalized evidence: {evidence.node_id}"
             raise ValueError(msg)
         result[evidence.node_id] = (source, _record_document(normalized))
-    return result
+    return result, journal_head
 
 
 def _mutation_invalidated_nodes(
@@ -5995,7 +5996,7 @@ def resume_after_external_source(document: dict[str, Any]) -> dict[str, Any]:
     return _resume_metadata(document, transition)
 
 
-def verify_post_handoff(document: dict[str, Any]) -> dict[str, Any]:
+def verify_post_handoff(document: dict[str, Any], *, operation_output_path: Path | None = None) -> dict[str, Any]:
     """Begin an explicitly requested verification after the edits have already happened."""
     require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "verify-post-handoff")
     transition = PostHandoffVerification(
@@ -6014,6 +6015,11 @@ def verify_post_handoff(document: dict[str, Any]) -> dict[str, Any]:
     verify_run_control(parent, repository=repository, policy=asdict(policy))
     journal = Path(document["journal_path"]).resolve()
     lock = journal.with_name(journal.name + ".lock")
+    if operation_output_path is not None:
+        output = operation_output_path.resolve()
+        if output.is_relative_to(repository) or output.is_relative_to(Path(parent.identity.path).parent) or output in {journal, lock}:
+            msg = "verification operation-result must be outside the reviewed repository, run control store, and journal paths"
+            raise ValueError(msg)
     if journal.is_relative_to(repository) or lock.resolve() != lock:
         msg = "post-handoff verification requires an external journal with a regular lock path"
         raise ValueError(msg)
@@ -6029,73 +6035,105 @@ def _verify_post_handoff_locked(document: dict[str, Any], transition: PostHandof
     reason = _review_stop_reason(document)
     if reason is not None and reason.startswith("user-stop"):
         raise ValueError(f"review stopped: {reason}")
-    _events, statuses, head = read_execution_journal(journal, plan=_graph_plan(document["plan"]), source_state=_state(document, "source_state"))
-    request_identity = digest_json({"request": document, "journal_head": head})
     if marker.exists() or marker.is_symlink():
         existing = parse_json_object(read_control_file(marker))
+        if "journal_head" in existing:
+            head = existing["journal_head"]
+        else:
+            # Earlier receipts only retained the combined digest.
+            _, _, head = read_execution_journal(journal, plan=_graph_plan(document["plan"]), source_state=_state(document, "source_state"))
+        request_identity = digest_json({"request": document, "journal_head": head})
         if existing.get("kind") != "post-handoff-verification" or existing.get("request_identity") != request_identity:
             msg = "control generation already superseded; follow the retained result: " + _required_text(existing, "result_path")
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
         return _replay_review_control(marker, request_identity)
     if reason is not None and not reason.startswith("repair-budget-exhausted"):
         raise ValueError(f"review stopped: {reason}")
+    _events, statuses, head = read_execution_journal(journal, plan=_graph_plan(document["plan"]), source_state=_state(document, "source_state"))
+    request_identity = digest_json({"request": document, "journal_head": head})
     if any(status in {"in-flight", "awaiting-replan"} for status in statuses.values()):
         msg = "post-handoff verification requires quiescent workers and a settled handoff journal"
         raise ValueError(msg)
     prior, stopped = _extension_base(policy, _review_control_marker(policy))
     if stopped is not None:
-        _verify_stopped_handoff(document, stopped, statuses)
+        _verify_stopped_handoff(document, stopped, statuses, head)
     parent_result = stopped["control_result_path"] if stopped is not None else None
     policy = replace(prior, stop_reason=None)
     binding = extend_run_control(parent, asdict(policy), parent_result=parent_result, verification_request=request_identity)
-    return _publish_post_handoff(document, transition, replace(policy, run_control=binding), root=root, marker=marker, request_identity=request_identity)
+    return _publish_post_handoff(
+        document, transition, replace(policy, run_control=binding), root=root, marker=marker, request_identity=request_identity, journal_head=head
+    )
 
 
-def _verify_stopped_handoff(document: dict[str, Any], retained: dict[str, Any], statuses: dict[str, str]) -> None:
+def _verify_stopped_handoff(document: dict[str, Any], retained: dict[str, Any], statuses: dict[str, str], journal_head: str | None) -> None:
     """Reject a stale plan, prior staging chain, or truncated journal from the exhausted generation."""
-    stopped = retained["lifecycle_input"]
+    stopped = retained.get("lifecycle_input")
+    if not isinstance(stopped, dict):
+        msg = "historical mutation stop lacks the authoritative handoff plan; use a comprehensive restart"
+        raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
     stopped_plan = _graph_plan(stopped["plan"])
     supplied = replace(_graph_plan(document["plan"]), review_lifecycle=stopped_plan.review_lifecycle)
     if supplied != stopped_plan or _current_metadata_state(document) != _current_metadata_state(stopped):
         msg = "post-handoff verification requires the plan and staging history of the authoritative stopped handoff"
         raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
-    incomplete = sorted(node["node_id"] for node in stopped["plan"]["actual_worker_nodes"] if statuses.get(node["node_id"]) != "accepted")
-    if incomplete != retained["incomplete_node_ids"]:
+    if "handoff_journal_head" in retained:
+        # Mutation stops mark every node incomplete on the unverified new capture.
+        # The sealed head identifies the actual outcomes on the preceding capture.
+        matches = journal_head == retained["handoff_journal_head"]
+    else:
+        incomplete = sorted(node.node_id for node in stopped_plan.actual_worker_nodes if statuses.get(node.node_id) != "accepted")
+        matches = incomplete == retained["incomplete_node_ids"]
+    if not matches:
         msg = "post-handoff verification requires the journal outcomes retained at the authoritative stopped handoff"
         raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
 
 
 def _publish_post_handoff(  # noqa: PLR0913 - keep the verified authority and its publication paths explicit.
-    document: dict[str, Any], transition: PostHandoffVerification, policy: ReviewLifecycle, *, root: Path, marker: Path, request_identity: str
+    document: dict[str, Any],
+    transition: PostHandoffVerification,
+    policy: ReviewLifecycle,
+    *,
+    root: Path,
+    marker: Path,
+    request_identity: str,
+    journal_head: str | None,
 ) -> dict[str, Any]:
     """Roll back this generation's unpublished artifacts if issuing the authoritative receipt fails."""
     binding = require_run_control(policy.run_control)
-    root_created = not root.exists()
+    existing_parent = next(path for path in (root, *root.parents) if path.is_dir())
     root.mkdir(parents=True, exist_ok=True)
-    store = root / ("verification-" + request_identity.removeprefix("sha256:"))
-    store.mkdir()
+    # A process killed before committing its receipt must not block another attempt.
+    store = Path(tempfile.mkdtemp(prefix="verification-", dir=root))
     try:
         with preparing_generation(binding):
             result = _resume_metadata({**document, "artifact_store": str(store)}, transition, verification_policy=policy)
         result_path = store / "verification-result.json"
         receipt = {"schema_version": 1, "request_identity": request_identity, "result_identity": digest_json(result)}
         _write_review_control_output(result_path, {**receipt, "result": result})
+        sync_artifact_tree(store)
+        for directory in store.parents:
+            _fsync_directory(directory)
+            if directory == existing_parent:
+                break
         _write_review_control_output(
             marker,
             {
                 **receipt,
                 "result_path": str(result_path),
                 "kind": "post-handoff-verification",
+                "journal_head": journal_head,
                 "stop_reason": None,
                 "next_generation": asdict(binding.generation),
             },
         )
         return result
-    except Exception:
-        shutil.rmtree(store)
-        if root_created:
-            with suppress(OSError):
-                root.rmdir()
+    except BaseException:
+        # An interruption can arrive after the marker was committed.
+        if not marker.exists():
+            shutil.rmtree(store)
+            if existing_parent != root:
+                with suppress(OSError):
+                    root.rmdir()
         raise
 
 
@@ -7066,12 +7104,14 @@ def _exhausted_mutation_locked(document: dict[str, Any], plan: GraphPlan) -> dic
         msg = "repair stop artifact store must be outside the repository"
         raise ValueError(msg)
     store.mkdir(parents=True, exist_ok=True)
-    sources = _mutation_evidence_sources(document, plan)
+    sources, journal_head = _mutation_evidence_sources(document, plan)
     result = {
         "status": "stopped",
         "stop_reason": reason,
         "graph_proof_status": "partial",
         "review_lifecycle": asdict(replace(plan.review_lifecycle, stop_reason=reason)),
+        "lifecycle_input": {key: document[key] for key in ("plan", "source_state", "external_metadata_transitions") if key in document},
+        "handoff_journal_head": journal_head,
         "incomplete_node_ids": [node.node_id for node in plan.actual_worker_nodes],
         "remaining_findings": [
             {"evidence_id": record["evidence_id"], "findings": record.get("findings", [])} for _source, record in sources.values() if record.get("findings")
@@ -7243,7 +7283,7 @@ def advance_after_mutation(document: dict[str, Any]) -> dict[str, Any]:  # noqa:
     changed_paths = _mutation_path_delta(document, previous_capture, new_capture, interleaved)
     metadata = metadata_transition({"before": new_capture, "after": document["post_repair_capture"]}) if "post_repair_capture" in document else None
     captured_paths = _text_list(new_capture, "captured_scope_paths")
-    sources = _mutation_evidence_sources(document, old_plan)
+    sources, _head = _mutation_evidence_sources(document, old_plan)
     if followup is not None:
         previous = verify_followup_origin(document, followup)
         verify_followup_finding(previous, followup, [record for _source, record in sources.values()])
@@ -9884,7 +9924,9 @@ def _argument_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     mutation_parser.add_argument("--output", type=Path, required=True)
     verification_parser = _runtime_subparser(subparsers, "verify-post-handoff", "verify a requested post-handoff fix on its observed content and staging")
     verification_parser.add_argument("--input", type=Path, required=True)
-    verification_parser.add_argument("--output", type=Path, required=True)
+    verification_parser.add_argument(
+        "--output", type=Path, required=True, help="operation-result JSON path outside the reviewed checkout and run control store"
+    )
     external_source_parser = _runtime_subparser(subparsers, "resume-after-external-source", "reconcile attributed source edits without spending agent repairs")
     external_source_parser.add_argument("--input", type=Path, required=True)
     external_source_parser.add_argument("--output", type=Path, required=True)
@@ -10398,7 +10440,7 @@ def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -
     if args.operation == "resume-after-external-metadata":
         return resume_after_external_metadata(document)
     if args.operation == "verify-post-handoff":
-        return verify_post_handoff(document)
+        return verify_post_handoff(document, operation_output_path=args.output)
     if args.operation == "resume-after-external-source":
         return resume_after_external_source(document)
     if args.operation == "resume-after-authorized-commit":

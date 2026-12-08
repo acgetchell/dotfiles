@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from research_repo_tools.archives import ArchiveLimits
+from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import validate_semver
 from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
@@ -582,7 +583,7 @@ def main() -> int:
         proof, inputs, output = inspect_artifact(args.capture, args.source_state, args.operation, args.path)
         print(json.dumps({"proof": asdict(proof), "inputs": inputs, "result": output}, ensure_ascii=True))
     except _ARTIFACT_ERRORS as error:
-        print(str(error), file=sys.stderr)
+        print(format_exception_diagnostics(error), file=sys.stderr)
         return 2
     return 0
 
