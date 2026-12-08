@@ -7,7 +7,7 @@ import json
 import shlex
 import sys
 import tarfile
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from hashlib import shake_256
 from pathlib import Path
@@ -16,6 +16,7 @@ from typing import Any, cast
 
 import pytest
 from capture_scope import _scope_data
+from research_repo_tools.archives import ArchiveLimits
 from research_repo_tools.process import run_command_bytes
 from review_graph_artifact_read import (
     ArtifactRead,
@@ -91,6 +92,39 @@ def test_archive_and_removed_blob_bind_distinct_source_inputs(tmp_path: Path) ->
             (root / path).unlink()
     for tail in (["extract", "run.tar.gz"], ["archive-list", "../outside.tar"], ["archive-list", "LICENSE"]):
         assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join([*prefix, *tail])]}).commands
+
+
+@pytest.mark.parametrize("mode", ["staged", "branch"])
+def test_listing_budget_is_inclusive_and_shared_by_cli_and_compiler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    path = root / "study.tgz"
+    with tarfile.open(path, "w:gz") as archive:
+        for name in ("report.csv", "notes.txt"):
+            archive.addfile(tarfile.TarInfo(name))
+    stored = path.read_bytes()
+    limits = ArchiveLimits(archive_bytes=len(stored), members=2, content_bytes=len(gzip.decompress(stored)))
+    _run_test_git(git, "-C", str(root), "add", path.name)
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, mode, "HEAD" if mode == "branch" else None, ()))
+    prefix = artifact_command(dispatch)
+    command = shlex.join([*prefix, "archive-list", path.name])
+    monkeypatch.setattr(sys, "argv", [*prefix[-5:], "archive-list", path.name])
+    monkeypatch.setattr("review_graph_artifact_read.ARCHIVE_LIMITS", limits)
+    assert artifact_main() == 0
+    assert json.loads(capsys.readouterr().out)["result"] == ["report.csv", "notes.txt"]
+    assert bind_artifact_read(command, dispatch) is not None
+    for smaller, message in (
+        (replace(limits, archive_bytes=len(stored) - 1), "stored byte limit"),
+        (replace(limits, members=1), "member count limit"),
+        (replace(limits, content_bytes=limits.content_bytes - 1), "expanded byte limit"),
+    ):
+        monkeypatch.setattr("review_graph_artifact_read.ARCHIVE_LIMITS", smaller)
+        assert artifact_main() == 2
+        output = capsys.readouterr()
+        assert not output.out
+        assert message in output.err
+        assert bind_artifact_read(command, dispatch) is None
 
 
 def test_listing_rejects_repeated_member_offsets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

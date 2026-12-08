@@ -18,8 +18,9 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+from research_repo_tools.archives import ArchiveLimits
 from research_repo_tools.release_tags import validate_semver
 from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
@@ -29,8 +30,11 @@ from review_graph_session import runtime_command, verify_current_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from typing import IO, Literal
 
     from review_graph_reuse import ReviewSourceSnapshot
+
+ARCHIVE_LIMITS = ArchiveLimits()
 
 _codec_errors: list[type[Exception]] = []
 with suppress(ImportError):
@@ -57,14 +61,62 @@ _ARTIFACT_ERRORS = (
 )
 
 
+class _ExpandedTarInput:
+    """Bound TAR reads and seeks in the decoder's uncompressed coordinates."""
+
+    def __init__(self, source: IO[bytes]) -> None:
+        self.source = source
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = ARCHIVE_LIMITS.content_bytes - self.tell()
+        amount = remaining + 1 if size < 0 else min(size, remaining + 1)
+        data = self.source.read(amount)
+        if len(data) > remaining:
+            msg = f"TAR exceeds the expanded byte limit of {ARCHIVE_LIMITS.content_bytes}"
+            raise ValueError(msg)
+        return data
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_CUR:
+            offset += self.tell()
+        elif whence != os.SEEK_SET:
+            msg = "TAR inspection requires absolute or relative seeks"
+            raise ValueError(msg)
+        if not 0 <= offset <= ARCHIVE_LIMITS.content_bytes:
+            msg = f"TAR seek exceeds the expanded byte limit of {ARCHIVE_LIMITS.content_bytes}"
+            raise ValueError(msg)
+        return self.source.seek(offset)
+
+    def tell(self) -> int:
+        return self.source.tell()
+
+    def close(self) -> None:
+        self.source.close()
+
+
+class _InspectionTarFile(tarfile.TarFile):
+    """Install the expansion bound before tarfile parses its first member."""
+
+    def __init__(self, name: str | None, mode: Literal["r"], fileobj: IO[bytes], **kwargs: Any) -> None:
+        super().__init__(name, mode, cast("IO[bytes]", _ExpandedTarInput(fileobj)), stream=True, **kwargs)
+
+
 def _archive_members(archive: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
     """Require iteration to finish at a zero block or physical end of file."""
     previous_offset = -1
-    for member in archive:
+    content_size = 0
+    for number, member in enumerate(archive, start=1):
         if member.size < 0 or member.offset <= previous_offset:
             msg = "invalid TAR member size or header offset"
             raise tarfile.ReadError(msg)
         previous_offset = member.offset
+        content_size += member.size
+        if number > ARCHIVE_LIMITS.members:
+            msg = f"TAR exceeds the member count limit of {ARCHIVE_LIMITS.members}"
+            raise ValueError(msg)
+        if content_size > ARCHIVE_LIMITS.content_bytes:
+            msg = f"TAR members exceed the expanded byte limit of {ARCHIVE_LIMITS.content_bytes}"
+            raise ValueError(msg)
         yield member
     # tarfile can silently stop at a damaged header after the first member.
     archive.fileobj.seek(archive.offset)
@@ -170,6 +222,12 @@ def _regular_bytes(path: Path) -> bytes:
     return read_control_file(path)
 
 
+def _check_archive_size(size: int) -> None:
+    if size > ARCHIVE_LIMITS.archive_bytes:
+        msg = f"archive exceeds the stored byte limit of {ARCHIVE_LIMITS.archive_bytes}"
+        raise ValueError(msg)
+
+
 def _regular_artifact(snapshot: ReviewSourceSnapshot, operation: str, path: str) -> tuple[ArtifactRead, GitPathIdentity]:
     """Require a captured regular Git blob before choosing how to read it."""
     proof = ArtifactRead(operation, path, _source_identity(snapshot, operation, path))
@@ -199,6 +257,7 @@ def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[Artifac
     proof, entry = _regular_artifact(snapshot, "archive-list", path)
     with tempfile.TemporaryFile() as spool:
         if snapshot.capture_mode == "staged":
+            _check_archive_size(int(_git_bytes(root, "cat-file", "-s", entry.object_id)))
             git = shutil.which("git")
             if git is None:
                 msg = "artifact inspection requires Git"
@@ -214,6 +273,7 @@ def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[Artifac
         else:
             with open_control_file(root / path) as source:
                 remaining = os.fstat(source.fileno()).st_size
+                _check_archive_size(remaining)
                 while remaining and (chunk := source.read(min(remaining, 1024 * 1024))):
                     spool.write(chunk)
                     remaining -= len(chunk)
@@ -221,6 +281,7 @@ def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[Artifac
                     msg = "archive size changed during inspection"
                     raise ValueError(msg)
         size = spool.seek(0, os.SEEK_END)
+        _check_archive_size(size)
         spool.seek(0)
         digest = hashlib.new(entry.algorithm, f"blob {size}\0".encode(), usedforsecurity=False)
         while chunk := spool.read(1024 * 1024):
@@ -229,12 +290,14 @@ def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[Artifac
             msg = "artifact bytes differ from captured regular file"
             raise ValueError(msg)
         spool.seek(0)
-        with tarfile.open(fileobj=spool, mode="r:*", stream=True) as archive:  # ty: ignore[no-matching-overload] Python 3.13+ supports uncached member iteration.
+        with _InspectionTarFile.open(fileobj=spool, mode="r:*") as archive:
             return proof, [member.name for member in _archive_members(archive)]
 
 
 def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
     """Match the installed manifest byte-for-byte with its checksum-verified crate member."""
+    from review_graph_control import open_control_file  # noqa: PLC0415 - use the runtime's regular-file boundary.
+
     if path.name != "Cargo.toml" or path.parents[2].name != "src":
         msg = "expected a Cargo registry src manifest"
         raise ValueError(msg)
@@ -264,12 +327,18 @@ def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
         if item.get("name") == name and item.get("version") == version and item.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
     ]
     archive = path.parents[3] / "cache" / path.parents[1].name / (directory + ".crate")
-    data = _regular_bytes(archive)
+    with open_control_file(archive) as source:
+        size = os.fstat(source.fileno()).st_size
+        _check_archive_size(size)
+        data = source.read(size + 1)
+        if len(data) != size:
+            msg = "crate archive size changed during inspection"
+            raise ValueError(msg)
     digest = digest_bytes(data)
     if len(crates) != 1 or digest != "sha256:" + str(crates[0].get("checksum")):
         msg = "crate archive differs from captured crates.io lock entry"
         raise ValueError(msg)
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+    with _InspectionTarFile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         members = [member for member in _archive_members(tar) if member.name == directory + "/Cargo.toml"]
         if len(members) != 1 or not members[0].isreg() or members[0].size != len(manifest):
             msg = "crate requires one matching regular Cargo.toml"
