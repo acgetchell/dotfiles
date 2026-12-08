@@ -462,26 +462,27 @@ def _git_blob_line_bounds(
 
 @timed_phase("line_bounds")
 def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immutable base independently determine staged line bounds.
-    *, git: str, repo: Path, mode: str, base_revision: str | None, paths: Sequence[str], staged_index: bytes | None
+    *, git: str, repo: Path, mode: str, revisions: Sequence[str], paths: Sequence[str], staged_index: bytes | None
 ) -> tuple[dict[str, int], list[str]]:
     """Derive addressable lines and Markdown Python examples from the captured source sides."""
+    if not paths:
+        return {}, []
     python_examples: set[str] = set()
-    current_bounds = (
-        _git_blob_line_bounds(git, repo, _blob_entries(staged_index, staged=True), paths, python_examples) if staged_index is not None and paths else {}
-    )
-    base_bounds = {}
-    if base_revision is not None and paths:
-        inventory = _run_git(git, repo, ("ls-tree", "-r", "-z", base_revision))
-        base_bounds = _git_blob_line_bounds(git, repo, _blob_entries(inventory, staged=False), paths, None if mode == "baseline" else python_examples)
+    index_bounds = _git_blob_line_bounds(git, repo, _blob_entries(staged_index, staged=True), paths, python_examples) if staged_index is not None else {}
+    revision_bounds = []
+    for revision in dict.fromkeys(revisions):
+        inventory = _run_git(git, repo, ("ls-tree", "-r", "-z", revision))
+        revision_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(inventory, staged=False), paths, None if mode == "baseline" else python_examples))
     bounds: dict[str, int] = {}
     for relative in paths:
-        current = current_bounds.get(relative) if mode == "staged" else _worktree_line_bound(repo / relative)
+        current = None if mode == "staged" else _worktree_line_bound(repo / relative)
         if mode != "staged" and bool(current) and relative not in python_examples and Path(relative).suffix.lower() in MARKDOWN_SUFFIXES:
             with (repo / relative).open("rb") as stream:
                 if _contains_python_fence(stream):
                     python_examples.add(relative)
-        base = base_bounds.get(relative)
-        candidates = tuple(bound for bound in (current, base) if bound is not None)
+        candidates = [side[relative] for side in (*revision_bounds, index_bounds) if relative in side]
+        if current is not None:
+            candidates.append(current)
         if not candidates:
             message = f"captured path has no current or base-side source identity: {relative}"
             raise RuntimeError(message)
@@ -517,6 +518,25 @@ def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, 
     return digest.hexdigest(), path_fingerprints, index_entries, sorted(set(tracked) | set(untracked))
 
 
+def _branch_paths(git: str, repo: Path, head: str, merge_base: str, pathspecs: Sequence[str]) -> list[str]:
+    """Include committed, staged, and working changes even when a later side undoes an earlier one."""
+    paths = _diff_paths(repo, pathspecs, base=merge_base)
+    paths.extend(_diff_paths(repo, pathspecs, base=merge_base, cached=True))
+    if head != merge_base:
+        changes = ("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z", merge_base, head)
+        paths.extend(_decode_zlist(_run_git(git, repo, _with_paths(changes, pathspecs))))
+    return paths
+
+
+def _confirm_git_boundary(git: str, repo: Path, head: str, initial_index: bytes | None, observed_index: bytes) -> None:
+    if initial_index is not None and initial_index != observed_index:
+        message = "staged index changed during scope capture"
+        raise RuntimeError(message)
+    if _decode(_run_git(git, repo, ("rev-parse", "HEAD"))) != head:
+        message = "HEAD changed during scope capture"
+        raise RuntimeError(message)
+
+
 @timed_phase("scope_capture")
 def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Sequence[str]) -> dict[str, object]:  # noqa: PLR0915
     """Build the manifest fields for the requested review mode and path boundary."""
@@ -535,19 +555,18 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
 
     base_ref: str | None = None
     merge_base: str | None = None
-    staged_index = None
+    staged_index = _run_git(git, repo, ("ls-files", "--stage", "-z")) if mode in {"branch", "staged"} else None
 
     if mode == "branch":
         base_ref = _resolve_base(git, repo, base)
-        merge_base = _decode(_run_git(git, repo, ("merge-base", "HEAD", base_ref)))
-        paths = _diff_paths(repo, pathspecs, base=merge_base)
+        merge_base = _decode(_run_git(git, repo, ("merge-base", head, base_ref)))
+        paths = _branch_paths(git, repo, head, merge_base, pathspecs)
         paths.extend(selected_untracked)
     elif mode == "staged":
-        staged_index = _run_git(git, repo, ("ls-files", "--stage", "-z"))
-        paths = _diff_paths(repo, pathspecs, base="HEAD", cached=True)
+        paths = _diff_paths(repo, pathspecs, base=head, cached=True)
         selected_untracked = []
     elif mode == "worktree":
-        paths = _diff_paths(repo, pathspecs, base="HEAD")
+        paths = _diff_paths(repo, pathspecs, base=head)
         paths.extend(selected_untracked)
     elif mode == "baseline":
         path_arguments = _with_paths(("ls-files", "-z"), pathspecs)
@@ -560,7 +579,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         raise RuntimeError(message)
 
     captured_scope_paths = sorted(set(paths))
-    if staged_index is not None:
+    if mode == "staged" and staged_index is not None:
         scope_fingerprint = _staged_fingerprint(entries=staged_index, head=head, pathspecs=pathspecs, paths=captured_scope_paths)
     else:
         scope_fingerprint = _worktree_fingerprint(
@@ -572,11 +591,16 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         )
 
     captured_path_line_bounds, python_examples = _captured_path_line_bounds(
-        git=git, repo=repo, mode=mode, base_revision=merge_base if mode == "branch" else head, paths=captured_scope_paths, staged_index=staged_index
+        git=git,
+        repo=repo,
+        mode=mode,
+        revisions=(head, merge_base) if merge_base is not None else (head,),
+        paths=captured_scope_paths,
+        staged_index=staged_index,
     )
     confirmed_scope_fingerprint = (
         scope_fingerprint
-        if staged_index is not None
+        if mode == "staged"
         else _worktree_fingerprint(
             git=git,
             identity=(("head", head.encode()), ("mode", mode.encode()), ("base-ref", (base_ref or "").encode()), ("merge-base", (merge_base or "").encode())),
@@ -589,7 +613,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         message = "captured source changed while deriving path line bounds"
         raise RuntimeError(message)
 
-    captured_worktree_paths = _diff_paths(repo, pathspecs, base="HEAD")
+    captured_worktree_paths = _diff_paths(repo, pathspecs, base=head)
     captured_worktree_paths.extend(_decode_zlist(_run_git(git, repo, untracked_arguments)))
     captured_worktree_fingerprint = _worktree_fingerprint(
         git=git,
@@ -602,9 +626,8 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     repository_state_fingerprint, repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
         git=git, repo=repo, head=head, branch=branch, captured_paths=captured_scope_paths
     )
-    if staged_index is not None and (
-        index_entries != staged_index or sorted(set(_diff_paths(repo, pathspecs, base="HEAD", cached=True))) != captured_scope_paths
-    ):
+    _confirm_git_boundary(git, repo, head, staged_index, index_entries)
+    if mode == "staged" and sorted(set(_diff_paths(repo, pathspecs, base=head, cached=True))) != captured_scope_paths:
         message = "staged index changed during scope capture"
         raise RuntimeError(message)
 

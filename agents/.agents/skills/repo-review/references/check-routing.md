@@ -29,7 +29,8 @@ Use read-only discovery commands:
 - Do not use the branch's same-name tracking upstream as the review base; that narrows a pushed feature branch to only unpushed local changes.
 - Find the merge base: `git --no-pager merge-base HEAD <base>`.
 - Inspect committed branch changes: `git --no-pager diff --name-status <merge-base>...HEAD` and `git --no-pager diff <merge-base>...HEAD`.
-- Inspect the full local branch state, including staged and unstaged work: `git --no-pager diff --name-status <merge-base>` and `git --no-pager diff <merge-base>`.
+- Compare the index with the merge base using `git --no-pager diff --cached --name-status <merge-base>` and `git --no-pager diff --cached <merge-base>`.
+- Compare the worktree with the same merge base using `git --no-pager diff --name-status <merge-base>` and `git --no-pager diff <merge-base>`. Use `git --no-pager diff` to see unstaged edits relative to the index.
 - Include untracked files with `git --no-pager status --short` and `git ls-files --others --exclude-standard`.
 
 Use staged-only, changed-worktree-only, or whole-repo baseline scope only when the user explicitly asks for that scope. If the branch base cannot be inferred, report the ambiguity and fall back to the current changed files only after making that limitation visible.
@@ -127,8 +128,9 @@ Use the smallest order that preserves validation integrity:
 6. Project tooling again only when language or documentation passes changed commands, workflow files, lockfiles, or command docs.
 7. Final synthesis after all selected validators pass or known blockers are documented.
 
-In branch mode, pass the branch file list and diff to every selected
-orchestrator. For release readiness, give the docs orchestrator each
+In branch mode, pass the combined file list and the committed, staged, and
+worktree diffs to every selected orchestrator. Mark judgments based on staged
+content as index-dependent. For release readiness, give the docs orchestrator each
 active-document inventory together with its owning capture. Record branch
 and baseline results in the release handoff. Each leaf's `review_surface`
 must be a subset of its own capture.

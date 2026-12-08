@@ -475,6 +475,42 @@ def test_staged_capture_rejects_index_change_after_deriving_line_bounds(tmp_path
         _scope_data(git, repo, "staged", None, ())
 
 
+def test_branch_capture_keeps_staged_and_committed_edits_hidden_by_worktree(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    staged = repo / "staged.py"
+    committed = repo / "committed.py"
+    staged.write_text("base\n")
+    committed.write_text("base\n")
+    _commit_all(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    committed.write_text("first\nsecond\nthird\n")
+    _commit_all(repo)
+    committed.write_text("base\n")
+    staged.write_text("index\nonly\n")
+    _git(repo, "add", "--", committed.name, staged.name)
+    staged.write_text("base\n")
+    assert _git(repo, "diff", base) == ""
+    manifest = _capture(repo, "branch", "--base", base)
+    assert manifest["captured_scope_paths"] == [committed.name, staged.name]
+    assert manifest["captured_path_line_bounds"] == {committed.name: 3, staged.name: 2}
+
+
+def test_capture_rejects_head_movement_even_when_the_trees_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    status = capture_scope._status
+
+    def advance(repository: Path, paths: Sequence[str]) -> list[str]:
+        _git(repository, "commit", "--allow-empty", "-m", "concurrent")
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", advance)
+    with pytest.raises(RuntimeError, match="HEAD changed during scope capture"):
+        _scope_data(shutil.which("git") or "git", repo, "staged", None, ())
+
+
 def test_staged_line_bounds_use_head_and_index_not_unstaged_worktree(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
