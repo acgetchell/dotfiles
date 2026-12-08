@@ -12,6 +12,10 @@ starting the local review. Use the supplier's staged inventory comparisons to
 verify every sibling matches the preparation and the raw path matches the base.
 Use a review worktree only where the consumer's local worktree policy permits
 it. If that setup is unavailable, use full local review or hold the push.
+Keep the review tree exclusive for the whole invocation. The helper checks
+file and index change timestamps as well as Git identities to catch ordinary
+edits that are reverted during review. The provider reports the reviewed paths;
+it does not attest the uploaded bytes or freeze a shared checkout.
 Run the helper below once in the trusted pinned tooling environment. It runs
 the consumer's normal `just review` on the verified staged selection and
 captures its terminal result and exit status directly. Preserve its stderr as

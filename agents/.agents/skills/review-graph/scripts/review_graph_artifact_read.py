@@ -4,14 +4,15 @@ import argparse
 import base64
 import io
 import json
-import lzma
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tomllib
 import zlib
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -25,7 +26,40 @@ from review_graph_session import runtime_command, verify_current_snapshot
 if TYPE_CHECKING:
     from review_graph_reuse import ReviewSourceSnapshot
 
-_ARTIFACT_ERRORS = (ValueError, OSError, RuntimeError, KeyError, IndexError, TypeError, EOFError, zlib.error, lzma.LZMAError, tarfile.TarError)
+_codec_errors: list[type[Exception]] = []
+with suppress(ImportError):
+    from compression import zstd
+
+    _codec_errors.append(zstd.ZstdError)
+with suppress(ImportError):
+    import lzma
+
+    _codec_errors.append(lzma.LZMAError)
+
+_ARTIFACT_ERRORS = (
+    ValueError,
+    OSError,
+    RuntimeError,
+    KeyError,
+    IndexError,
+    TypeError,
+    EOFError,
+    zlib.error,
+    *_codec_errors,
+    tarfile.TarError,
+    subprocess.TimeoutExpired,
+)
+
+
+def _archive_members(archive: tarfile.TarFile) -> list[tarfile.TarInfo]:
+    """Require iteration to finish at a zero block or physical end of file."""
+    members = archive.getmembers()
+    # tarfile can silently stop at a damaged header after the first member.
+    archive.fileobj.seek(archive.offset)
+    if archive.fileobj.read(tarfile.BLOCKSIZE) not in (b"", bytes(tarfile.BLOCKSIZE)):
+        msg = "invalid TAR header after the last readable member"
+        raise tarfile.ReadError(msg)
+    return members
 
 
 @dataclass(frozen=True)
@@ -161,7 +195,7 @@ def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
         msg = "crate archive differs from captured crates.io lock entry"
         raise ValueError(msg)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-        members = [member for member in tar if member.name == directory + "/Cargo.toml"]
+        members = [member for member in _archive_members(tar) if member.name == directory + "/Cargo.toml"]
         if len(members) != 1 or not members[0].isreg() or members[0].size != len(manifest):
             msg = "crate requires one matching regular Cargo.toml"
             raise ValueError(msg)
@@ -219,7 +253,7 @@ def inspect_artifact(capture: str, state: str, operation: str, path: str) -> tup
     elif operation == "archive-list":
         proof, content = _captured_bytes(snapshot, operation, path)
         with tarfile.open(fileobj=io.BytesIO(content), mode="r:*") as archive:
-            return proof, bindings, [member.name for member in archive]
+            return proof, bindings, [member.name for member in _archive_members(archive)]
     else:
         msg = "unsupported artifact operation"
         raise ValueError(msg)

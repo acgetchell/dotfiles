@@ -1,6 +1,7 @@
 """Offline composition tests with a staged selection and recorded review outcomes."""
 
 import json
+import socket
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -8,7 +9,7 @@ from subprocess import CompletedProcess, TimeoutExpired
 from typing import Any
 
 import pytest
-from benchmark_review import _completed_review, main, reconcile_review
+from benchmark_review import _completed_review, _run_review, main, reconcile_review
 from research_repo_tools.candidate_reuse import CandidatePreflight
 from research_repo_tools.evidence import sha256
 from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
@@ -29,22 +30,24 @@ def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: P
         "unreviewed_files": [sibling] if change == "skipped-sibling" else [],
     }
 
-    def recorded_run(program: str, args: tuple[str, ...], **kwargs: Any) -> CompletedProcess[bytes]:
-        if program != "just":
-            return run_command_bytes(program, args, **kwargs)
+    def recorded_run(base: str, working_tree: Path, timeout: int) -> CompletedProcess[bytes]:
+        args = ("review", base)
         calls.append(args)
         assert args == ("review", "base")
-        assert kwargs["cwd"] == tree
-        assert kwargs["input"] == b""
-        assert kwargs["timeout"] == 240
+        assert working_tree == tree
+        assert timeout == 240
         if change == "checkout-base-during":
             run_command_bytes("git", ("-C", str(checkout), "update-ref", "refs/heads/base", "HEAD"))
         if change == "changed-during":
             (tree / sibling).write_text("changed during review")
+        if change == "restored-during":
+            original = (tree / sibling).read_bytes()
+            (tree / sibling).write_bytes(b"different while the review was reading")
+            (tree / sibling).write_bytes(original)
         output = b"" if change == "no-output" else json.dumps({} if change == "no-terminal" else terminal).encode()
         return CompletedProcess(args, 3 if change == "failed-review" else 0, output, b"")
 
-    monkeypatch.setattr("benchmark_review.run_command_bytes", recorded_run)
+    monkeypatch.setattr("benchmark_review._run_review", recorded_run)
     return calls
 
 
@@ -88,6 +91,7 @@ def _clone_preparation(tree: Path, base: str) -> Path:
         ("omitted-gitlink", "staged review must contain every sibling", 0),
         ("hidden-sibling", "index flags", 0),
         ("changed-during", "unstaged or untracked changes", 1),
+        ("restored-during", "selection changed during", 1),
         ("no-terminal", "terminal branch review lacks complete coverage", 1),
         ("no-output", "successful terminal completion", 1),
         ("failed-review", "successful terminal completion", 1),
@@ -204,13 +208,29 @@ def test_completed_result_requires_supplier_field_types(invalid: dict[str, Any])
 def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr("benchmark_review._selection", lambda _args: {"staged_paths": ["a"]})
 
-    def timeout(program: str, _args: tuple[str, ...], **kwargs: Any) -> None:
-        raise TimeoutExpired(program, kwargs["timeout"], output=b"review started\n", stderr=b"waiting\n")
+    def timeout(base: str, _tree: Path, seconds: int) -> None:
+        raise TimeoutExpired(base, seconds, output=b"review started\n", stderr=b"waiting\n")
 
-    monkeypatch.setattr("benchmark_review.run_command_bytes", timeout)
+    monkeypatch.setattr("benchmark_review._run_review", timeout)
     with pytest.raises(TimeoutExpired) as error:
         reconcile_review(Namespace(review_timeout=17, review_tree=tmp_path, base="main"))
     assert error.value.timeout == 17
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.splitlines() == ["waiting", "review started"]
+
+
+def test_timeout_releases_descendant_resources_and_preserves_its_output(tmp_path: Path) -> None:
+    shell = json.dumps([sys.executable, "-c"])
+    (tmp_path / "justfile").write_text(
+        f"set shell := {shell}\nset windows-shell := {shell}\nreview base:\n"
+        '    @import subprocess, sys, time; subprocess.Popen([sys.executable, "child.py"]); time.sleep(90)\n'
+    )
+    (tmp_path / "child.py").write_text(
+        'import socket, time\ns = socket.socket()\ns.bind(("127.0.0.1", 0))\ns.listen()\nprint(s.getsockname()[1], flush=True)\ntime.sleep(90)\n'
+    )
+    with pytest.raises(TimeoutExpired) as timed_out:
+        _run_review("main", tmp_path, 5)
+    assert timed_out.value.stdout is not None
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", int(timed_out.value.stdout)))

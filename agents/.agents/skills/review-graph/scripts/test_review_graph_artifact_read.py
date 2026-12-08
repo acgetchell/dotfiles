@@ -3,18 +3,20 @@
 import base64
 import io
 import json
-import lzma
 import shlex
+import sys
 import tarfile
 from dataclasses import asdict
+from functools import partial
 from hashlib import shake_256
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Any, cast
 
 import pytest
 from capture_scope import _scope_data
 from research_repo_tools.process import run_command_bytes
-from review_graph_artifact_read import ArtifactRead, artifact_command, inspect_artifact
+from review_graph_artifact_read import ArtifactRead, artifact_command, bind_artifact_read, inspect_artifact, main as artifact_main
 from review_graph_bootstrap import _capture_command, bootstrap_document
 from review_graph_coverage import coverage_decisions
 from review_graph_eligibility import reuse_eligibility
@@ -261,9 +263,17 @@ def test_scope_counts_deleted_and_specialist_reviewed_cpp_sources() -> None:
     }
 
 
-def test_damaged_xz_member_fails_through_cli_and_binding(tmp_path: Path) -> None:
+@pytest.mark.parametrize("codec", ["xz", "zst"])
+def test_damaged_compressed_member_fails_through_cli_and_binding(tmp_path: Path, codec: str) -> None:
     git, root, *_ = _baseline_mutation_fixture(tmp_path)
-    archive = root / "evidence.tar.xz"
+    archive = root / f"evidence.tar.{codec}"
+    if codec == "xz":
+        lzma = pytest.importorskip("lzma")
+        compress, codec_error = lzma.compress, lzma.LZMAError
+    else:
+        zstd = pytest.importorskip("compression.zstd")
+        compress = partial(zstd.compress, options={int(zstd.CompressionParameter.checksum_flag): 1})
+        codec_error = zstd.ZstdError
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w") as tar:
         for name in ("first", "second"):
@@ -271,16 +281,16 @@ def test_damaged_xz_member_fails_through_cli_and_binding(tmp_path: Path) -> None
             member = tarfile.TarInfo(name)
             member.size = len(data)
             tar.addfile(member, io.BytesIO(data))
-    # Damage the first XZ stream after the TAR header is available but before the next member.
+    # Damage the first compressed stream after the TAR header is available but before the next member.
     split = 256 * 1024
-    compressed = bytearray(lzma.compress(raw.getvalue()[:split]))
+    compressed = bytearray(compress(raw.getvalue()[:split]))
     compressed[len(compressed) // 2] ^= 0xFF
-    archive.write_bytes(compressed + lzma.compress(raw.getvalue()[split:]))
-    with tarfile.open(archive, "r:xz") as tar:
+    archive.write_bytes(compressed + compress(raw.getvalue()[split:]))
+    with tarfile.open(archive, "r:*") as tar:
         first = tar.next()
         assert first is not None
         assert first.name == "first"
-        with pytest.raises(lzma.LZMAError):
+        with pytest.raises(codec_error):
             tar.getmembers()
     dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
     command = [*artifact_command(dispatch), "archive-list", archive.name]
@@ -289,6 +299,41 @@ def test_damaged_xz_member_fails_through_cli_and_binding(tmp_path: Path) -> None
     assert result.stderr
     assert b"Traceback" not in result.stderr
     assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
+
+
+def test_listing_rejects_a_corrupt_second_header(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    path = root / "two.tar"
+    with tarfile.open(path, "w") as archive:
+        for name in ("first", "second"):
+            archive.addfile(tarfile.TarInfo(name))
+    prefix = artifact_command(_dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ())))
+    assert inspect_artifact(prefix[-3], prefix[-1], "archive-list", path.name)[2] == ["first", "second"]
+    damaged = bytearray(path.read_bytes())
+    damaged[tarfile.BLOCKSIZE] ^= 1
+    path.write_bytes(damaged)
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
+    command = [*artifact_command(dispatch), "archive-list", path.name]
+    assert run_command_bytes(command[0], command[1:], check=False).returncode == 2
+    assert bind_artifact_read(shlex.join(command), dispatch) is None
+
+
+def test_git_timeout_is_an_unbound_read_and_a_cli_diagnostic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    _archive(root / "input.tar.gz", "data", b"x")
+    _run_test_git(git, "-C", str(root), "add", "input.tar.gz")
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, ()))
+    prefix = artifact_command(dispatch)
+    command = [*prefix, "archive-list", "input.tar.gz"]
+
+    def timeout(_root: Path, *args: str) -> bytes:
+        raise TimeoutExpired(args, 120)
+
+    monkeypatch.setattr("review_graph_artifact_read._git_bytes", timeout)
+    assert bind_artifact_read(shlex.join(command), dispatch) is None
+    monkeypatch.setattr(sys, "argv", [*prefix[-5:], "archive-list", "input.tar.gz"])
+    assert artifact_main() == 2
+    assert "timed out" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

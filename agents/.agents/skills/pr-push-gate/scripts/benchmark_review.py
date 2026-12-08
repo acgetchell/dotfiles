@@ -7,15 +7,44 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
+from research_repo_tools._calibration_process import capture as capture_process_tree
 from research_repo_tools.candidate_reuse import parse_candidate_policy, preflight_candidate_release
 from research_repo_tools.evidence import parse_evidence, sha256
-from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
+from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes
 from research_repo_tools.review_protocol import CompletedReview
 
 DEFAULT_REVIEW_TIMEOUT = 30 * 60
+
+# Keep both streams on disk so a killed review still has diagnostics. The pinned
+# RRT supervisor contains this isolated launcher and all descendants as one job.
+_LOGGED_COMMAND = """\
+import subprocess
+import sys
+with open(sys.argv[1], "wb") as stdout, open(sys.argv[2], "wb") as stderr:
+    result = subprocess.run(sys.argv[3:], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+raise SystemExit(result.returncode)
+"""
+
+
+def _run_review(base: str, tree: Path, timeout: int) -> subprocess.CompletedProcess[bytes]:
+    """Run the live recipe under RRT's bounded POSIX group or Windows job."""
+    command = (str(resolve_executable("just", cwd=tree)), "review", base)
+    with tempfile.TemporaryDirectory(prefix="benchmark-review-") as directory:
+        stdout, stderr = (Path(directory) / name for name in ("stdout", "stderr"))
+        stdout.touch()
+        stderr.touch()
+        launcher = (sys.executable, "-I", "-S", "-c", _LOGGED_COMMAND, str(stdout), str(stderr), *command)
+        try:
+            capture_process_tree(tree, launcher, dict(os.environ), timeout)
+        except subprocess.TimeoutExpired as error:
+            raise subprocess.TimeoutExpired(command, timeout, output=stdout.read_bytes(), stderr=stderr.read_bytes()) from error
+        except subprocess.CalledProcessError as error:
+            return subprocess.CompletedProcess(command, error.returncode, stdout.read_bytes(), stderr.read_bytes() + (error.stderr or b""))
+        return subprocess.CompletedProcess(command, 0, stdout.read_bytes(), stderr.read_bytes())
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -34,6 +63,25 @@ def _paths(repo: Path, *args: str) -> list[str]:
     """Read complete literal pathnames, including deletes and both sides of renames."""
     paths = _git(repo, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", *args, "--")
     return [os.fsdecode(path) for path in paths.split(b"\0") if path]
+
+
+def _review_stamps(tree: Path, staged: list[str]) -> str:
+    """Detect ordinary edits followed by restoration, including removal and restaging."""
+    index = Path(os.fsdecode(_git(tree, "rev-parse", "--path-format=absolute", "--git-path", "index").rstrip(b"\r\n")))
+    stamps = []
+    for selected in (index, *(tree / name for name in staged)):
+        path = selected
+        while True:
+            try:
+                stat = path.lstat()
+            except FileNotFoundError, NotADirectoryError:
+                if path in (tree, path.parent):
+                    raise
+                path = path.parent
+            else:
+                break
+        stamps.append((str(selected), str(path), stat.st_dev, stat.st_ino, stat.st_mode, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns))
+    return sha256(json.dumps(stamps, ensure_ascii=True).encode("ascii"))
 
 
 def _selection(args: argparse.Namespace) -> dict[str, Any]:
@@ -84,6 +132,7 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
         "acquisition_sha256": args.acquisition_sha256,
         "preflight": {"identity": preflight.identity, "changed_paths": preflight.changed_paths},
         "staged_paths": staged,
+        "review_input_stamps_sha256": _review_stamps(tree, staged),
     }
 
 
@@ -126,7 +175,7 @@ def reconcile_review(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(msg)
     selection = _selection(args)
     try:
-        result = run_command_bytes("just", ("review", args.base), cwd=args.review_tree, input=b"", check=False, timeout=timeout)
+        result = _run_review(args.base, args.review_tree, timeout)
     except subprocess.TimeoutExpired as error:
         _review_log(error.stderr, error.stdout)
         raise
