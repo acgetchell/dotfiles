@@ -465,6 +465,18 @@ def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
     _publication_disagreement(row, occurrence, primary["publication_year"])
 
 
+def _after_citation_venue(text: str, container: str) -> str:
+    """Skip a matching venue, including dotted abbreviations and omitted connecting words."""
+    offset = 0
+    for word in _identity(html.unescape(container)).split():
+        local = re.match(r"[\W_]*(\w+)(\.?)", text[offset:])
+        if local and (word == local[1].casefold() or (local[2] and word.startswith(local[1].casefold()))):
+            offset += local.end()
+        elif word not in {"and", "for", "in", "of", "on", "the"}:
+            return text
+    return text[offset:]
+
+
 def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
     """Corroborate the author position and title against the captured bibliography."""
     primary = occurrence["primary_record"]
@@ -474,8 +486,7 @@ def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> N
     citation = re.match(r'^([^"“]+?)\.\s*(?:"([^"]+)"|“([^”]+)”)', claims)
     publication_text = claims[citation.end() :].strip().partition(" DOI")[0] if citation else ""
     if container := row.get("resolved_container"):
-        venue = r"\W+".join(map(re.escape, _identity(html.unescape(container)).split()))
-        publication_text = re.sub(rf"^\W*{venue}\b", "", publication_text, count=1, flags=re.IGNORECASE).lstrip(".")
+        publication_text = _after_citation_venue(publication_text, container)
     publication_clause = re.split(r"\.\s+(?=[^\W\d_])", publication_text, maxsplit=1)[0]
     publication = re.search(r"(?:,\s*(\d{4})|\((\d{4})\))(?=[.,:;]|$)", publication_clause)
     if (
@@ -587,7 +598,7 @@ class _PrimaryListings(HTMLParser):
 
     @override
     def handle_data(self, data: str) -> None:
-        self.passages[-1].append(data)
+        self.passages[-1].append(re.sub(r"\s+", " ", data) if self.entry_depth else data)
 
 
 def _retained_excerpt(record: dict[str, Any]) -> str:

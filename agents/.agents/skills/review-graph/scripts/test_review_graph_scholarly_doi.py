@@ -796,7 +796,7 @@ def test_primary_evidence_cannot_join_two_listings(tmp_path: Path, tag: str | No
 def test_primary_fields_can_span_paragraphs_within_one_article(tmp_path: Path) -> None:
     original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
-    contents = "<article><p>" + primary["excerpt"].replace(" Publication year", "</p><p>Publication year") + "</p></article>"
+    contents = "<article><p>" + primary["excerpt"].replace(" Publication year", "</p>\n\n<p>Publication year") + "</p></article>"
     Path(primary["path"]).write_bytes(contents.encode())
     primary["digest"] = "sha256:" + sha256(contents.encode()).hexdigest()
     validate_scholarly_doi_resolution(resolution, original, {})
@@ -882,9 +882,10 @@ def test_family_name_disposition_keeps_the_full_author_before_the_title(given: s
         "local_years": ["2020"],
     }
     _verify_primary_author(row, occurrence)
-    journal = {**row, "resolved_container": "J. Studies", "local_years": ["2019", "2020"]}
+    journal = {**row, "resolved_container": "Journal of Studies", "local_years": ["2019", "2020"]}
     citation = f'{author}. "A study." *J. Studies* 18 (2020), 1-5. Updated, 2019.'
     _verify_primary_author({**journal, "local_claims": citation}, occurrence)
+    _verify_primary_author({**journal, "resolved_container": "J. Studies", "local_claims": citation}, occurrence)
     with pytest.raises(ValueError, match="same local title and publication year"):
         _verify_primary_author({**journal, "local_claims": citation.replace("(2020)", "(2019)").replace("Updated, 2019", "Updated, 2020")}, occurrence)
     with pytest.raises(ValueError, match="captured citation"):
