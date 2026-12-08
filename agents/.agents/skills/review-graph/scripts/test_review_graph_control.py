@@ -91,7 +91,9 @@ def test_journal_lock_must_be_distinct_from_admission(tmp_path: Path, monkeypatc
     monkeypatch.setattr(fcntl, "flock", lambda fd, mode: flock(fd, mode | fcntl.LOCK_NB if mode == fcntl.LOCK_EX else mode))
     with pytest.raises(ValueError, match="distinct from the run admission lock"), run_control_lock(binding, journal=journal):
         pytest.fail("same-file locks entered the critical section")
-    with run_control_lock(binding, journal=tmp_path / "separate.jsonl"):
+    journal_alias = tmp_path / "journal-alias.jsonl"
+    journal_alias.symlink_to(tmp_path / "separate.jsonl")
+    with run_control_lock(binding, journal=journal_alias):
         assert (tmp_path / "separate.jsonl.lock").is_file()
 
 

@@ -12,9 +12,8 @@ import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_continuation import NextReadyAction
-from review_graph_integrity import digest_json
 from review_graph_lifecycle import lifecycle_from_document
-from review_graph_plan import graph_plan_digest, graph_plan_digest_matches
+from review_graph_plan import graph_plan_digest
 from review_graph_results import EvaluationBoundaryError, EvaluationRejection, RecoveryKind, RejectionKind, parse_json_object
 from review_graph_schema import SchemaValidationError
 from test_support_review_graph import _materialize, _sparse_plan, _worker_input_fixture
@@ -119,37 +118,15 @@ def test_next_action_parser_detaches_command_from_raw_transport() -> None:
         NextReadyAction.from_document(raw)
 
 
-def test_interleaved_history_is_detached_and_missing_legacy_field_preserves_plan_identity() -> None:
+def test_interleaved_history_is_detached_and_digest_bound() -> None:
     original = _sparse_plan()
     plan = replace(original, review_lifecycle=replace(original.review_lifecycle, repairs_completed=1))
-    legacy = asdict(plan)
-    for key in (
-        "independent_review_after_audits",
-        "delivery_history",
-        "commit_handoffs",
-        "pre_review_validation_nodes",
-        "software_doi_rechecks",
-        "validation_recoveries",
-        "audit_replacements",
-        "audit_continuations",
-        "review_scope_exclusions",
-        "audit_delta_reviews",
-        "validation_exclusions",
-        "validation_requirement_bindings",
-        "audit_reuse_transitions",
-        "reuse_source_snapshots",
-    ):
-        legacy.pop(key)
-    legacy["review_lifecycle"].pop("interleaved_repair_epochs")
-    assert graph_plan_digest(plan) == digest_json(legacy)
-    assert graph_plan_digest_matches(plan, digest_json(legacy))
-    raw = {**legacy["review_lifecycle"], "interleaved_repair_epochs": [1]}
+    raw = {**asdict(plan.review_lifecycle), "interleaved_repair_epochs": [1]}
     parsed = lifecycle_from_document(raw)
     raw["interleaved_repair_epochs"].clear()
     assert parsed.interleaved_repair_epochs == (1,)
     limited = replace(plan, review_lifecycle=parsed)
     assert graph_plan_digest(limited) != graph_plan_digest(plan)
-    assert not graph_plan_digest_matches(limited, digest_json(legacy))
 
 
 @pytest.mark.parametrize("epochs", [[True], [0], [2], [1, 1], "1", ["1"]])

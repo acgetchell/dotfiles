@@ -11,7 +11,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from threading import Barrier
@@ -20,6 +20,7 @@ from typing import Any, cast
 import pytest
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document, main as bootstrap_main
+from review_graph_integrity import digest_json
 from review_graph_lifecycle import ControlReference, ReviewLifecycle
 from review_graph_plan import (
     GraphPlan,
@@ -28,7 +29,6 @@ from review_graph_plan import (
     ValidationRequirementBinding,
     ValidationUnit,
     graph_plan_digest,
-    graph_plan_digest_matches,
     load_routing_catalog,
     main as plan_main,
     plan_from_document,
@@ -1955,9 +1955,13 @@ def test_compile_node_partial_journal_failure_rolls_back_outputs_and_retries(
     assert not Path(entry["metadata_path"]).exists()
     assert not tuple(Path(entry["worker_payload_path"]).parent.glob("*.sealed.json"))
 
+    journal_alias = tmp_path / "journal-alias.jsonl"
+    journal_alias.symlink_to(journal)
+    arguments[arguments.index("--journal") + 1] = str(journal_alias)
     assert main(arguments) == 0
     assert output_path.is_file()
     assert len(journal.read_text(encoding="utf-8").splitlines()) == 1
+    assert not (tmp_path / "journal-alias.jsonl.lock").exists()
 
 
 def test_fresh_context_publication_rejects_reads_of_sibling_worker_evidence(tmp_path: Path) -> None:
@@ -3977,7 +3981,7 @@ def test_schedule_rejects_incomplete_bootstrap_before_creating_files(tmp_path: P
 
 def test_plan_digest_survives_current_format_round_trip() -> None:
     plan = _sparse_plan()
-    assert graph_plan_digest(_graph_plan(_json_plan(plan))) == graph_plan_digest(plan)
+    assert graph_plan_digest(_graph_plan(_json_plan(plan))) == graph_plan_digest(plan) == digest_json(asdict(plan))
 
 
 @pytest.mark.parametrize(
@@ -4007,83 +4011,28 @@ def test_restored_validation_unit_rejects_malformed_policy(field: str, value: ob
         _graph_plan(saved)
 
 
-def test_validation_requirement_bindings_preserve_legacy_plan_digests() -> None:
+def test_saved_plan_without_python_example_inventory_requires_restart() -> None:
+    saved = _json_plan(_sparse_plan())
+    del saved["captured_python_example_paths"]
+    with pytest.raises(ValueError, match="restart"):
+        _graph_plan(saved)
+
+
+def test_validation_requirement_binding_is_preserved_and_digest_bound() -> None:
     plan = _sparse_plan()
-    legacy = _json_plan(plan)
-    legacy.pop("software_doi_rechecks")
-    legacy.pop("validation_requirement_bindings")
-    restored = _graph_plan(legacy)
-    assert restored.validation_requirement_bindings == ()
-    assert graph_plan_digest(restored) == graph_plan_digest(plan)
-    for field in (
-        "independent_review_after_audits",
-        "commit_handoffs",
-        "pre_review_validation_nodes",
-        "validation_recoveries",
-        "delivery_history",
-        "audit_replacements",
-        "audit_continuations",
-        "review_scope_exclusions",
-        "validation_exclusions",
-    ):
-        legacy.pop(field)
-    if plan.review_lifecycle == ReviewLifecycle():
-        legacy.pop("review_lifecycle")
-    legacy_digest = "sha256:" + hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert graph_plan_digest_matches(restored, legacy_digest)
     binding = ValidationRequirementBinding("review:audit-001", "logical-check", "sha256:" + "1" * 64, plan.coalesced_validation_units[0].requirement_ids[0])
     bound_plan = replace(plan, validation_requirement_bindings=(binding,))
     assert graph_plan_digest(bound_plan) != graph_plan_digest(plan)
-    assert not graph_plan_digest_matches(bound_plan, legacy_digest)
     assert _graph_plan(_json_plan(bound_plan)).validation_requirement_bindings == (binding,)
 
 
-def test_graph_plan_preserves_legacy_positional_constructor_tail() -> None:
-    """New recovery and origin fields must not shift optional positional arguments."""
-    plan = replace(_sparse_plan(), captured_path_inventory={})
-    additions = {
-        "validation_requirement_bindings",
-        "delivery_history",
-        "audit_replacements",
-        "captured_path_inventory",
-        "audit_continuations",
-        "review_scope_exclusions",
-        "software_doi_rechecks",
-    }
-    legacy_fields = [item.name for item in fields(GraphPlan) if item.name not in additions]
-    assert GraphPlan(*(getattr(plan, name) for name in legacy_fields)) == plan
-    assert all(item.kw_only for item in fields(GraphPlan) if item.name in additions)
-    inventory = _sparse_plan().captured_path_inventory
-    assert GraphPlan(*(getattr(plan, name) for name in legacy_fields), captured_path_inventory=inventory) == replace(plan, captured_path_inventory=inventory)
-
-
-def test_path_inventory_preserves_legacy_plan_digests() -> None:
-    plan = replace(_sparse_plan(), captured_path_inventory={})
-    legacy = _json_plan(plan)
-    legacy.pop("software_doi_rechecks")
-    for name in (
-        "captured_path_inventory",
-        "independent_review_after_audits",
-        "commit_handoffs",
-        "pre_review_validation_nodes",
-        "validation_recoveries",
-        "delivery_history",
-        "audit_replacements",
-        "audit_continuations",
-        "review_scope_exclusions",
-        "validation_exclusions",
-        "validation_requirement_bindings",
-    ):
-        legacy.pop(name)
-    if plan.review_lifecycle == ReviewLifecycle():
-        legacy.pop("review_lifecycle")
-    restored = _graph_plan(legacy)
-    assert restored.captured_path_inventory == {}
-    legacy_digest = "sha256:" + hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert graph_plan_digest_matches(restored, legacy_digest)
-    populated = replace(restored, captured_path_inventory=_sparse_plan().captured_path_inventory)
-    assert not graph_plan_digest_matches(populated, legacy_digest)
-    assert graph_plan_digest(_graph_plan(_json_plan(populated))) == graph_plan_digest(populated)
+def test_plan_digest_binds_path_inventory_and_python_examples() -> None:
+    plan = _sparse_plan()
+    assert plan.captured_path_inventory
+    assert graph_plan_digest(replace(plan, captured_path_inventory={})) != graph_plan_digest(plan)
+    with_example = replace(plan, captured_python_example_paths=("README.md",))
+    assert graph_plan_digest(with_example) != graph_plan_digest(plan)
+    assert _graph_plan(_json_plan(with_example)) == with_example
 
 
 def test_validation_requirement_bindings_reject_ambiguous_persisted_origins() -> None:
@@ -4102,37 +4051,16 @@ def test_plan_digest_retains_nonempty_reuse_fields(tmp_path: Path) -> None:
     request, _entry, _source = _mutation_with_audit_source(tmp_path)
     result = advance_after_mutation(request)
     plan = _graph_plan(json.loads(json.dumps(result["new_plan"])))
-    document = _json_plan(plan)
-    document.pop("software_doi_rechecks")
-    document.pop("commit_handoffs")
-    document.pop("pre_review_validation_nodes")
-    document.pop("validation_recoveries")
-    assert document.pop("delivery_history") == []
-    document.pop("audit_replacements")
-    document.pop("audit_continuations")
-    document.pop("review_scope_exclusions")
-    document.pop("audit_delta_reviews")
-    document.pop("validation_exclusions")
-    document.pop("validation_requirement_bindings")
-    assert plan.review_lifecycle.repairs_completed == 1
-    # Empty optional history was absent from saved plans before this field existed.
-    lifecycle = document["review_lifecycle"]
-    assert isinstance(lifecycle, dict)
-    assert lifecycle.pop("interleaved_repair_epochs") == []
-    assert not plan.independent_review_after_audits
-    document.pop("independent_review_after_audits")
-    expected = "sha256:" + hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
+    expected = digest_json(asdict(plan))
     assert plan.audit_reuse_transitions
     assert plan.reuse_source_snapshots
     assert graph_plan_digest(plan) == expected
     history = ControlReference(str(tmp_path / "delivery-history.json"), "sha256:" + "a" * 64)
-    assert not graph_plan_digest_matches(replace(plan, delivery_history=(history,)), expected)
+    assert graph_plan_digest(replace(plan, delivery_history=(history,))) != expected
     assert graph_plan_digest(replace(plan, audit_reuse_transitions=())) != expected
     assert graph_plan_digest(replace(plan, reuse_source_snapshots=())) != expected
     with_history = replace(plan, review_lifecycle=replace(plan.review_lifecycle, interleaved_repair_epochs=(1,)))
     assert graph_plan_digest(with_history) != expected
-    assert not graph_plan_digest_matches(with_history, expected)
 
 
 def test_repair_explains_conservative_nonreuse_and_emits_continuation_files(tmp_path: Path) -> None:
@@ -4169,15 +4097,17 @@ def test_repair_explains_conservative_nonreuse_and_emits_continuation_files(tmp_
     assert json.loads(ready_path.read_text())["ready_node_ids"]
 
 
-def test_plan_digest_rejects_changed_routing_and_reuse(tmp_path: Path) -> None:
-    plan = _sparse_plan()
-    current_digest = graph_plan_digest(plan)
-    assert graph_plan_digest_matches(plan, current_digest)
-    assert not graph_plan_digest_matches(replace(plan, routing_completion_blockers=("new blocker",)), current_digest)
-    request, _entry, _source = _mutation_with_audit_source(tmp_path)
-    reused = _graph_plan(json.loads(json.dumps(advance_after_mutation(request)["new_plan"])))
-    assert not graph_plan_digest_matches(reused, current_digest)
-    assert not graph_plan_digest_matches(replace(reused, audit_reuse_transitions=()), graph_plan_digest(reused))
+def test_journal_and_dispatches_reject_a_stale_routing_digest(tmp_path: Path) -> None:
+    lifecycle, dispatches, paths = _continuation_fixture(tmp_path)
+    plan = _graph_plan(lifecycle["plan"])
+    node = next(node for node in plan.actual_worker_nodes if not node.predecessors)
+    append_journal_event(paths["journal"], lifecycle, JournalEventRequest(node.node_id, "in-flight"))
+    changed = replace(plan, routing_completion_blockers=("new blocker",))
+    with pytest.raises(ValueError, match="journal event 1 belongs to a different plan"):
+        read_execution_journal(paths["journal"], plan=changed, source_state=tuple(lifecycle["source_state"]))
+    current = {**lifecycle, "plan": _json_plan(changed), "current_source_state": lifecycle["source_state"]}
+    with pytest.raises(ValueError, match="dispatch set belongs to a different plan"):
+        next_ready_nodes(current, journal_events=(), dispatch_set=dispatches)
 
 
 @pytest.mark.parametrize("lifecycle", [ReviewLifecycle(repairs_completed=1), ReviewLifecycle(stop_reason="user-stop: enough")])
@@ -4185,7 +4115,6 @@ def test_plan_digest_cannot_discard_repair_or_stop_state(lifecycle: ReviewLifecy
     plan = _sparse_plan()
     changed = replace(plan, review_lifecycle=lifecycle)
     assert graph_plan_digest(changed) != graph_plan_digest(plan)
-    assert not graph_plan_digest_matches(changed, graph_plan_digest(plan))
 
 
 @pytest.mark.parametrize("accepted_ci", [False, True])

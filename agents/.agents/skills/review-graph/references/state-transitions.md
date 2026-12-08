@@ -623,6 +623,9 @@ current journal. Reading the report runs no validation.
 
 ## Verification requested after handoff
 
+Journals and dispatches bind to the digest of the complete serialized plan.
+Restart the review from a fresh capture when a saved plan uses an older format.
+
 When the maintainer requests verification of fixes already made after handoff,
 run `verify-post-handoff --input request.json --output "$proof_dir/result.json"`,
 where `proof_dir` is an absolute directory outside the checkout and run control store. Start

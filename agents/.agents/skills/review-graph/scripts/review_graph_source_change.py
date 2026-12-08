@@ -24,6 +24,10 @@ def verify_live_source(capture: dict[str, Any]) -> None:
     except (RuntimeError, subprocess.SubprocessError) as error:
         msg = f"live source capture failed during external reconciliation; recapture the actual state: {format_exception_diagnostics(error)}"
         raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg) from error
-    if source_snapshot(current) != expected or current["captured_path_line_bounds"] != capture.get("captured_path_line_bounds"):
+    if (
+        source_snapshot(current) != expected
+        or current["captured_path_line_bounds"] != capture.get("captured_path_line_bounds")
+        or current.get("captured_python_example_paths", []) != capture.get("captured_python_example_paths", [])
+    ):
         msg = "source changed during external reconciliation; retain the attempts and recapture the actual state"
         raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)

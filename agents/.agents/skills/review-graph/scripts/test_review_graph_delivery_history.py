@@ -4,10 +4,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from test_support_review_graph import _materialize, _run_test_git
-from test_support_review_graph_evidence import _payload, _save
+from test_support_review_graph_evidence import _execution_payload, _payload, _save
 from test_support_review_graph_handoffs import _delivery_report
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
 
@@ -20,6 +21,53 @@ def _continuation(result: dict[str, Any], store: Path) -> dict[str, Any]:
         "journal_path": result["journal_path"],
         "artifact_store": str(store),
     }
+
+
+@pytest.mark.parametrize("prior_status", ["failed", "blocked"])
+def test_first_repair_retains_prior_validation_without_accepting_it(tmp_path: Path, prior_status: str) -> None:
+    git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
+    validation = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "validation")
+    journal = tmp_path / "original.jsonl"
+    payload = _execution_payload(validation, prior_status, 1 if prior_status == "failed" else None, "1s")
+    if prior_status == "failed":
+        payload["failure_kind"] = "source"
+    source = _save(validation, {**lifecycle, "capture": capture}, journal, payload)
+    (repository / "state.rs").write_bytes(b"pub fn repaired() {}\n")
+    repair = runtime.advance_after_mutation(
+        {
+            **lifecycle,
+            "previous_capture": capture,
+            "new_capture": _scope_data(git, repository, "baseline", None, ()),
+            "journal_path": str(journal),
+            "dispatches_path": str(dispatch_file),
+            "artifact_store": str(tmp_path / "repair"),
+            "changed_paths": ["state.rs"],
+            "repair_epoch": 1,
+            "authorization_before": "review-only",
+            "authorization_after": "review-and-fix",
+            "state_verification_command": validation["dispatch"]["state_verification_command"],
+            "planning_template": template,
+        }
+    )
+    (reference,) = repair["lifecycle_input"]["plan"]["delivery_history"]
+    content = Path(reference["path"]).read_bytes()
+    assert runtime.digest_bytes(content) == reference["digest"]
+    entry = json.loads(content)
+    assert entry["before_state"] == lifecycle["source_state"]
+    assert entry["after_state"] == repair["new_source_state"]
+    report = _delivery_report(repair, tmp_path / "pending.json")
+    (historical,) = report["source_history"]
+    assert historical["status"] == prior_status
+    assert historical["observed_source_state"] == lifecycle["source_state"]
+    assert historical["evidence_source"] == source
+    assert historical["current_disposition"] == "awaiting-verification"
+    assert report["summary"]["accepted_evidence"] == 0
+    fresh = next(entry for entry in repair["dispatch_set"]["dispatches"] if entry["dispatch"]["mode"] == "validation")
+    _save(fresh, {**repair["lifecycle_input"], "capture": repair["capture"]}, Path(repair["journal_path"]), _execution_payload(fresh, "passed", 0, "1s"))
+    (rechecked,) = _delivery_report(repair, tmp_path / "rechecked.json")["source_history"]
+    assert (rechecked["status"], rechecked["current_status"], rechecked["current_disposition"]) == (prior_status, "passed", "rechecked")
+    assert rechecked["current_evidence_id"] == fresh["dispatch"]["evidence_id"]
 
 
 def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attribution(tmp_path: Path) -> None:

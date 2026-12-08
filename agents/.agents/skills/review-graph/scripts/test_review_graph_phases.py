@@ -14,7 +14,7 @@ import pytest
 from capture_scope import _scope_data
 from review_graph_metrics import projected_waves
 from review_graph_phases import phase_accounting
-from review_graph_plan import graph_plan_digest, graph_plan_digest_matches, plan_from_document
+from review_graph_plan import graph_plan_digest, plan_from_document
 from review_graph_runtime import (
     JournalEventRequest,
     _graph_plan,
@@ -63,7 +63,7 @@ def test_phase_moves_whole_coalesced_unit_without_duplicate_execution_or_semanti
     assert sum(early in wave for wave in waves) == 1
     assert _graph_plan(_json_plan(plan)) == plan
     assert _graph_plan({**_json_plan(plan), "pre_review_validation_nodes": plan.pre_review_validation_nodes}) == plan
-    assert not graph_plan_digest_matches(plan, graph_plan_digest(replace(plan, pre_review_validation_nodes=())))
+    assert graph_plan_digest(plan) != graph_plan_digest(replace(plan, pre_review_validation_nodes=()))
 
 
 @pytest.mark.parametrize("defect", ["missing", "duplicate", "optional", "parallel", "continue", "empty"])

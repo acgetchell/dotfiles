@@ -18,10 +18,13 @@ from test_support_review_graph_lifecycle import _baseline_planning_inputs, _comp
 CHANGED_PATHS = ("state.rs", "LICENSE", "cliff.toml", ".codecov.yml")
 
 
-def _handoff(tmp_path: Path) -> tuple[str, Path, dict[str, Any], dict[str, dict[str, Any]]]:
+def _handoff(tmp_path: Path, *, notes: str | None = None) -> tuple[str, Path, dict[str, Any], dict[str, dict[str, Any]]]:
     """Record two findings and two distinct validator executions in a real journal."""
     git, repository, template, _before = _baseline_planning_inputs(tmp_path)
     (repository / "state.rs").write_bytes(b"pub fn state() { }\n")
+    if notes is not None:
+        (repository / "notes.md").write_text(notes, encoding="utf-8")
+        template["captured_path_dispositions"][0]["paths"].append("notes.md")
     capture = _scope_data(git, repository, "baseline", None, ())
     local = template["validation_requirements"][0]
     template["validation_requirements"].append(
@@ -132,9 +135,15 @@ def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synth
     )
     if stop_action in {"advance-after-mutation", "source-only-mutation"}:
         _stop_mutation(tmp_path, request, entries, source_only=stop_action == "source-only-mutation")
-    if stop_action is not None:
+    with pytest.raises(ValueError, match="saved journal outcomes"):
+        runtime.verify_post_handoff({**request, "journal_path": str(tmp_path / "missing.jsonl")})
+    pending = next(entry["node_id"] for entry in entries.values() if entry["dispatch"]["mode"] == "synthesis")
+    if stop_action == "begin-repair":
+        fork = tmp_path / "different-outcomes.jsonl"
+        fork.write_bytes(protected)
+        runtime.append_journal_event(fork, request, runtime.JournalEventRequest(pending, "blocked", reason="Synthesis cancelled."))
         with pytest.raises(ValueError, match="journal outcomes"):
-            runtime.verify_post_handoff({**request, "journal_path": str(tmp_path / "missing.jsonl")})
+            runtime.verify_post_handoff({**request, "journal_path": str(fork)})
     result = _verify_through_cli(tmp_path, repository, request)
     assert result["transition_kind"] == "post-handoff-verification"
     assert Path(request["journal_path"]).read_bytes() == protected
@@ -142,12 +151,7 @@ def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synth
     assert (policy["repairs_completed"], policy["repair_budget"], policy["budget_extensions"]) == (2, 2, prior["budget_extensions"])
     assert policy["run_control"]["identity"] == prior["run_control"]["identity"]
     assert policy["run_control"]["generation"] != prior["run_control"]["generation"]
-    pending = next(entry["node_id"] for entry in entries.values() if entry["dispatch"]["mode"] == "synthesis")
-    runtime.append_journal_event(Path(request["journal_path"]), request, runtime.JournalEventRequest(pending, "blocked", reason="Parent worker cancelled."))
-    assert runtime.verify_post_handoff(request) == result
-    with pytest.raises(ValueError, match="already superseded"):
-        runtime.verify_post_handoff({**request, "artifact_store": str(tmp_path / "competing")})
-    assert not (tmp_path / "competing").exists()
+    _assert_committed_handoff_replay(tmp_path, request, result, pending)
     unchanged = [entry["node_id"] for entry in entries.values() if entry["dispatch"]["mode"] == "audit" and entry["dispatch"]["owned_paths"] == ["tool.py"]]
     assert unchanged
     assert set(unchanged) <= set(result["preserved_node_ids"])
@@ -166,6 +170,22 @@ def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synth
         expected = request["source_state"] if entry["node_id"] in result["preserved_node_ids"] else result["current_source_state"]
         assert evidence["fingerprints"]["after"] == expected
     _cancel_from_parent(tmp_path, request, result)
+
+
+def _assert_committed_handoff_replay(tmp_path: Path, request: dict[str, Any], result: dict[str, Any], pending: str) -> None:
+    """An identical retry can read its receipt after the journal disappears or advances."""
+    journal = Path(request["journal_path"])
+    saved = journal.rename(tmp_path / "saved-parent.jsonl")
+    assert runtime.verify_post_handoff(request) == result
+    saved.rename(journal)
+    alias = tmp_path / "parent-alias.jsonl"
+    alias.symlink_to(journal)
+    runtime.append_journal_event(alias, request, runtime.JournalEventRequest(pending, "blocked", reason="Parent worker cancelled."))
+    assert not (tmp_path / "parent-alias.jsonl.lock").exists()
+    assert runtime.verify_post_handoff(request) == result
+    with pytest.raises(ValueError, match="already superseded"):
+        runtime.verify_post_handoff({**request, "artifact_store": str(tmp_path / "competing")})
+    assert not (tmp_path / "competing").exists()
 
 
 def _stop_mutation(tmp_path: Path, request: dict[str, Any], entries: dict[str, dict[str, Any]], *, source_only: bool) -> None:
@@ -211,6 +231,35 @@ def _assert_fresh_synthesis(final_report: dict[str, Any]) -> None:
     assert final_report["remaining_findings"] == []
     assert all(item["current_disposition"] == "rechecked" for item in final_report["source_history"])
     assert all(item["status"] == "passed" for item in final_report["validation"])
+
+
+def test_verification_cli_retries_interrupted_result_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git, repository, request, _entries = _handoff(tmp_path)
+    (repository / "state.rs").write_bytes(b"pub fn corrected() {}\n")
+    request.update(
+        new_capture=_scope_data(git, repository, "baseline", None, ()), post_handoff_changes="Corrected state.rs.", verification_request="Verify the fix."
+    )
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(request))
+    output = tmp_path / "verified.json"
+    args = ["verify-post-handoff", "--input", str(request_path), "--output", str(output)]
+    sync_directory = runtime._fsync_directory
+
+    def interrupt_result_sync(directory: Path) -> None:
+        if directory == output.parent and output.exists():
+            raise KeyboardInterrupt
+        sync_directory(directory)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_fsync_directory", interrupt_result_sync)
+        with pytest.raises(KeyboardInterrupt):
+            runtime.main(args)
+    assert not output.exists()
+    assert runtime.main(args) == 0
+    saved = output.read_bytes()
+    assert json.loads(saved)["transition_kind"] == "post-handoff-verification"
+    assert runtime.main(args) == 0
+    assert output.read_bytes() == saved
 
 
 def _cancel_from_parent(tmp_path: Path, request: dict[str, Any], result: dict[str, Any]) -> None:
@@ -340,3 +389,29 @@ def test_verification_requires_authority_and_a_stable_review_boundary(tmp_path: 
     with pytest.raises(ValueError, match=expected[boundary]):
         runtime.verify_post_handoff(request)
     assert not Path(request["artifact_store"]).exists()
+
+
+@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize("after", [False, True])
+def test_post_handoff_compares_markdown_routing_before_publication(tmp_path: Path, *, before: bool, after: bool) -> None:
+    example = "```python\nprint(1)\n```\n"
+    git, repository, request, _entries = _handoff(tmp_path, notes="Original prose.\n" + (example if before else ""))
+    (repository / "notes.md").write_text("Updated prose.\n" + (example.replace("1", "2") if after else ""), encoding="utf-8")
+    request.update(
+        new_capture=_scope_data(git, repository, "baseline", None, ()),
+        verification_request="Verify the updated notes.",
+        post_handoff_changes="The maintainer edited notes.md.",
+    )
+    if before != after:
+        # An unbound hint in the old capture cannot override the original plan's routing evidence.
+        request["previous_capture"]["captured_python_example_paths"] = ["notes.md"] if after else []
+        with pytest.raises(ValueError, match=r"routing applicability.*restart"):
+            runtime.verify_post_handoff(request)
+        assert not Path(request["artifact_store"]).exists()
+        request["new_capture"]["captured_python_example_paths"] = [] if after else ["notes.md"]
+        with pytest.raises(ValueError, match="recapture"):
+            runtime.verify_post_handoff(request)
+    else:
+        result = runtime.verify_post_handoff(request)
+        assert result["transition_kind"] == "post-handoff-verification"
+        assert result["preserved_node_ids"]

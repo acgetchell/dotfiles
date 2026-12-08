@@ -207,6 +207,12 @@ def extend_run_control(
     return RunControlBinding(binding.identity, reference)
 
 
+def journal_lock_path(journal: Path) -> Path:
+    """Derive the sibling lock from the resolved journal path."""
+    canonical = journal.resolve()
+    return canonical.with_name(canonical.name + ".lock")
+
+
 @contextmanager
 def run_control_lock(binding: RunControlBinding | None, *, journal: Path | None = None) -> Generator[None]:
     """Order admission across the run and optionally freeze one journal while changing control."""
@@ -214,9 +220,7 @@ def run_control_lock(binding: RunControlBinding | None, *, journal: Path | None 
     binding = require_run_control(binding)
     admission = Path(binding.identity.path).with_name("admission.lock")
     with _exclusive_regular_lock(admission) as admission_stat:
-        journal_lock = (
-            _exclusive_regular_lock(journal.with_name(journal.name + ".lock"), distinct_from=admission_stat) if journal is not None else nullcontext()
-        )
+        journal_lock = _exclusive_regular_lock(journal_lock_path(journal), distinct_from=admission_stat) if journal is not None else nullcontext()
         with journal_lock:
             yield
 

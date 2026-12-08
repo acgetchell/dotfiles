@@ -606,6 +606,7 @@ class GraphPlan:
     dispatch_allowed: bool
     blockers: tuple[str, ...]
     captured_path_inventory: dict[str, Any] = field(default_factory=dict, kw_only=True)
+    captured_python_example_paths: tuple[str, ...] | None = field(default=None, kw_only=True)
     audit_reuse_transitions: tuple[AuditReuseTransition, ...] = ()
     reuse_source_snapshots: tuple[ReviewSourceSnapshot, ...] = ()
     validation_exclusions: tuple[ValidationExclusion, ...] = ()
@@ -2404,6 +2405,7 @@ def plan_graph(  # noqa: PLR0913
     execution_profile: str = "grouped",
     independent_review_after_audits: bool = False,
     captured_path_line_bounds: tuple[tuple[str, int], ...] = (),
+    captured_python_example_paths: tuple[str, ...] | None = None,
     routing_decisions: tuple[RoutingDecision, ...] = (),
     path_inventory: dict[str, Any] | None = None,
     pre_review_validation_requirement_ids: tuple[str, ...] = (),
@@ -2520,6 +2522,7 @@ def plan_graph(  # noqa: PLR0913
         ),
         validation_evidence_mapping=evidence_mapping,
         captured_path_line_bounds=captured_path_line_bounds,
+        captured_python_example_paths=captured_python_example_paths,
         routing_catalog_closed=routing_assessment.catalog_closed if routing_assessment is not None else False,
         consulted_routers=routing_assessment.consulted_routers if routing_assessment is not None else (),
         routing_decisions=routing_decisions,
@@ -2603,66 +2606,9 @@ def _identifier_tuple_blockers(values: Sequence[str], *, label: str) -> tuple[st
     return tuple(blockers)
 
 
-def _drop_empty_plan_fields(document: dict[str, Any], fields: tuple[str, ...]) -> None:
-    """Preserve identities emitted before optional fields were introduced."""
-    for name in fields:
-        if not document[name]:
-            document.pop(name)
-
-
-def _plan_digest_document(plan: GraphPlan) -> dict[str, Any]:
-    """Omit optional fields shared by the current and historical digest formats."""
-    document = asdict(plan)
-    if not plan.independent_review_after_audits:
-        document.pop("independent_review_after_audits")
-    if plan.review_lifecycle == ReviewLifecycle():
-        document.pop("review_lifecycle")
-    _drop_empty_plan_fields(
-        document,
-        (
-            "captured_path_inventory",
-            "commit_handoffs",
-            "pre_review_validation_nodes",
-            "software_doi_rechecks",
-            "validation_recoveries",
-            "delivery_history",
-            "audit_replacements",
-            "audit_continuations",
-            "review_scope_exclusions",
-            "validation_exclusions",
-            "validation_requirement_bindings",
-        ),
-    )
-    return document
-
-
 def graph_plan_digest(plan: GraphPlan) -> str:
-    """Hash a plan without empty optional fields absent from legacy identities."""
-    document = _plan_digest_document(plan)
-    if "review_lifecycle" in document and not plan.review_lifecycle.interleaved_repair_epochs:
-        document["review_lifecycle"].pop("interleaved_repair_epochs")
-    _drop_empty_plan_fields(document, ("audit_delta_reviews", "audit_reuse_transitions", "reuse_source_snapshots"))
-    return digest_json(document)
-
-
-def graph_plan_digest_matches(plan: GraphPlan, digest: str) -> bool:
-    """Verify canonical and previously emitted empty-reuse-field representations."""
-    if digest == graph_plan_digest(plan):
-        return True
-    legacy = _plan_digest_document(plan)
-    if digest == digest_json(legacy):
-        return True
-    if not plan.audit_delta_reviews:
-        legacy.pop("audit_delta_reviews")
-    if digest == digest_json(legacy):
-        return True
-    if "review_lifecycle" in legacy and not plan.review_lifecycle.interleaved_repair_epochs:
-        legacy["review_lifecycle"].pop("interleaved_repair_epochs")
-        if digest == digest_json(legacy):
-            return True
-        legacy["audit_delta_reviews"] = plan.audit_delta_reviews
-        return digest == digest_json(legacy)
-    return False
+    """Bind journals and dispatches to the complete serialized plan."""
+    return digest_json(asdict(plan))
 
 
 def validate_isolation_root(isolation_root: str, repository_root: Path) -> None:
@@ -6435,6 +6381,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         ),
         validator_skill_path=str(_resolve_checked_skill_path("$SKILLS_ROOT/review-validator/SKILL.md", "review-validator", skill_roots)),
         captured_path_line_bounds=captured_path_line_bounds,
+        captured_python_example_paths=_tuple_field(verified_capture, "captured_python_example_paths") if verified_capture is not None else None,
         routing_decisions=routing_decisions,
         path_inventory=path_inventory,
         pre_review_validation_requirement_ids=_tuple_field(document, "pre_review_validation_requirement_ids"),

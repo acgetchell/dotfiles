@@ -409,6 +409,8 @@ def test_synthesis_publication_reports_the_single_line_rationale_fields(
     requirement = payload["validation_requirements"][0]
     full = {key: value for key, value in requirement.items() if key != "planned_validation_digest"}
     full.update(commands=["printf 'first\nsecond'"], working_directory=".", environment="native", dependency_policy="stop-on-failure")
+    runtime.require_schema({**payload, "validation_requirements": [full]}, runtime._SYNTHESIS_PAYLOAD_SCHEMA)
+    assert runtime._validation_records({"validation_requirements": [full]}) == ((full["requirement_id"], full),)
     for variant in (requirement, full):
         invalid = {**variant, **{field: "\n".join(need[field] for need in inherited) for field in ("reason", "expected_evidence")}}
         assert _publish_cli(entry, json.dumps({**payload, "validation_requirements": [invalid]}).encode(), monkeypatch) == 2
@@ -417,6 +419,23 @@ def test_synthesis_publication_reports_the_single_line_rationale_fields(
         assert {item["path"] for item in error["diagnostics"]} == {"$.validation_requirements[0].reason", "$.validation_requirements[0].expected_evidence"}
         assert not Path(entry["worker_payload_path"]).exists()
     _publish(entry, payload)
+
+
+@pytest.mark.parametrize("separator", ["\r", "\n", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_rationale_rejects_embedded_and_trailing_line_separators(separator: str) -> None:
+    requirement = {
+        "requirement_id": "checks",
+        "planned_validation_digest": "sha256:" + "0" * 64,
+        "owner": "reviewer",
+        "reason": "Run checks",
+        "expected_evidence": "Passing checks",
+    }
+    for value in (f"first{separator}second", f"first{separator}"):
+        with pytest.raises(ValueError, match="one nonblank line"):
+            runtime.require_schema_definition(value, runtime._SYNTHESIS_PAYLOAD_SCHEMA, "rationaleLine")
+        for field in ("reason", "expected_evidence"):
+            with pytest.raises(ValueError, match=f"{field} must be one non-empty line"):
+                runtime._validation_records({"validation_requirements": [{**requirement, field: value}]})
 
 
 def test_shared_validator_and_inherited_needs_publish_once(tmp_path: Path) -> None:
