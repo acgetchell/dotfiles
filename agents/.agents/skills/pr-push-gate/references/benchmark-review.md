@@ -40,6 +40,9 @@ receipt. Wait for included capacity and rerun the helper on the same verified
 inputs, or use the ordinary full-diff review path with the required consent.
 Resolve findings under the normal gate.
 
+The benchmark receipt requires a fresh terminal result for the staged siblings.
+A cached result supplies no independent evidence of the bytes reviewed in the earlier invocation.
+
 Choose an absolute evidence directory outside both the preparation and review
 worktrees so creating the output files preserves both clean-checkout checks.
 Set `tooling_python` to the absolute Python executable in a trusted, already

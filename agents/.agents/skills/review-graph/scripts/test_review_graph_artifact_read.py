@@ -136,7 +136,8 @@ def test_staged_archive_capture_and_read_use_the_selected_git_repository(tmp_pat
     _run_test_git(git, "-C", str(root), "add", path.name)
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "unrelated.git"))
     monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "unrelated-index"))
-    dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, ()))
+    monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, (path.name,)))
     prefix = artifact_command(dispatch)
     assert inspect_artifact(prefix[-3], prefix[-1], "archive-list", path.name)[2] == ["report"]
 

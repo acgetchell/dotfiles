@@ -779,6 +779,29 @@ def test_primary_passage_can_link_to_a_doi_foundation_page(tmp_path: Path) -> No
     validate_scholarly_doi_resolution(resolution, original, {})
 
 
+@pytest.mark.parametrize("tag", [None, "p", "article", "li", "tr"])
+def test_primary_evidence_cannot_join_two_listings(tmp_path: Path, tag: str | None) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    identity = f"Brezinski. {primary['title']}. DOI {primary['doi']}."
+    date = "Another listing. Publication year 2005."
+    primary["excerpt"] = f"{identity} {date}"
+    contents = f"{identity}\n\n{date}" if tag is None else f"<{tag}>{identity}</{tag}><{tag}>{date}</{tag}>"
+    Path(primary["path"]).write_bytes(contents.encode())
+    primary["digest"] = "sha256:" + sha256(contents.encode()).hexdigest()
+    with pytest.raises(ValueError, match="primary excerpt is absent"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+
+
+def test_primary_fields_can_span_paragraphs_within_one_article(tmp_path: Path) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    contents = "<article><p>" + primary["excerpt"].replace(" Publication year", "</p><p>Publication year") + "</p></article>"
+    Path(primary["path"]).write_bytes(contents.encode())
+    primary["digest"] = "sha256:" + sha256(contents.encode()).hexdigest()
+    validate_scholarly_doi_resolution(resolution, original, {})
+
+
 @pytest.mark.parametrize(("local", "expected"), [("123-2020", True), ("123-2020.1", False)])
 def test_ieee_local_edition_requires_the_complete_designation(local: str, expected: bool) -> None:
     doi = "10.1234/standard"

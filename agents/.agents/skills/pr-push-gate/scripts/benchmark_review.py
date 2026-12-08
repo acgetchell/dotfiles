@@ -241,7 +241,7 @@ def _completed_review(terminal: object) -> CompletedReview:
             "status": "completed",
             "skipped": False,
             "findings": int() as findings,
-            "reused": bool() as reused,
+            "reused": False,
             "reviewed_files": list() as files,
         } if (
             type(findings) is int
@@ -251,7 +251,7 @@ def _completed_review(terminal: object) -> CompletedReview:
             and type(terminal.get("unreviewed_file_count", 0)) is int
             and terminal.get("unreviewed_file_count", 0) == 0
         ):
-            return CompletedReview(findings, tuple(files), reused)
+            return CompletedReview(findings, tuple(files), reused=False)
     msg = "terminal branch review lacks complete coverage of the staged inventory"
     raise ValueError(msg)
 

@@ -9,8 +9,9 @@ import shlex
 from datetime import date
 from functools import cache
 from hashlib import sha256
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 from review_graph_git_objects import GitPathIdentity
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
@@ -556,6 +557,39 @@ def _contains_excerpt(text: str, excerpt: str) -> bool:
     )
 
 
+class _PrimaryListings(HTMLParser):
+    """Keep evidence from adjacent publisher entries in separate passages."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.passages: list[list[str]] = [[]]
+        self.entry_depth = 0
+
+    @override
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"article", "li", "tr"}:
+            self.entry_depth += 1
+            self.passages.append([])
+        elif not self.entry_depth and tag in {"div", "p", "section", "h1", "h2", "h3", "h4", "h5", "h6"}:
+            self.passages.append([])
+        else:
+            self.passages[-1].append(" ")
+
+    @override
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"article", "li", "tr"}:
+            self.entry_depth = max(0, self.entry_depth - 1)
+            self.passages.append([])
+        elif not self.entry_depth and tag in {"div", "p", "section"}:
+            self.passages.append([])
+        else:
+            self.passages[-1].append(" ")
+
+    @override
+    def handle_data(self, data: str) -> None:
+        self.passages[-1].append(data)
+
+
 def _retained_excerpt(record: dict[str, Any]) -> str:
     """Read the bound primary text and preserve identifier punctuation when matching the excerpt."""
     path = Path(record["path"])
@@ -566,13 +600,16 @@ def _retained_excerpt(record: dict[str, Any]) -> str:
     if "sha256:" + sha256(content).hexdigest() != record["digest"]:
         msg = "primary evidence bytes changed"
         raise _reject(msg)
-    text = html.unescape(re.sub(r"</?[a-zA-Z][\w:-]*(?:\s+[^>]*)?\s*/?>", " ", content.decode("utf-8")))
+    listings = _PrimaryListings()
+    listings.feed(content.decode("utf-8"))
+    listings.close()
     raw_excerpt: object = record["excerpt"]
     if not isinstance(raw_excerpt, str):
         msg = "primary excerpt must be text"
         raise _reject(msg)
     excerpt = " ".join(raw_excerpt.split())
-    if not excerpt or not _contains_excerpt(" ".join(text.split()), excerpt):
+    paragraphs = (paragraph for passage in listings.passages for paragraph in re.split(r"\r?\n[^\S\n]*\n", "".join(passage)))
+    if not excerpt or not any(_contains_excerpt(" ".join(paragraph.split()), excerpt) for paragraph in paragraphs):
         msg = "primary excerpt is absent from retained evidence"
         raise _reject(msg)
     return excerpt

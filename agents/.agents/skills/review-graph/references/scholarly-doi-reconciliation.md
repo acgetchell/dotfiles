@@ -50,6 +50,9 @@ The enclosing resolution requires `reason` and `checks`. Paths and excerpts in
 this example are placeholders. Save actual primary text or HTML outside the
 repository; the digest binds its exact bytes. The excerpt must occur in those
 bytes after HTML decoding and whitespace normalization and support all the extracted fields.
+Choose one listing containing the identifying facts and the publication date.
+The verifier keeps separate plain-text paragraphs, HTML articles, list entries,
+and table rows apart. Inspect ambiguous publisher layouts before selecting a passage.
 The year disposition requires strong title overlap, all resolved authors, a year-only
 checker disagreement, and the primary year present in the captured local entry.
 Retain a publication-date statement or the date in the work's journal citation.

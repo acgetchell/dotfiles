@@ -102,6 +102,10 @@ def capture_git_environment() -> dict[str, str]:
     """Use the checkout selected by the capture, including its own index and object store."""
     repository_variables = {
         "GIT_DIR",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
         "GIT_COMMON_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
