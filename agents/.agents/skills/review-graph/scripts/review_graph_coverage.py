@@ -103,13 +103,13 @@ def validate_coverage_units(payload: dict[str, Any], owned_paths: tuple[str, ...
         raise ValueError("; ".join(errors))
 
 
-def audit_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity) -> list[dict[str, Any]]:
+def audit_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity, root: PurePosixPath) -> list[dict[str, Any]]:
     """Derive units from a schema-validated payload without changing its sealed bytes."""
     validate_coverage_units(payload, inputs.owned_paths)
     if payload.get("coverage_units"):
         return payload["coverage_units"]
     if payload.get("coverage_reuse"):
-        return _continued_coverage_units(payload, inputs)
+        return _continued_coverage_units(payload, inputs, root)
     return [
         {
             "unit_id": "whole-audit",
@@ -121,7 +121,7 @@ def audit_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity) ->
     ]
 
 
-def _continued_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity) -> list[dict[str, Any]]:
+def _continued_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity, root: PurePosixPath) -> list[dict[str, Any]]:
     """Retain proved partitions; conservatively group the freshly rechecked surface."""
     context = payload["coverage_reuse"]
     units: list[dict[str, Any]] = []
@@ -170,12 +170,14 @@ def _continued_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentit
                 "finding_indices": list(range(1, len(payload["findings"]) + 1)),
             }
         ]
-    # Every new reader dependency applies to all retained judgments unless the
-    # original partition already assigned it; never silently discard a read.
+    # When a fresh reader names a previously unassigned artifact, the older
+    # judgments still depend on it even though the fresh unit now names it.
+    original_paths = {root / path for unit in context["units"] for path in (*unit["owned_paths"], *unit["dependency_paths"])}
+    shared_artifacts = {root / proof["path"] for proof in context.get("original_git_context", {}).get("artifact_reads", [])} - original_paths
     declared = {path for unit in units for path in unit["dependency_paths"]}
-    unassigned = set(dependencies) - declared
+    shared = {path for path in dependencies if path not in declared or root / path in shared_artifacts}
     for unit in units:
-        unit["dependency_paths"] = sorted(set(unit["dependency_paths"]) | unassigned)
+        unit["dependency_paths"] = sorted(set(unit["dependency_paths"]) | shared)
     validate_coverage_units({**payload, "coverage_units": units}, inputs.owned_paths)
     return units
 
@@ -190,8 +192,8 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
     retained_after: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Prove each partition separately; uncertainty always requires fresh inspection."""
-    units = audit_coverage_units(payload, inputs)
     root = PurePosixPath(origin.repository_root)
+    units = audit_coverage_units(payload, inputs, root)
     declared = {root / path for unit in units for path in (*unit["owned_paths"], *unit["dependency_paths"])}
     decisions = []
     for unit in units:

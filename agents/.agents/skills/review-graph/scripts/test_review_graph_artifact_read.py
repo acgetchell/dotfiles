@@ -709,3 +709,33 @@ def test_archive_dependency_rechecks_only_its_coverage_units(tmp_path: Path, *, 
     fresh, _, _ = inspect_artifact(fresh_prefix[-3], fresh_prefix[-1], "archive-list", archive.name)
     assert fresh != proof
     assert merge_artifact_reads((fresh,), (proof,), context, str(root)) == ((fresh,) if assigned else (fresh, proof))
+
+
+def test_continued_audit_preserves_an_unassigned_archive_dependency(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    archive = root / "data.tar.gz"
+    _archive(archive, "first", b"first")
+    capture = _scope_data(git, root, "baseline", None, ())
+    command = artifact_command(_dispatch(tmp_path, capture))
+    proof, _, _ = inspect_artifact(command[-3], command[-1], "archive-list", archive.name)
+    owned = ("state.rs", "tool.py")
+    inputs = AuditInputIdentity(owned, owned, (), (), artifact_reads=(proof,))
+    units = [{"unit_id": path, "owned_paths": [path], "dependency_paths": [], "finding_indices": [], "dependency_uncertainty": ""} for path in owned]
+    origin = source_snapshot(capture)
+    (root / "state.rs").write_bytes(b"pub fn changed() {}\n")
+    middle = source_snapshot(_scope_data(git, root, "baseline", None, ()))
+    first = AuditReuseTransition("audit", origin.source_state, middle.source_state, "", "", "", ())
+    decisions = coverage_decisions({"findings": [], "coverage_units": units}, origin, middle, inputs, first)
+    assert [unit["disposition"] for unit in decisions] == ["recheck", "reused"]
+    continued = {
+        "findings": [],
+        "coverage_reuse": {"evidence_id": "audit", "units": decisions, "original_findings": [], "original_git_context": {"artifact_reads": [asdict(proof)]}},
+    }
+    fresh = replace(inputs, inspected_paths=("state.rs",), inherited_paths=("tool.py",), nearby_contract_owners=(archive.as_posix(),))
+    for changed in (False, True):
+        if changed:
+            _archive(archive, "second", b"second")
+        target = source_snapshot(_scope_data(git, root, "baseline", None, ()))
+        second = replace(first, source_state=middle.source_state, target_state=target.source_state)
+        decisions = coverage_decisions(continued, middle, target, fresh, second)
+        assert {unit["owned_paths"][0]: unit["disposition"] for unit in decisions} == dict.fromkeys(owned, "recheck" if changed else "reused")
