@@ -33,11 +33,14 @@ def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: P
     def recorded_run(base: str, working_tree: Path, timeout: int) -> CompletedProcess[bytes]:
         args = ("review", base)
         calls.append(args)
-        assert base == run_command_bytes("git", ("-C", str(tree), "rev-parse", "HEAD")).stdout.decode().strip()
+        assert base == "base"
         assert working_tree == tree
         assert timeout == 240
         if change == "checkout-base-during":
             run_command_bytes("git", ("-C", str(checkout), "update-ref", "refs/heads/base", "HEAD"))
+        if change == "restored-base-during":
+            for revision in ("preparation", "HEAD"):
+                run_command_bytes("git", ("-C", str(tree), "update-ref", "refs/heads/base", revision))
         if change == "changed-during":
             (tree / sibling).write_text("changed during review")
         if change == "restored-during":
@@ -97,6 +100,8 @@ def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: st
         ("stale-origin-main", "differs from the remote main branch", 0),
         ("checkout-base-before", "comparison base tip changed", 0),
         ("checkout-base-during", "comparison base tip changed", 1),
+        ("restored-base-during", "selection changed during", 1),
+        ("sha-base", "named comparison branch", 0),
         ("changed-payload", "preflight mismatch", 0),
         ("changed-sibling", "staged review must contain every sibling", 0),
         ("omitted-gitlink", "staged review must contain every sibling", 0),
@@ -165,7 +170,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
         review_tree=tree,
         owner=owner,
         review_timeout=240,
-        base=_comparison_ref(tree, checkout, base, prep, change),
+        base=base if change == "sha-base" else _comparison_ref(tree, checkout, base, prep, change),
         base_tip=base,
         preparation=prep,
         acquisition_sha256=sha256(b"assertion"),
@@ -224,7 +229,7 @@ def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr("benchmark_review._run_review", timeout)
     with pytest.raises(TimeoutExpired) as error:
-        reconcile_review(Namespace(review_timeout=17, review_tree=tmp_path, base_tip="0" * 40))
+        reconcile_review(Namespace(review_timeout=17, review_tree=tmp_path, base="main"))
     assert error.value.timeout == 17
     captured = capsys.readouterr()
     assert captured.out == ""

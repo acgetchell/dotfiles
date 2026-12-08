@@ -18,13 +18,14 @@ it. If that setup is unavailable, use full local review or hold the push.
 RRT 0.3.6 rejects submodules anywhere in the index or HEAD during its own
 preflight, including unchanged submodules. Such a checkout requires another
 supported full-review path or the push must wait.
-Keep the review tree exclusive for the whole invocation. The helper checks
+Keep the review tree exclusive and its comparison branch stable for the whole invocation. The helper checks
 file and index change timestamps as well as Git identities to catch ordinary
 edits that are reverted during review. The provider reports the reviewed paths;
 it does not attest the uploaded bytes or freeze a shared checkout.
 Run the helper below once in the trusted pinned tooling environment. It runs
-the consumer's normal `just review` against the recorded full base commit on the verified staged selection and
-captures its terminal result and exit status directly. Preserve its stderr as
+the consumer's normal `just review` against the named base branch on the verified staged selection.
+It checks the full base tip and available branch reflogs in both checkouts before and after the review
+and captures the terminal result and exit status directly. Preserve its stderr as
 the review log. The review timeout defaults to 30 minutes. Set
 `--review-timeout SECONDS` to change it. A timeout retains available diagnostics
 and produces no success receipt. Check the provider status before retrying.

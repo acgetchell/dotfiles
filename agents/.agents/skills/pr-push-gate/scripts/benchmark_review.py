@@ -121,12 +121,17 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
     if _paths(tree) or _git(tree, "ls-files", "--others", "--exclude-standard", "-z"):
         msg = "review tree contains unstaged or untracked changes"
         raise ValueError(msg)
-    for repository in {args.checkout, tree}:
+    ref_history = {}
+    for role, repository in (("preparation", args.checkout), ("review", tree)):
+        ref = os.fsdecode(_git(repository, "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", args.base)).rstrip("\n")
+        if not ref.startswith(("refs/heads/", "refs/remotes/")):
+            msg = "the live review requires a named comparison branch"
+            raise ValueError(msg)
         if _git(repository, "rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip() != args.base_tip:
             msg = f"comparison base tip changed in {repository}"
             raise ValueError(msg)
-    # The normal RRT review of origin/main checks its remote tip. Retain that
-    # check when supplying the pinned commit as the live review comparison.
+        ref_history[role] = sha256(_git(repository, "reflog", "show", "--format=%H", "--no-patch", ref))
+    # Confirm freshness before and after review, including during terminal reconciliation.
     if args.base == "origin/main" and _git(tree, "ls-remote", "--exit-code", "origin", "refs/heads/main").split() != [
         args.base_tip.encode(),
         b"refs/heads/main",
@@ -137,6 +142,7 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
         "preparation": preflight.commit,
         "base_ref": args.base,
         "base_tip": args.base_tip,
+        "base_reflog_sha256": ref_history,
         "merge_base": base,
         "payload": raw,
         "publication_sha256": sha256(publication),
@@ -186,7 +192,7 @@ def reconcile_review(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(msg)
     selection = _selection(args)
     try:
-        result = _run_review(args.base_tip, args.review_tree, timeout)
+        result = _run_review(args.base, args.review_tree, timeout)
     except subprocess.TimeoutExpired as error:
         _review_log(error.stderr, error.stdout)
         raise

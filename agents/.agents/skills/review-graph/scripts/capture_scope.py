@@ -204,7 +204,9 @@ def _update_part(digest: _Digest, label: str, value: bytes) -> None:
 
 def _index_entry(git: str, repo: Path, relative: str) -> bytes:
     """Return canonical index metadata for one literal path."""
-    return _run_git(git, repo, _with_paths(("ls-files", "--stage", "-z"), (relative,)))
+    records = _run_git(git, repo, _with_paths(("ls-files", "--stage", "-z"), (relative,))).split(b"\0")
+    name = os.fsencode(relative)
+    return b"".join(record + b"\0" for record in records if record.partition(b"\t")[2] == name)
 
 
 def _is_gitlink(index_entry: bytes) -> bool:
@@ -251,7 +253,7 @@ def _update_worktree_path(digest: _Digest, git: str, repo: Path, relative: str, 
     _update_part(digest, "path", os.fsencode(relative))
     try:
         metadata = path.lstat()
-    except FileNotFoundError:
+    except FileNotFoundError, NotADirectoryError:
         index_entry = _index_entry(git, repo, relative)
         if _is_gitlink(index_entry):
             _update_part(digest, "mode", b"160000-unchecked-out")
@@ -281,8 +283,9 @@ def _update_worktree_path(digest: _Digest, git: str, repo: Path, relative: str, 
     if stat.S_ISDIR(metadata.st_mode):
         index_entry = _index_entry(git, repo, relative)
         if not _is_gitlink(index_entry):
-            message = f"unexpected directory in file scope: {relative}"
-            raise RuntimeError(message)
+            # Git records the replacement directory's children as separate paths.
+            _update_part(digest, "mode", b"deleted")
+            return "absent"
         if not (path / ".git").exists():
             if any(path.iterdir()):
                 message = f"nonempty gitlink directory has no repository metadata: {relative}"
@@ -345,7 +348,7 @@ def _worktree_line_bound(path: Path) -> int | None:
     """Return a stable regular-file line bound, zero for non-files, or None when absent."""
     try:
         metadata = path.lstat()
-    except FileNotFoundError:
+    except FileNotFoundError, NotADirectoryError:
         return None
     if not stat.S_ISREG(metadata.st_mode):
         return 0

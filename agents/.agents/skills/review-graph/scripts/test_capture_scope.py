@@ -496,6 +496,32 @@ def test_branch_capture_keeps_staged_and_committed_edits_hidden_by_worktree(tmp_
     assert manifest["captured_path_line_bounds"] == {committed.name: 3, staged.name: 2}
 
 
+@pytest.mark.parametrize("committed_directory", [False, True])
+def test_branch_capture_follows_file_directory_replacements(tmp_path: Path, *, committed_directory: bool) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    parent = repo / "entry"
+    nested = parent / "child.txt"
+    previous, replacement = (nested, parent) if committed_directory else (parent, nested)
+    previous.parent.mkdir(exist_ok=True)
+    previous.write_text("committed\nsecond line\n")
+    _commit_all(repo)
+    previous_name = previous.relative_to(repo).as_posix()
+    _git(repo, "rm", "--", previous_name)
+    replacement.parent.mkdir(exist_ok=True)
+    replacement.write_text("replacement\n")
+    replacement_name = replacement.relative_to(repo).as_posix()
+
+    manifest = _capture(repo, "branch", "--base", base)
+    assert manifest["captured_path_line_bounds"] == {previous_name: 2, replacement_name: 1}
+    identities = manifest["repository_path_fingerprints"]
+    assert isinstance(identities, dict)
+    assert identities[previous_name] == "absent"
+    assert GitPathIdentity.parse(identities[replacement_name]).mode == "100644"
+
+
 def test_capture_rejects_head_movement_even_when_the_trees_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
