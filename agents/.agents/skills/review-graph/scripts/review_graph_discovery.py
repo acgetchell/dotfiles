@@ -79,13 +79,13 @@ class SourceDiscovery:
             raise ValueError(msg)
 
 
-def discovery_context(dispatch: dict[str, Any]) -> dict[str, Any] | None:
+def discovery_context(dispatch: dict[str, Any], *, current_state: tuple[str, str, str] | None = None) -> dict[str, Any] | None:
     """Supply the bound command before workers choose discovery operations."""
     before = dispatch.get("audit_observations", {}).get("before")
     if before is None:
         return None
     return {
-        "command": runtime_command(Path(__file__), "--capture", before["capture_path"], "--source-state", ",".join(dispatch["source_state"])),
+        "command": runtime_command(Path(__file__), "--capture", before["capture_path"], "--source-state", ",".join(current_state or dispatch["source_state"])),
         "capture_path": before["capture_path"],
         "policy": (
             "Run audit_observations.before.capture_command first. Append --path <literal repository-relative root> (repeatable) "
@@ -115,6 +115,64 @@ def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...]
     return SourceDiscovery(query.paths, query.globs, query.select(snapshot)), digest
 
 
+def reader_state(dispatch: dict[str, Any], encoded: str) -> tuple[str, str, str]:
+    """Accept an issued reader command only for the original or a verified successor state."""
+    from review_graph_reuse import metadata_states, metadata_transition  # noqa: PLC0415 - source identity stores discovery dependencies.
+
+    match dispatch["source_state"]:
+        case [str() as scope, str() as worktree, str() as repository]:
+            origin = (scope, worktree, repository)
+        case _:
+            msg = "reader dispatch requires three source fingerprints"
+            raise ValueError(msg)
+    if ",".join(origin) == encoded:
+        return origin
+    transitions = tuple(metadata_transition(item) for item in dispatch.get("external_metadata_transitions", ()))
+    for state in metadata_states(origin, transitions)[1:]:
+        if ",".join(state) == encoded:
+            return state
+    msg = "reader command source state is outside the dispatch metadata chain"
+    raise ValueError(msg)
+
+
+def _add_selectors(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--path", action="append", default=[])
+    parser.add_argument("--glob", action="append", default=[])
+
+
+def _selectors(args: list[str]) -> SourceDiscovery | None:
+    """Parse the native reader's literal selector arguments."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    _add_selectors(parser)
+    try:
+        parsed = parser.parse_args(args)
+        query = SourceDiscovery(tuple(parsed.path) or (".",), tuple(parsed.glob), ())
+        query.verify()
+    except ValueError, argparse.ArgumentError:
+        # Failed selector attempts remain in the ledger without being bound.
+        # Capture and integrity failures below must still reject compilation.
+        return None
+    return query
+
+
+def changed_discovery(command: str, before: ReviewSourceSnapshot, after: ReviewSourceSnapshot) -> bool:
+    """Re-evaluate a compiler-bound native ledger entry when Git membership changes."""
+    for line in command.split("\n"):
+        if "review_graph_discovery.py" not in line:
+            continue
+        try:
+            words = _literal_words(line)
+        except ValueError:
+            # The compiler only binds native discovery when this literal parse succeeds.
+            continue
+        for index, arg in enumerate(words):
+            if Path(arg).name == "review_graph_discovery.py" and words[index + 1 : index + 5 : 2] == ["--capture", "--source-state"]:
+                selectors = _selectors(words[index + 5 :])
+                if selectors is None or selectors.select(before) != selectors.select(after):
+                    return True
+    return False
+
+
 def bind_discovery(command: str, dispatch: dict[str, Any]) -> tuple[SourceDiscovery, tuple[str, str]] | None:
     """Return the bound selection and its capture path and digest for a recognized command.
 
@@ -131,21 +189,14 @@ def bind_discovery(command: str, dispatch: dict[str, Any]) -> tuple[SourceDiscov
     if words[: len(context["command"])] != context["command"]:
         return None
     args = words[len(context["command"]) :]
-    if len(args) % 2 or any(args[index] not in {"--path", "--glob"} for index in range(0, len(args), 2)):
-        return None
-    paths = tuple(args[index + 1] for index in range(0, len(args), 2) if args[index] == "--path")
-    globs = tuple(args[index + 1] for index in range(0, len(args), 2) if args[index] == "--glob")
-    try:
-        SourceDiscovery(paths or (".",), globs, ()).verify()
-    except ValueError:
-        # Failed selector attempts remain in the ledger without being bound.
-        # Capture and integrity failures below must still reject compilation.
+    selectors = _selectors(args)
+    if selectors is None:
         return None
     capture_path = context["capture_path"]
     if not isinstance(capture_path, str):
         msg = "source discovery capture_path must be a string"
         raise TypeError(msg)
-    query, digest = load_discovery(Path(capture_path), tuple(dispatch["source_state"]), paths, globs)
+    query, digest = load_discovery(Path(capture_path), reader_state(dispatch, context["command"][-1]), selectors.paths, selectors.globs)
     return query, (capture_path, digest)
 
 
@@ -154,8 +205,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--source-state", required=True)
-    parser.add_argument("--path", action="append", default=[])
-    parser.add_argument("--glob", action="append", default=[])
+    _add_selectors(parser)
     args = parser.parse_args()
     try:
         verify_current_snapshot()

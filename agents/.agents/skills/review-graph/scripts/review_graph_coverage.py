@@ -1,14 +1,18 @@
 """Explicit audit coverage partitions and content-bound delta decisions."""
 
 from contextlib import suppress
+from dataclasses import asdict
 from pathlib import PurePosixPath
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from review_graph_git import intervening_metadata_blockers
+from review_graph_git import intervening_metadata_blockers, rechecked_only_paths
 from review_graph_instruction_delta import effective_units, instruction_delta_candidate
 from review_graph_integrity import canonical_json, digest_json
 from review_graph_read_provenance import normalized_read_provenance
 from review_graph_reuse import AuditInputIdentity, AuditReuseTransition, ReuseInputError, ReviewSourceSnapshot, verify_reuse_inputs
+
+if TYPE_CHECKING:
+    from review_graph_artifact_read import ArtifactRead
 
 
 def coverage_execution_view(context: dict[str, Any], reference: dict[str, str]) -> dict[str, Any]:
@@ -99,13 +103,13 @@ def validate_coverage_units(payload: dict[str, Any], owned_paths: tuple[str, ...
         raise ValueError("; ".join(errors))
 
 
-def audit_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity) -> list[dict[str, Any]]:
+def audit_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity, root: PurePosixPath) -> list[dict[str, Any]]:
     """Derive units from a schema-validated payload without changing its sealed bytes."""
     validate_coverage_units(payload, inputs.owned_paths)
     if payload.get("coverage_units"):
         return payload["coverage_units"]
     if payload.get("coverage_reuse"):
-        return _continued_coverage_units(payload, inputs)
+        return _continued_coverage_units(payload, inputs, root)
     return [
         {
             "unit_id": "whole-audit",
@@ -117,7 +121,7 @@ def audit_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity) ->
     ]
 
 
-def _continued_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity) -> list[dict[str, Any]]:
+def _continued_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentity, root: PurePosixPath) -> list[dict[str, Any]]:
     """Retain proved partitions; conservatively group the freshly rechecked surface."""
     context = payload["coverage_reuse"]
     units: list[dict[str, Any]] = []
@@ -166,12 +170,14 @@ def _continued_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentit
                 "finding_indices": list(range(1, len(payload["findings"]) + 1)),
             }
         ]
-    # Every new reader dependency applies to all retained judgments unless the
-    # original partition already assigned it; never silently discard a read.
+    # When a fresh reader names a previously unassigned artifact, the older
+    # judgments still depend on it even though the fresh unit now names it.
+    original_paths = {root / path for unit in context["units"] for path in (*unit["owned_paths"], *unit["dependency_paths"])}
+    shared_artifacts = {root / proof["path"] for proof in context.get("original_git_context", {}).get("artifact_reads", [])} - original_paths
     declared = {path for unit in units for path in unit["dependency_paths"]}
-    unassigned = set(dependencies) - declared
+    shared = {path for path in dependencies if path not in declared or root / path in shared_artifacts}
     for unit in units:
-        unit["dependency_paths"] = sorted(set(unit["dependency_paths"]) | unassigned)
+        unit["dependency_paths"] = sorted(set(unit["dependency_paths"]) | shared)
     validate_coverage_units({**payload, "coverage_units": units}, inputs.owned_paths)
     return units
 
@@ -186,8 +192,8 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
     retained_after: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Prove each partition separately; uncertainty always requires fresh inspection."""
-    units = audit_coverage_units(payload, inputs)
     root = PurePosixPath(origin.repository_root)
+    units = audit_coverage_units(payload, inputs, root)
     declared = {root / path for unit in units for path in (*unit["owned_paths"], *unit["dependency_paths"])}
     decisions = []
     for unit in units:
@@ -195,11 +201,23 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
         # Declared paths belong to their units; unassigned reader operands
         # remain conservative dependencies of every judgment.
         command_paths = tuple(path for path in inputs.command_read_paths if root / path in unit_paths or root / path not in declared)
+        # A Cargo proof also covers an external manifest whose owning unit is not recorded.
+        artifact_reads = tuple(
+            proof
+            for proof in inputs.artifact_reads
+            if proof.operation == "cargo-manifest" or root / proof.path in unit_paths or root / proof.path not in declared
+        )
         reason = unit["dependency_uncertainty"]
         deltas = []
         rejected_inputs = []
         metadata_blockers = intervening_metadata_blockers(
-            {**payload, **normalized_read_provenance(inputs), "files_inspected": unit["owned_paths"], "nearby_contract_owners": unit["dependency_paths"]},
+            {
+                **payload,
+                **normalized_read_provenance(inputs),
+                "artifact_reads": [asdict(proof) for proof in artifact_reads],
+                "files_inspected": unit["owned_paths"],
+                "nearby_contract_owners": unit["dependency_paths"],
+            },
             transition.metadata_transitions,
         )
         if metadata_blockers:
@@ -215,6 +233,7 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
                 inputs.protocol_commands,
                 command_paths,
                 source_discoveries=inputs.source_discoveries,
+                artifact_reads=artifact_reads,
             )
             try:
                 verify_reuse_inputs(origin, target, unit_inputs, transition)
@@ -266,6 +285,13 @@ def reused_dependency_paths(context: dict[str, Any] | None) -> tuple[str, ...]:
     if context is None:
         return ()
     return tuple(sorted({cast("str", path) for unit in effective_units(context) if unit["disposition"] == "reused" for path in unit["dependency_paths"]}))
+
+
+def merge_artifact_reads(current: tuple[ArtifactRead, ...], previous: tuple[ArtifactRead, ...], context: dict[str, Any], root: str) -> tuple[ArtifactRead, ...]:
+    """Combine fresh reads with proofs supporting the units this audit inherited."""
+    repository = PurePosixPath(root)
+    rechecked = rechecked_only_paths(effective_units(context), repository)
+    return tuple(dict.fromkeys((*current, *(read for read in previous if read.operation == "cargo-manifest" or repository / read.path not in rechecked))))
 
 
 def combined_findings(payload: dict[str, Any], context: dict[str, Any] | None) -> list[dict[str, Any]]:

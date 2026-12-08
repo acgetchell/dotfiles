@@ -135,7 +135,7 @@ jobs:
         run: |
           { echo; cat tests/rebuild/ubuntu-fallback-mirrors.txt; } | sudo tee -a /etc/apt/apt-mirrors.txt >/dev/null
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y bash curl git tar unzip zsh stow
+          sudo apt-get install --no-install-recommends -y bash curl git jq tar unzip zsh stow
 
       - name: Provision unprivileged pinned tools and locked Python
         run: bash bin/linux-review.sh setup

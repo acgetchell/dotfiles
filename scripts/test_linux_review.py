@@ -73,7 +73,7 @@ def linux_boundary(tmp_path: Path) -> dict[str, str]:
     executable(binaries / "uname", 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac')
     executable(binaries / "getconf", 'echo "${FAKE_LIBC:-glibc 2.39}"')
     (binaries / "python3").symlink_to(sys.executable)
-    for name in ("zsh", "stow"):
+    for name in ("zsh", "stow", "jq"):
         executable(binaries / name, f"echo {name} fixture")
     executable(binaries / "rustup", f'test "$*" = "run {RUST_PIN} cargo --version" || exit 2\necho "cargo 1.85.0 (fixture)"')
     executable(binaries / "cargo", 'echo "cargo 1.85.0 (fixture)"')
@@ -411,10 +411,12 @@ def test_setup_does_not_execute_from_temporary_storage(linux_boundary: dict[str,
     assert not list((Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "bin").glob(".*"))
 
 
-@pytest.mark.parametrize("setting", ["missing-tool", "network", "checksum", "libc", "relative-directory"])
+@pytest.mark.parametrize("setting", ["missing-tool", "missing-jq", "network", "checksum", "libc", "relative-directory"])
 def test_failure_boundaries_never_claim_success(linux_boundary: dict[str, str], setting: str) -> None:
     if setting == "missing-tool":
         (Path(linux_boundary["PATH"]) / "stow").unlink()
+    elif setting == "missing-jq":
+        (Path(linux_boundary["PATH"]) / "jq").unlink()
     elif setting == "network":
         linux_boundary["BLOCK_NETWORK"] = "1"
     elif setting == "checksum":
@@ -426,6 +428,8 @@ def test_failure_boundaries_never_claim_success(linux_boundary: dict[str, str], 
     result = run_installer(linux_boundary)
     assert result.returncode != 0
     assert "setup complete" not in result.stdout
+    if setting == "missing-jq":
+        assert "Required tool 'jq' unavailable" in result.stderr
     assert "linux-review:" in result.stderr
     assert not (Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "bin/uv").exists()
 

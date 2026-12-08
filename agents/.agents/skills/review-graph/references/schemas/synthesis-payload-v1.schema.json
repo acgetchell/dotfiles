@@ -496,6 +496,20 @@
                           "reason",
                           "primary_record"
                         ],
+                        "oneOf": [
+                          {
+                            "properties": {
+                              "field": {"const": "issuer-year"},
+                              "resolver_value": {"type": "null"}
+                            }
+                          },
+                          {
+                            "properties": {
+                              "field": {"enum": ["year", "family-name"]},
+                              "resolver_value": {"type": "string", "minLength": 1}
+                            }
+                          }
+                        ],
                         "properties": {
                           "doi": {
                             "type": "string",
@@ -506,14 +520,14 @@
                             "minimum": 1
                           },
                           "field": {
-                            "const": "year"
+                            "enum": ["year", "family-name", "issuer-year"]
                           },
                           "resolver_value": {
-                            "type": "string",
+                            "type": ["string", "null"],
                             "minLength": 1
                           },
                           "disposition": {
-                            "const": "retain-local-publication-year"
+                            "enum": ["retain-local-publication-year", "retain-local-family-name", "retain-local-issuer-year"]
                           },
                           "reviewer": {
                             "type": "string",
@@ -547,6 +561,18 @@
                                 "type": "string",
                                 "pattern": "^sha256:[0-9a-f]{64}$"
                               },
+                              "edition_record": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["path", "digest", "url", "authority", "excerpt"],
+                                "properties": {
+                                  "path": {"type": "string", "minLength": 1},
+                                  "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                                  "url": {"type": "string", "pattern": "^https://[^/ ]+(?:/[^ ]*)?$"},
+                                  "authority": {"enum": ["standards-body", "publisher"]},
+                                  "excerpt": {"type": "string", "minLength": 1}
+                                }
+                              },
                               "url": {
                                 "type": "string",
                                 "pattern": "^https://[^/ ]+(?:/[^ ]*)?$"
@@ -554,7 +580,9 @@
                               "authority": {
                                 "enum": [
                                   "publisher",
-                                  "journal-archive"
+                                  "journal-archive",
+                                  "author",
+                                  "standards-body"
                                 ]
                               },
                               "retrieved_on": {

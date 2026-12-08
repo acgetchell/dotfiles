@@ -154,6 +154,12 @@ def test_cff_pointer_above_concept_doi_has_insufficient_context(resolver: str) -
     assert not bibliographic.context_only
 
 
+@pytest.mark.parametrize(("claim", "is_pointer"), [("<br>", True), ('<br class="break">', True), ("`<br>`", False), (r"\<br>", False)])
+def test_only_rendered_line_breaks_are_pointer_context(claim: str, is_pointer: bool) -> None:
+    (entry,) = MODULE.extract_entries(f"{claim} DOI: https://doi.org/10.1234/test")
+    assert entry.context_only is is_pointer
+
+
 def test_extracts_doi_label_with_parentheses_and_angle_tokens() -> None:
     """DOI labels preserve full DOI text even when URLs are Markdown-hostile."""
     markdown = (
@@ -369,6 +375,12 @@ def test_doi_labels_respect_prose_and_encoded_punctuation(link: str) -> None:
     assert encoded[0].label_conflicts == ("displayed DOI 10.1234/paper on line 1 differs from linked DOI 10.1234/paper%3B",)
 
 
+@pytest.mark.parametrize("label", ["See (https://doi.org/10.1234/).", "See (10.1234/)."])
+def test_incomplete_prose_doi_in_label_has_no_conflict(label: str) -> None:
+    (entry,) = MODULE.extract_entries(f"[{label}](https://doi.org/10.1234/work)")
+    assert entry.label_conflicts == ()
+
+
 def test_encoded_destination_matches_literal_punctuation_in_label_and_metadata() -> None:
     (entry,) = MODULE.extract_entries("Shewchuk (1997). Robust predicates. [10.1234/paper;](https://doi.org/10.1234/paper%3B)")
     raw = {**metadata("Robust predicates"), "DOI": "10.1234/paper;"}
@@ -411,6 +423,15 @@ def test_doi_identity_only_folds_ascii_letters() -> None:
     assert second.doi.identity == "10.1234/strasse"
     assert first.label_conflicts == ("displayed DOI 10.1234/STRASSE on line 1 differs from linked DOI 10.1234/stra%C3%9Fe",)
     assert not second.label_conflicts
+
+
+def test_printed_resolver_counts_encoded_delimiters_and_bare_names_preserve_percent() -> None:
+    (linked,) = MODULE.extract_entries("[https://doi.org/10.1234/foo%28bar).](https://doi.org/10.1234/foo(bar))")
+    assert linked.doi.name == "10.1234/foo(bar)"
+    assert not linked.label_conflicts
+    (bare,) = MODULE.extract_entries("[10.1234/foo%28bar).](https://doi.org/10.1234/foo%2528bar)")
+    assert bare.doi.name == "10.1234/foo%28bar"
+    assert not bare.label_conflicts
 
 
 def test_validation_flags_author_mismatch() -> None:
@@ -756,6 +777,16 @@ authors:
     given-names: Adam
 date-released: 2026-09-28
 """
+LA_STACK_POINTERS = [
+    (
+        f"If you use this library in academic work, please cite it using\n[CITATION.cff](CITATION.cff)\n"
+        f'(or GitHub\'s "Cite this repository" feature). Tagged releases are archived on\nZenodo under the\n[all-versions concept DOI](https://doi.org/{SOFTWARE_DOI}).'
+    ),
+    (
+        f"[![DOI](https://zenodo.org/badge/DOI/{SOFTWARE_DOI}.svg)](https://doi.org/{SOFTWARE_DOI})\n"
+        "[![Docs](https://docs.rs/badge.svg)](https://docs.rs/fixture)<br>\n[![CI](https://example.org/ci.svg)](https://example.org/ci)"
+    ),
+]
 SOFTWARE_LINKS = [
     f"[![DOI](https://zenodo.org/badge/DOI/{SOFTWARE_DOI}.svg)](https://doi.org/{SOFTWARE_DOI})",
     f"DOI: [{SOFTWARE_DOI}](https://doi.org/{SOFTWARE_DOI})",
@@ -1367,7 +1398,7 @@ def test_resolver_query_and_fragment_are_separate_from_literal_doi_punctuation()
     assert not entry.label_conflicts
 
 
-@pytest.mark.parametrize("link", SOFTWARE_LINKS)
+@pytest.mark.parametrize("link", [*SOFTWARE_LINKS, *LA_STACK_POINTERS])
 def test_software_link_requires_context_then_matches_explicit_cff(software_citation: SoftwareCitation, link: str) -> None:
     entry = MODULE.extract_entries(link)[0]
     original = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata())
@@ -1394,7 +1425,7 @@ def test_software_pointers_retain_conflicting_publication_dates(software_citatio
 
 
 @pytest.mark.parametrize("claim", ["Wrong, A. " + SOFTWARE_TITLE + ". 2026.", "Getchell. Unrelated science. 2026.", "Getchell. " + SOFTWARE_TITLE + ". 2001."])
-@pytest.mark.parametrize("link", SOFTWARE_LINKS[:2])
+@pytest.mark.parametrize("link", [*SOFTWARE_LINKS[:2], *LA_STACK_POINTERS])
 def test_canonical_software_never_overrides_local_contradictions(software_citation: SoftwareCitation, claim: str, link: str) -> None:
     entry = MODULE.extract_entries(f"{claim}\n{link}")[0]
     result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=software_citation)
@@ -1412,9 +1443,19 @@ def test_canonical_software_rejects_wrong_resolved_identity(software_citation: S
     assert result.status == MODULE.AuditStatus.MISMATCH
 
 
-def test_wrong_linked_doi_cannot_match_canonical_identity(software_citation: SoftwareCitation) -> None:
-    entry = MODULE.extract_entries(SOFTWARE_LINKS[0].replace(SOFTWARE_DOI, "10.1234/wrong"))[0]
+@pytest.mark.parametrize("link", [SOFTWARE_LINKS[0], *LA_STACK_POINTERS])
+def test_wrong_linked_doi_cannot_match_canonical_identity(software_citation: SoftwareCitation, link: str) -> None:
+    entry = MODULE.extract_entries(link.replace(SOFTWARE_DOI, "10.1234/wrong"))[0]
     result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata(), citation=software_citation)
+    assert result.status == MODULE.AuditStatus.MISMATCH
+
+
+@pytest.mark.parametrize("link", LA_STACK_POINTERS)
+def test_pointer_rejects_wrong_cff_title(tmp_path: Path, link: str) -> None:
+    path = tmp_path / "CITATION.cff"
+    path.write_text(CFF.replace(SOFTWARE_TITLE, "An unrelated title"), encoding="utf-8")
+    entry = MODULE.extract_entries(link)[0]
+    result = MODULE.validate_entry(entry, 1, 0.45, lambda *_: software_metadata(), citation=MODULE.SoftwareCitation.load(path))
     assert result.status == MODULE.AuditStatus.MISMATCH
 
 

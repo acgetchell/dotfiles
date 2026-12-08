@@ -40,6 +40,8 @@ _RG_FLAGS = frozenset(
     }
 )
 _RG_COUNTS = frozenset({"-A", "-B", "-C", "-m", "--after-context", "--before-context", "--context", "--max-count"})
+_SED_RANGE = r"[1-9][0-9]*(?:,[1-9][0-9]*)?p"
+_SED_PRINT = re.compile(rf"(?:{_SED_RANGE};)*(?:{_SED_RANGE}|[1-9][0-9]*,\$p)")
 
 
 def shell_words(command: str) -> list[str] | None:
@@ -162,7 +164,7 @@ def _single_source_read_operands(command: str) -> tuple[str, ...] | None:  # noq
         args = args[1:]
         if args[:1] == ["-e"]:
             args = args[1:]
-        if not args or re.fullmatch(r"[1-9]\d*(?:,[1-9]\d*)?p", args[0]) is None:
+        if not args or _SED_PRINT.fullmatch(args[0]) is None:
             return None
         operands = args[1:]
     elif name == "jq":

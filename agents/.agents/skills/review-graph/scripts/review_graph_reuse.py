@@ -1,11 +1,13 @@
 """Content-bound capture identities and immutable audit reuse transitions."""
 
+import base64
 import re
 from dataclasses import asdict, dataclass, field as dataclass_field
 from pathlib import PurePosixPath
 from typing import Any, Literal, override
 
 from research_repo_tools.evidence import sha256
+from review_graph_artifact_read import ArtifactRead  # noqa: TC002 - serialized dataclass annotations remain available at runtime.
 from review_graph_discovery import SourceDiscovery  # noqa: TC002 - keep saved dataclass annotations available for runtime consumers.
 from review_graph_git_objects import GitPathIdentity, git_object_id, source_tree_id
 from review_graph_integrity import canonical_json
@@ -69,6 +71,10 @@ class ReviewSourceSnapshot:
     @property
     def repository_selection_paths(self) -> tuple[str, ...] | None:
         """Historical v4 captures do not prove tracked/nonignored selection."""
+        return None
+
+    def retained_index(self) -> bytes | None:
+        """Only staged captures with a retained inventory can prove historical index reads."""
         return None
 
     @property
@@ -137,6 +143,26 @@ class WorktreeSelectionSnapshot(ReviewSourceSnapshot):
     repository_selection_paths: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class StagedIndexSnapshot(WorktreeSelectionSnapshot):
+    """Retain the exact stage records already bound by the capture's index digest."""
+
+    staged_index_base64: str = ""
+
+    @override
+    def retained_index(self) -> bytes:
+        entries = base64.b64decode(self.staged_index_base64, validate=True)
+        if sha256(entries) != self.index_fingerprint:
+            msg = "retained index differs from the staged capture"
+            raise ValueError(msg)
+        return entries
+
+    @override
+    def verify(self) -> None:
+        super().verify()
+        self.retained_index()
+
+
 def source_snapshot(raw: dict[str, Any]) -> ReviewSourceSnapshot:
     """Parse a capture manifest or serialized snapshot without coercing values."""
     fields = dict(raw)
@@ -154,10 +180,6 @@ def source_snapshot(raw: dict[str, Any]) -> ReviewSourceSnapshot:
         msg = "source snapshot repository_path_fingerprints requires path/digest pairs"
         raise ValueError(msg)
     fields["repository_path_fingerprints"] = tuple(sorted(tuple(pair) for pair in pairs))
-    selected = fields.get("repository_selection_paths")
-    if selected is not None and (not isinstance(selected, (list, tuple)) or any(not isinstance(path, str) for path in selected)):
-        msg = "source snapshot repository_selection_paths must contain strings"
-        raise ValueError(msg)
     for field in ReviewSourceSnapshot.__dataclass_fields__:
         if field in {"requested_paths", "captured_scope_paths", "repository_path_fingerprints", "repository_symlink_paths", "repository_selection_paths"}:
             continue
@@ -166,9 +188,23 @@ def source_snapshot(raw: dict[str, Any]) -> ReviewSourceSnapshot:
             msg = f"source snapshot {field} must be a string"
             raise ValueError(msg)
         fields[field] = value
+    return _snapshot_with_selection(fields)
+
+
+def _snapshot_with_selection(fields: dict[str, Any]) -> ReviewSourceSnapshot:
+    """Preserve historical formats while binding any retained selection or index."""
+    selected = fields.get("repository_selection_paths")
+    if selected is not None and (not isinstance(selected, (list, tuple)) or any(not isinstance(path, str) for path in selected)):
+        msg = "source snapshot repository_selection_paths must contain strings"
+        raise ValueError(msg)
     constructor = WorktreeSelectionSnapshot if selected is not None else ReviewSourceSnapshot
     if selected is not None:
         fields["repository_selection_paths"] = tuple(selected)
+    if "staged_index_base64" in fields:
+        if fields["capture_mode"] != "staged" or selected is None or not isinstance(fields["staged_index_base64"], str):
+            msg = "retained index requires a staged selection and base64-encoded stage records"
+            raise ValueError(msg)
+        constructor = StagedIndexSnapshot
     return constructor(**{field: fields[field] for field in constructor.__dataclass_fields__})
 
 
@@ -187,11 +223,15 @@ class AuditInputIdentity:
     inherited_paths: tuple[str, ...] = ()
     inherited_dependency_paths: tuple[str, ...] = ()
     source_discoveries: tuple[SourceDiscovery, ...] = ()
+    artifact_reads: tuple[ArtifactRead, ...] = ()
 
     def verify_discoveries(self, origin: ReviewSourceSnapshot, target: ReviewSourceSnapshot) -> None:
         """Keep every captured selection dependency unchanged across reuse."""
         for discovery in self.source_discoveries:
             discovery.verify_reuse(origin, target)
+        for proof in self.artifact_reads:
+            proof.verify_source(origin)
+            proof.verify_source(target)
 
 
 def audit_inputs_document(inputs: AuditInputIdentity) -> dict[str, Any]:
@@ -199,7 +239,15 @@ def audit_inputs_document(inputs: AuditInputIdentity) -> dict[str, Any]:
     document = asdict(inputs)
     if not inputs.retained_inputs:
         document.pop("retained_inputs")
-    for field in ("runtime_inputs", "protocol_commands", "command_read_paths", "inherited_paths", "inherited_dependency_paths", "source_discoveries"):
+    for field in (
+        "runtime_inputs",
+        "protocol_commands",
+        "command_read_paths",
+        "inherited_paths",
+        "inherited_dependency_paths",
+        "source_discoveries",
+        "artifact_reads",
+    ):
         if not getattr(inputs, field):
             document.pop(field)
     return document
@@ -228,6 +276,19 @@ class ExternalMetadataTransition(_TransitionEndpoints):
         for field in ("branch", "index_fingerprint", "repository_state_fingerprint"):
             before.pop(field)
             after.pop(field)
+        # These retained bytes are an observation of index_fingerprint itself.
+        before.pop("staged_index_base64", None)
+        after.pop("staged_index_base64", None)
+        if self.before.capture_mode == "branch" and self.before.repository_selection_paths is not None and self.after.repository_selection_paths is not None:
+            removed = set(self.before.repository_selection_paths) - set(self.after.repository_selection_paths)
+            missing = {path for path, identity in self.before.repository_path_fingerprints if identity == "absent"}
+            if (
+                removed
+                and removed <= missing.intersection(self.before.captured_scope_paths)
+                and self.before.index_fingerprint != self.after.index_fingerprint
+                and self.before.branch == self.after.branch
+            ):
+                before["repository_selection_paths"] = tuple(path for path in self.before.repository_selection_paths if path not in removed)
         if before != after or (self.before.branch, self.before.index_fingerprint) == (self.after.branch, self.after.index_fingerprint):
             msg = "external metadata transition must change only the index or branch, preserving all content, modes, scope, instructions, HEAD, and base"
             raise ValueError(msg)

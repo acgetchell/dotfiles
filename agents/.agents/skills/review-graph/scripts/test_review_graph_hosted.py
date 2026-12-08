@@ -71,6 +71,15 @@ def test_unstructured_hosted_observation_cannot_claim_delivered_coverage() -> No
     assert summary["coverage_status"] == "unverified"
 
 
+def test_delivery_capture_can_bind_hosted_results_without_an_evidence_snapshot(tmp_path: Path) -> None:
+    _git, _repository, _template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    state = source_snapshot(capture).source_state
+    snapshot = runtime._delivery_snapshot({"delivery_capture": capture, "source_state": list(state)}, [])
+    assert snapshot == source_snapshot(capture)
+    result = {"target": "linux", "head_sha": capture["head"], "conclusion": "success"}
+    assert hosted_coverage({"status": "passed", "native_ci": [result]}, snapshot)["delivered_source_status"] == "passed"
+
+
 @pytest.mark.parametrize(
     "mutation", ["none", "unchecked-out", "tracked", "untracked", "commit", "index", "filtered", "parent-dirty", "parent-untracked", "parent-deleted"]
 )

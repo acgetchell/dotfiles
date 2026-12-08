@@ -1,7 +1,6 @@
 """Deterministic planning checks for review-graph orchestration."""
 
 import argparse
-import fnmatch
 import json
 import math
 import os
@@ -24,7 +23,7 @@ from review_graph_executor import executor_permissions
 from review_graph_frontmatter import frontmatter_text, parse_frontmatter
 from review_graph_git import covers_captured_worktree
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, canonical_json, digest_bytes, digest_json
-from review_graph_lifecycle import ReviewLifecycle, lifecycle_from_document
+from review_graph_lifecycle import ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_path_inventory import captured_path_inventory
 from review_graph_provenance import audit_input_reference, metadata_transition_reference, review_scope_body
 from review_graph_results import EvaluationRejection, parse_json_object
@@ -39,7 +38,7 @@ from review_graph_reuse import (
     source_snapshot,
     verify_reuse_inputs,
 )
-from review_graph_scope import excluded_paths, scope_exclusions
+from review_graph_scope import CPP_SOURCE_SUFFIXES, excluded_paths, scope_exclusions
 from review_graph_user_instruction import frozen_user_instruction, verified_user_instruction
 from review_graph_validation_contracts import texts
 
@@ -1534,12 +1533,12 @@ def _repository_signals(paths: Sequence[str], *, release_readiness: bool, python
         """Record a path and reason once per classified surface."""
         signals[surface].add((path, reason))
 
-    has_cpp = any(fnmatch.fnmatch(path, pattern) for path in normalized for pattern in ("*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.ixx", "*.cppm"))
+    has_cpp = any(path.endswith(CPP_SOURCE_SUFFIXES) for path in normalized)
     has_rust = any(path.endswith(".rs") or PurePosixPath(path).name in {"Cargo.toml", "Cargo.lock"} for path in normalized)
     has_python = any(path.endswith((".py", ".pyi", ".ipynb")) or PurePosixPath(path).name in {"pyproject.toml", "uv.lock"} for path in normalized)
     for path in normalized:
         basename = PurePosixPath(path).name
-        if path.endswith((".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".ixx", ".cppm")):
+        if path.endswith(CPP_SOURCE_SUFFIXES):
             add("cpp", path, "C++ source or contract")
         if path.endswith(".rs") or basename in {
             "Cargo.toml",
@@ -6147,6 +6146,13 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if purpose == "comprehensive-restart" and not lifecycle.comprehensive_restarts:
         msg = "comprehensive restart requires a recorded concrete trigger"
         raise ValueError(msg)
+    if (
+        purpose == "comprehensive-restart"
+        and isinstance(restart := lifecycle.comprehensive_restarts[-1], SourceRestart)
+        and restart.replacement_repository_state != document.get("repository_state_fingerprint")
+    ):
+        msg = "fresh restart planning requires the explicitly authorized replacement capture"
+        raise ValueError(msg)
     execution_profile = document.get("execution_profile", "grouped")
     if not isinstance(execution_profile, str) or execution_profile not in {"grouped", "isolated", "isolated-only", "mixed"}:
         msg = "execution_profile must be exactly grouped, isolated, isolated-only, or mixed"
@@ -6430,6 +6436,9 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         control_root=control_root,
         repository_root=repository_root,
     )
+    if purpose == "comprehensive-restart" and plan.exact_reused_review_evidence:
+        msg = "fresh restart planning requires new judgments for the replacement capture"
+        raise ValueError(msg)
     return replace(plan, review_scope_exclusions=exclusions)
 
 

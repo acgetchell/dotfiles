@@ -10,7 +10,7 @@ release-owned = [ "." ]
 [sources.tooling]
 project = "python"
 package = "research-repo-tools"
-version = "0.3.5"
+version = "0.3.6"
 
 # Native payload pins follow the shared release's actionlint policy.
 [source-builds]

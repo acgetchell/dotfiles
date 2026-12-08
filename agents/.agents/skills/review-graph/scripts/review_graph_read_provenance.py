@@ -2,10 +2,11 @@
 
 import json
 import shlex
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from review_graph_artifact_read import ArtifactRead, bind_artifact_read
 from review_graph_discovery import SourceDiscovery, bind_discovery
 from review_graph_handoffs import _literal_words
 from review_graph_integrity import digest_bytes
@@ -25,6 +26,7 @@ class BoundRuntimeReads:
     inputs: tuple[tuple[str, str], ...]
     commands: tuple[str, ...]
     discoveries: tuple[SourceDiscovery, ...]
+    artifacts: tuple[ArtifactRead, ...]
 
 
 def file_identity(path: str) -> str:
@@ -188,13 +190,36 @@ def _publication_inputs(command: str, dispatch: dict[str, Any], payload: dict[st
     return None
 
 
-def _operation_inputs(command: str, dispatch: dict[str, Any], payload: dict[str, Any]) -> tuple[dict[str, str], SourceDiscovery | None] | None:
+def _packet_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | None:
+    """Bind literal metadata queries to the packet selected by this dispatch."""
+    packet = dispatch.get("shared_inspection_evidence", {})
+    if not packet or not command.lstrip().startswith("jq"):
+        return None
+    try:
+        words = _literal_words(command)
+    except ValueError:
+        return None
+    if (
+        len(words) == 3
+        and words[0] == "jq"
+        and words[1] in {"keys", ".budget, (.excerpts | length), (.excerpts[0]|keys)"}
+        and words[2] == packet.get("source_packet_path")
+        and file_identity(words[2]) == packet["source_packet_digest"]
+    ):
+        return {words[2]: packet["source_packet_digest"]}
+    return None
+
+
+def _operation_inputs(command: str, dispatch: dict[str, Any], payload: dict[str, Any]) -> tuple[dict[str, str], SourceDiscovery | ArtifactRead | None] | None:
     """Bind a recognized worker operation to its inputs and optional discovery query, or return None."""
     if (inputs := _publication_inputs(command, dispatch, payload)) is not None:
         inputs.update((path, file_identity(path)) for path in dispatch.get("protocol_input_paths", []))
         return inputs, None
-    if (inputs := _instruction_read(command, dispatch)) is not None:
+    if (inputs := _instruction_read(command, dispatch) or _packet_read(command, dispatch)) is not None:
         return inputs, None
+    if (artifact := bind_artifact_read(command, dispatch)) is not None:
+        proof, inputs = artifact
+        return inputs, proof
     if (output := _capture_output(command, dispatch)) is not None:
         inputs = {output: file_identity(output)}
         observation = next((item for item in dispatch.get("audit_observations", {}).values() if command == item["capture_command"]), None)
@@ -257,7 +282,7 @@ def _protocol_input_bindings(dispatch: dict[str, Any]) -> dict[str, str]:
     return bindings
 
 
-def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> BoundRuntimeReads:
+def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> BoundRuntimeReads:  # noqa: C901 - classify every line in its original ledger.
     """Only dispatch-owned resources and verified capture outputs can be bound."""
     require_instruction_reads(dispatch, payload)
     root = Path(dispatch.get("repository_root", "."))
@@ -271,6 +296,7 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     reads: set[str] = set(payload.get("nearby_contract_owners", []))
     protocol: list[str] = []
     discoveries: list[SourceDiscovery] = []
+    artifacts: list[ArtifactRead] = []
     protocol_used = False
     for command in payload.get("commands_executed", []):
         lines = [line for line in command.split("\n") if line.strip()]
@@ -282,7 +308,9 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
                 reads.update(inputs)
                 has_protocol = True
                 protocol_used = True
-                if query is not None:
+                if isinstance(query, ArtifactRead):
+                    artifacts.append(query)
+                elif query is not None:
                     discoveries.append(query)
             elif (operands := source_read_operands(line)) is not None:
                 reads.update(operands)
@@ -297,11 +325,15 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
         allowed.update(_payload_input(own_payload, dispatch, payload))
     bindings = tuple(sorted((path, allowed[path]) for path in reads if path in allowed and not Path(path).is_relative_to(root)))
     verify_runtime_inputs(bindings, str(root))
-    return BoundRuntimeReads(bindings, tuple(protocol), tuple(discoveries))
+    return BoundRuntimeReads(bindings, tuple(protocol), tuple(discoveries), tuple(artifacts))
 
 
 def normalized_read_provenance(inputs: Any) -> dict[str, Any]:
     """Expose only compiler-bound identities, never a worker's classification."""
     if inputs is None or not (inputs.runtime_inputs or inputs.protocol_commands):
         return {}
-    return {"runtime_inputs": [list(item) for item in inputs.runtime_inputs], "protocol_commands": list(inputs.protocol_commands)}
+    return {
+        "runtime_inputs": [list(item) for item in inputs.runtime_inputs],
+        "protocol_commands": list(inputs.protocol_commands),
+        **({"artifact_reads": [asdict(proof) for proof in inputs.artifact_reads]} if inputs.artifact_reads else {}),
+    }

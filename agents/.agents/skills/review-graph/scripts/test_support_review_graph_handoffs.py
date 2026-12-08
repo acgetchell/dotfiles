@@ -33,6 +33,8 @@ def _staging_fixture(
 ) -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Create a real staging transition and return its resume request and earlier audit."""
     git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    if staging == "deletion":
+        (repository / "LICENSE").unlink()
     if staging == "mixed":
         (repository / "tool.py").write_text("value = 0\n")
         _run_test_git(git, "-C", str(repository), "add", "tool.py")
@@ -40,7 +42,8 @@ def _staging_fixture(
     (repository / "state.rs").write_text("pub fn state() { let value = 2; }\n")
     if independent:
         template.update(concrete_change_target=True, change_target="git diff -- state.rs tool.py")
-    capture = _scope_data(git, repository, mode, None, ())
+    base = "HEAD" if mode == "branch" else None
+    capture = _scope_data(git, repository, mode, base, ())
     _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
     lifecycle, entries, dispatches = _materialize(tmp_path, capture, plan)
@@ -48,11 +51,12 @@ def _staging_fixture(
     audit = next(item for item in entries["dispatches"] if item["dispatch"].get("mode") == "audit")
     _publish_worker_bytes(audit, json.dumps(_payload(audit["dispatch"]["owned_paths"], dispatch=audit["dispatch"])).encode())
     append_journal_event(journal, lifecycle, JournalEventRequest(audit["node_id"], "in-flight"))
-    _run_test_git(git, "-C", str(repository), "add", "." if staging == "all" else "tool.py")
+    staged = {"all": ".", "deletion": "LICENSE"}.get(staging, "tool.py")
+    _run_test_git(git, "-C", str(repository), "add", staged)
     request = {
         **lifecycle,
         "previous_capture": capture,
-        "new_capture": _scope_data(git, repository, mode, None, ()),
+        "new_capture": _scope_data(git, repository, mode, base, ()),
         "dispatches_path": str(dispatches),
         "journal_path": str(journal),
         "artifact_store": str(tmp_path / "resumed"),

@@ -12,9 +12,14 @@ repository synthesis.
 
 ## Scope Discovery
 
-Default to branch scope. The normal workflow is to make a branch, review the whole branch, and include any staged, unstaged, or untracked work still sitting on top of it.
+Default to the current branch. A bare review request covers the branch changes
+since the merge base, including staged, unstaged and non-ignored untracked files.
 
-Use whole-repo baseline scope when the user explicitly asks for phrases such as "whole-repo baseline", "baseline checkpoint", "clean repo checkpoint", "full repo review as-is", "review everything as it is", "repo-wide audit against a clean repo", or equivalent. In baseline mode, review tracked repository files even when there is no diff.
+Choose scope from what the user wants reviewed. “Review this repo”, “the entire
+repo”, “look over the whole codebase” and “baseline checkpoint” all request a
+repository-wide baseline, including unchanged files. “Review this PR in this
+repo” and “review everything I changed” target the changes. Honor any explicit
+base, path restriction or exclusion. Both scopes default to routine delivery.
 
 Use read-only discovery commands:
 
@@ -24,22 +29,34 @@ Use read-only discovery commands:
 - Do not use the branch's same-name tracking upstream as the review base; that narrows a pushed feature branch to only unpushed local changes.
 - Find the merge base: `git --no-pager merge-base HEAD <base>`.
 - Inspect committed branch changes: `git --no-pager diff --name-status <merge-base>...HEAD` and `git --no-pager diff <merge-base>...HEAD`.
-- Inspect the full local branch state, including staged and unstaged work: `git --no-pager diff --name-status <merge-base>` and `git --no-pager diff <merge-base>`.
+- Compare the index with the merge base using `git --no-pager diff --cached --name-status <merge-base>` and `git --no-pager diff --cached <merge-base>`.
+- Compare the worktree with the same merge base using `git --no-pager diff --name-status <merge-base>` and `git --no-pager diff <merge-base>`. Use `git --no-pager diff` to see unstaged edits relative to the index.
 - Include untracked files with `git --no-pager status --short` and `git ls-files --others --exclude-standard`.
 
 Use staged-only, changed-worktree-only, or whole-repo baseline scope only when the user explicitly asks for that scope. If the branch base cannot be inferred, report the ambiguity and fall back to the current changed files only after making that limitation visible.
 
-For release-readiness review, keep branch scope for code and tooling but expand the documentation slice to every tracked active document in the repository. Exclude `docs/archive/**` and equivalent designated archive trees unless explicitly requested, classify generated or otherwise excluded non-archive documentation, and do not let an unchanged active file escape release review merely because it is absent from the diff.
+Release readiness preserves the selected scope for code and tooling and covers
+all active documentation. In branch mode, assign changed documents to the
+branch review. Cover unchanged active documents using a path-restricted
+baseline documentation capture on the same source, or verified baseline
+evidence for those exact files. Keep release readiness pending until both
+inventories have coverage. In whole-repository mode, use the full baseline
+inventory across all surfaces. Honor explicit path restrictions and exclusions in
+every capture. If required active documents fall outside the authorized scope,
+use existing verified evidence for them or report the release-readiness check
+as blocked and identify the missing coverage. Apply designated archive and generated-document
+exclusions, including `docs/archive/**`, unless requested.
 
 ## Whole-Repo Baseline Inventory
 
-For baseline checkpoints, build a tracked-file inventory instead of a diff:
+For baseline checkpoints, inventory the current checkout, including pending deletions:
 
-- List tracked files with `git ls-files`.
-- Exclude ignored, generated, dependency, cache, and build-output paths by relying on tracked files and local repository conventions.
+- Combine `git ls-files --cached --others --exclude-standard` with `git ls-tree -r --name-only HEAD` to retain staged deletions. Use `-z` for machine-readable paths and deduplicate the inventory.
+- Apply requested exclusions and repository conventions for generated, dependency, cache, and build-output paths.
+- For every captured path excluded from a leaf's `review_surface`, record a reasoned `captured_path_dispositions` entry if no other leaf owns it. Check the bootstrap inventory for unassessed paths before dispatch.
 - Include a concise inventory count by surface: C++, Rust, Python, project tooling, docs/examples, notebooks, generated/fixtures when relevant.
 - Select orchestrators from repository surfaces that are present, not from changed files.
-- Hand each selected orchestrator the relevant tracked-file subset and state that this is whole-repo baseline mode.
+- Hand each selected orchestrator its subset of the complete inventory and state that this is whole-repo baseline mode.
 - If the repository is clean, say so, but do not treat a clean worktree as "nothing to review."
 - If the worktree is not clean and the user asked for a clean-repo checkpoint, report the dirty state and ask whether to review the current working tree or wait for a clean checkout.
 
@@ -85,9 +102,9 @@ Select `docs-review-orchestrator` for:
 - scientific Rust crate metadata, version synchronization, algorithm or invariant descriptions, benchmark/coverage documentation, and research-artifact guidance when those surfaces exist
 - C++ API or example documentation, CMake-facing user guidance, and scientific C++ algorithm or invariant descriptions when those surfaces exist
 - references, DOI or source links, algorithm provenance, scientific claims, or citation metadata
-- whole-repo baseline mode when the tracked inventory contains an active documentation suite
+- whole-repo baseline mode when the inventory contains an active documentation suite
 
-In whole-repo baseline mode, select an orchestrator when any of its surfaces are present in the tracked-file inventory. Record absent surfaces as skipped in the `Review Evidence` table.
+In whole-repo baseline mode, select an orchestrator when any of its surfaces are present in the inventory. Record absent surfaces as skipped in the `Review Evidence` table.
 
 ## Shared Files
 
@@ -114,7 +131,14 @@ Use the smallest order that preserves validation integrity:
 6. Project tooling again only when language or documentation passes changed commands, workflow files, lockfiles, or command docs.
 7. Final synthesis after all selected validators pass or known blockers are documented.
 
-Pass the same branch-scope file list and diff to every selected orchestrator in branch mode. In baseline mode, pass the relevant tracked-file inventory subset and explicitly say "whole-repo baseline mode." Do not let a focused orchestrator silently re-scope the review to only staged or unstaged changes unless the user requested that narrower scope.
+In branch mode, pass the combined file list and the committed, staged, and
+worktree diffs to every selected orchestrator. Mark judgments based on staged
+content as index-dependent. For release readiness, give the docs orchestrator each
+active-document inventory together with its owning capture. Record branch
+and baseline results in the release handoff. Each leaf's `review_surface`
+must be a subset of its own capture.
+In baseline mode, pass each orchestrator its part of the full inventory and
+identify the review as whole-repo baseline mode.
 
 ## Validation Choice
 

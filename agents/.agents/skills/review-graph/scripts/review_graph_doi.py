@@ -9,8 +9,9 @@ import shlex
 from datetime import date
 from functools import cache
 from hashlib import sha256
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 from review_graph_git_objects import GitPathIdentity
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
@@ -435,60 +436,300 @@ def _match_score(row: dict[str, Any], field: str) -> float:
     return float(score)
 
 
-def _primary_year(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
-    """Verify the retained primary record supports the same identity and local year."""
-    if row.get("mismatched_fields") != ["year"] or _match_score(row, "title_score") < 0.8 or _match_score(row, "author_score") != 1.0:
-        msg = "scholarly resolution requires a year-only disagreement with matching title and authors"
-        raise _reject(msg)
+def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
+    """Verify the primary record and apply the disposition for this resolver defect."""
     primary = occurrence["primary_record"]
-    path = Path(primary["path"])
-    if not path.is_absolute() or path.is_symlink() or not path.is_file():
-        msg = "primary evidence must be an absolute regular file"
-        raise _reject(msg)
-    content = path.read_bytes()
-    if "sha256:" + sha256(content).hexdigest() != primary["digest"]:
-        msg = "primary evidence bytes changed"
-        raise _reject(msg)
-    if not primary["url"].startswith("https://") or primary["authority"] not in {"publisher", "journal-archive"}:
-        msg = "primary evidence requires a publisher or journal archive URL"
+    authorities = {"year": {"publisher", "journal-archive"}, "family-name": {"publisher", "author"}, "issuer-year": {"standards-body"}}
+    if not primary["url"].startswith("https://") or primary["authority"] not in authorities.get(occurrence["field"], set()):
+        msg = "primary evidence requires HTTPS and an authority appropriate to the disputed field"
         raise _reject(msg)
     date.fromisoformat(primary["retrieved_on"])
     if primary["doi"].casefold() != row["doi"].casefold() or _identity(primary["title"]) != _identity(row["resolved_title"]):
         msg = "primary evidence identifies a different DOI or title"
         raise _reject(msg)
-    if {_identity(name) for name in primary["authors"]} != {_identity(name) for name in row["resolved_authors"]}:
-        msg = "primary evidence identifies different authors"
-        raise _reject(msg)
-    year = primary["publication_year"]
-    _publication_disagreement(row, occurrence, year)
-    _primary_excerpt(primary, content)
-    if occurrence["disposition"] != "retain-local-publication-year" or not occurrence["reviewer"].strip() or not occurrence["reason"].strip():
+    _primary_excerpt(primary, row=row, field=occurrence["field"])
+    if not occurrence["reviewer"].strip() or not occurrence["reason"].strip():
         msg = "scholarly disagreement requires an explicit reviewer disposition"
         raise _reject(msg)
+    if occurrence["field"] != "year":
+        _verify_primary_author(row, occurrence)
+        return
+    if not _year_only(row) or _match_score(row, "title_score") < 0.8 or _match_score(row, "author_score") != 1.0:
+        msg = "scholarly resolution requires a year-only disagreement with matching title and authors"
+        raise _reject(msg)
+    if occurrence["disposition"] != "retain-local-publication-year" or {_identity(name) for name in primary["authors"]} != {
+        _identity(name) for name in row["resolved_authors"]
+    }:
+        msg = "primary evidence identifies different authors or disposition"
+        raise _reject(msg)
+    _publication_disagreement(row, occurrence, primary["publication_year"])
+
+
+def _after_citation_venue(text: str, container: str) -> str:
+    """Skip a matching venue, including dotted abbreviations and omitted connecting words."""
+    offset = 0
+    for word in _identity(html.unescape(container)).split():
+        local = re.match(r"[\W_]*(\w+)(\.?)", text[offset:])
+        if local and (word == local[1].casefold() or (local[2] and word.startswith(local[1].casefold()))):
+            offset += local.end()
+        elif word not in {"and", "for", "in", "of", "on", "the"}:
+            return text
+    return text[offset:]
+
+
+def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
+    """Corroborate the author position and title against the captured bibliography."""
+    primary = occurrence["primary_record"]
+    claims = re.sub(r'<a\s+name="[^"]*"></a>', "", row["local_claims"], flags=re.IGNORECASE)
+    claims = re.sub(r"^\s*(?:[-*]|[0-9]+[.)])\s*", "", claims).strip()
+    year = primary["publication_year"]
+    citation = re.match(r'^([^"“]+?)\.\s*(?:"([^"]+)"|“([^”]+)”)', claims)
+    publication_text = claims[citation.end() :].strip().partition(" DOI")[0] if citation else ""
+    if container := row.get("resolved_container"):
+        publication_text = _after_citation_venue(publication_text, container)
+    publication_clause = re.split(r"\.\s+(?=[^\W\d_])", publication_text, maxsplit=1)[0]
+    publication = re.search(r"(?:,\s*(\d{4})|\((\d{4})\))(?=[.,:;]|$)", publication_clause)
+    if (
+        len(primary["authors"]) != 1
+        or publication is None
+        or year not in publication.groups()
+        or _match_score(row, "title_score") < 0.8
+        or citation is None
+        or _identity(citation[2] or citation[3]) != _identity(primary["title"])
+        or year not in row["local_years"]
+        or "resolver_field" in occurrence
+    ):
+        msg = "primary author disposition requires the same local title and publication year"
+        raise _reject(msg)
+    author, name = citation[1], primary["authors"][0]
+    if occurrence["field"] == "family-name":
+        family, separator, given = author.partition(",")
+        deposited = row.get("resolved_authors")
+        supported = (
+            occurrence["disposition"] == "retain-local-family-name"
+            and row["status"] == "MISMATCH"
+            and row.get("mismatched_fields") == ["authors"]
+            and _match_score(row, "author_score") == 0
+            and row["resolved_year"] == year
+            and separator
+            and given.strip()
+            and family.strip()
+            and _identity(given + " " + family) == _identity(name)
+            and deposited == [occurrence["resolver_value"]]
+            and _identity(name).endswith(" " + _identity(deposited[0]))
+            and _identity(deposited[0]).endswith(" " + _identity(family))
+        )
+    else:
+        supported = (
+            occurrence["disposition"] == "retain-local-issuer-year"
+            and occurrence["resolver_value"] is None
+            and row["status"] == "INSUFFICIENT_CONTEXT"
+            and row.get("mismatched_fields") == []
+            and row.get("resolved_year", False) is None
+            and row.get("resolved_authors") == []
+            and row.get("author_score", False) is None
+            and _identity(author) == _identity(name)
+        )
+    if not supported:
+        msg = "primary author disposition differs from the captured citation or resolver defect"
+        raise _reject(msg)
+
+
+def _resolver_date(row: dict[str, Any], occurrence: dict[str, Any]) -> object:
+    """Read the particular resolver date named by the disposition."""
+    field = occurrence.get("resolver_field", "resolved_year")
+    if field == "resolved_year":
+        return row.get("resolved_year")
+    provenance = row.get("date_provenance", {})
+    return provenance.get(field) if isinstance(provenance, dict) else None
 
 
 def _publication_disagreement(row: dict[str, Any], occurrence: dict[str, Any], year: str) -> None:
     """Identify the particular resolver date when publication date fields conflict."""
-    field = occurrence.get("resolver_field", "resolved_year")
-    provenance = row.get("date_provenance", {})
-    resolver = row.get("resolved_year") if field == "resolved_year" else provenance.get(field) if isinstance(provenance, dict) else None
-    if row.get("local_years") != [year] or occurrence["field"] != "year" or occurrence["resolver_value"] != resolver or resolver == year:
+    resolver = _resolver_date(row, occurrence)
+    if (
+        not isinstance(resolver, str)
+        or not re.fullmatch(r"[1-9][0-9]{3}", resolver)
+        or row.get("local_years") != [year]
+        or occurrence["field"] != "year"
+        or occurrence["resolver_value"] != resolver
+        or resolver == year
+    ):
         msg = "publication-year disposition differs from the exact local/resolver disagreement"
         raise _reject(msg)
 
 
-def _primary_excerpt(primary: dict[str, Any], content: bytes) -> None:
-    """Check the reviewer's extracted facts against retained primary evidence."""
-    year = primary["publication_year"]
-    text = html.unescape(re.sub(r"<[^>]+>", " ", content.decode("utf-8")))
-    excerpt = primary["excerpt"]
-    normalized = f" {_identity(excerpt)} "
-    if normalized not in f" {_identity(text)} ":
+def _contains_excerpt(text: str, excerpt: str) -> bool:
+    """Match a retained passage without cutting a printed DOI at either edge."""
+    parser = _bibliography_parser()
+    spans = [(match.start(), match.start() + len(parser["trim_prose_doi"](match.group()))) for match in parser["DISPLAYED_DOI"].finditer(text)]
+    return any(
+        all(not (start < passage.start() < end or start < passage.end() < end) for start, end in spans) for passage in re.finditer(re.escape(excerpt), text)
+    )
+
+
+class _PrimaryListings(HTMLParser):
+    """Keep evidence from adjacent publisher entries in separate passages."""
+
+    _entries = frozenset({"article", "li", "tr"})
+    _containers = frozenset({"ul", "ol", "menu", "table", "thead", "tbody", "tfoot"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.passages: list[list[str]] = [[]]
+        self.open_elements: list[str] = []
+
+    @property
+    def _in_entry(self) -> bool:
+        return not self._entries.isdisjoint(self.open_elements)
+
+    def _close_element(self, tag: str) -> bool:
+        """Close the matching element and any entries whose end tags were omitted."""
+        for index in reversed(range(len(self.open_elements))):
+            if self.open_elements[index] == tag:
+                ended_entry = not self._entries.isdisjoint(self.open_elements[index:])
+                del self.open_elements[index:]
+                return ended_entry
+        return tag in self._entries  # A stray entry end tag still separates listings.
+
+    @override
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._entries:
+            if tag in {"li", "tr"} and self.open_elements and self.open_elements[-1] == tag:
+                self.open_elements.pop()
+            self.open_elements.append(tag)
+            self.passages.append([])
+        elif tag in {"div", "p", "section", "h1", "h2", "h3", "h4", "h5", "h6"} and not self._in_entry:
+            self.passages.append([])
+        else:
+            if tag in self._containers:
+                self.open_elements.append(tag)
+            self.passages[-1].append(" ")
+
+    @override
+    def handle_endtag(self, tag: str) -> None:
+        entry_ended = (tag in self._entries or tag in self._containers) and self._close_element(tag)
+        if entry_ended or (tag in {"div", "p", "section"} and not self._in_entry):
+            self.passages.append([])
+        else:
+            self.passages[-1].append(" ")
+
+    @override
+    def handle_data(self, data: str) -> None:
+        self.passages[-1].append(re.sub(r"\s+", " ", data) if self._in_entry else data)
+
+
+def _retained_excerpt(record: dict[str, Any]) -> str:
+    """Read the bound primary text and preserve identifier punctuation when matching the excerpt."""
+    path = Path(record["path"])
+    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+        msg = "primary evidence must be an absolute regular file"
+        raise _reject(msg)
+    content = path.read_bytes()
+    if "sha256:" + sha256(content).hexdigest() != record["digest"]:
+        msg = "primary evidence bytes changed"
+        raise _reject(msg)
+    listings = _PrimaryListings()
+    listings.feed(content.decode("utf-8"))
+    listings.close()
+    raw_excerpt: object = record["excerpt"]
+    if not isinstance(raw_excerpt, str):
+        msg = "primary excerpt must be text"
+        raise _reject(msg)
+    excerpt = " ".join(raw_excerpt.split())
+    paragraphs = (paragraph for passage in listings.passages for paragraph in re.split(r"\r?\n[^\S\n]*\n", "".join(passage)))
+    if not excerpt or not any(_contains_excerpt(" ".join(paragraph.split()), excerpt) for paragraph in paragraphs):
         msg = "primary excerpt is absent from retained evidence"
         raise _reject(msg)
-    facts = (primary["doi"], primary["title"], *primary["authors"])
-    without_doi = re.sub(re.escape(primary["doi"]), " ", excerpt, flags=re.IGNORECASE)
-    if not all(f" {_identity(value)} " in normalized for value in facts) or f" {year} " not in f" {_identity(without_doi)} ":
+    return excerpt
+
+
+def _printed_dois(excerpt: str) -> set[str]:
+    """Compare complete printed identifiers with the bibliography checker's DOI rules."""
+    parser = _bibliography_parser()
+    return {parser["Doi"].parse(parser["trim_prose_doi"](match.group())).identity for match, _doi in parser["displayed_dois"](excerpt)}
+
+
+def _standard_editions(text: str, *, require_std: bool = False) -> set[str]:
+    """Retain each complete IEEE designation, including dotted substandard numbers."""
+    normalized = text.replace("\u2010", "-").replace("\u2011", "-")
+    editions = re.finditer(r"\bIEEE\s+(?:(Std\.?)\s+)?(\d+(?:\.\d+)*-\d{4})(?![\w-]|\.\d)", normalized, re.IGNORECASE)
+    return {edition[2] for edition in editions if not require_std or edition[1]}
+
+
+def _issuer_anchor(row: dict[str, Any], primary: dict[str, Any], excerpt: str, printed: set[str], expected: str) -> bool:
+    """Bind the cited edition to a primary designation and independently to the cited DOI."""
+    year = primary["publication_year"]
+    local = {edition for edition in _standard_editions(row["local_claims"], require_std=True) if edition.endswith("-" + year)}
+    editions = _standard_editions(excerpt)
+    if len(local) != 1 or local != editions:
+        return False
+    if printed:
+        return printed == {expected}
+    crossref = primary.get("edition_record")
+    if not crossref or crossref.get("authority") not in {"standards-body", "publisher"} or not crossref["url"].startswith("https://"):
+        return False
+    citation = _retained_excerpt(crossref)
+    return _printed_dois(citation) == {expected} and _standard_editions(citation) == local
+
+
+def _primary_identity_anchor(row: dict[str, Any], primary: dict[str, Any], field: str, excerpt: str) -> bool:
+    """Link the retained primary listing to the resolved identifier."""
+    printed = _printed_dois(excerpt)
+    expected = _bibliography_parser()["Doi"](row["doi"]).identity
+    if field == "issuer-year":
+        return _issuer_anchor(row, primary, excerpt, printed, expected)
+    if printed:
+        return printed == {expected}
+    if field == "family-name" and (venue := row.get("resolved_container")):
+        anchor = f" {_identity(html.unescape(venue))} "
+        return anchor in f" {_identity(excerpt)} " and anchor in f" {_identity(row['local_claims'])} "
+    return False
+
+
+def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
+    """Read a publication date or a venue's bibliographic date outside identity fields."""
+    year = primary["publication_year"]
+    text = _bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt)
+    for fact in (primary["title"], *primary["authors"]):
+        words = r"\W+".join(map(re.escape, _identity(fact).split()))
+        if words:
+            text = re.sub(rf"(?<!\w){words}(?!\w)", " ", text, flags=re.IGNORECASE)
+    month = (
+        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
+        r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    )
+    date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
+    label = r"(published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)"
+    labelled = re.findall(rf"\b{label}(?: on| in)? {date_pattern}", _identity(text))
+    if labelled or require_label:
+        years_by_kind: dict[str, set[str]] = {}
+        for statement, value in labelled:
+            kind = statement if statement in {"published online", "published in print", "issued"} else "publication"
+            years_by_kind.setdefault(kind, set()).add(value)
+        return {year} in years_by_kind.values()
+    # Journal citations may state the date immediately after the venue and
+    # volume/issue/pages, without a separate publication label.
+    if venue is not None and (name := _identity(html.unescape(venue))):
+        journal = r"\W+".join(map(re.escape, name.split()))
+        # A comma introduces the date. Numbers in a page range alone cannot supply it.
+        details = r"(?:[\s,.:()\d\u2013\u2014-]|\b(?:vol(?:ume)?|no|issue|pp|pages)\b)*?"
+        date_slot = rf"(?:\s*,\s*|{details},\s*{month}\.?\s+)"
+        if re.search(rf"\b{journal}\b{date_slot}{re.escape(year)}\b(?![-\u2013\u2014]\d)", text, re.IGNORECASE):
+            return True
+    return re.search(rf"\b(?:volume|vol\.?|tome)\s+\d+\s*\(\s*{re.escape(year)}\s*\)", text, re.IGNORECASE) is not None
+
+
+def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str) -> None:
+    """Check the reviewer's extracted facts against retained primary evidence."""
+    excerpt = _retained_excerpt(primary)
+    normalized = f" {_identity(excerpt)} "
+    facts = (primary["title"], *primary["authors"])
+    if (
+        not _primary_identity_anchor(row, primary, field, excerpt)
+        or not all(f" {_identity(value)} " in normalized for value in facts)
+        or not _primary_publication_year(excerpt, primary, row.get("resolved_container"), require_label=field == "issuer-year")
+    ):
         msg = "primary excerpt does not support DOI, title, authors, and publication year"
         raise _reject(msg)
 
@@ -523,7 +764,7 @@ def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any], r
     if "local_years" in row and row["local_years"] != years:
         msg = "local publication year differs from captured bibliography context"
         raise _reject(msg)
-    return {**row, "local_years": years, "mismatched_fields": ["year"]}
+    return {**row, "local_years": years, "local_claims": entry}
 
 
 def _year_only(row: dict[str, Any]) -> bool:
@@ -566,7 +807,7 @@ def _retained_bibliography(binding: dict[str, Any], markdown: Path, original: di
 
 
 def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]]) -> None:
-    """Resolve only primary-supported dates, optionally alongside canonical software rows."""
+    """Resolve primary-supported year, family-name and issuer/year discrepancies alongside optional software rows."""
     failed = {index for index, execution in enumerate(original["executions"]) if execution["result"] == "failed"}
     covered = [check["execution_index"] for check in resolution["checks"]]
     if original["status"] != "failed" or not failed or len(covered) != len(set(covered)) or set(covered) != failed:
@@ -584,14 +825,17 @@ def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict
         if len(occurrences) != len(check["occurrences"]):
             msg = "scholarly resolution repeats an occurrence"
             raise _reject(msg)
-        scholarly = {key for key, row in rows.items() if _year_only(row)}
-        if not scholarly or set(occurrences) != scholarly:
-            msg = "reconcile exactly the year-only scholarly occurrences"
+        scholarly = set(occurrences)
+        if not scholarly or not scholarly <= rows.keys():
+            msg = "supply scholarly DOI and line occurrences present in the original report"
+            raise _reject(msg)
+        if any(_year_only(row) and key not in scholarly for key, row in rows.items()):
+            msg = "missing a required year-only DOI occurrence from the original report"
             raise _reject(msg)
         retained = _retained_bibliography(check["source_evidence"], markdown, original) if "source_evidence" in check else None
         for key in scholarly:
             checked = _source_row(rows[key], markdown, original, retained)
-            _primary_year(checked, occurrences[key])
+            _verify_primary(checked, occurrences[key])
         software = {key for key, row in rows.items() if row.get("status") != "OK"} - scholarly
         verification = check.get("software_verification")
         if not software and verification is None:
@@ -599,15 +843,19 @@ def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict
         if verification is None:
             msg = "unresolved non-scholarly DOI occurrences still block readiness"
             raise _reject(msg)
-        _scholarly_software_followup(verification, original, records, markdown, rows)
+        _scholarly_software_followup(verification, original, records.get(verification["evidence_id"]), markdown, rows, occurrences=occurrences)
 
 
-def _scholarly_software_followup(
-    verification: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]], markdown: Path, rows: dict[tuple[str, int], dict[str, Any]]
+def _scholarly_software_followup(  # noqa: PLR0913 - bind both source reports and the verified scholarly partition.
+    verification: dict[str, Any],
+    original: dict[str, Any],
+    verified: dict[str, Any] | None,
+    markdown: Path,
+    rows: dict[tuple[str, int], dict[str, Any]],
+    *,
+    occurrences: dict[tuple[str, int], dict[str, Any]],
 ) -> None:
     """Prove only canonical software rows changed in an accepted mixed report."""
-    software = {key for key, row in rows.items() if row.get("status") != "OK" and not _year_only(row)}
-    verified = records.get(verification["evidence_id"])
     if verified is None or verified.get("record_type") != "validation" or verified.get("observed_source_state") != original["observed_source_state"]:
         msg = "software follow-up requires accepted evidence from the same captured source"
         raise _reject(msg)
@@ -629,11 +877,16 @@ def _scholarly_software_followup(
         if "source" in old and any(old["source"].get(field) != new.get("source", {}).get(field) for field in ("path", "digest")):
             msg = "Markdown source changed during software follow-up"
             raise _reject(msg)
-        if key in software:
+        if key not in occurrences and old.get("status") != "OK":
             if new.get("status") != "OK" or new.get("local_status") != "INSUFFICIENT_CONTEXT" or old.get("status") not in {"INSUFFICIENT_CONTEXT", "MISMATCH"}:
                 msg = "non-scholarly failure is not a canonical software pointer"
                 raise _reject(msg)
             _canonical_match(new, cff, verified.get("captured_software_inputs", {}))
-        elif new.get("status") != old.get("status") or (_year_only(old) and not _year_only(new)):
+        elif _scholarly_discrepancy(new, occurrences.get(key, {})) != _scholarly_discrepancy(old, occurrences.get(key, {})):
             msg = "software follow-up changed scholarly validation history"
             raise _reject(msg)
+
+
+def _scholarly_discrepancy(row: dict[str, Any], occurrence: dict[str, Any]) -> tuple[object, object, object]:
+    """Compare the verified discrepancy and its selected resolver date across reports."""
+    return row.get("status"), ["year"] if _year_only(row) else row.get("mismatched_fields"), _resolver_date(row, occurrence)

@@ -30,6 +30,15 @@ def test_starter_comparison_is_commit_handoff_eligible(tmp_path: Path) -> None:
     assert shlex.split(target) == ["git", "--literal-pathspecs", "diff", capture["merge_base"], "--", *capture["requested_paths"]]
 
 
+def test_whole_repository_routine_starter(tmp_path: Path) -> None:
+    original, choices = _fixture(tmp_path)
+    capture = _scope_data("git", Path(original["repository_root"]), "baseline", None, ())
+    template = starter_template(capture, {**choices, "preset": "baseline"})
+    assert template["release_readiness"] is False
+    assert "change_target" not in template
+    assert bootstrap_document(capture, template)["capture_mode"] == "baseline"
+
+
 def test_worker_recaptures_literal_dash_prefixed_paths(tmp_path: Path) -> None:
     original, choices = _fixture(tmp_path)
     repo = Path(original["repository_root"])

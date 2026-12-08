@@ -22,20 +22,26 @@ from enum import StrEnum
 from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
-from string import ascii_lowercase, ascii_uppercase
 from typing import TYPE_CHECKING, Any
 from unicodedata import normalize
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from bibliography_context import (
+    DOI_CASE,
+    DOI_RESOLVER,
+    Doi,
     collect_claims,
     collect_entry,
+    displayed_dois,
     inline_links,
     mask_images,
     publication_years,
     reference_definition,
     reference_definitions,
     reference_uses,
+    replace_html_breaks,
+    trim_prose_doi,
+    trim_raw_url_doi,
     visible_label,
 )
 
@@ -50,12 +56,8 @@ _CONTRIBUTOR_ROLE = re.compile(
     r"|\(\s*(?:translators?|editors?|compilers?|illustrators?|trans\.?|eds?\.?)\s*\)",
     re.IGNORECASE,
 )
-_DOI_RESOLVER = r"(?ai:https?://(?:dx\.)?doi\.org/)"
-_DOI_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
-_DOI_URL = re.compile(_DOI_RESOLVER + r"([^\s?#]+)(?:[?#]\S*)?", re.IGNORECASE)
-_DOI_AUTOLINK = re.compile(r"<" + _DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
-_DOI_NAME = re.compile(r"10\.[0-9]{4,9}/.+")
-_DISPLAYED_DOI = re.compile(r"(?<![\w/])(?:" + _DOI_RESOLVER + r"(?P<path>\S+)|(?P<bare>10\.[0-9]{4,9}/\S+))")
+_DOI_URL = re.compile(DOI_RESOLVER + r"([^\s?#]+)(?:[?#]\S*)?", re.IGNORECASE)
+_DOI_AUTOLINK = re.compile(r"<" + DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
 
 
 class AuditStatus(StrEnum):
@@ -65,43 +67,6 @@ class AuditStatus(StrEnum):
     MISMATCH = "MISMATCH"
     INSUFFICIENT_CONTEXT = "INSUFFICIENT_CONTEXT"
     FAIL = "FAIL"
-
-
-@dataclass(frozen=True, slots=True)
-class Doi:
-    """A resolver-path spelling of a DOI. Bare names enter through parse()."""
-
-    value: str
-
-    @property
-    def name(self) -> str:
-        """Return the literal DOI name, decoding the resolver path exactly once."""
-        return unquote(self.value, errors="surrogateescape")
-
-    @property
-    def identity(self) -> str:
-        """Compare DOI spellings across case and URL percent encoding."""
-        return self.name.translate(_DOI_CASE)
-
-    @classmethod
-    def parse(cls, raw: str, *, trim_punctuation: bool = False) -> Doi:
-        """Parse a raw DOI-ish string into a non-empty DOI label."""
-        value = raw.strip()
-        resolver = re.match(_DOI_RESOLVER, value, flags=re.ASCII | re.IGNORECASE)
-        value = value[resolver.end() :].partition("#")[0].partition("?")[0] if resolver else value.replace("%", "%25")
-        if trim_punctuation:
-            value = trim_raw_url_doi(value)
-        if not value:
-            msg = "DOI label was empty"
-            raise ValueError(msg)
-        if any(char.isspace() for char in value):
-            msg = f"DOI label contains whitespace: {raw!r}"
-            raise ValueError(msg)
-        doi = cls(value)
-        if not doi.name.startswith("10."):
-            msg = f"DOI label must start with '10.': {raw!r}"
-            raise ValueError(msg)
-        return doi
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,8 +102,17 @@ class DoiEntry:
             text = re.sub(r"\[([^\]]*)\]\([^\s]+\)", r"\1", text)
         else:
             text = entry
+        if definition is None:
+            text = replace_html_breaks(text)
+            text = re.sub(
+                r"^If you use this library in academic work, please cite it using\s+CITATION\.cff"
+                r"(?:\s+\(or GitHub's \"Cite this repository\" feature\))?\.\s*",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            )
         text = _DOI_URL.sub(lambda match: Doi(match[1]).name, text)
-        text = text.translate(_DOI_CASE).replace(self.doi.identity, "")
+        text = text.translate(DOI_CASE).replace(self.doi.identity, "")
         text = re.sub(r"CITATION\.cff", "", text, flags=re.IGNORECASE)
         # A deliberately small vocabulary: unknown names, dates, and titles must
         # go through the ordinary bibliography checks, never a canonical bypass.
@@ -394,15 +368,13 @@ def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple
     conflicts = []
     visible = visible_label(mask_images(label, parsed))
     linked = Doi(destination).identity
-    for match in _DISPLAYED_DOI.finditer(visible.text):
-        try:
-            claim = Doi.parse(match.group())
-        except ValueError:
+    for match, claim in displayed_dois(visible.text):
+        if claim.identity == linked:
             continue
-        if not _DOI_NAME.match(claim.name) or claim.identity == linked:
-            continue
-        if Doi.parse(trim_prose_doi(match.group())).identity != linked:
-            displayed = trim_prose_doi(match["path"] or match["bare"])
+        trimmed = trim_prose_doi(match.group())
+        candidate = Doi.parse(trimmed)
+        if candidate.name.partition("/")[2] and candidate.identity != linked:
+            displayed = re.sub("^" + DOI_RESOLVER, "", trimmed, count=1)
             referring_line = text_line + visible.lines[match.start()] + 1
             conflicts.append(f"displayed DOI {displayed} on line {referring_line} differs from linked DOI {destination}")
 
@@ -479,7 +451,7 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
 def _structured_doi_matches(line: str) -> list[tuple[re.Match[str], str]]:
     """Pair source spans with displayed DOI labels or literal resolver autolinks."""
     labels = re.finditer(r"DOI:\s*\[((?:\\.|[^\\\]])+)\]", line, flags=re.IGNORECASE)
-    autolinks = re.finditer(r"DOI:\s*<(" + _DOI_RESOLVER + r"[^>]+)>", line, flags=re.IGNORECASE)
+    autolinks = re.finditer(r"DOI:\s*<(" + DOI_RESOLVER + r"[^>]+)>", line, flags=re.IGNORECASE)
     return [(match, visible_label(match[1]).text) for match in labels] + [(match, match[1]) for match in autolinks]
 
 
@@ -542,25 +514,6 @@ def raw_doi_urls(line: str) -> list[str]:
         cursor = autolink.end()
     values.extend(trim_prose_doi(match.group()) for match in _DOI_URL.finditer(line, cursor))
     return values
-
-
-def trim_raw_url_doi(value: str) -> str:
-    """Trim punctuation that commonly follows a raw DOI URL in prose."""
-    return value.rstrip(".,;")
-
-
-def trim_prose_doi(value: str) -> str:
-    """Discard sentence punctuation and only surplus trailing closing delimiters."""
-    surplus = {right: value.count(right) - value.count(left) for left, right in ("()", "[]", "{}", "<>")}
-    end = len(value)
-    while end:
-        char = value[end - 1]
-        if surplus.get(char, 0) > 0:
-            surplus[char] -= 1
-        elif char not in ".,;":
-            break
-        end -= 1
-    return value[:end]
 
 
 def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:

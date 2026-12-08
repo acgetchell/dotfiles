@@ -9,7 +9,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from review_graph_doi import captured_doi_inputs, captured_software_inputs, validate_scholarly_doi_resolution
+from review_graph_doi import (
+    _issuer_anchor,
+    _primary_publication_year,
+    _scholarly_discrepancy,
+    _verify_primary,
+    _verify_primary_author,
+    captured_doi_inputs,
+    captured_software_inputs,
+    validate_scholarly_doi_resolution,
+)
 from review_graph_plan import plan_from_document
 from review_graph_reuse import regular_file_fingerprint, source_snapshot
 from review_graph_runtime import (
@@ -441,6 +450,8 @@ def test_primary_year_resolution_rejects_unproven_disagreements(tmp_path: Path, 
     ("defect", "message"),
     [
         ("scholarly-status", "changed scholarly validation history"),
+        ("scholarly-fields", "changed scholarly validation history"),
+        ("disputed-date", "changed scholarly validation history"),
         ("scholarly-identity", "resolved identity changed"),
         ("source-state", "same captured source"),
         ("cff-binding", "digest does not match captured CFF bytes"),
@@ -452,6 +463,11 @@ def test_mixed_followup_rejects_changed_history_and_unproven_software(tmp_path: 
     rows = json.loads(path.read_bytes())
     if defect == "scholarly-status":
         rows[0]["status"] = "OK"
+    elif defect == "scholarly-fields":
+        rows[0]["mismatched_fields"] = ["title", "year"]
+    elif defect == "disputed-date":
+        resolution["checks"][0]["occurrences"][0]["resolver_field"] = "issued"
+        rows[0]["date_provenance"]["issued"] = "2022"
     elif defect == "scholarly-identity":
         rows[0]["resolved_title"] = "Different scholarly work"
     elif defect == "source-state":
@@ -611,3 +627,281 @@ def test_scholarly_resolution_final_proof_rechecks_primary_bytes(tmp_path: Path)
     assert final["scholarly_doi_resolutions"][0]["result"] == "failed"
     Path(resolution["checks"][0]["occurrences"][0]["primary_record"]["path"]).write_text("altered primary evidence")
     assert main([*command[:-1], str(tmp_path / "tampered-final.json")]) == 2
+
+
+def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any]) -> str:
+    """Exercise the edition cross-reference and the standards body's direct DOI listing."""
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    doi, year, excerpt = primary["doi"], primary["publication_year"], primary["excerpt"]
+    crossref = primary["edition_record"]
+    citation_text, crossref_path = crossref["excerpt"], Path(crossref["path"])
+    crossref["authority"] = "local-bibliography"
+    with pytest.raises(ValueError, match="primary excerpt does not support"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+    crossref["authority"] = "publisher"
+    unrelated_record = f"IEEE 999-{year}. {excerpt} Related edition."
+    Path(primary["path"]).write_bytes(unrelated_record.encode())
+    primary.update(excerpt=unrelated_record, digest="sha256:" + sha256(unrelated_record.encode()).hexdigest())
+    with pytest.raises(ValueError, match="primary excerpt does not support"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+    Path(primary["path"]).write_bytes(excerpt.encode())
+    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    # Same title and primary listing, but an older edition's DOI has no independent link here.
+    for false_excerpt in (citation_text.replace(f"-{year}", "-2000"), citation_text.replace(doi, doi + ".2")):
+        crossref_path.write_bytes(false_excerpt.encode())
+        crossref.update(excerpt=false_excerpt, digest="sha256:" + sha256(false_excerpt.encode()).hexdigest())
+        with pytest.raises(ValueError, match="primary excerpt does not support"):
+            validate_scholarly_doi_resolution(resolution, original, {})
+    del primary["edition_record"]
+    with pytest.raises(ValueError, match="primary excerpt does not support"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+    # The standards body's own record can also pair the DOI directly with the edition.
+    excerpt = f"{excerpt.replace(f'Published: {year}-06-30', f'Publication Date: June 30, {year}')} DOI {doi}."
+    Path(primary["path"]).write_bytes(excerpt.encode())
+    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    validate_scholarly_doi_resolution(resolution, original, {})
+    return excerpt
+
+
+@pytest.mark.parametrize(
+    "citation",
+    [
+        (
+            "10.1007/PL00009321",
+            "Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates",
+            "1997",
+            "*Discrete & Computational Geometry* 18.3 (1997): 305-363.",
+            "Also: Technical Report, May 1996.",
+            ["1996", "1997"],
+        ),
+        (
+            "10.1109/IEEESTD.2019.8766229",
+            "IEEE Standard for Floating-Point Arithmetic",
+            "2019",
+            "*IEEE Std 754-2019* (Revision of IEEE 754-2008), 2019.",
+            "Parameters include bias 1023.",
+            ["1023", "2008", "2019"],
+        ),
+        ("10.1109/IEEESTD.2015.7140721", "IEEE Standard for Interval Arithmetic", "2015", "*IEEE Std 1788-2015*, 2015: 1-97.", "", ["1788", "2015"]),
+        ("10.1109/fixture.1788.1", "IEEE Standard for Interval Arithmetic", "2017", "*IEEE Std 1788.1-2017*, 2017: 1-97.", "", ["1788", "2017"]),
+    ],
+)
+def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path, citation: tuple[str, str, str, str, str, list[str]]) -> None:
+    doi, title, year, publication, annotation, years = citation
+    original, _verified, resolution, capture = _scholarly_fixture(tmp_path)
+    corporate = doi.startswith("10.1109/")
+    kind = "issuer-year" if corporate else "family-name"
+    author = "IEEE Computer Society" if corporate else "Jonathan Richard Shewchuk"
+    local = author if corporate else "Shewchuk, Jonathan Richard"
+    markdown = tmp_path / "README.md"
+    content = (f'9. <a name="ref-9"></a> {local}. "{title}." {publication}\n   [DOI](https://doi.org/{doi})\n   {annotation}\n').encode()
+    capture["repository_path_fingerprints"]["README.md"] = regular_file_fingerprint("README.md", content)
+    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    row = {
+        "doi": doi,
+        "line": 2,
+        "status": "INSUFFICIENT_CONTEXT" if corporate else "MISMATCH",
+        "resolved_title": title,
+        "resolved_authors": [] if corporate else ["Richard Shewchuk"],
+        "resolved_year": None if corporate else year,
+        "source": {"path": str(markdown), "digest": "sha256:" + sha256(content).hexdigest(), "content_base64": base64.b64encode(content).decode()},
+        "mismatched_fields": [] if corporate else ["authors"],
+        "local_years": years,
+        "resolved_container": None if corporate else "Discrete &amp; Computational Geometry",
+        "title_score": 1.0,
+        "author_score": None if corporate else 0.0,
+    }
+    report = Path(original["artifacts"][0]["path"])
+    original["observed_source_state"] = list(source_snapshot(capture).source_state)
+    original["artifacts"] = [_save_report(report, [row])]
+    original["captured_doi_inputs"] = captured_doi_inputs(original, capture)
+    occurrence = resolution["checks"][0]["occurrences"][0]
+    primary = occurrence["primary_record"]
+    primary.update(doi=doi, title=title, authors=[author], publication_year=year, authority="standards-body" if corporate else "author")
+    edition = {"2019": "754", "2015": "1788", "2017": "1788.1"}.get(year, "")
+    excerpt = (
+        f"IEEE {edition}-{year}. {title}. Published: {year}-06-30. Society: {author}."
+        if corporate
+        else f"{author}. {title}. Discrete & Computational Geometry, {year}."
+    )
+    Path(primary["path"]).write_bytes(excerpt.encode())
+    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    if corporate:
+        crossref_path = tmp_path / "publisher-citation.txt"
+        citation_text = f"{title}. IEEE Std {edition}-{year}. DOI {doi}."
+        crossref_path.write_bytes(citation_text.encode())
+        primary["edition_record"] = {
+            "url": "https://ieeexplore.ieee.org/document/" + doi.rsplit(".", 1)[1],
+            "authority": "publisher",
+            "path": str(crossref_path),
+            "digest": "sha256:" + sha256(citation_text.encode()).hexdigest(),
+            "excerpt": citation_text,
+        }
+    occurrence.update(doi=doi, line=2, field=kind, disposition="retain-local-" + kind, resolver_value=None if corporate else "Richard Shewchuk")
+    resolution["checks"][0]["occurrences"] = [occurrence]
+    validate_scholarly_doi_resolution(resolution, original, {})
+    assert original["executions"][0]["exit_code"] == 1
+    for change in ({"authors": ["Other"]}, {"doi": doi + "2"}, {"authority": "journal-archive"}):
+        invalid = deepcopy(resolution)
+        invalid["checks"][0]["occurrences"][0]["primary_record"].update(change)
+        with pytest.raises(ValueError, match="DOI reconciliation"):
+            validate_scholarly_doi_resolution(invalid, original, {})
+    if corporate:
+        excerpt = _check_standard_evidence(original, resolution)
+    wrong_title = content.decode().replace(title, title + ": Implementation Guide", 1)
+    with pytest.raises(ValueError, match="same local title"):
+        _verify_primary({**row, "local_claims": wrong_title}, occurrence)
+    # A different journal or standards edition cannot supply the missing DOI link.
+    unrelated = excerpt.replace(f"IEEE {edition}-", "IEEE 999-") if corporate else excerpt.replace("Discrete & Computational Geometry", "Other Journal")
+    Path(primary["path"]).write_bytes(unrelated.encode())
+    primary.update(excerpt=unrelated, digest="sha256:" + sha256(unrelated.encode()).hexdigest())
+    with pytest.raises(ValueError, match="DOI reconciliation"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize("replacement", ["10.12345/example.2", "10.12345/example-extra", "10.12345/example/other"])
+def test_primary_doi_must_match_complete_retained_identifier(tmp_path: Path, replacement: str) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path, first_doi="10.12345/example")
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    altered = primary["excerpt"].replace(primary["doi"], replacement)
+    Path(primary["path"]).write_bytes(altered.encode())
+    primary.update(excerpt=altered, digest="sha256:" + sha256(altered.encode()).hexdigest())
+    with pytest.raises(ValueError, match="primary excerpt does not support"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+
+
+def test_primary_passage_can_link_to_a_doi_foundation_page(tmp_path: Path) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    excerpt = primary["excerpt"] + " See https://doi.org/the-identifier."
+    Path(primary["path"]).write_bytes(excerpt.encode())
+    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize(
+    "listings",
+    [
+        "{identity}\n\n{date}",
+        *[f"<{tag}>{{identity}}</{tag}><{tag}>{{date}}</{tag}>" for tag in ("p", "article", "li", "tr")],
+        "<ul><li>{identity}</ul>\n\n<p>{date}</p>",
+        "<ol><li>Earlier<li>{identity}</ol>\n\n{date}",
+        "<table><tr><td>{identity}</td></table>\n\n{date}",
+        "<table><tbody><tr><td>{identity}</td></tbody></table>\n\n{date}",
+    ],
+)
+def test_primary_evidence_cannot_join_two_listings(tmp_path: Path, listings: str) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    identity = f"Brezinski. {primary['title']}. DOI {primary['doi']}."
+    date = "Another listing. Publication year 2005."
+    primary["excerpt"] = f"{identity} {date}"
+    contents = listings.format(identity=identity, date=date)
+    Path(primary["path"]).write_bytes(contents.encode())
+    primary["digest"] = "sha256:" + sha256(contents.encode()).hexdigest()
+    with pytest.raises(ValueError, match="primary excerpt is absent"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize("prefix", ["<article>", "<article><ul><li>Previous listing</ul>"])
+def test_primary_fields_can_span_paragraphs_within_one_article(tmp_path: Path, prefix: str) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    contents = prefix + "<p>" + primary["excerpt"].replace(" Publication year", "</p>\n\n<p>Publication year") + "</p></article>"
+    Path(primary["path"]).write_bytes(contents.encode())
+    primary["digest"] = "sha256:" + sha256(contents.encode()).hexdigest()
+    validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize(("local", "expected"), [("123-2020", True), ("123-2020.1", False)])
+def test_ieee_local_edition_requires_the_complete_designation(local: str, expected: bool) -> None:
+    doi = "10.1234/standard"
+    assert _issuer_anchor({"local_claims": f"IEEE Std {local}."}, {"publication_year": "2020"}, f"IEEE 123-2020. Published 2020. {doi}", {doi}, doi) is expected
+
+
+@pytest.mark.parametrize(
+    ("date_text", "supported"),
+    [
+        ("Published 2021", False),
+        ("Published online: 12 March 2020", True),
+        ("Publication Date: March 12, 2020", True),
+        ("Publication year 2020. Publication date 2021.", False),
+        ("Published online 2020. Published online 2021.", False),
+        ("Published online 2020. Published in print 2021.", True),
+        ("Publication year 2020. Publication date March 12, 2020.", True),
+        ("Journal of Surveys, 2020.", True),
+        ("Journal of Surveys 18(3):305-363, October 2020.", True),
+        ("Journal of Surveys, pp. 2020-2021.", False),
+        ("Journal of Surveys, pp. 42, 2020.", False),
+        ("Journal of Surveys, 2021.", False),
+        ("Journal of Surveys, submitted 2020. Published 2021.", False),
+        ("Tome 11 (2020).", True),
+    ],
+)
+def test_publication_date_has_evidence_outside_title_and_doi(date_text: str, supported: bool) -> None:
+    primary = {"title": "The 2020 Survey", "authors": ["Author"], "publication_year": "2020"}
+    excerpt = f"Author. The 2020 Survey. {date_text} DOI 10.1234/work.2020."
+    assert _primary_publication_year(excerpt, primary, "Journal of Surveys") is supported
+
+
+def test_added_title_mismatch_changes_a_family_name_disposition() -> None:
+    original = {"status": "MISMATCH", "mismatched_fields": ["authors"]}
+    followup = {**original, "mismatched_fields": ["title", "authors"]}
+    assert _scholarly_discrepancy(original, {}) != _scholarly_discrepancy(followup, {})
+
+
+def test_primary_excerpt_cannot_end_partway_through_the_retained_doi(tmp_path: Path) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    altered = primary["excerpt"] + "2"
+    Path(primary["path"]).write_bytes(altered.encode())
+    primary["digest"] = "sha256:" + sha256(altered.encode()).hexdigest()
+    with pytest.raises(ValueError, match="primary excerpt is absent"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+
+
+def test_missing_resolver_field_cannot_clear_publication_disagreement(tmp_path: Path) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    occurrence = resolution["checks"][0]["occurrences"][0]
+    row = json.loads((SCHEMA_ROOT / "synthesis-payload-v1.schema.json").read_text())["properties"]["validation_reconciliation"]["items"]
+    schema = row["properties"]["scholarly_doi_resolution"]
+    assert not schema_diagnostics(resolution, schema)
+    occurrence["resolver_field"] = "created"
+    assert any(item.path.endswith(".resolver_field") and item.code == "enum" for item in schema_diagnostics(resolution, schema))
+    primary = occurrence.pop("primary_record")
+    assert any(item.path.endswith(".primary_record") and item.code == "required" for item in schema_diagnostics(resolution, schema))
+    occurrence["primary_record"] = primary
+    occurrence.update(resolver_field="published-online", resolver_value=None)
+    assert schema_diagnostics(resolution, schema)
+    with pytest.raises(ValueError, match="exact local/resolver disagreement"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize(("given", "deposited"), [("A. B.", "B. Example"), ("Alice Bob", "Bob Example")])
+def test_family_name_disposition_keeps_the_full_author_before_the_title(given: str, deposited: str) -> None:
+    author = f"Example, {given}".rstrip(".")
+    occurrence = {
+        "primary_record": {"authors": [f"{given} Example"], "title": "A study", "publication_year": "2020"},
+        "field": "family-name",
+        "disposition": "retain-local-family-name",
+        "resolver_value": deposited,
+    }
+    row = {
+        "local_claims": f'{author}. "A study." Journal, 2020.',
+        "status": "MISMATCH",
+        "resolved_authors": [deposited],
+        "mismatched_fields": ["authors"],
+        "title_score": 1.0,
+        "author_score": 0.0,
+        "resolved_year": "2020",
+        "local_years": ["2020"],
+    }
+    _verify_primary_author(row, occurrence)
+    journal = {**row, "resolved_container": "Journal of Studies", "local_years": ["2019", "2020"]}
+    citation = f'{author}. "A study." *J. Studies* 18 (2020), 1-5. Updated, 2019.'
+    _verify_primary_author({**journal, "local_claims": citation}, occurrence)
+    _verify_primary_author({**journal, "resolved_container": "J. Studies", "local_claims": citation}, occurrence)
+    with pytest.raises(ValueError, match="same local title and publication year"):
+        _verify_primary_author({**journal, "local_claims": citation.replace("(2020)", "(2019)").replace("Updated, 2019", "Updated, 2020")}, occurrence)
+    with pytest.raises(ValueError, match="captured citation"):
+        _verify_primary_author({**row, "local_claims": row["local_claims"].replace("Example", "Other", 1)}, occurrence)

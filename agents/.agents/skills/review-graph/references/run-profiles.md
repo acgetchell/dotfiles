@@ -43,6 +43,11 @@ to obtain the freeze guarantee.
 
 ## Routine Delivery (Default)
 
+For a whole-repository routine review, capture with `--mode baseline` and
+use `"preset": "baseline"` in the starter config with `--delivery-profile routine`.
+For a change or PR, use branch mode and its comparison base. The bootstrap
+receipt reports the selected paths and source files outside that scope.
+
 Bootstrap records `--delivery-profile routine` by default. Keep exhaustive
 applicable specialist/scientific coverage and the existing bounded repair
 budget. In review-and-fix work, complete initial specialists, batch authorized

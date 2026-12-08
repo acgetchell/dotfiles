@@ -13,7 +13,9 @@ def git_object_id(kind: str, content: bytes, algorithm: str) -> str:
     if kind not in {"blob", "tree"} or algorithm not in {"sha1", "sha256"}:
         msg = "Git source identity requires blob/tree and sha1/sha256"
         raise ValueError(msg)
-    return hashlib.new(algorithm, f"{kind} {len(content)}\0".encode() + content, usedforsecurity=False).hexdigest()
+    digest = hashlib.new(algorithm, f"{kind} {len(content)}\0".encode(), usedforsecurity=False)
+    digest.update(content)
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

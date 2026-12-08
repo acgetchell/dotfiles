@@ -4,12 +4,12 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from html.entities import html5
-from string import punctuation
+from string import ascii_lowercase, ascii_uppercase, punctuation
 from typing import TYPE_CHECKING
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 _BOUNDARY = re.compile(
     r"^\s*$|^ {0,3}(?:#{1,6}(?:[ \t]|$)"  # Blank lines and ATX headings.
@@ -28,6 +28,80 @@ _INLINE_HTML = re.compile(
     r"|<!--(?:>|->|[\s\S]*?-->)|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<![A-Z]+(?:[ \t\n]+[^>]*)?>"
 )
 _HTML_BREAK = re.compile(r"<br(?=[ \t\n/>])", re.ASCII | re.IGNORECASE)
+
+
+DOI_RESOLVER = r"(?ai:https?://(?:dx\.)?doi\.org/)"
+DOI_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
+DISPLAYED_DOI = re.compile(r"(?<![\w/])(?:" + DOI_RESOLVER + r"(?P<path>\S+)|(?P<bare>10\.[0-9]{4,9}/\S+))")
+
+
+@dataclass(frozen=True, slots=True)
+class Doi:
+    """A resolver-path spelling of a DOI. Bare names enter through parse()."""
+
+    value: str
+
+    @property
+    def name(self) -> str:
+        """Return the literal DOI name, decoding the resolver path exactly once."""
+        return unquote(self.value, errors="surrogateescape")
+
+    @property
+    def identity(self) -> str:
+        """Compare DOI spellings across case and URL percent encoding."""
+        return self.name.translate(DOI_CASE)
+
+    @classmethod
+    def parse(cls, raw: str, *, trim_punctuation: bool = False) -> Doi:
+        """Parse a raw DOI-ish string into a non-empty DOI label."""
+        value = raw.strip()
+        resolver = re.match(DOI_RESOLVER, value, flags=re.ASCII | re.IGNORECASE)
+        value = value[resolver.end() :].partition("#")[0].partition("?")[0] if resolver else value.replace("%", "%25")
+        if trim_punctuation:
+            value = trim_raw_url_doi(value)
+        if not value:
+            msg = "DOI label was empty"
+            raise ValueError(msg)
+        if any(char.isspace() for char in value):
+            msg = f"DOI label contains whitespace: {raw!r}"
+            raise ValueError(msg)
+        doi = cls(value)
+        if not doi.name.startswith("10."):
+            msg = f"DOI label must start with '10.': {raw!r}"
+            raise ValueError(msg)
+        return doi
+
+
+def trim_raw_url_doi(value: str) -> str:
+    """Trim punctuation that commonly follows a raw DOI URL in prose."""
+    return value.rstrip(".,;")
+
+
+def trim_prose_doi(value: str) -> str:
+    """Discard sentence punctuation and only surplus trailing closing delimiters."""
+    resolver = re.match(DOI_RESOLVER, value)
+    name = unquote(value[resolver.end() :].partition("#")[0].partition("?")[0], errors="surrogateescape") if resolver else value
+    surplus = {right: name.count(right) - name.count(left) for left, right in ("()", "[]", "{}", "<>")}
+    end = len(value)
+    while end:
+        char = value[end - 1]
+        if surplus.get(char, 0) > 0:
+            surplus[char] -= 1
+        elif char not in ".,;":
+            break
+        end -= 1
+    return value[:end]
+
+
+def displayed_dois(text: str) -> Iterator[tuple[re.Match[str], Doi]]:
+    """Yield printed DOI names, omitting resolver URLs that point to ordinary pages."""
+    for match in DISPLAYED_DOI.finditer(text):
+        try:
+            doi = Doi.parse(match.group())
+        except ValueError:
+            continue
+        if re.match(r"10\.[0-9]{4,9}/.+", doi.name):
+            yield match, doi
 
 
 @dataclass(frozen=True, slots=True)
@@ -578,6 +652,22 @@ def reference_uses(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]
         for match in _reference_matches(text, definitions)
         if match.label is not None
     )
+
+
+def replace_html_breaks(text: str) -> str:
+    """Remove actual HTML line breaks while retaining literal Markdown claims."""
+    if "<br" not in text.lower():
+        return text
+    parts = []
+    start = 0
+    cursor = 0
+    while cursor < len(text):
+        end = _literal_inline_end(text, cursor)
+        if end is not None and _HTML_BREAK.match(text, cursor):
+            parts.extend((text[start:cursor], " "))
+            start = end
+        cursor = end if end is not None else cursor + 1
+    return "".join([*parts, text[start:]])
 
 
 def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDefinition, ...]) -> CitationClaims:

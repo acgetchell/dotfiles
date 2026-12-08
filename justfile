@@ -15,9 +15,9 @@ review_contract_tests := "agents/.agents/skills/review-graph/scripts/test_review
 actions_inputs := quote(".github/workflows")
 # Named PyPI supplier in dependency-sources.toml.
 supplier_update := "tooling"
-cargo_update_version := "22.1.6"
+cargo_update_version := "22.1.7"
 cargo_version_pattern := '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
-dprint_version := "0.66.1"
+dprint_version := "0.66.2"
 just_version := "1.59.0"
 rumdl_version := "0.3.11"
 # Bootstrap without Python; pyproject.toml is the single uv pin authority.

@@ -168,14 +168,11 @@ def _diagnose(  # noqa: C901, PLR0912, PLR0915
             _diagnose(value, branch, root, path, diagnostics)
             branch_diagnostics.append(diagnostics)
         matching = tuple(diagnostics for diagnostics in branch_diagnostics if not diagnostics)
-        if len(matching) == 1:
-            return
         if not matching:
             best = min(branch_diagnostics, key=lambda diagnostics: (len(diagnostics), tuple((item.path, item.code) for item in diagnostics)))
             output.extend(best)
-        else:
+        elif len(matching) > 1:
             output.append(SchemaDiagnostic(path, "oneOf", "matches more than one allowed shape", "exactly one allowed shape"))
-        return
     accepted = _accepted_types(schema)
     if accepted and not _matches_type(value, accepted):
         output.append(SchemaDiagnostic(path, "type", f"observed {_type_name(value)}", _shape(schema), accepted))

@@ -58,7 +58,7 @@ if [[ "$stack_hard_kib" == unlimited ]] || (( stack_hard_kib > stack_limit_kib )
   ulimit -H -s "$stack_limit_kib"
 fi
 
-for tool in git bash zsh stow; do
+for tool in git bash zsh stow jq; do
   command -v "$tool" >/dev/null || fail "Required tool '$tool' unavailable. Load a site module or ask the environment owner to provide it; no checks were skipped."
 done
 

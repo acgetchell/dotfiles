@@ -77,8 +77,9 @@ def test_other_comparisons_do_not_narrow_the_declared_review_boundary(comparison
     assert not covers_captured_worktree(f"git diff {comparison}", capture)
 
 
-@pytest.mark.parametrize("staging", ["all", "subset", "mixed"])
-@pytest.mark.parametrize("mode", ["baseline", "worktree"])
+@pytest.mark.parametrize(
+    ("staging", "mode"), [*((staging, mode) for staging in ("all", "subset", "mixed") for mode in ("baseline", "worktree")), ("deletion", "branch")]
+)
 def test_source_discovery_preserves_accepted_bytes_and_explains_each_node(tmp_path: Path, staging: str, mode: str) -> None:
     git, repository, request, audit, entries = _staging_fixture(tmp_path, staging=staging, mode=mode, independent=True)
     source = _accept(request, audit, _discovery_payload(audit))
@@ -103,7 +104,8 @@ def test_source_discovery_preserves_accepted_bytes_and_explains_each_node(tmp_pa
     _kind, _expectation, _evidence, _content, record = _load_evidence_source(source, require_normalized=True)
     assert record is not None
     assert not _metadata_evidence_blockers(result["lifecycle_input"], [record])
-    assert _scope_data(git, repository, request["new_capture"]["capture_mode"], None, ())["index_fingerprint"] == request["new_capture"]["index_fingerprint"]
+    capture = request["new_capture"]
+    assert _scope_data(git, repository, capture["capture_mode"], capture["base_ref"], ())["index_fingerprint"] == capture["index_fingerprint"]
     output = tmp_path / "result.json"
     output.write_text(json.dumps(result))
     receipt = stage_receipt("resume-after-external-metadata", output, result)

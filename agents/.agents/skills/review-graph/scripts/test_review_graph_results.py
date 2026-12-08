@@ -10,14 +10,16 @@ from typing import Any
 
 import pytest
 import review_graph_runtime as runtime
+from capture_scope import _scope_data
 from review_graph_continuation import NextReadyAction
 from review_graph_integrity import digest_json
 from review_graph_lifecycle import lifecycle_from_document
 from review_graph_plan import graph_plan_digest, graph_plan_digest_matches
 from review_graph_results import EvaluationBoundaryError, EvaluationRejection, RecoveryKind, RejectionKind, parse_json_object
 from review_graph_schema import SchemaValidationError
-from test_support_review_graph import _sparse_plan, _worker_input_fixture
+from test_support_review_graph import _materialize, _sparse_plan, _worker_input_fixture
 from test_support_review_graph_evidence import _compact_audit_payload, _compile_cli_paths
+from test_support_review_graph_lifecycle import _baseline_mutation_fixture
 
 
 @pytest.mark.parametrize(
@@ -231,3 +233,41 @@ def test_compiler_rejects_invalid_saved_payload_before_sealing_or_acceptance(tmp
     assert not Path(entry["metadata_path"]).exists()
     assert not journal.exists()
     assert not tuple(Path(entry["worker_payload_path"]).parent.glob("*.sealed.json"))
+
+
+@pytest.mark.parametrize("operation", ["next-ready", "report-delivery"])
+@pytest.mark.parametrize("stale", [True, False])
+def test_mismatch_receipt_distinguishes_stale_and_fresh_capture(tmp_path: Path, capsys: pytest.CaptureFixture[str], operation: str, stale: bool) -> None:
+    git, root, _template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, _entries, dispatches = _materialize(tmp_path, capture, plan)
+    request, current, journal, output = [tmp_path / name for name in ("lifecycle.json", "current.json", "journal.jsonl", "result.json")]
+    request.write_text(json.dumps(lifecycle))
+    (root / "tool.py").write_text("value = 33\n")
+    current.write_text(json.dumps(_scope_data(git, root, "baseline", None, ())))
+    if stale:
+        (root / "tool.py").write_text("value = 44\n")
+    args = ["--input", str(request), "--dispatches", str(dispatches), "--journal", str(journal), "--current-capture", str(current)]
+    args.extend(["--output-dir", str(output)] if operation == "next-ready" else ["--output", str(output)])
+    index = (root / ".git/index").read_bytes()
+    assert runtime.main([operation, *args]) == 2
+    rejection = json.loads(capsys.readouterr().err)["rejection"]
+    assert rejection["kind"] == ("stale-capture" if stale else "unsupported-transition")
+    assert rejection["recovery"]["automatic_retry"] is False
+    assert (root / ".git/index").read_bytes() == index
+    assert not journal.exists()
+
+
+def test_delivery_rejects_a_plan_matching_capture_after_the_checkout_changes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _git, root, _template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, _entries, dispatches = _materialize(tmp_path, capture, plan)
+    request, current, output = [tmp_path / name for name in ("lifecycle.json", "current.json", "delivery.json")]
+    request.write_text(json.dumps(lifecycle))
+    current.write_text(json.dumps(capture))
+    args = ["report-delivery", "--input", str(request), "--dispatches", str(dispatches), "--journal", str(tmp_path / "journal.jsonl")]
+    args.extend(["--current-capture", str(current), "--output", str(output)])
+    assert runtime.main(args) == 0
+    successful_report = output.read_bytes()
+    (root / "new.rs").write_bytes(b"pub fn added() {}\n")
+    assert runtime.main(args) == 2
+    assert json.loads(capsys.readouterr().err)["rejection"]["kind"] == "stale-capture"
+    assert output.read_bytes() == successful_report

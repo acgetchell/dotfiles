@@ -7,7 +7,7 @@ import sys
 from collections.abc import Sequence  # noqa: TC003 - keep available for runtime annotation evaluation.
 from dataclasses import asdict
 from io import BytesIO
-from typing import cast
+from typing import Any, cast
 lazy from pathlib import Path
 
 import capture_scope
@@ -452,6 +452,198 @@ def test_captured_line_bounds_cover_base_deletions_and_no_final_newline(tmp_path
     assert modified["captured_path_line_bounds"] == {"tracked.txt": 3}
     assert deleted["captured_path_line_bounds"] == {"tracked.txt": 3}
     assert no_final_newline["captured_path_line_bounds"] == {"untracked.txt": 2}
+
+
+def test_staged_capture_rejects_index_change_after_deriving_line_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    path = repo / "source.txt"
+    path.write_text("first\n")
+    _git(repo, "add", path.name)
+    status = capture_scope._status
+
+    def restage(repository: Path, paths: Sequence[str]) -> list[str]:
+        path.write_text("replacement\nwith more lines\n")
+        _git(repository, "add", path.name)
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", restage)
+    git = shutil.which("git")
+    assert git is not None
+    with pytest.raises(RuntimeError, match="staged index changed during scope capture"):
+        _scope_data(git, repo, "staged", None, ())
+
+
+@pytest.mark.parametrize("mode", ["branch", "staged"])
+@pytest.mark.parametrize(("change", "expected"), [("restage", "staged index changed"), ("edit", "captured source changed"), ("switch", "branch changed")])
+def test_capture_detects_changes_after_final_membership_queries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, change: str, expected: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    source = repo / "source.txt"
+    source.write_text("one\n")
+    _git(repo, "add", source.name)
+    select = capture_scope._scope_members
+    calls = 0
+
+    def change_selection(*args: Any, **kwargs: Any) -> list[str]:
+        nonlocal calls
+        paths = select(*args, **kwargs)
+        calls += 1
+        if calls == 2 and change == "switch":
+            _git(repo, "switch", "-c", "other")
+        elif calls == 2:
+            source.write_text("now two\nlines\n")
+            if change == "restage":
+                _git(repo, "add", source.name)
+        return paths
+
+    monkeypatch.setattr(capture_scope, "_scope_members", change_selection)
+    with pytest.raises(RuntimeError, match=expected):
+        _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
+
+
+def test_branch_capture_keeps_staged_and_committed_edits_hidden_by_worktree(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    staged = repo / "staged.py"
+    committed = repo / "committed.py"
+    staged.write_text("base\n")
+    committed.write_text("base\n")
+    _commit_all(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    committed.write_text("first\nsecond\nthird\n")
+    _commit_all(repo)
+    committed.write_text("base\n")
+    staged.write_text("index\nonly\n")
+    _git(repo, "add", "--", committed.name, staged.name)
+    staged.write_text("base\n")
+    assert _git(repo, "diff", base) == ""
+    manifest = _capture(repo, "branch", "--base", base)
+    assert manifest["captured_scope_paths"] == [committed.name, staged.name]
+    assert manifest["captured_path_line_bounds"] == {committed.name: 3, staged.name: 2}
+
+
+@pytest.mark.parametrize("mode", ["branch", "staged"])
+def test_capture_rejects_mixed_worktree_observations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    path = repo / "source.txt"
+    path.write_text("staged\n")
+    _git(repo, "add", path.name)
+    path.write_text("worktree\n")
+    status = capture_scope._status
+
+    def replace_before_snapshot(repository: Path, paths: Sequence[str]) -> list[str]:
+        path.write_text("replaced\nwith more lines\n")
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", replace_before_snapshot)
+    with pytest.raises(RuntimeError, match=r"captured (?:source|worktree) changed"):
+        _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
+
+
+@pytest.mark.parametrize("mode", ["worktree", "branch", "baseline"])
+def test_capture_rejects_new_untracked_member_during_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    (repo / "selected").mkdir()
+    status = capture_scope._status
+
+    def add_before_snapshot(repository: Path, paths: Sequence[str]) -> list[str]:
+        (repository / "selected/new.txt").write_text("new member\n")
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", add_before_snapshot)
+    with pytest.raises(RuntimeError, match="worktree path membership changed"):
+        _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ("selected",))
+
+
+@pytest.mark.parametrize("mode", ["branch", "worktree"])
+def test_recheck_includes_tracked_files_changed_after_membership_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tracked = repo / "source.py"
+    tracked.write_text("base\n")
+    _commit_all(repo)
+    derive = capture_scope._captured_path_line_bounds
+
+    def edit(**kwargs: Any) -> tuple[dict[str, int], list[str]]:
+        tracked.write_text("updated\n")
+        return derive(**kwargs)
+
+    monkeypatch.setattr(capture_scope, "_captured_path_line_bounds", edit)
+    with pytest.raises(RuntimeError, match="scope path membership changed"):
+        _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
+
+
+@pytest.mark.parametrize("disappears", [False, True])
+def test_transient_markdown_edits_cannot_change_line_bounds_or_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, disappears: bool) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    guide = repo / "guide.md"
+    guide.write_bytes(b"original\n")
+    _commit_all(repo)
+    derive = capture_scope._captured_path_line_bounds
+
+    def edit_and_restore(**kwargs: Any) -> tuple[dict[str, int], list[str]]:
+        original = guide.read_bytes()
+        try:
+            if disappears:
+                guide.unlink()
+            else:
+                guide.write_bytes(b"multiple\nlines\n~~~python\npass\n~~~\n")
+            return derive(**kwargs)
+        finally:
+            guide.write_bytes(original)
+
+    monkeypatch.setattr(capture_scope, "_captured_path_line_bounds", edit_and_restore)
+    with pytest.raises(RuntimeError, match="captured source changed while deriving"):
+        _scope_data(shutil.which("git") or "git", repo, "baseline", None, ())
+
+
+@pytest.mark.parametrize("committed_directory", [False, True])
+def test_branch_capture_follows_file_directory_replacements(tmp_path: Path, *, committed_directory: bool) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    parent = repo / "entry"
+    nested = parent / "child.txt"
+    previous, replacement = (nested, parent) if committed_directory else (parent, nested)
+    previous.parent.mkdir(exist_ok=True)
+    previous.write_text("committed\nsecond line\n")
+    _commit_all(repo)
+    previous_name = previous.relative_to(repo).as_posix()
+    _git(repo, "rm", "--", previous_name)
+    replacement.parent.mkdir(exist_ok=True)
+    replacement.write_text("replacement\n")
+    replacement_name = replacement.relative_to(repo).as_posix()
+
+    manifest = _capture(repo, "branch", "--base", base)
+    assert manifest["captured_path_line_bounds"] == {previous_name: 2, replacement_name: 1}
+    identities = manifest["repository_path_fingerprints"]
+    assert isinstance(identities, dict)
+    assert identities[previous_name] == "absent"
+    assert GitPathIdentity.parse(identities[replacement_name]).mode == "100644"
+
+
+def test_capture_rejects_head_movement_even_when_the_trees_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    status = capture_scope._status
+
+    def advance(repository: Path, paths: Sequence[str]) -> list[str]:
+        _git(repository, "commit", "--allow-empty", "-m", "concurrent")
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", advance)
+    with pytest.raises(RuntimeError, match="HEAD changed during scope capture"):
+        _scope_data(shutil.which("git") or "git", repo, "staged", None, ())
 
 
 def test_staged_line_bounds_use_head_and_index_not_unstaged_worktree(tmp_path: Path) -> None:

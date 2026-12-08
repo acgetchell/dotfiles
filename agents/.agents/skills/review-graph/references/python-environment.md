@@ -26,8 +26,12 @@ uv run --python 3.15 --with 'research-repo-tools==0.3.5' --with 'markdown-it-py=
   python "$SKILLS_ROOT/review-graph/scripts/review_graph_runtime.py" --help
 ```
 
-The graph imports supported `research_repo_tools.evidence`,
-`research_repo_tools.git_inspect`, and `research_repo_tools.process` APIs directly.
+The graph uses the `archives`, `evidence`, `git_inspect`, `process`, and `release_tags`
+modules from `research_repo_tools`.
+The artifact reader uses RRT's `ArchiveLimits` for captured TAR listings and
+Cargo archives. The defaults allow 256 MiB stored, 1 GiB expanded, and 100,000
+members. Expanded bytes include TAR headers and padding. An over-limit read
+returns a diagnostic and remains ineligible for reuse.
 Capture, bootstrap, and the helper probe check these APIs before setup or fanout;
 an incompatible helper reports the documented replacement pin. Create a new
 helper before a new run; never upgrade an existing frozen run in place.

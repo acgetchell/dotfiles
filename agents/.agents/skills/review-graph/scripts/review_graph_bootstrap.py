@@ -18,6 +18,7 @@ from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, plan_
 from review_graph_receipts import artifact_reference, stage_receipt
 from review_graph_results import EvaluationRejection, parse_json_object
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
+from review_graph_scope import capture_summary
 from review_graph_selection import CaptureSelection
 from review_graph_session import bootstrap_frozen, runtime_command, verify_current_snapshot
 from review_graph_starter import STARTER_EXAMPLE, STARTER_SCHEMA, starter_metrics, starter_preflight, starter_template
@@ -281,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
             require_schema_definition(lifecycle_input, RUNTIME_SCHEMA, operation)
         output = {
             "capture": capture,
+            **({"review_scope": capture_summary(capture)} if "repository_path_fingerprints" in capture else {}),
             "capture_path": str(args.capture.resolve()),
             "lifecycle_input": lifecycle_input,
             "materialization_input": materialization_input,
