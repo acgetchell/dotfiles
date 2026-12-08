@@ -265,7 +265,7 @@ def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
 
 
 def _comparison_blob(snapshot: ReviewSourceSnapshot, path: str) -> tuple[str, GitPathIdentity]:
-    """Use the merge-base blob, falling back to HEAD for a file added on the branch."""
+    """Use the first regular blob at this path in the merge base or captured HEAD."""
     root = Path(snapshot.repository_root)
     for comparison in dict.fromkeys((snapshot.merge_base or snapshot.head, snapshot.head)):
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", comparison):
@@ -274,12 +274,13 @@ def _comparison_blob(snapshot: ReviewSourceSnapshot, path: str) -> tuple[str, Gi
         record = _git_bytes(root, "ls-tree", "-z", comparison, "--", path)
         if record:
             metadata, _, filename = record.partition(b"\t")
-            if filename != os.fsencode(path) + b"\0" or not re.fullmatch(rb"100(?:644|755) blob [0-9a-f]+", metadata):
-                msg = "comparison path must identify one regular blob"
+            entry = re.fullmatch(rb"(?:(100644|100755) blob|120000 blob|040000 tree|160000 commit) ([0-9a-f]+)", metadata)
+            if filename != os.fsencode(path) + b"\0" or entry is None or len(entry[2]) != len(comparison):
+                msg = "unexpected Git tree record for the comparison path"
                 raise ValueError(msg)
-            mode, _, oid = metadata.decode().split()
-            return comparison, GitPathIdentity("sha1" if len(comparison) == 40 else "sha256", mode, oid)
-    msg = "removed path is absent from the captured comparison commits"
+            if (mode := entry[1]) is not None:
+                return comparison, GitPathIdentity("sha1" if len(comparison) == 40 else "sha256", mode.decode(), entry[2].decode())
+    msg = "comparison path must identify one regular blob in the captured commits"
     raise ValueError(msg)
 
 

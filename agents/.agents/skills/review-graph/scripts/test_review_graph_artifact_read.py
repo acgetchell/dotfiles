@@ -254,9 +254,21 @@ def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_f
         altered.verify_source(capture)
 
 
-def test_removed_branch_addition_uses_the_captured_head(tmp_path: Path) -> None:
+@pytest.mark.parametrize("base_kind", ["absent", "directory", "symlink", "regular"])
+def test_removed_blob_selects_first_regular_comparison(tmp_path: Path, base_kind: str) -> None:
     git, root, *_ = _baseline_mutation_fixture(tmp_path)
     added = root / "added.py"
+    if base_kind == "directory":
+        added.mkdir()
+        (added / "child.txt").write_text("directory contents\n")
+    elif base_kind == "symlink":
+        added.symlink_to("tool.py")
+    elif base_kind == "regular":
+        added.write_text("base content\n")
+    if base_kind != "absent":
+        _run_test_git(git, "-C", str(root), "add", "--", added.name)
+        _run_test_git(git, "-C", str(root), "commit", "-m", "base entry")
+        _run_test_git(git, "-C", str(root), "rm", "-r", "--", added.name)
     added.write_text("branch content\n")
     _run_test_git(git, "-C", str(root), "add", "--", added.name)
     _run_test_git(git, "-C", str(root), "commit", "-m", "branch addition")
@@ -264,11 +276,11 @@ def test_removed_branch_addition_uses_the_captured_head(tmp_path: Path) -> None:
     capture = _scope_data(git, root, "branch", "HEAD~1", ())
     prefix = artifact_command(_dispatch(tmp_path, capture))
     proof, _bindings, content = inspect_artifact(prefix[-3], prefix[-1], "removed-blob", added.name)
-    assert content == "branch content\n"
-    assert proof.comparison == capture["head"]
+    assert content == ("base content\n" if base_kind == "regular" else "branch content\n")
+    assert proof.comparison == capture["merge_base" if base_kind == "regular" else "head"]
     snapshot = source_snapshot(capture)
     proof.verify_source(snapshot)
-    altered = ArtifactRead.parse({**asdict(proof), "comparison": capture["merge_base"]})
+    altered = ArtifactRead.parse({**asdict(proof), "comparison": capture["head" if base_kind == "regular" else "merge_base"]})
     with pytest.raises(ValueError, match="removed file or its comparison changed"):
         altered.verify_source(snapshot)
 
