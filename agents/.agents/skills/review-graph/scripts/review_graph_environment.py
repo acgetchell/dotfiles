@@ -19,6 +19,7 @@ REQUIRED_APIS = {
     "evidence": ("sha256",),
     "git_inspect": ("git_diff_paths_bytes", "git_status_bytes"),
     "process": ("ExecutableNotFoundError", "format_exception_diagnostics", "run_command_bytes"),
+    "release_tags": ("validate_semver",),
 }
 
 

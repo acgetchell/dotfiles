@@ -1,6 +1,7 @@
 """Offline composition tests with a staged selection and recorded review outcomes."""
 
 import json
+import os
 import socket
 import sys
 from argparse import Namespace
@@ -77,6 +78,15 @@ def _mock_preflight(monkeypatch: pytest.MonkeyPatch, prep: str, raw: Path, sibli
     monkeypatch.setattr("benchmark_review.preflight_candidate_release", offline_preflight)
 
 
+def _stage_projection(tree: Path, sibling: str, preparation: str) -> None:
+    """Stage a clean sibling with new timestamps and disabled index refresh."""
+    run_command_bytes("git", ("-C", str(tree), "restore", "--source", preparation, "--staged", "--worktree", "--", sibling))
+    run_command_bytes("git", ("-C", str(tree), "config", "diff.autoRefreshIndex", "false"))
+    path = tree / sibling
+    metadata = path.stat()
+    os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns - 2_000_000_000))
+
+
 def _clone_preparation(tree: Path, base: str) -> Path:
     """Give preflight a separate checkout whose base can move independently."""
     checkout = tree.parent / "preparation"
@@ -149,7 +159,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     prep = git("rev-parse", "HEAD")
     checkout = _clone_preparation(tree, base)
     git("switch", "--detach", base)
-    git("restore", "--source", prep, "--staged", "--worktree", "--", sibling)
+    _stage_projection(tree, sibling, prep)
     for name, data in (
         ("publication.json", json.dumps({"identity": "fixture", "archive": "studies"}).encode()),
         ("run.json", b"verified payload"),

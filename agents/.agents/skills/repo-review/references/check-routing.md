@@ -41,7 +41,10 @@ branch review. Cover unchanged active documents using a path-restricted
 baseline documentation capture on the same source, or verified baseline
 evidence for those exact files. Keep release readiness pending until both
 inventories have coverage. In whole-repository mode, use the full baseline
-inventory across all surfaces. Apply designated archive and generated-document
+inventory across all surfaces. Honor explicit path restrictions and exclusions in
+every capture. If required active documents fall outside the authorized scope,
+use existing verified evidence for them or report the release-readiness check
+as blocked and identify the missing coverage. Apply designated archive and generated-document
 exclusions, including `docs/archive/**`, unless requested.
 
 ## Whole-Repo Baseline Inventory

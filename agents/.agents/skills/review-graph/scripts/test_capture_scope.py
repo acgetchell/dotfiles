@@ -475,6 +475,31 @@ def test_staged_capture_rejects_index_change_after_deriving_line_bounds(tmp_path
         _scope_data(git, repo, "staged", None, ())
 
 
+@pytest.mark.parametrize("mode", ["branch", "staged"])
+def test_capture_detects_restaging_after_final_membership_queries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    source = repo / "source.txt"
+    source.write_text("one\n")
+    _git(repo, "add", source.name)
+    select = capture_scope._scope_members
+    calls = 0
+
+    def restage(*args: Any, **kwargs: Any) -> list[str]:
+        nonlocal calls
+        paths = select(*args, **kwargs)
+        calls += 1
+        if calls == 2:
+            source.write_text("now two\nlines\n")
+            _git(repo, "add", source.name)
+        return paths
+
+    monkeypatch.setattr(capture_scope, "_scope_members", restage)
+    with pytest.raises(RuntimeError, match="staged index changed during scope capture"):
+        _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
+
+
 def test_branch_capture_keeps_staged_and_committed_edits_hidden_by_worktree(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)

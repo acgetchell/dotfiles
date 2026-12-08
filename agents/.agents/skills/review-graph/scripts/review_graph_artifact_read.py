@@ -20,7 +20,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from research_repo_tools.release_tags import SEMVER_PATTERN
+from research_repo_tools.release_tags import validate_semver
 from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import _literal_words
@@ -128,7 +128,7 @@ def _git_bytes(root: Path, *args: str) -> bytes:
     if git is None:
         msg = "artifact inspection requires Git"
         raise ValueError(msg)
-    return _run_git(git, root, ("--no-replace-objects", *args))
+    return _run_git(git, root, args)
 
 
 def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str, *, live_index: bool = True) -> str:
@@ -241,8 +241,12 @@ def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
     manifest = _regular_bytes(path)
     package = tomllib.loads(manifest.decode())["package"]
     match package:
-        case {"name": str() as name, "version": str() as version} if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) and re.fullmatch(SEMVER_PATTERN, version):
-            pass
+        case {"name": str() as name, "version": str() as version} if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            try:
+                validate_semver(f"v{version}")
+            except ValueError as error:
+                msg = "expected a crates.io SemVer version"
+                raise ValueError(msg) from error
         case _:
             msg = "expected a crates.io package name and SemVer version"
             raise ValueError(msg)

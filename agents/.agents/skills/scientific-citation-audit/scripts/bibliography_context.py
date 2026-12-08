@@ -79,7 +79,9 @@ def trim_raw_url_doi(value: str) -> str:
 
 def trim_prose_doi(value: str) -> str:
     """Discard sentence punctuation and only surplus trailing closing delimiters."""
-    surplus = {right: value.count(right) - value.count(left) for left, right in ("()", "[]", "{}", "<>")}
+    resolver = re.match(DOI_RESOLVER, value)
+    name = unquote(value[resolver.end() :].partition("#")[0].partition("?")[0], errors="surrogateescape") if resolver else value
+    surplus = {right: name.count(right) - name.count(left) for left, right in ("()", "[]", "{}", "<>")}
     end = len(value)
     while end:
         char = value[end - 1]

@@ -419,6 +419,15 @@ def test_doi_identity_only_folds_ascii_letters() -> None:
     assert not second.label_conflicts
 
 
+def test_printed_resolver_counts_encoded_delimiters_and_bare_names_preserve_percent() -> None:
+    (linked,) = MODULE.extract_entries("[https://doi.org/10.1234/foo%28bar).](https://doi.org/10.1234/foo(bar))")
+    assert linked.doi.name == "10.1234/foo(bar)"
+    assert not linked.label_conflicts
+    (bare,) = MODULE.extract_entries("[10.1234/foo%28bar).](https://doi.org/10.1234/foo%2528bar)")
+    assert bare.doi.name == "10.1234/foo%28bar"
+    assert not bare.label_conflicts
+
+
 def test_validation_flags_author_mismatch() -> None:
     """A matching title with unrelated local author text is still a mismatch."""
     entry = MODULE.DoiEntry(

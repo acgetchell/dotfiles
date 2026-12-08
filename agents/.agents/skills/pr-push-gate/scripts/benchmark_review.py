@@ -14,6 +14,7 @@ from typing import Any
 from research_repo_tools._calibration_process import capture as capture_process_tree
 from research_repo_tools.candidate_reuse import parse_candidate_policy, preflight_candidate_release
 from research_repo_tools.evidence import parse_evidence, sha256
+from research_repo_tools.git_inspect import git_diff_paths_bytes
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes
 from research_repo_tools.review_protocol import CompletedReview
 
@@ -147,7 +148,8 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
     if any(flag[:1].islower() or flag.startswith(b"S ") for flag in flags):
         msg = "review tree has index flags that can hide worktree changes"
         raise ValueError(msg)
-    if _paths(tree) or _git(tree, "ls-files", "--others", "--exclude-standard", "-z"):
+    unstaged = git_diff_paths_bytes(tree, env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}, timeout=120).stdout
+    if unstaged or _git(tree, "ls-files", "--others", "--exclude-standard", "-z"):
         msg = "review tree contains unstaged or untracked changes"
         raise ValueError(msg)
     canonical_ref, ref_history = _base_history(args.checkout, tree, args.base, args.base_tip)

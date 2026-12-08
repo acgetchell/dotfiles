@@ -102,7 +102,11 @@ def _run_git(git: str, repo: Path, arguments: Sequence[str], *, payload: bytes |
     """Run a bounded literal metadata/object query; status/diff use shared inspection."""
     with phase("git." + arguments[0]):
         result = run_command_bytes(
-            git, ("--no-optional-locks", "--literal-pathspecs", "-C", os.fspath(repo), *arguments), check=False, input=payload, timeout=_TIMEOUT_SECONDS
+            git,
+            ("--no-replace-objects", "--no-optional-locks", "--literal-pathspecs", "-C", os.fspath(repo), *arguments),
+            check=False,
+            input=payload,
+            timeout=_TIMEOUT_SECONDS,
         )
         if result.returncode != 0:
             command = " ".join(("git", *arguments))
@@ -115,13 +119,15 @@ def _run_git(git: str, repo: Path, arguments: Sequence[str], *, payload: bytes |
 @timed_phase("git.diff")
 def _diff_paths(repo: Path, paths: Sequence[str], *, base: str, cached: bool = False) -> list[str]:
     """Use the published content-based inspection interface with bounded byte transport."""
-    return _decode_zlist(git_diff_paths_bytes(repo, base=base, cached=cached, paths=paths, timeout=_TIMEOUT_SECONDS).stdout)
+    return _decode_zlist(
+        git_diff_paths_bytes(repo, base=base, cached=cached, paths=paths, env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}, timeout=_TIMEOUT_SECONDS).stdout
+    )
 
 
 @timed_phase("git.status")
 def _status(repo: Path, paths: Sequence[str]) -> list[str]:
     """Use the published index-preserving porcelain observation."""
-    return _decode_zlist(git_status_bytes(repo, paths=paths, timeout=_TIMEOUT_SECONDS).stdout)
+    return _decode_zlist(git_status_bytes(repo, paths=paths, env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}, timeout=_TIMEOUT_SECONDS).stdout)
 
 
 def _try_git(git: str, repo: Path, arguments: Sequence[str]) -> bytes | None:
@@ -540,10 +546,14 @@ def _branch_paths(git: str, repo: Path, head: str, merge_base: str, pathspecs: S
     return paths
 
 
-def _confirm_git_boundary(git: str, repo: Path, head: str, initial_index: bytes | None, observed_index: bytes) -> None:
-    if initial_index is not None and initial_index != observed_index:
+def _verify_index(expected: bytes, observed: bytes) -> None:
+    if expected != observed:
         message = "staged index changed during scope capture"
         raise RuntimeError(message)
+
+
+def _confirm_git_boundary(git: str, repo: Path, head: str, expected_index: bytes) -> None:
+    _verify_index(expected_index, _run_git(git, repo, ("ls-files", "--stage", "-z")))
     if _decode(_run_git(git, repo, ("rev-parse", "HEAD"))) != head:
         message = "HEAD changed during scope capture"
         raise RuntimeError(message)
@@ -634,7 +644,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     repository_state_fingerprint, repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
         git=git, repo=repo, head=head, branch=branch, captured_paths=(*captured_scope_paths, *captured_worktree_paths)
     )
-    _confirm_git_boundary(git, repo, head, initial_index, index_entries)
+    _verify_index(initial_index, index_entries)
     snapshot_identities = repository_path_fingerprints.items()
     if confirmed_scope != scope_fingerprint or not (scope_identities.items() <= snapshot_identities and worktree_identities.items() <= snapshot_identities):
         message = "captured source changed while deriving path line bounds or collecting the repository snapshot"
@@ -646,6 +656,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     if _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=final_worktree[1]) != captured_scope_paths:
         message = "staged index changed during scope capture" if mode == "staged" else "scope path membership changed during capture"
         raise RuntimeError(message)
+    _confirm_git_boundary(git, repo, head, index_entries)
 
     manifest = {
         "base_ref": base_ref,
