@@ -45,6 +45,7 @@ from review_graph_control import (
     control_marker_paths,
     extend_run_control,
     preparing_generation,
+    read_control_document,
     read_control_file,
     require_run_control,
     run_control_lock,
@@ -6045,7 +6046,7 @@ def _verify_post_handoff_locked(document: dict[str, Any], transition: PostHandof
     if reason is not None and reason.startswith("user-stop"):
         raise ValueError(f"review stopped: {reason}")
     if marker.exists() or marker.is_symlink():
-        existing = parse_json_object(read_control_file(marker))
+        existing = read_control_document(marker)
         if "journal_head" in existing:
             head = existing["journal_head"]
         else:
@@ -6623,7 +6624,7 @@ def _review_stop_reason(document: dict[str, Any], journal: Path | None = None) -
     """Resolve shared authority even when callers omit or replace their journal."""
     lifecycle = lifecycle_from_document(document["plan"].get("review_lifecycle"))
     if (marker := _review_control_marker(lifecycle)) is not None:
-        record = read_json_object(marker)
+        record = read_control_document(marker)
         return (
             "budget-generation-superseded: follow the returned child lifecycle"
             if record.get("kind") in {"budget-extension", "post-handoff-verification"}
@@ -6633,7 +6634,7 @@ def _review_stop_reason(document: dict[str, Any], journal: Path | None = None) -
         return lifecycle.stop_reason
     superseded = _audit_replacement_marker(_graph_plan(document["plan"]))
     if superseded.exists() or superseded.is_symlink():
-        return "audit-plan-superseded: follow " + _required_text(parse_json_object(read_control_file(superseded)), "continuation_path")
+        return "audit-plan-superseded: follow " + _required_text(read_control_document(superseded), "continuation_path")
     return None
 
 
@@ -6643,14 +6644,14 @@ def _review_control_marker(lifecycle: ReviewLifecycle) -> Path | None:
     verify_run_control(binding, policy=asdict(lifecycle))
     for marker in control_marker_paths(binding):
         if marker.exists() or marker.is_symlink():
-            record = parse_json_object(read_control_file(marker))
+            record = read_control_document(marker)
             if not isinstance(record, dict) or not isinstance(record.get("stop_reason"), str) or not record["stop_reason"].strip():
                 msg = "run control terminal marker requires a stopping reason"
                 raise ValueError(msg)
             return marker
     extension = Path(binding.generation.path).with_suffix(".extension.json")
     if extension.exists() or extension.is_symlink():
-        record = parse_json_object(read_control_file(extension))
+        record = read_control_document(extension)
         if not isinstance(record, dict) or record.get("kind") not in {"budget-extension", "post-handoff-verification"}:
             msg = "run control extension marker requires its committed transition"
             raise ValueError(msg)
@@ -6705,11 +6706,11 @@ def _review_control_request_identity(document: dict[str, Any], args: argparse.Na
 
 def _replay_review_control(marker: Path, request_identity: str) -> dict[str, Any]:
     """Recover the original complete cancellation result without stopping twice."""
-    stopped = parse_json_object(read_control_file(marker))
+    stopped = read_control_document(marker)
     if stopped.get("request_identity") != request_identity:
         msg = f"review stopped or control generation superseded: {stopped.get('stop_reason')}"
         raise ValueError(msg)
-    retained = parse_json_object(read_control_file(Path(_required_text(stopped, "result_path"))))
+    retained = read_control_document(Path(_required_text(stopped, "result_path")))
     result = retained.get("result")
     if (
         retained.get("schema_version") != 1
@@ -6786,13 +6787,13 @@ def _replayed_extension(
     extension_marker = Path(binding.generation.path).with_suffix(".extension.json")
     if not (extension_marker.exists() or extension_marker.is_symlink()):
         return None
-    transition = parse_json_object(read_control_file(extension_marker))
+    transition = read_control_document(extension_marker)
     if not isinstance(transition, dict) or transition.get("request_identity") != request_identity:
         msg = "budget generation already extended; use the returned child lifecycle for another extension"
         raise ValueError(msg)
-    if marker is not None and str(read_json_object(marker).get("stop_reason", "")).startswith("user-stop"):
-        msg_0 = f"review stopped: {_required_text(read_json_object(marker), 'stop_reason')}"
-        raise ValueError(msg_0)
+    stop_reason = read_control_document(marker).get("stop_reason") if marker is not None else None
+    if isinstance(stop_reason, str) and stop_reason.startswith("user-stop"):
+        raise ValueError(f"review stopped: {stop_reason}")
     result = _replay_review_control(extension_marker, request_identity)
     if operation_output_path is not None:
         _review_control_output_destination(args, operation_output_path, store=Path(result["control_result_path"]).parent)
@@ -6804,7 +6805,7 @@ def _extension_base(policy: ReviewLifecycle, marker: Path | None) -> tuple[Revie
     """A stale plan cannot discard the exhausted generation's completed repair history."""
     if marker is None:
         return policy, None
-    terminal = parse_json_object(read_control_file(marker))
+    terminal = read_control_document(marker)
     retained = _replay_review_control(marker, _required_text(terminal, "request_identity"))
     authoritative = lifecycle_from_document(retained["review_lifecycle"])
     if replace(policy, stop_reason=None) != replace(authoritative, stop_reason=None):
@@ -6887,7 +6888,7 @@ def _review_control_locked(  # noqa: C901, PLR0913 - serialize source, budget, a
         operation_output_path is not None
         and marker is not None
         and action in {"stop", "begin-repair"}
-        and read_json_object(marker).get("request_identity") == request_identity
+        and read_control_document(marker).get("request_identity") == request_identity
     ):
         result = _replay_review_control(marker, request_identity)
         _review_control_output_destination(args, operation_output_path, store=Path(result["control_result_path"]).parent)
@@ -8890,7 +8891,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     request_identity = digest_json(document)
     marker = _audit_replacement_marker(plan)
     if marker.exists() or marker.is_symlink():
-        prior = parse_json_object(read_control_file(marker))
+        prior = read_control_document(marker)
         if prior["request_identity"] != request_identity:
             msg = "audit plan already superseded; follow the replacement continuation"
             raise ValueError(msg)

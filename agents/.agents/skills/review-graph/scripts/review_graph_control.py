@@ -51,6 +51,11 @@ def read_control_file(path: Path) -> bytes:
         return stream.read()
 
 
+def read_control_document(path: Path) -> dict[str, Any]:
+    """Parse strict JSON from a canonical regular control file."""
+    return parse_json_object(read_control_file(path))
+
+
 def _write_control_file(path: Path, document: dict[str, Any]) -> ControlReference:
     """Publish canonical JSON at the control path and return its digest-bound reference.
 
@@ -149,7 +154,7 @@ def verify_run_control(
     if parent is not None and not pending_generation and binding != _PREPARING_GENERATION.get():
         prior = _reference_document(parent)
         marker = Path(parent.path).with_suffix(".extension.json")
-        transition = parse_json_object(read_control_file(marker))
+        transition = read_control_document(marker)
         if (
             prior.get("identity") != asdict(binding.identity)
             or type(prior.get("ordinal")) is not int
