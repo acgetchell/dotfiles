@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from review_graph_artifact_read import ArtifactRead
 from review_graph_discovery import changed_discovery
 from review_graph_handoffs import _literal_words
+from review_graph_instruction_delta import effective_units
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH
 from review_graph_read_provenance import verify_runtime_inputs
 from review_graph_reads import bound_read_operands, source_read_operands
@@ -127,11 +128,12 @@ def _inherited_metadata_context(record: dict[str, Any], root: PurePosixPath) -> 
     context = record.get("coverage_reuse")
     if not context:
         return None
-    units = [unit for unit in context["units"] if unit["disposition"] == "reused"]
+    decisions = effective_units(context)
+    units = [unit for unit in decisions if unit["disposition"] == "reused"]
     if not units:
         return None
     original = context.get("original_git_context", {})
-    rechecked = rechecked_only_paths(context["units"], root)
+    rechecked = rechecked_only_paths(decisions, root)
     return {
         **original,
         **(

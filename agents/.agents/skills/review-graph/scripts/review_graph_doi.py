@@ -471,7 +471,12 @@ def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> N
     claims = re.sub(r"^\s*(?:[-*]|[0-9]+[.)])\s*", "", claims).strip()
     year = primary["publication_year"]
     citation = re.match(r'^([^"“]+?)\.\s*(?:"([^"]+)"|“([^”]+)”)', claims)
-    publication = re.search(r"(?:,\s*(\d{4})[.:]|\((\d{4})\)[.:])", claims[citation.end() :].partition(" DOI")[0]) if citation else None
+    publication_text = claims[citation.end() :].strip().partition(" DOI")[0] if citation else ""
+    if container := row.get("resolved_container"):
+        venue = r"\W+".join(map(re.escape, _identity(html.unescape(container)).split()))
+        publication_text = re.sub(rf"^\W*{venue}\b", "", publication_text, count=1, flags=re.IGNORECASE).lstrip(".")
+    publication_clause = re.split(r"\.\s+(?=[^\W\d_])", publication_text, maxsplit=1)[0]
+    publication = re.search(r"(?:,\s*(\d{4})|\((\d{4})\))(?=[.,:;]|$)", publication_clause)
     if (
         len(primary["authors"]) != 1
         or publication is None
@@ -591,7 +596,7 @@ def _issuer_anchor(row: dict[str, Any], primary: dict[str, Any], excerpt: str, p
     year = primary["publication_year"]
     local = {edition for edition in _standard_editions(row["local_claims"], require_std=True) if edition.endswith("-" + year)}
     editions = _standard_editions(excerpt)
-    if len(local) != 1 or local != editions or f" published {year} " not in f" {_identity(excerpt)} ":
+    if len(local) != 1 or local != editions:
         return False
     if printed:
         return printed == {expected}
@@ -616,7 +621,7 @@ def _primary_identity_anchor(row: dict[str, Any], primary: dict[str, Any], field
     return False
 
 
-def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None) -> bool:
+def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
     """Read a publication date or a venue's bibliographic date outside identity fields."""
     year = primary["publication_year"]
     text = _bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt)
@@ -631,7 +636,7 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
     date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
     label = r"(?:published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)(?: on| in)?"
     labelled = re.findall(rf"\b{label} {date_pattern}", _identity(text))
-    if labelled:
+    if labelled or require_label:
         return year in labelled
     # Journal citations may state the date immediately after the venue and
     # volume/issue/pages, without a separate publication label.
@@ -653,7 +658,7 @@ def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str
     if (
         not _primary_identity_anchor(row, primary, field, excerpt)
         or not all(f" {_identity(value)} " in normalized for value in facts)
-        or not _primary_publication_year(excerpt, primary, row.get("resolved_container"))
+        or not _primary_publication_year(excerpt, primary, row.get("resolved_container"), require_label=field == "issuer-year")
     ):
         msg = "primary excerpt does not support DOI, title, authors, and publication year"
         raise _reject(msg)

@@ -249,7 +249,12 @@ class ArtifactRead:
         """Check the captured path and comparison again before transferring evidence."""
         identity = _source_identity(snapshot, self.operation, self.path, live_index=False)
         if self.operation == "removed-blob":
-            if identity != "absent" or _comparison_blob(snapshot, self.path) != (self.comparison, GitPathIdentity.parse(self.identity)):
+            try:
+                unchanged = identity == "absent" and _comparison_blob(snapshot, self.path) == (self.comparison, GitPathIdentity.parse(self.identity))
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                msg = f"could not verify removed file {self.path}: {error}"
+                raise ValueError(msg) from error
+            if not unchanged:
                 msg = "removed file or its comparison changed"
                 raise ValueError(msg)
         elif identity != self.identity:

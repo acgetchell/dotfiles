@@ -637,6 +637,37 @@ def test_saved_artifact_proofs_require_their_operation_fields(invalid: dict[str,
         ArtifactRead.parse({**asdict(proof), **invalid})
 
 
+@pytest.mark.parametrize("error", [TimeoutExpired("git", 30), RuntimeError("git comparison failed")])
+def test_failed_comparison_rechecks_only_the_dependent_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    (root / "tool.py").unlink()
+    capture = _scope_data(git, root, "branch", "HEAD", ())
+    command = artifact_command(_dispatch(tmp_path, capture))
+    proof, _, _ = inspect_artifact(command[-3], command[-1], "removed-blob", "tool.py")
+    owned = ("state.rs", "LICENSE")
+    units = [
+        {
+            "unit_id": path,
+            "owned_paths": [path],
+            "dependency_paths": ["tool.py"] if path == "state.rs" else [],
+            "dependency_uncertainty": "",
+            "finding_indices": [],
+        }
+        for path in owned
+    ]
+    snapshot = source_snapshot(capture)
+    inputs = AuditInputIdentity(owned, owned, (), (), artifact_reads=(proof,))
+    transition = AuditReuseTransition("audit", snapshot.source_state, snapshot.source_state, "", "", "", ())
+
+    def fail_lookup(*_args: object) -> bytes:
+        raise error
+
+    monkeypatch.setattr("review_graph_artifact_read._git_bytes", fail_lookup)
+    decisions = coverage_decisions({"findings": [], "coverage_units": units}, snapshot, snapshot, inputs, transition)
+    assert [unit["disposition"] for unit in decisions] == ["recheck", "reused"]
+    assert str(error) in decisions[0]["reason"]
+
+
 def test_external_manifest_unit_keeps_the_lock_proof(tmp_path: Path) -> None:
     git, root, *_ = _baseline_mutation_fixture(tmp_path)
     lock = root / "Cargo.lock"
@@ -705,6 +736,15 @@ def test_archive_dependency_rechecks_only_its_coverage_units(tmp_path: Path, *, 
     }
     blockers = metadata_audit_blockers({"coverage_reuse": context}, staging, fresh_current=True)
     assert [blocker["path"] for blocker in blockers] == ([] if assigned else [archive.name])
+    reconciled = {
+        **context,
+        "original_git_context": {**context["original_git_context"], "git_dependencies": [{"kind": "index"}]},
+        "units": [context["units"][0], {**context["units"][1], "disposition": "instruction-review"}],
+        "instruction_reconciliations": [{"unit_id": "tool.py", "disposition": "unchanged"}],
+    }
+    after_instruction_review = metadata_audit_blockers({"coverage_reuse": reconciled}, staging, fresh_current=True)
+    assert any(blocker.get("dependency") == "index" for blocker in after_instruction_review)
+    assert [blocker for blocker in after_instruction_review if "path" in blocker] == blockers
     fresh_prefix = artifact_command(_dispatch(tmp_path, _scope_data(git, root, "baseline", None, ())))
     fresh, _, _ = inspect_artifact(fresh_prefix[-3], fresh_prefix[-1], "archive-list", archive.name)
     assert fresh != proof

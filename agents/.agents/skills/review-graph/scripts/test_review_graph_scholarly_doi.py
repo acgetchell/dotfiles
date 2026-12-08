@@ -656,7 +656,7 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
     with pytest.raises(ValueError, match="primary excerpt does not support"):
         validate_scholarly_doi_resolution(resolution, original, {})
     # The standards body's own record can also pair the DOI directly with the edition.
-    excerpt = f"{excerpt} DOI {doi}."
+    excerpt = f"{excerpt.replace(f'Published: {year}-06-30', f'Publication Date: June 30, {year}')} DOI {doi}."
     Path(primary["path"]).write_bytes(excerpt.encode())
     primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
     validate_scholarly_doi_resolution(resolution, original, {})
@@ -828,6 +828,11 @@ def test_missing_resolver_field_cannot_clear_publication_disagreement(tmp_path: 
     row = json.loads((SCHEMA_ROOT / "synthesis-payload-v1.schema.json").read_text())["properties"]["validation_reconciliation"]["items"]
     schema = row["properties"]["scholarly_doi_resolution"]
     assert not schema_diagnostics(resolution, schema)
+    occurrence["resolver_field"] = "created"
+    assert any(item.path.endswith(".resolver_field") and item.code == "enum" for item in schema_diagnostics(resolution, schema))
+    primary = occurrence.pop("primary_record")
+    assert any(item.path.endswith(".primary_record") and item.code == "required" for item in schema_diagnostics(resolution, schema))
+    occurrence["primary_record"] = primary
     occurrence.update(resolver_field="published-online", resolver_value=None)
     assert schema_diagnostics(resolution, schema)
     with pytest.raises(ValueError, match="exact local/resolver disagreement"):
@@ -854,5 +859,10 @@ def test_family_name_disposition_keeps_the_full_author_before_the_title(given: s
         "local_years": ["2020"],
     }
     _verify_primary_author(row, occurrence)
+    journal = {**row, "resolved_container": "J. Studies", "local_years": ["2019", "2020"]}
+    citation = f'{author}. "A study." *J. Studies* 18 (2020), 1-5. Updated, 2019.'
+    _verify_primary_author({**journal, "local_claims": citation}, occurrence)
+    with pytest.raises(ValueError, match="same local title and publication year"):
+        _verify_primary_author({**journal, "local_claims": citation.replace("(2020)", "(2019)").replace("Updated, 2019", "Updated, 2020")}, occurrence)
     with pytest.raises(ValueError, match="captured citation"):
         _verify_primary_author({**row, "local_claims": row["local_claims"].replace("Example", "Other", 1)}, occurrence)

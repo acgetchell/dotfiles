@@ -580,7 +580,8 @@ def test_recheck_includes_tracked_files_changed_after_membership_read(tmp_path: 
         _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
 
 
-def test_transient_markdown_edits_cannot_change_line_bounds_or_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("disappears", [False, True])
+def test_transient_markdown_edits_cannot_change_line_bounds_or_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, disappears: bool) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     guide = repo / "guide.md"
@@ -591,7 +592,10 @@ def test_transient_markdown_edits_cannot_change_line_bounds_or_routing(tmp_path:
     def edit_and_restore(**kwargs: Any) -> tuple[dict[str, int], list[str]]:
         original = guide.read_bytes()
         try:
-            guide.write_bytes(b"multiple\nlines\n~~~python\npass\n~~~\n")
+            if disappears:
+                guide.unlink()
+            else:
+                guide.write_bytes(b"multiple\nlines\n~~~python\npass\n~~~\n")
             return derive(**kwargs)
         finally:
             guide.write_bytes(original)

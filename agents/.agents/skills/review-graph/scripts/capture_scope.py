@@ -514,7 +514,11 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
         current = None
         if mode != "staged":
             scan_markdown = relative not in python_examples and Path(relative).suffix.lower() in MARKDOWN_SUFFIXES
-            current, has_example = _worktree_line_details(repo / relative, scope_identities[relative], markdown=scan_markdown)
+            try:
+                current, has_example = _worktree_line_details(repo / relative, scope_identities[relative], markdown=scan_markdown)
+            except (FileNotFoundError, NotADirectoryError) as error:
+                msg = f"captured source changed while deriving path line bounds: {relative}"
+                raise RuntimeError(msg) from error
             if has_example:
                 python_examples.add(relative)
         candidates = [side[relative] for side in (*revision_bounds, index_bounds) if relative in side]
