@@ -213,22 +213,29 @@ def run_control_lock(binding: RunControlBinding | None, *, journal: Path | None 
     verify_run_control(binding)
     binding = require_run_control(binding)
     admission = Path(binding.identity.path).with_name("admission.lock")
-    journal_lock = _exclusive_regular_lock(journal.with_name(journal.name + ".lock")) if journal is not None else nullcontext()
-    with _exclusive_regular_lock(admission), journal_lock:
-        yield
+    with _exclusive_regular_lock(admission) as admission_stat:
+        journal_lock = (
+            _exclusive_regular_lock(journal.with_name(journal.name + ".lock"), distinct_from=admission_stat) if journal is not None else nullcontext()
+        )
+        with journal_lock:
+            yield
 
 
 @contextmanager
-def _exclusive_regular_lock(path: Path) -> Generator[None]:
+def _exclusive_regular_lock(path: Path, *, distinct_from: os.stat_result | None = None) -> Generator[os.stat_result]:
     """Lock at a stable file identity without following symlinks or blocking on special files."""
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+    lock_stat = os.fstat(descriptor)
+    if not stat.S_ISREG(lock_stat.st_mode):
         os.close(descriptor)
         msg = "run control admission lock must be a regular non-symlink file"
         raise ValueError(msg)
     with os.fdopen(descriptor, "a+b") as stream:
+        if distinct_from is not None and os.path.samestat(lock_stat, distinct_from):
+            msg = "journal lock must be distinct from the run admission lock"
+            raise ValueError(msg)
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
         try:
-            yield
+            yield lock_stat
         finally:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)

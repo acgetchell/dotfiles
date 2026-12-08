@@ -1,5 +1,6 @@
 """Shared control authority survives stale copies, racing publication, and extensions."""
 
+import fcntl
 import json
 from argparse import Namespace
 from copy import deepcopy
@@ -12,7 +13,7 @@ import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
-from review_graph_control import control_marker_paths, issue_run_control, verify_run_control
+from review_graph_control import control_marker_paths, issue_run_control, run_control_lock, verify_run_control
 from review_graph_integrity import digest_bytes
 from review_graph_lifecycle import ControlReference, lifecycle_from_document
 from review_graph_plan import graph_plan_digest, plan_from_document, plan_graph, validation_requirements_from_document
@@ -72,6 +73,26 @@ def test_restored_control_rejects_invalid_version_or_parent(tmp_path: Path, fiel
     path.write_bytes(content)
     with pytest.raises(ValueError, match=diagnostic):
         verify_run_control(replace(binding, generation=ControlReference(str(path), digest_bytes(content))))
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["same-path", "hard-link"])
+def test_journal_lock_must_be_distinct_from_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: bool) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    root = tmp_path / "control"
+    binding = issue_run_control({"review_lifecycle": {}}, repository=repository, root=root)
+    journal = root / ("aliased" if alias else "admission")
+    if alias:
+        admission = root / "admission.lock"
+        admission.touch()
+        journal.with_suffix(".lock").hardlink_to(admission)
+    # Use nonblocking acquisition so a regression fails immediately.
+    flock = fcntl.flock
+    monkeypatch.setattr(fcntl, "flock", lambda fd, mode: flock(fd, mode | fcntl.LOCK_NB if mode == fcntl.LOCK_EX else mode))
+    with pytest.raises(ValueError, match="distinct from the run admission lock"), run_control_lock(binding, journal=journal):
+        pytest.fail("same-file locks entered the critical section")
+    with run_control_lock(binding, journal=tmp_path / "separate.jsonl"):
+        assert (tmp_path / "separate.jsonl.lock").is_file()
 
 
 def test_original_copy_stays_stopped_without_a_journal_path(tmp_path: Path) -> None:

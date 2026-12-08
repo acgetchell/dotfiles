@@ -335,8 +335,13 @@ class ScopedSourceChange(_TransitionEndpoints):
         ):
             msg = "staged external source continuation requires unchanged path inventory and proven non-staged selection"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+        symlinks = set(self.before.repository_symlink_paths)
         for path in changed:
-            if PurePosixPath(path).name == "AGENTS.md":
+            candidate = PurePosixPath(path)
+            if any(part.as_posix() in symlinks for part in (candidate, *candidate.parents)):
+                msg = f"source verification cannot reconcile changes through symlinks: {path}"
+                raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+            if candidate.name == "AGENTS.md":
                 msg = f"staged external source continuation cannot reconcile changed repository instructions: {path}"
                 raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
             identities = (before[path], after[path])

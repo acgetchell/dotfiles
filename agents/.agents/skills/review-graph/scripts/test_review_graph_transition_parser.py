@@ -37,3 +37,36 @@ def test_saved_capture_cannot_claim_scope_without_a_path_identity() -> None:
     raw["before"] = asdict(replace(before, repository_state_fingerprint=before.computed_fingerprint()))
     with pytest.raises(ValueError, match="scope requires"):
         metadata_transition(raw)
+
+
+@pytest.mark.parametrize("changed_path", ["linked/tool.py", "src/tool.py"])
+def test_post_handoff_respects_captured_symlink_traversal(changed_path: str) -> None:
+    linked_path = "linked/tool.py"
+    paths = [linked_path, "src/tool.py"]
+    raw = _metadata_change()
+    for phase in ("before", "after"):
+        identities = {path: regular_file_fingerprint(path, b"old") for path in paths}
+        if phase == "after":
+            identities[changed_path] = regular_file_fingerprint(changed_path, b"new")
+        snapshot = source_snapshot(
+            {
+                **raw[phase],
+                "captured_scope_paths": paths,
+                "repository_selection_paths": paths,
+                "repository_symlink_paths": [linked_path],
+                "repository_path_fingerprints": identities,
+            }
+        )
+        raw[phase] = asdict(replace(snapshot, repository_state_fingerprint=snapshot.computed_fingerprint()))
+    request = {
+        **raw,
+        "verification_request": "Verify the fix",
+        "post_handoff_changes": "Updated the tool",
+        "staging_attribution": "Staged the fix",
+        "maintainer_reported_ci": None,
+    }
+    if changed_path == linked_path:
+        with pytest.raises(ValueError, match=r"changes through symlinks: linked/tool\.py"):
+            metadata_transition(request)
+    else:
+        assert metadata_transition(request).after.repository_symlink_paths == (linked_path,)
