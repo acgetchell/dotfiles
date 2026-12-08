@@ -582,6 +582,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         raise RuntimeError(message)
 
     captured_scope_paths = sorted(set(paths))
+    scope_identities: dict[str, str] = {}
     if mode == "staged" and staged_index is not None:
         scope_fingerprint = _staged_fingerprint(entries=staged_index, head=head, pathspecs=pathspecs, paths=captured_scope_paths)
     else:
@@ -591,6 +592,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
             pathspecs=pathspecs,
             paths=captured_scope_paths,
             repo=repo,
+            path_fingerprints=scope_identities,
         )
 
     captured_path_line_bounds, python_examples = _captured_path_line_bounds(
@@ -601,21 +603,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         paths=captured_scope_paths,
         staged_index=staged_index,
     )
-    confirmed_scope_fingerprint = (
-        scope_fingerprint
-        if mode == "staged"
-        else _worktree_fingerprint(
-            git=git,
-            identity=(("head", head.encode()), ("mode", mode.encode()), ("base-ref", (base_ref or "").encode()), ("merge-base", (merge_base or "").encode())),
-            pathspecs=pathspecs,
-            paths=captured_scope_paths,
-            repo=repo,
-        )
-    )
-    if confirmed_scope_fingerprint != scope_fingerprint:
-        message = "captured source changed while deriving path line bounds"
-        raise RuntimeError(message)
-
+    worktree_identities: dict[str, str] = {}
     captured_worktree_paths = _diff_paths(repo, pathspecs, base=head)
     captured_worktree_paths.extend(_decode_zlist(_run_git(git, repo, untracked_arguments)))
     captured_worktree_fingerprint = _worktree_fingerprint(
@@ -624,12 +612,17 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         pathspecs=pathspecs,
         paths=captured_worktree_paths,
         repo=repo,
+        path_fingerprints=worktree_identities,
     )
     status = _status(repo, pathspecs)
     repository_state_fingerprint, repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
-        git=git, repo=repo, head=head, branch=branch, captured_paths=captured_scope_paths
+        git=git, repo=repo, head=head, branch=branch, captured_paths=(*captured_scope_paths, *captured_worktree_paths)
     )
     _confirm_git_boundary(git, repo, head, staged_index, index_entries)
+    snapshot_identities = repository_path_fingerprints.items()
+    if not (scope_identities.items() <= snapshot_identities and worktree_identities.items() <= snapshot_identities):
+        message = "captured source changed while deriving path line bounds or collecting the repository snapshot"
+        raise RuntimeError(message)
     if mode == "staged" and sorted(set(_diff_paths(repo, pathspecs, base=head, cached=True))) != captured_scope_paths:
         message = "staged index changed during scope capture"
         raise RuntimeError(message)

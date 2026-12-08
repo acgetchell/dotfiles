@@ -43,6 +43,7 @@ to the trusted installed skills directory. The helper still invokes the
 consumer's own review recipe in its review worktree.
 
 ```sh
+checkout=$(git rev-parse --show-toplevel)  # Run from the preparation checkout.
 evidence_dir="$HOME/benchmark-review-evidence"
 mkdir -p "$evidence_dir"
 run_dir=$(mktemp -d "$evidence_dir/review.XXXXXXXX")

@@ -496,6 +496,26 @@ def test_branch_capture_keeps_staged_and_committed_edits_hidden_by_worktree(tmp_
     assert manifest["captured_path_line_bounds"] == {committed.name: 3, staged.name: 2}
 
 
+@pytest.mark.parametrize("mode", ["branch", "staged"])
+def test_capture_rejects_mixed_worktree_observations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    path = repo / "source.txt"
+    path.write_text("staged\n")
+    _git(repo, "add", path.name)
+    path.write_text("worktree\n")
+    status = capture_scope._status
+
+    def replace_before_snapshot(repository: Path, paths: Sequence[str]) -> list[str]:
+        path.write_text("replaced\nwith more lines\n")
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", replace_before_snapshot)
+    with pytest.raises(RuntimeError, match=r"captured (?:source|worktree) changed"):
+        _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
+
+
 @pytest.mark.parametrize("committed_directory", [False, True])
 def test_branch_capture_follows_file_directory_replacements(tmp_path: Path, *, committed_directory: bool) -> None:
     repo = tmp_path / "repo"

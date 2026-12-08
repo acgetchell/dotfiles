@@ -133,7 +133,7 @@ def _selectors(args: list[str]) -> SourceDiscovery | None:
 
 def changed_discovery(command: str, before: ReviewSourceSnapshot, after: ReviewSourceSnapshot) -> bool:
     """Re-evaluate a compiler-bound native ledger entry when Git membership changes."""
-    for line in command.splitlines():
+    for line in command.split("\n"):
         if "review_graph_discovery.py" not in line:
             continue
         try:

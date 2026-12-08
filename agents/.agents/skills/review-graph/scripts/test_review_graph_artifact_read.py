@@ -68,6 +68,9 @@ def test_archive_and_removed_blob_bind_distinct_source_inputs(tmp_path: Path) ->
         bound = bind_runtime_reads(dispatch, {"commands_executed": [command]})
         assert bound.artifacts == (proof,)
         assert bound.commands == (command,)
+        if operation == "archive-list":
+            extra_operand = shlex.join([*prefix, operation, path, "--to-command=tool"])
+            assert not bind_runtime_reads(dispatch, {"commands_executed": [extra_operand]}).commands
         if operation == "removed-blob":
             assert proof.comparison == capture["merge_base"]
             assert proof.identity == regular_file_fingerprint("tool.py", b"value = 1\n")
@@ -76,12 +79,7 @@ def test_archive_and_removed_blob_bind_distinct_source_inputs(tmp_path: Path) ->
             proof.verify_source(source_snapshot(_scope_data(git, root, "branch", "HEAD", ())))
         if operation == "archive-list":
             (root / path).unlink()
-    for tail in (
-        ["extract", "run.tar.gz"],
-        ["archive-list", "../outside.tar"],
-        ["archive-list", "LICENSE"],
-        ["archive-list", "run.tar.gz", "--to-command=tool"],
-    ):
+    for tail in (["extract", "run.tar.gz"], ["archive-list", "../outside.tar"], ["archive-list", "LICENSE"]):
         assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join([*prefix, *tail])]}).commands
 
 
@@ -187,8 +185,8 @@ def test_branch_deletion_preserves_mixed_content_and_scope_counts(tmp_path: Path
     ExternalMetadataTransition(origin, staged).verify()
     assert set(origin.repository_selection_paths or ()) - set(staged.repository_selection_paths or ()) == {"tool.py"}
     discover = shlex.join(["python", "/frozen/review_graph_discovery.py", "--capture", "/capture", "--source-state", ",".join(origin.source_state)])
-    for pattern, blocked in (("*.py", True), ("*.rs", False)):
-        command = discover + " --glob " + shlex.quote(pattern)
+    for patterns, blocked in ((("*.py",), True), (("*.rs",), False), (("*.py", "unused\u2028glob"), True)):
+        command = discover + " " + shlex.join([word for pattern in patterns for word in ("--glob", pattern)])
         record = {"commands_executed": [command], "protocol_commands": [command]}
         assert bool(metadata_audit_blockers(record, ExternalMetadataTransition(origin, staged))) is blocked
     implementation.chmod(0o755)

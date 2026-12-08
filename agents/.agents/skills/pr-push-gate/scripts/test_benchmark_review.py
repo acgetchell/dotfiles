@@ -40,7 +40,7 @@ def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: P
             run_command_bytes("git", ("-C", str(checkout), "update-ref", "refs/heads/base", "HEAD"))
         if change == "restored-base-during":
             for revision in ("preparation", "HEAD"):
-                run_command_bytes("git", ("-C", str(tree), "update-ref", "refs/heads/base", revision))
+                run_command_bytes("git", ("-C", str(tree), "update-ref", "--create-reflog", "refs/heads/base", revision))
         if change == "changed-during":
             (tree / sibling).write_text("changed during review")
         if change == "restored-during":
