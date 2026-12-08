@@ -254,6 +254,25 @@ def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_f
         altered.verify_source(capture)
 
 
+def test_removed_branch_addition_uses_the_captured_head(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    added = root / "added.py"
+    added.write_text("branch content\n")
+    _run_test_git(git, "-C", str(root), "add", "--", added.name)
+    _run_test_git(git, "-C", str(root), "commit", "-m", "branch addition")
+    added.unlink()
+    capture = _scope_data(git, root, "branch", "HEAD~1", ())
+    prefix = artifact_command(_dispatch(tmp_path, capture))
+    proof, _bindings, content = inspect_artifact(prefix[-3], prefix[-1], "removed-blob", added.name)
+    assert content == "branch content\n"
+    assert proof.comparison == capture["head"]
+    snapshot = source_snapshot(capture)
+    proof.verify_source(snapshot)
+    altered = ArtifactRead.parse({**asdict(proof), "comparison": capture["merge_base"]})
+    with pytest.raises(ValueError, match="removed file or its comparison changed"):
+        altered.verify_source(snapshot)
+
+
 def test_staged_archive_reuse_verifies_the_entry_in_each_original_capture(tmp_path: Path) -> None:
     git, root, *_ = _baseline_mutation_fixture(tmp_path)
     archive = root / "evidence.tgz"

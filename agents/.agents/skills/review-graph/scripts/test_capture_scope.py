@@ -516,6 +516,23 @@ def test_capture_rejects_mixed_worktree_observations(tmp_path: Path, monkeypatch
         _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
 
 
+@pytest.mark.parametrize("mode", ["worktree", "branch", "baseline"])
+def test_capture_rejects_new_untracked_member_during_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    (repo / "selected").mkdir()
+    status = capture_scope._status
+
+    def add_before_snapshot(repository: Path, paths: Sequence[str]) -> list[str]:
+        (repository / "selected/new.txt").write_text("new member\n")
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", add_before_snapshot)
+    with pytest.raises(RuntimeError, match="worktree path membership changed"):
+        _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ("selected",))
+
+
 @pytest.mark.parametrize("committed_directory", [False, True])
 def test_branch_capture_follows_file_directory_replacements(tmp_path: Path, *, committed_directory: bool) -> None:
     repo = tmp_path / "repo"

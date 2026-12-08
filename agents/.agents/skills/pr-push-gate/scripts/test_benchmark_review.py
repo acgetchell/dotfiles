@@ -48,6 +48,10 @@ def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: P
             (tree / sibling).write_bytes(b"different while the review was reading")
             (tree / sibling).write_bytes(original)
         output = b"" if change == "no-output" else json.dumps({} if change == "no-terminal" else terminal).encode()
+        if change == "recipe-footer":
+            output += b"\nBranch review complete.\n"
+        if change == "duplicate-terminal":
+            output += b"\n" + json.dumps(terminal).encode()
         return CompletedProcess(args, 3 if change == "failed-review" else 0, output, b"")
 
     monkeypatch.setattr("benchmark_review._run_review", recorded_run)
@@ -109,6 +113,8 @@ def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: st
         ("changed-during", "unstaged or untracked changes", 1),
         ("restored-during", "selection changed during", 1),
         ("no-terminal", "terminal branch review lacks complete coverage", 1),
+        ("recipe-footer", None, 1),
+        ("duplicate-terminal", "after the terminal branch review is ambiguous", 1),
         ("no-output", "successful terminal completion", 1),
         ("failed-review", "successful terminal completion", 1),
     ],

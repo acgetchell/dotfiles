@@ -104,11 +104,7 @@ class ArtifactRead:
         """Check the captured path and comparison again before transferring evidence."""
         identity = _source_identity(snapshot, self.operation, self.path, live_index=False)
         if self.operation == "removed-blob":
-            if (
-                identity != "absent"
-                or self.comparison != (snapshot.merge_base or snapshot.head)
-                or _comparison_blob(snapshot, self.path).serialize() != self.identity
-            ):
+            if identity != "absent" or _comparison_blob(snapshot, self.path) != (self.comparison, GitPathIdentity.parse(self.identity)):
                 msg = "removed file or its comparison changed"
                 raise ValueError(msg)
         elif identity != self.identity:
@@ -268,20 +264,23 @@ def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
     return manifest, {str(archive): digest, str(path): digest_bytes(manifest)}
 
 
-def _comparison_blob(snapshot: ReviewSourceSnapshot, path: str) -> GitPathIdentity:
-    """Resolve a removed path's literal regular blob in its immutable comparison."""
-    comparison = snapshot.merge_base or snapshot.head
+def _comparison_blob(snapshot: ReviewSourceSnapshot, path: str) -> tuple[str, GitPathIdentity]:
+    """Use the merge-base blob, falling back to HEAD for a file added on the branch."""
     root = Path(snapshot.repository_root)
-    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", comparison):
-        msg = "comparison requires Git and a full immutable commit ID"
-        raise ValueError(msg)
-    record = _git_bytes(root, "ls-tree", "-z", comparison, "--", path)
-    metadata, _, filename = record.partition(b"\t")
-    if filename != os.fsencode(path) + b"\0" or not re.fullmatch(rb"100(?:644|755) blob [0-9a-f]+", metadata):
-        msg = "comparison path must identify one regular blob"
-        raise ValueError(msg)
-    mode, _, oid = metadata.decode().split()
-    return GitPathIdentity("sha1" if len(comparison) == 40 else "sha256", mode, oid)
+    for comparison in dict.fromkeys((snapshot.merge_base or snapshot.head, snapshot.head)):
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", comparison):
+            msg = "comparison requires Git and a full immutable commit ID"
+            raise ValueError(msg)
+        record = _git_bytes(root, "ls-tree", "-z", comparison, "--", path)
+        if record:
+            metadata, _, filename = record.partition(b"\t")
+            if filename != os.fsencode(path) + b"\0" or not re.fullmatch(rb"100(?:644|755) blob [0-9a-f]+", metadata):
+                msg = "comparison path must identify one regular blob"
+                raise ValueError(msg)
+            mode, _, oid = metadata.decode().split()
+            return comparison, GitPathIdentity("sha1" if len(comparison) == 40 else "sha256", mode, oid)
+    msg = "removed path is absent from the captured comparison commits"
+    raise ValueError(msg)
 
 
 def _removed(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, bytes]:
@@ -289,12 +288,12 @@ def _removed(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, b
     if _source_identity(snapshot, "removed-blob", path) != "absent":
         msg = "removed file or its comparison changed"
         raise ValueError(msg)
-    entry = _comparison_blob(snapshot, path)
+    comparison, entry = _comparison_blob(snapshot, path)
     content = _git_bytes(Path(snapshot.repository_root), "cat-file", "blob", entry.object_id)
     if git_object_id("blob", content, entry.algorithm) != entry.object_id:
         msg = "comparison blob bytes differ from its object ID"
         raise ValueError(msg)
-    return ArtifactRead("removed-blob", path, entry.serialize(), snapshot.merge_base or snapshot.head), content
+    return ArtifactRead("removed-blob", path, entry.serialize(), comparison), content
 
 
 def inspect_artifact(capture: str, state: str, operation: str, path: str) -> tuple[ArtifactRead, dict[str, str], str | list[str] | dict[str, str]]:

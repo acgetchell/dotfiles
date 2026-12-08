@@ -184,6 +184,25 @@ def _completed_review(terminal: object) -> CompletedReview:
     raise ValueError(msg)
 
 
+def _terminal_record(stdout: bytes) -> dict[str, Any]:
+    """Find one RRT outcome, allowing the recipe to print a plain-text footer."""
+    terminal = None
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError, UnicodeDecodeError:
+            continue
+        if terminal is not None:
+            msg = "structured output after the terminal branch review is ambiguous"
+            raise ValueError(msg)
+        if isinstance(event, dict) and event.get("type") == "rrt_review_result":
+            terminal = event
+    if terminal is None:
+        msg = "terminal branch review lacks complete coverage of the staged inventory"
+        raise ValueError(msg)
+    return terminal
+
+
 def reconcile_review(args: argparse.Namespace) -> dict[str, Any]:
     """Run just review once against the supplied base and verify its terminal result and coverage."""
     timeout = getattr(args, "review_timeout", DEFAULT_REVIEW_TIMEOUT)
@@ -197,11 +216,10 @@ def reconcile_review(args: argparse.Namespace) -> dict[str, Any]:
         _review_log(error.stderr, error.stdout)
         raise
     _review_log(result.stderr, result.stdout)
-    lines = result.stdout.splitlines()
-    if result.returncode or not lines:
+    if result.returncode or not result.stdout.strip():
         msg = f"local branch review requires successful terminal completion (exit {result.returncode})"
         raise ValueError(msg)
-    terminal = json.loads(lines[-1])
+    terminal = _terminal_record(result.stdout)
     if sorted(_completed_review(terminal).reviewed_files) != sorted(selection["staged_paths"]):
         msg = "terminal branch review lacks complete coverage of the staged inventory"
         raise ValueError(msg)
