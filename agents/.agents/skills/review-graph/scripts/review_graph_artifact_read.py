@@ -60,8 +60,10 @@ def _archive_members(archive: tarfile.TarFile) -> list[tarfile.TarInfo]:
         msg = "invalid TAR header after the last readable member"
         raise tarfile.ReadError(msg)
     # A compressed trailer can follow many blocks of TAR padding.
-    while archive.fileobj.read(64 * 1024):
-        pass
+    while chunk := archive.fileobj.read(64 * 1024):
+        if chunk.strip(b"\0"):
+            msg = "unexpected nonzero data after the TAR end marker"
+            raise tarfile.ReadError(msg)
     return members
 
 
@@ -95,9 +97,9 @@ class ArtifactRead:
         msg = "invalid artifact read proof"
         raise ValueError(msg)
 
-    def verify_source(self, snapshot: ReviewSourceSnapshot) -> None:
+    def verify_source(self, snapshot: ReviewSourceSnapshot, *, live_index: bool = False) -> None:
         """Check the captured path and comparison again before transferring evidence."""
-        identity = _source_identity(snapshot, self.operation, self.path)
+        identity = _source_identity(snapshot, self.operation, self.path, live_index=live_index)
         if self.operation == "removed-blob":
             if identity != "absent" or self.comparison != (snapshot.merge_base or snapshot.head):
                 msg = "removed file or its comparison changed"
@@ -118,7 +120,7 @@ def _git_bytes(root: Path, *args: str) -> bytes:
     return _run_git(git, root, ("--no-replace-objects", *args))
 
 
-def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str) -> str:
+def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str, *, live_index: bool = True) -> str:
     """Resolve the selected side of the capture, including an absent index entry."""
     if operation not in {"archive-list", "cargo-manifest", "removed-blob"}:
         msg = "unsupported artifact operation"
@@ -133,10 +135,12 @@ def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str) 
             raise ValueError(msg)
         return paths[path]
 
-    index = _git_bytes(Path(snapshot.repository_root), "ls-files", "--stage", "-z")
-    if sha256(index).hexdigest() != snapshot.index_fingerprint:
-        msg = "index no longer matches the staged capture"
-        raise ValueError(msg)
+    index = None if live_index else snapshot.retained_index()
+    if index is None:
+        index = _git_bytes(Path(snapshot.repository_root), "ls-files", "--stage", "-z")
+        if sha256(index).hexdigest() != snapshot.index_fingerprint:
+            msg = "index no longer matches the staged capture"
+            raise ValueError(msg)
     for record in index.split(b"\0"):
         metadata, _, filename = record.partition(b"\t")
         if filename == os.fsencode(path):
@@ -213,7 +217,7 @@ def _removed(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, b
     """Read an immutable literal comparison blob without Git replacement refs or filters."""
     comparison = snapshot.merge_base or snapshot.head
     proof = ArtifactRead("removed-blob", path, "", comparison)
-    proof.verify_source(snapshot)
+    proof.verify_source(snapshot, live_index=True)
     root = Path(snapshot.repository_root)
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", comparison):
         msg = "comparison requires Git and a full immutable commit ID"

@@ -451,6 +451,7 @@ def test_primary_year_resolution_rejects_unproven_disagreements(tmp_path: Path, 
     [
         ("scholarly-status", "changed scholarly validation history"),
         ("scholarly-fields", "changed scholarly validation history"),
+        ("disputed-date", "changed scholarly validation history"),
         ("scholarly-identity", "resolved identity changed"),
         ("source-state", "same captured source"),
         ("cff-binding", "digest does not match captured CFF bytes"),
@@ -464,6 +465,9 @@ def test_mixed_followup_rejects_changed_history_and_unproven_software(tmp_path: 
         rows[0]["status"] = "OK"
     elif defect == "scholarly-fields":
         rows[0]["mismatched_fields"] = ["title", "year"]
+    elif defect == "disputed-date":
+        resolution["checks"][0]["occurrences"][0]["resolver_field"] = "issued"
+        rows[0]["date_provenance"]["issued"] = "2022"
     elif defect == "scholarly-identity":
         rows[0]["resolved_title"] = "Different scholarly work"
     elif defect == "source-state":
@@ -635,6 +639,13 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
     with pytest.raises(ValueError, match="primary excerpt does not support"):
         validate_scholarly_doi_resolution(resolution, original, {})
     crossref["authority"] = "publisher"
+    unrelated_record = f"IEEE 999-{year}. {excerpt} Related edition."
+    Path(primary["path"]).write_bytes(unrelated_record.encode())
+    primary.update(excerpt=unrelated_record, digest="sha256:" + sha256(unrelated_record.encode()).hexdigest())
+    with pytest.raises(ValueError, match="primary excerpt does not support"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+    Path(primary["path"]).write_bytes(excerpt.encode())
+    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
     # Same title and primary listing, but an older edition's DOI has no independent link here.
     for false_excerpt in (citation_text.replace(f"-{year}", "-2000"), citation_text.replace(doi, doi + ".2")):
         crossref_path.write_bytes(false_excerpt.encode())
@@ -783,6 +794,7 @@ def test_ieee_local_edition_requires_the_complete_designation(local: str, expect
         ("Journal of Surveys, 2020.", True),
         ("Journal of Surveys 18(3):305-363, October 2020.", True),
         ("Journal of Surveys, pp. 2020-2021.", False),
+        ("Journal of Surveys, pp. 42, 2020.", False),
         ("Journal of Surveys, 2021.", False),
         ("Journal of Surveys, submitted 2020. Published 2021.", False),
         ("Tome 11 (2020).", True),
@@ -797,7 +809,7 @@ def test_publication_date_has_evidence_outside_title_and_doi(date_text: str, sup
 def test_added_title_mismatch_changes_a_family_name_disposition() -> None:
     original = {"status": "MISMATCH", "mismatched_fields": ["authors"]}
     followup = {**original, "mismatched_fields": ["title", "authors"]}
-    assert _scholarly_discrepancy(original) != _scholarly_discrepancy(followup)
+    assert _scholarly_discrepancy(original, {}) != _scholarly_discrepancy(followup, {})
 
 
 def test_primary_excerpt_cannot_end_partway_through_the_retained_doi(tmp_path: Path) -> None:

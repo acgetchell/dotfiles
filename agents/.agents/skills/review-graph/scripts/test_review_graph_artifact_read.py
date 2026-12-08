@@ -249,6 +249,35 @@ def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_f
     assert [proof.identity for proof in receipts] == [regular_file_fingerprint(image.name, original)]
 
 
+def test_staged_archive_reuse_verifies_the_entry_in_each_original_capture(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    archive = root / "evidence.tgz"
+    _archive(archive, "original", b"first")
+    (root / "other").write_text("pending")
+    _run_test_git(git, "-C", str(root), "add", "--", archive.name)
+    before = _scope_data(git, root, "staged", None, (archive.name,))
+    dispatch = _dispatch(tmp_path, before)
+    command = [*artifact_command(dispatch), "archive-list", archive.name]
+    bound = bind_artifact_read(shlex.join(command), dispatch)
+    assert bound is not None
+    proof, _inputs = bound
+    _run_test_git(git, "-C", str(root), "add", "other")
+    origin = source_snapshot(before)
+    target = source_snapshot(_scope_data(git, root, "staged", None, (archive.name,)))
+    assert origin.index_fingerprint != target.index_fingerprint
+    assert bind_artifact_read(shlex.join(command), dispatch) is None
+    assert origin.scope_fingerprint == target.scope_fingerprint
+    ExternalMetadataTransition(origin, target).verify()
+    _archive(archive, "changed", b"second")
+    _run_test_git(git, "-C", str(root), "add", "--", archive.name)
+    inputs = AuditInputIdentity((), (), (), (), artifact_reads=(proof,))
+    inputs.verify_discoveries(origin, target)
+    with pytest.raises(ValueError, match="artifact read differs"):
+        inputs.verify_discoveries(origin, source_snapshot(_scope_data(git, root, "staged", None, (archive.name,))))
+    with pytest.raises(ValueError, match="retained index differs"):
+        source_snapshot({**before, "staged_index_base64": ""}).retained_index()
+
+
 def test_scope_counts_deleted_and_specialist_reviewed_cpp_sources() -> None:
     paths = ["src/module.cppm", "src/module.ixx", "src/old.hxx", "src/public.hh"]
     capture = {
@@ -331,16 +360,22 @@ def test_listing_checks_the_gzip_trailer_after_tar_padding(tmp_path: Path) -> No
     assert bind_artifact_read(shlex.join(command), dispatch) is None
 
 
-def test_listing_rejects_a_corrupt_second_header(tmp_path: Path) -> None:
+@pytest.mark.parametrize("damage", ["checksum", "zeroed-header"])
+def test_listing_rejects_a_corrupt_second_header(tmp_path: Path, damage: str) -> None:
     git, root, *_ = _baseline_mutation_fixture(tmp_path)
     path = root / "two.tar"
     with tarfile.open(path, "w") as archive:
-        for name in ("first", "second"):
-            archive.addfile(tarfile.TarInfo(name))
+        archive.addfile(tarfile.TarInfo("first"))
+        second = tarfile.TarInfo("second")
+        second.size = 1
+        archive.addfile(second, io.BytesIO(b"x"))
     prefix = artifact_command(_dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ())))
     assert inspect_artifact(prefix[-3], prefix[-1], "archive-list", path.name)[2] == ["first", "second"]
     damaged = bytearray(path.read_bytes())
-    damaged[tarfile.BLOCKSIZE] ^= 1
+    if damage == "zeroed-header":
+        damaged[tarfile.BLOCKSIZE : tarfile.BLOCKSIZE * 2] = bytes(tarfile.BLOCKSIZE)
+    else:
+        damaged[tarfile.BLOCKSIZE] ^= 1
     path.write_bytes(damaged)
     dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
     command = [*artifact_command(dispatch), "archive-list", path.name]

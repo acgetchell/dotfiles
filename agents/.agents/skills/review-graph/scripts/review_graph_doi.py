@@ -518,11 +518,18 @@ def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> N
         raise _reject(msg)
 
 
+def _resolver_date(row: dict[str, Any], occurrence: dict[str, Any]) -> object:
+    """Read the particular resolver date named by the disposition."""
+    field = occurrence.get("resolver_field", "resolved_year")
+    if field == "resolved_year":
+        return row.get("resolved_year")
+    provenance = row.get("date_provenance", {})
+    return provenance.get(field) if isinstance(provenance, dict) else None
+
+
 def _publication_disagreement(row: dict[str, Any], occurrence: dict[str, Any], year: str) -> None:
     """Identify the particular resolver date when publication date fields conflict."""
-    field = occurrence.get("resolver_field", "resolved_year")
-    provenance = row.get("date_provenance", {})
-    resolver = row.get("resolved_year") if field == "resolved_year" else provenance.get(field) if isinstance(provenance, dict) else None
+    resolver = _resolver_date(row, occurrence)
     if (
         not isinstance(resolver, str)
         or not re.fullmatch(r"[1-9][0-9]{3}", resolver)
@@ -584,10 +591,10 @@ def _issuer_anchor(row: dict[str, Any], primary: dict[str, Any], excerpt: str, p
     year = primary["publication_year"]
     local = {edition for edition in _standard_editions(row["local_claims"], require_std=True) if edition.endswith("-" + year)}
     editions = _standard_editions(excerpt)
-    if len(local) != 1 or not local <= editions or f" published {year} " not in f" {_identity(excerpt)} ":
+    if len(local) != 1 or local != editions or f" published {year} " not in f" {_identity(excerpt)} ":
         return False
     if printed:
-        return printed == {expected} and editions == local
+        return printed == {expected}
     crossref = primary.get("edition_record")
     if not crossref or crossref.get("authority") not in {"standards-body", "publisher"} or not crossref["url"].startswith("https://"):
         return False
@@ -632,7 +639,8 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
         journal = r"\W+".join(map(re.escape, name.split()))
         # A comma introduces the date. Numbers in a page range alone cannot supply it.
         details = r"(?:[\s,.:()\d\u2013\u2014-]|\b(?:vol(?:ume)?|no|issue|pp|pages)\b)*?"
-        if re.search(rf"\b{journal}\b{details},\s*(?:{month}\.?\s+)?{re.escape(year)}\b(?![-\u2013\u2014]\d)", text, re.IGNORECASE):
+        date_slot = rf"(?:\s*,\s*|{details},\s*{month}\.?\s+)"
+        if re.search(rf"\b{journal}\b{date_slot}{re.escape(year)}\b(?![-\u2013\u2014]\d)", text, re.IGNORECASE):
             return True
     return re.search(rf"\b(?:volume|vol\.?|tome)\s+\d+\s*\(\s*{re.escape(year)}\s*\)", text, re.IGNORECASE) is not None
 
@@ -760,7 +768,7 @@ def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict
         if verification is None:
             msg = "unresolved non-scholarly DOI occurrences still block readiness"
             raise _reject(msg)
-        _scholarly_software_followup(verification, original, records.get(verification["evidence_id"]), markdown, rows, software=software)
+        _scholarly_software_followup(verification, original, records.get(verification["evidence_id"]), markdown, rows, occurrences=occurrences)
 
 
 def _scholarly_software_followup(  # noqa: PLR0913 - bind both source reports and the verified scholarly partition.
@@ -770,7 +778,7 @@ def _scholarly_software_followup(  # noqa: PLR0913 - bind both source reports an
     markdown: Path,
     rows: dict[tuple[str, int], dict[str, Any]],
     *,
-    software: set[tuple[str, int]],
+    occurrences: dict[tuple[str, int], dict[str, Any]],
 ) -> None:
     """Prove only canonical software rows changed in an accepted mixed report."""
     if verified is None or verified.get("record_type") != "validation" or verified.get("observed_source_state") != original["observed_source_state"]:
@@ -794,16 +802,16 @@ def _scholarly_software_followup(  # noqa: PLR0913 - bind both source reports an
         if "source" in old and any(old["source"].get(field) != new.get("source", {}).get(field) for field in ("path", "digest")):
             msg = "Markdown source changed during software follow-up"
             raise _reject(msg)
-        if key in software:
+        if key not in occurrences and old.get("status") != "OK":
             if new.get("status") != "OK" or new.get("local_status") != "INSUFFICIENT_CONTEXT" or old.get("status") not in {"INSUFFICIENT_CONTEXT", "MISMATCH"}:
                 msg = "non-scholarly failure is not a canonical software pointer"
                 raise _reject(msg)
             _canonical_match(new, cff, verified.get("captured_software_inputs", {}))
-        elif _scholarly_discrepancy(new) != _scholarly_discrepancy(old):
+        elif _scholarly_discrepancy(new, occurrences.get(key, {})) != _scholarly_discrepancy(old, occurrences.get(key, {})):
             msg = "software follow-up changed scholarly validation history"
             raise _reject(msg)
 
 
-def _scholarly_discrepancy(row: dict[str, Any]) -> tuple[object, object]:
-    """Compare typed discrepancies and the legacy year-only report spelling."""
-    return row.get("status"), ["year"] if _year_only(row) else row.get("mismatched_fields")
+def _scholarly_discrepancy(row: dict[str, Any], occurrence: dict[str, Any]) -> tuple[object, object, object]:
+    """Compare the verified discrepancy and its selected resolver date across reports."""
+    return row.get("status"), ["year"] if _year_only(row) else row.get("mismatched_fields"), _resolver_date(row, occurrence)

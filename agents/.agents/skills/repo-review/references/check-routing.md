@@ -34,12 +34,14 @@ Use read-only discovery commands:
 
 Use staged-only, changed-worktree-only, or whole-repo baseline scope only when the user explicitly asks for that scope. If the branch base cannot be inferred, report the ambiguity and fall back to the current changed files only after making that limitation visible.
 
-Release readiness preserves the selected scope for code and tooling. In branch
-mode, expand the documentation slice to every active tracked document as well
-as changed active documents. In whole-repository mode, use the full baseline
-inventory across all surfaces. Exclude `docs/archive/**` and equivalent
-designated archive trees unless requested, and classify generated or otherwise
-excluded documentation.
+Release readiness preserves the selected scope for code and tooling and covers
+all active documentation. In branch mode, assign changed documents to the
+branch review. Cover unchanged active documents using a path-restricted
+baseline documentation capture on the same source, or verified baseline
+evidence for those exact files. Keep release readiness pending until both
+inventories have coverage. In whole-repository mode, use the full baseline
+inventory across all surfaces. Apply designated archive and generated-document
+exclusions, including `docs/archive/**`, unless requested.
 
 ## Whole-Repo Baseline Inventory
 
@@ -47,6 +49,7 @@ For baseline checkpoints, inventory the current checkout, including pending dele
 
 - Combine `git ls-files --cached --others --exclude-standard` with `git ls-tree -r --name-only HEAD` to retain staged deletions. Use `-z` for machine-readable paths and deduplicate the inventory.
 - Apply requested exclusions and repository conventions for generated, dependency, cache, and build-output paths.
+- For every captured path excluded from a leaf's `review_surface`, record a reasoned `captured_path_dispositions` entry if no other leaf owns it. Check the bootstrap inventory for unassessed paths before dispatch.
 - Include a concise inventory count by surface: C++, Rust, Python, project tooling, docs/examples, notebooks, generated/fixtures when relevant.
 - Select orchestrators from repository surfaces that are present, not from changed files.
 - Hand each selected orchestrator its subset of the complete inventory and state that this is whole-repo baseline mode.
@@ -125,9 +128,10 @@ Use the smallest order that preserves validation integrity:
 7. Final synthesis after all selected validators pass or known blockers are documented.
 
 In branch mode, pass the branch file list and diff to every selected
-orchestrator. For release readiness, also give the docs orchestrator the
-expanded active-document inventory from Scope Discovery, including unchanged
-documents. Select it whenever that inventory contains active documentation.
+orchestrator. For release readiness, give the docs orchestrator each
+active-document inventory together with its owning capture. Record branch
+and baseline results in the release handoff. Each leaf's `review_surface`
+must be a subset of its own capture.
 In baseline mode, pass each orchestrator its part of the full inventory and
 identify the review as whole-repo baseline mode.
 

@@ -13,6 +13,7 @@ __lazy_modules__ = (
 )
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -479,7 +480,7 @@ def _captured_path_line_bounds(*, git: str, repo: Path, mode: str, base_revision
 
 
 @timed_phase("repository_state")
-def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, captured_paths: Sequence[str]) -> tuple[str, dict[str, str], str, list[str]]:
+def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, captured_paths: Sequence[str]) -> tuple[str, dict[str, str], bytes, list[str]]:
     """Hash HEAD, branch, index, tracked worktree, and nonignored untracked content."""
     tracked = _decode_zlist(_run_git(git, repo, ("ls-files", "-z")))
     untracked = _decode_zlist(_run_git(git, repo, ("ls-files", "--others", "--exclude-standard", "-z")))
@@ -503,7 +504,7 @@ def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, 
         path_digest = hashlib.sha256()
         algorithm = _decode(_run_git(git, repo, ("rev-parse", "--show-object-format")))
         path_fingerprints[relative] = _update_worktree_path(path_digest, git, repo, relative, algorithm)
-    return digest.hexdigest(), path_fingerprints, hashlib.sha256(index_entries).hexdigest(), sorted(set(tracked) | set(untracked))
+    return digest.hexdigest(), path_fingerprints, index_entries, sorted(set(tracked) | set(untracked))
 
 
 @timed_phase("scope_capture")
@@ -586,7 +587,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         repo=repo,
     )
     status = _status(repo, pathspecs)
-    repository_state_fingerprint, repository_path_fingerprints, index_fingerprint, selection_paths = _repository_state_snapshot(
+    repository_state_fingerprint, repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
         git=git, repo=repo, head=head, branch=branch, captured_paths=captured_scope_paths
     )
 
@@ -599,7 +600,8 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         "captured_scope_paths": captured_scope_paths,
         "captured_worktree_fingerprint": captured_worktree_fingerprint,
         "head": head,
-        "index_fingerprint": index_fingerprint,
+        "index_fingerprint": hashlib.sha256(index_entries).hexdigest(),
+        **({"staged_index_base64": base64.b64encode(index_entries).decode("ascii")} if mode == "staged" else {}),
         "merge_base": merge_base,
         "repository_root": os.fspath(repo),
         "repository_path_fingerprints": repository_path_fingerprints,
