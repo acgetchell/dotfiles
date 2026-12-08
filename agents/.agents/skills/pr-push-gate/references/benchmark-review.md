@@ -31,7 +31,15 @@ and produces no success receipt. Check the provider status before retrying.
 On a consent request, follow the existing paid-review rules
 and hold this gate. Resolve findings under the normal gate.
 
+Choose an absolute evidence directory outside both the preparation and review
+worktrees so creating the output files preserves both clean-checkout checks.
+
 ```sh
+evidence_dir="$HOME/benchmark-review-evidence"
+mkdir -p "$evidence_dir"
+run_dir=$(mktemp -d "$evidence_dir/review.XXXXXXXX")
+receipt="$run_dir/receipt.json"
+review_log="$run_dir/review.log"
 uv run --locked --group tooling python "$SKILLS_ROOT/pr-push-gate/scripts/benchmark_review.py" \
   --checkout "$checkout" --preparation "$preparation_commit" --owner "$owner" \
   --acquisition-sha256 "$acquisition_sha256" --publication-sha256 "$publication_sha256" \

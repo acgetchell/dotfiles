@@ -569,28 +569,30 @@ def _retained_excerpt(record: dict[str, Any]) -> str:
 def _printed_dois(excerpt: str) -> set[str]:
     """Compare complete printed identifiers with the bibliography checker's DOI rules."""
     parser = _bibliography_parser()
-    return {parser["Doi"].parse(parser["trim_prose_doi"](match.group())).identity for match in parser["DISPLAYED_DOI"].finditer(excerpt)}
+    return {parser["Doi"].parse(parser["trim_prose_doi"](match.group())).identity for match, _doi in parser["displayed_dois"](excerpt)}
 
 
-def _standard_editions(text: str) -> set[str]:
+def _standard_editions(text: str, *, require_std: bool = False) -> set[str]:
     """Retain each complete IEEE designation, including dotted substandard numbers."""
     normalized = text.replace("\u2010", "-").replace("\u2011", "-")
-    return set(re.findall(r"\bIEEE\s+(?:Std\.?\s+)?(\d+(?:\.\d+)*-\d{4})(?![\w-]|\.\d)", normalized, re.IGNORECASE))
+    editions = re.finditer(r"\bIEEE\s+(?:(Std\.?)\s+)?(\d+(?:\.\d+)*-\d{4})(?![\w-]|\.\d)", normalized, re.IGNORECASE)
+    return {edition[2] for edition in editions if not require_std or edition[1]}
 
 
 def _issuer_anchor(row: dict[str, Any], primary: dict[str, Any], excerpt: str, printed: set[str], expected: str) -> bool:
     """Bind the cited edition to a primary designation and independently to the cited DOI."""
     year = primary["publication_year"]
-    local = re.search(r"\bIEEE Std\.?\s+(\d+(?:\.\d+)*-" + re.escape(year) + r")\b", row["local_claims"], re.IGNORECASE)
-    if local is None or local[1] not in _standard_editions(excerpt) or f" published {year} " not in f" {_identity(excerpt)} ":
+    local = {edition for edition in _standard_editions(row["local_claims"], require_std=True) if edition.endswith("-" + year)}
+    editions = _standard_editions(excerpt)
+    if len(local) != 1 or not local <= editions or f" published {year} " not in f" {_identity(excerpt)} ":
         return False
     if printed:
-        return printed == {expected} and _standard_editions(excerpt) == {local[1]}
+        return printed == {expected} and editions == local
     crossref = primary.get("edition_record")
     if not crossref or crossref.get("authority") not in {"standards-body", "publisher"} or not crossref["url"].startswith("https://"):
         return False
     citation = _retained_excerpt(crossref)
-    return _printed_dois(citation) == {expected} and _standard_editions(citation) == {local[1]}
+    return _printed_dois(citation) == {expected} and _standard_editions(citation) == local
 
 
 def _primary_identity_anchor(row: dict[str, Any], primary: dict[str, Any], field: str, excerpt: str) -> bool:
@@ -771,6 +773,11 @@ def _scholarly_software_followup(  # noqa: PLR0913 - bind both source reports an
                 msg = "non-scholarly failure is not a canonical software pointer"
                 raise _reject(msg)
             _canonical_match(new, cff, verified.get("captured_software_inputs", {}))
-        elif new.get("status") != old.get("status") or (_year_only(old) and not _year_only(new)):
+        elif _scholarly_discrepancy(new) != _scholarly_discrepancy(old):
             msg = "software follow-up changed scholarly validation history"
             raise _reject(msg)
+
+
+def _scholarly_discrepancy(row: dict[str, Any]) -> tuple[object, object]:
+    """Compare typed discrepancies and the legacy year-only report spelling."""
+    return row.get("status"), ["year"] if _year_only(row) else row.get("mismatched_fields")

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 _BOUNDARY = re.compile(
     r"^\s*$|^ {0,3}(?:#{1,6}(?:[ \t]|$)"  # Blank lines and ATX headings.
@@ -89,6 +89,17 @@ def trim_prose_doi(value: str) -> str:
             break
         end -= 1
     return value[:end]
+
+
+def displayed_dois(text: str) -> Iterator[tuple[re.Match[str], Doi]]:
+    """Yield printed DOI names, omitting resolver URLs that point to ordinary pages."""
+    for match in DISPLAYED_DOI.finditer(text):
+        try:
+            doi = Doi.parse(match.group())
+        except ValueError:
+            continue
+        if re.match(r"10\.[0-9]{4,9}/.+", doi.name):
+            yield match, doi
 
 
 @dataclass(frozen=True, slots=True)

@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from review_graph_doi import _verify_primary, _verify_primary_author, captured_doi_inputs, captured_software_inputs, validate_scholarly_doi_resolution
+from review_graph_doi import (
+    _issuer_anchor,
+    _scholarly_discrepancy,
+    _verify_primary,
+    _verify_primary_author,
+    captured_doi_inputs,
+    captured_software_inputs,
+    validate_scholarly_doi_resolution,
+)
 from review_graph_plan import plan_from_document
 from review_graph_reuse import regular_file_fingerprint, source_snapshot
 from review_graph_runtime import (
@@ -441,6 +449,7 @@ def test_primary_year_resolution_rejects_unproven_disagreements(tmp_path: Path, 
     ("defect", "message"),
     [
         ("scholarly-status", "changed scholarly validation history"),
+        ("scholarly-fields", "changed scholarly validation history"),
         ("scholarly-identity", "resolved identity changed"),
         ("source-state", "same captured source"),
         ("cff-binding", "digest does not match captured CFF bytes"),
@@ -452,6 +461,8 @@ def test_mixed_followup_rejects_changed_history_and_unproven_software(tmp_path: 
     rows = json.loads(path.read_bytes())
     if defect == "scholarly-status":
         rows[0]["status"] = "OK"
+    elif defect == "scholarly-fields":
+        rows[0]["mismatched_fields"] = ["title", "year"]
     elif defect == "scholarly-identity":
         rows[0]["resolved_title"] = "Different scholarly work"
     elif defect == "source-state":
@@ -745,6 +756,27 @@ def test_primary_doi_must_match_complete_retained_identifier(tmp_path: Path, rep
     primary.update(excerpt=altered, digest="sha256:" + sha256(altered.encode()).hexdigest())
     with pytest.raises(ValueError, match="primary excerpt does not support"):
         validate_scholarly_doi_resolution(resolution, original, {})
+
+
+def test_primary_passage_can_link_to_a_doi_foundation_page(tmp_path: Path) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    excerpt = primary["excerpt"] + " See https://doi.org/the-identifier."
+    Path(primary["path"]).write_bytes(excerpt.encode())
+    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize(("local", "expected"), [("123-2020", True), ("123-2020.1", False)])
+def test_ieee_local_edition_requires_the_complete_designation(local: str, expected: bool) -> None:
+    doi = "10.1234/standard"
+    assert _issuer_anchor({"local_claims": f"IEEE Std {local}."}, {"publication_year": "2020"}, f"IEEE 123-2020. Published 2020. {doi}", {doi}, doi) is expected
+
+
+def test_added_title_mismatch_changes_a_family_name_disposition() -> None:
+    original = {"status": "MISMATCH", "mismatched_fields": ["authors"]}
+    followup = {**original, "mismatched_fields": ["title", "authors"]}
+    assert _scholarly_discrepancy(original) != _scholarly_discrepancy(followup)
 
 
 def test_primary_excerpt_cannot_end_partway_through_the_retained_doi(tmp_path: Path) -> None:

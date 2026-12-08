@@ -116,7 +116,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     owner.mkdir()
 
     def git(*args: str) -> str:
-        return run_command_bytes("git", ("-C", str(tree), *args)).stdout.decode().strip()
+        return run_command_bytes("git", ("-c", "commit.gpgSign=false", "-C", str(tree), *args)).stdout.decode().strip()
 
     git("init", "-b", "base")
     git("config", "user.email", "test@example.org")

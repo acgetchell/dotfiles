@@ -27,12 +27,12 @@ from unicodedata import normalize
 from urllib.parse import quote
 
 from bibliography_context import (
-    DISPLAYED_DOI,
     DOI_CASE,
     DOI_RESOLVER,
     Doi,
     collect_claims,
     collect_entry,
+    displayed_dois,
     inline_links,
     mask_images,
     publication_years,
@@ -58,7 +58,6 @@ _CONTRIBUTOR_ROLE = re.compile(
 )
 _DOI_URL = re.compile(DOI_RESOLVER + r"([^\s?#]+)(?:[?#]\S*)?", re.IGNORECASE)
 _DOI_AUTOLINK = re.compile(r"<" + DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
-_DOI_NAME = re.compile(r"10\.[0-9]{4,9}/.+")
 
 
 class AuditStatus(StrEnum):
@@ -369,12 +368,8 @@ def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple
     conflicts = []
     visible = visible_label(mask_images(label, parsed))
     linked = Doi(destination).identity
-    for match in DISPLAYED_DOI.finditer(visible.text):
-        try:
-            claim = Doi.parse(match.group())
-        except ValueError:
-            continue
-        if not _DOI_NAME.match(claim.name) or claim.identity == linked:
+    for match, claim in displayed_dois(visible.text):
+        if claim.identity == linked:
             continue
         if Doi.parse(trim_prose_doi(match.group())).identity != linked:
             displayed = trim_prose_doi(match["path"] or match["bare"])

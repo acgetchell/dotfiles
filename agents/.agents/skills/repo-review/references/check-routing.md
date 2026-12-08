@@ -34,17 +34,22 @@ Use read-only discovery commands:
 
 Use staged-only, changed-worktree-only, or whole-repo baseline scope only when the user explicitly asks for that scope. If the branch base cannot be inferred, report the ambiguity and fall back to the current changed files only after making that limitation visible.
 
-For release-readiness review, keep branch scope for code and tooling but expand the documentation slice to every tracked active document in the repository. Exclude `docs/archive/**` and equivalent designated archive trees unless explicitly requested, classify generated or otherwise excluded non-archive documentation, and do not let an unchanged active file escape release review merely because it is absent from the diff.
+Release readiness preserves the selected scope for code and tooling. In branch
+mode, expand the documentation slice to every active tracked document as well
+as changed active documents. In whole-repository mode, use the full baseline
+inventory across all surfaces. Exclude `docs/archive/**` and equivalent
+designated archive trees unless requested, and classify generated or otherwise
+excluded documentation.
 
 ## Whole-Repo Baseline Inventory
 
-For baseline checkpoints, build a tracked-file inventory instead of a diff:
+For baseline checkpoints, inventory the current checkout, including pending deletions:
 
-- List tracked files with `git ls-files`.
-- Exclude ignored, generated, dependency, cache, and build-output paths by relying on tracked files and local repository conventions.
+- Combine `git ls-files --cached --others --exclude-standard` with `git ls-tree -r --name-only HEAD` to retain staged deletions. Use `-z` for machine-readable paths and deduplicate the inventory.
+- Apply requested exclusions and repository conventions for generated, dependency, cache, and build-output paths.
 - Include a concise inventory count by surface: C++, Rust, Python, project tooling, docs/examples, notebooks, generated/fixtures when relevant.
 - Select orchestrators from repository surfaces that are present, not from changed files.
-- Hand each selected orchestrator the relevant tracked-file subset and state that this is whole-repo baseline mode.
+- Hand each selected orchestrator its subset of the complete inventory and state that this is whole-repo baseline mode.
 - If the repository is clean, say so, but do not treat a clean worktree as "nothing to review."
 - If the worktree is not clean and the user asked for a clean-repo checkpoint, report the dirty state and ask whether to review the current working tree or wait for a clean checkout.
 
@@ -90,9 +95,9 @@ Select `docs-review-orchestrator` for:
 - scientific Rust crate metadata, version synchronization, algorithm or invariant descriptions, benchmark/coverage documentation, and research-artifact guidance when those surfaces exist
 - C++ API or example documentation, CMake-facing user guidance, and scientific C++ algorithm or invariant descriptions when those surfaces exist
 - references, DOI or source links, algorithm provenance, scientific claims, or citation metadata
-- whole-repo baseline mode when the tracked inventory contains an active documentation suite
+- whole-repo baseline mode when the inventory contains an active documentation suite
 
-In whole-repo baseline mode, select an orchestrator when any of its surfaces are present in the tracked-file inventory. Record absent surfaces as skipped in the `Review Evidence` table.
+In whole-repo baseline mode, select an orchestrator when any of its surfaces are present in the inventory. Record absent surfaces as skipped in the `Review Evidence` table.
 
 ## Shared Files
 
@@ -119,7 +124,7 @@ Use the smallest order that preserves validation integrity:
 6. Project tooling again only when language or documentation passes changed commands, workflow files, lockfiles, or command docs.
 7. Final synthesis after all selected validators pass or known blockers are documented.
 
-Pass the same branch-scope file list and diff to every selected orchestrator in branch mode. In baseline mode, pass the relevant tracked-file inventory subset and explicitly say "whole-repo baseline mode." Do not let a focused orchestrator silently re-scope the review to only staged or unstaged changes unless the user requested that narrower scope.
+Pass the same branch-scope file list and diff to every selected orchestrator in branch mode. In baseline mode, pass the relevant inventory subset and explicitly say "whole-repo baseline mode." Do not let a focused orchestrator silently re-scope the review to only staged or unstaged changes unless the user requested that narrower scope.
 
 ## Validation Choice
 
