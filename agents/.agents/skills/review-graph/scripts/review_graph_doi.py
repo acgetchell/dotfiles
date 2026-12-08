@@ -609,17 +609,43 @@ def _primary_identity_anchor(row: dict[str, Any], primary: dict[str, Any], field
     return False
 
 
+def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None) -> bool:
+    """Read a publication date or a venue's bibliographic date outside identity fields."""
+    year = primary["publication_year"]
+    text = _bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt)
+    for fact in (primary["title"], *primary["authors"]):
+        words = r"\W+".join(map(re.escape, _identity(fact).split()))
+        if words:
+            text = re.sub(rf"(?<!\w){words}(?!\w)", " ", text, flags=re.IGNORECASE)
+    month = (
+        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
+        r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    )
+    date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
+    label = r"(?:published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)(?: on| in)?"
+    labelled = re.findall(rf"\b{label} {date_pattern}", _identity(text))
+    if labelled:
+        return year in labelled
+    # Journal citations may state the date immediately after the venue and
+    # volume/issue/pages, without a separate publication label.
+    if venue is not None and (name := _identity(html.unescape(venue))):
+        journal = r"\W+".join(map(re.escape, name.split()))
+        # A comma introduces the date. Numbers in a page range alone cannot supply it.
+        details = r"(?:[\s,.:()\d\u2013\u2014-]|\b(?:vol(?:ume)?|no|issue|pp|pages)\b)*?"
+        if re.search(rf"\b{journal}\b{details},\s*(?:{month}\.?\s+)?{re.escape(year)}\b(?![-\u2013\u2014]\d)", text, re.IGNORECASE):
+            return True
+    return re.search(rf"\b(?:volume|vol\.?|tome)\s+\d+\s*\(\s*{re.escape(year)}\s*\)", text, re.IGNORECASE) is not None
+
+
 def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str) -> None:
     """Check the reviewer's extracted facts against retained primary evidence."""
-    year = primary["publication_year"]
     excerpt = _retained_excerpt(primary)
     normalized = f" {_identity(excerpt)} "
     facts = (primary["title"], *primary["authors"])
-    without_doi = _bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt)
     if (
         not _primary_identity_anchor(row, primary, field, excerpt)
         or not all(f" {_identity(value)} " in normalized for value in facts)
-        or f" {year} " not in f" {_identity(without_doi)} "
+        or not _primary_publication_year(excerpt, primary, row.get("resolved_container"))
     ):
         msg = "primary excerpt does not support DOI, title, authors, and publication year"
         raise _reject(msg)

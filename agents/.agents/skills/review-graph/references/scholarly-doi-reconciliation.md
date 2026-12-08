@@ -52,6 +52,8 @@ repository; the digest binds its exact bytes. The excerpt must occur in those
 bytes after HTML decoding and whitespace normalization and support all the extracted fields.
 The year disposition requires strong title overlap, all resolved authors, a year-only
 checker disagreement, and the primary year present in the captured local entry.
+Retain a publication-date statement or the date in the work's journal citation.
+A year appearing only in the title, author name or DOI cannot support the date.
 `resolver_field` defaults to `resolved_year`. When the selected year agrees with
 the bibliography but other resolver publication fields conflict, name the
 disagreeing `issued`, `published-print`, `published`, or `published-online` field

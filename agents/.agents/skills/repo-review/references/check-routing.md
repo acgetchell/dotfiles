@@ -124,7 +124,12 @@ Use the smallest order that preserves validation integrity:
 6. Project tooling again only when language or documentation passes changed commands, workflow files, lockfiles, or command docs.
 7. Final synthesis after all selected validators pass or known blockers are documented.
 
-Pass the same branch-scope file list and diff to every selected orchestrator in branch mode. In baseline mode, pass the relevant inventory subset and explicitly say "whole-repo baseline mode." Do not let a focused orchestrator silently re-scope the review to only staged or unstaged changes unless the user requested that narrower scope.
+In branch mode, pass the branch file list and diff to every selected
+orchestrator. For release readiness, also give the docs orchestrator the
+expanded active-document inventory from Scope Discovery, including unchanged
+documents. Select it whenever that inventory contains active documentation.
+In baseline mode, pass each orchestrator its part of the full inventory and
+identify the review as whole-repo baseline mode.
 
 ## Validation Choice
 

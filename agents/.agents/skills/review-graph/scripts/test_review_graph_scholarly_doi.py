@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from review_graph_doi import (
     _issuer_anchor,
+    _primary_publication_year,
     _scholarly_discrepancy,
     _verify_primary,
     _verify_primary_author,
@@ -771,6 +772,26 @@ def test_primary_passage_can_link_to_a_doi_foundation_page(tmp_path: Path) -> No
 def test_ieee_local_edition_requires_the_complete_designation(local: str, expected: bool) -> None:
     doi = "10.1234/standard"
     assert _issuer_anchor({"local_claims": f"IEEE Std {local}."}, {"publication_year": "2020"}, f"IEEE 123-2020. Published 2020. {doi}", {doi}, doi) is expected
+
+
+@pytest.mark.parametrize(
+    ("date_text", "supported"),
+    [
+        ("Published 2021", False),
+        ("Published online: 12 March 2020", True),
+        ("Publication Date: March 12, 2020", True),
+        ("Journal of Surveys, 2020.", True),
+        ("Journal of Surveys 18(3):305-363, October 2020.", True),
+        ("Journal of Surveys, pp. 2020-2021.", False),
+        ("Journal of Surveys, 2021.", False),
+        ("Journal of Surveys, submitted 2020. Published 2021.", False),
+        ("Tome 11 (2020).", True),
+    ],
+)
+def test_publication_date_has_evidence_outside_title_and_doi(date_text: str, supported: bool) -> None:
+    primary = {"title": "The 2020 Survey", "authors": ["Author"], "publication_year": "2020"}
+    excerpt = f"Author. The 2020 Survey. {date_text} DOI 10.1234/work.2020."
+    assert _primary_publication_year(excerpt, primary, "Journal of Surveys") is supported
 
 
 def test_added_title_mismatch_changes_a_family_name_disposition() -> None:
