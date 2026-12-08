@@ -54,7 +54,15 @@ that the helper records for a staged deletion.
 
 ```sh
 checkout=$(git rev-parse --show-toplevel)  # Run from the preparation checkout.
-evidence_dir="$HOME/benchmark-review-evidence"
+: "${evidence_dir:?Set evidence_dir to an absolute directory outside both worktrees}"
+"$tooling_python" -I - "$evidence_dir" "$checkout" "$review_tree" <<'PY' || exit 1
+import sys
+from pathlib import Path
+
+evidence, preparation, review = map(Path, sys.argv[1:])
+if not evidence.is_absolute() or any(evidence.resolve().is_relative_to(root.resolve()) for root in (preparation, review)):
+    raise SystemExit("Choose an absolute evidence directory outside both worktrees.")
+PY
 mkdir -p "$evidence_dir"
 run_dir=$(mktemp -d "$evidence_dir/review.XXXXXXXX")
 receipt="$run_dir/receipt.json"

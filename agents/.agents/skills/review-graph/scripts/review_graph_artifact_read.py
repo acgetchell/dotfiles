@@ -30,9 +30,9 @@ from review_graph_session import runtime_command, verify_current_snapshot
 
 if TYPE_CHECKING:
     from bz2 import BZ2Decompressor
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
     from lzma import LZMADecompressor
-    from typing import IO, Literal
+    from typing import IO, ClassVar, Literal
 
     from review_graph_reuse import ReviewSourceSnapshot
 
@@ -55,7 +55,12 @@ except ImportError:
     lzma = None
 else:
     _codec_errors.append(lzma.LZMAError)
-    _strict_decoders[lzma.LZMAFile] = lzma.LZMADecompressor
+
+    def _bounded_lzma_decoder(decoder: type[LZMADecompressor] = lzma.LZMADecompressor) -> LZMADecompressor:
+        """Give liblzma the same memory budget used for expanded archive content."""
+        return decoder(memlimit=ARCHIVE_LIMITS.content_bytes)
+
+    _strict_decoders[lzma.LZMAFile] = _bounded_lzma_decoder
 
 _ARTIFACT_ERRORS = (
     ValueError,
@@ -108,6 +113,9 @@ class _ExpandedTarInput:
 class _InspectionTarFile(tarfile.TarFile):
     """Install the expansion bound before tarfile parses its first member."""
 
+    # LZMAFile cannot limit decoder memory. Probe XZ and legacy LZMA separately.
+    OPEN_METH: ClassVar[Mapping[str, str]] = {codec: method for codec, method in tarfile.TarFile.OPEN_METH.items() if codec != "xz"}
+
     def __init__(self, name: str | None, mode: Literal["r"], fileobj: IO[bytes], **kwargs: Any) -> None:
         self.strict_decoder = _strict_decoders.get(type(fileobj))
         super().__init__(name, mode, cast("IO[bytes]", _ExpandedTarInput(fileobj)), stream=True, **kwargs)
@@ -159,10 +167,18 @@ def _list_verified_archive(stored: IO[bytes]) -> list[str]:
         # XZ padding can occur between streams even inside the first TAR header.
         factory = _strict_decoders[lzma.LZMAFile]
     else:
-        with _InspectionTarFile.open(fileobj=stored, mode="r:*") as archive:
-            if archive.strict_decoder is None:
-                return [member.name for member in _archive_members(archive)]
-            factory = archive.strict_decoder
+        try:
+            normal = _InspectionTarFile.open(fileobj=stored, mode="r:*")
+        except tarfile.ReadError:
+            if lzma is None:
+                raise
+            # Legacy LZMA-Alone has no fixed signature. Try the bounded decoder last.
+            factory = _strict_decoders[lzma.LZMAFile]
+        else:
+            with normal as archive:
+                if archive.strict_decoder is None:
+                    return [member.name for member in _archive_members(archive)]
+                factory = archive.strict_decoder
     with tempfile.TemporaryFile() as expanded:
         _expand_streams(stored, expanded, factory)
         expanded.seek(0)
@@ -320,6 +336,7 @@ def _captured_bytes(snapshot: ReviewSourceSnapshot, operation: str, path: str) -
 
 def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[ArtifactRead, list[str]]:
     """Verify the compressed input on disk before reading any archive metadata."""
+    from capture_scope import capture_git_environment  # noqa: PLC0415 - use the same Git selection that created the capture.
     from review_graph_control import open_control_file  # noqa: PLC0415 - use the runtime's regular-file boundary.
 
     root = Path(snapshot.repository_root)
@@ -335,6 +352,7 @@ def _archive_listing(snapshot: ReviewSourceSnapshot, path: str) -> tuple[Artifac
                 [git, "--no-replace-objects", "-C", str(root), "cat-file", "blob", entry.object_id],
                 stdin=subprocess.DEVNULL,
                 stdout=spool,
+                env=capture_git_environment(),
                 stderr=subprocess.PIPE,
                 check=True,
                 timeout=30,

@@ -22,6 +22,7 @@ from review_graph_artifact_read import (
     ArtifactRead,
     _archive_members,
     _cargo_manifest,
+    _list_verified_archive,
     _strict_decoders,
     artifact_command,
     bind_artifact_read,
@@ -126,6 +127,32 @@ def test_listing_budget_is_inclusive_and_shared_by_cli_and_compiler(
         assert not output.out
         assert message in output.err
         assert bind_artifact_read(command, dispatch) is None
+
+
+def test_staged_archive_capture_and_read_use_the_selected_git_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    path = root / "study.tgz"
+    _archive(path, "report", b"results")
+    _run_test_git(git, "-C", str(root), "add", path.name)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "unrelated.git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "unrelated-index"))
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, ()))
+    prefix = artifact_command(dispatch)
+    assert inspect_artifact(prefix[-3], prefix[-1], "archive-list", path.name)[2] == ["report"]
+
+
+@pytest.mark.parametrize("format_name", ["FORMAT_XZ", "FORMAT_ALONE"])
+def test_lzma_format_detection_respects_the_decoder_memory_limit(monkeypatch: pytest.MonkeyPatch, format_name: str) -> None:
+    lzma = pytest.importorskip("lzma")
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as archive:
+        archive.addfile(tarfile.TarInfo("report"))
+    stored = lzma.compress(raw.getvalue(), format=getattr(lzma, format_name), preset=6)
+    assert _list_verified_archive(io.BytesIO(stored)) == ["report"]
+    monkeypatch.setattr("review_graph_artifact_read.ARCHIVE_LIMITS", ArchiveLimits(content_bytes=1024 * 1024))
+    assert len(raw.getvalue()) < 1024 * 1024
+    with pytest.raises(lzma.LZMAError, match="Memory usage limit"):
+        _list_verified_archive(io.BytesIO(stored))
 
 
 def test_listing_rejects_repeated_member_offsets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -98,6 +98,26 @@ class _Digest(Protocol):
         """Return the hexadecimal digest."""
 
 
+def capture_git_environment() -> dict[str, str]:
+    """Use the checkout selected by the capture, including its own index and object store."""
+    repository_variables = {
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+    }
+    return {**{key: value for key, value in os.environ.items() if key.upper() not in repository_variables}, "GIT_NO_REPLACE_OBJECTS": "1"}
+
+
 def _run_git(git: str, repo: Path, arguments: Sequence[str], *, payload: bytes | None = None) -> bytes:
     """Run a bounded literal metadata/object query; status/diff use shared inspection."""
     with phase("git." + arguments[0]):
@@ -105,6 +125,7 @@ def _run_git(git: str, repo: Path, arguments: Sequence[str], *, payload: bytes |
             git,
             ("--no-replace-objects", "--no-optional-locks", "--literal-pathspecs", "-C", os.fspath(repo), *arguments),
             check=False,
+            env=capture_git_environment(),
             input=payload,
             timeout=_TIMEOUT_SECONDS,
         )
@@ -119,15 +140,13 @@ def _run_git(git: str, repo: Path, arguments: Sequence[str], *, payload: bytes |
 @timed_phase("git.diff")
 def _diff_paths(repo: Path, paths: Sequence[str], *, base: str, cached: bool = False) -> list[str]:
     """Use the published content-based inspection interface with bounded byte transport."""
-    return _decode_zlist(
-        git_diff_paths_bytes(repo, base=base, cached=cached, paths=paths, env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}, timeout=_TIMEOUT_SECONDS).stdout
-    )
+    return _decode_zlist(git_diff_paths_bytes(repo, base=base, cached=cached, paths=paths, env=capture_git_environment(), timeout=_TIMEOUT_SECONDS).stdout)
 
 
 @timed_phase("git.status")
 def _status(repo: Path, paths: Sequence[str]) -> list[str]:
     """Use the published index-preserving porcelain observation."""
-    return _decode_zlist(git_status_bytes(repo, paths=paths, env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}, timeout=_TIMEOUT_SECONDS).stdout)
+    return _decode_zlist(git_status_bytes(repo, paths=paths, env=capture_git_environment(), timeout=_TIMEOUT_SECONDS).stdout)
 
 
 def _try_git(git: str, repo: Path, arguments: Sequence[str]) -> bytes | None:
@@ -552,16 +571,23 @@ def _verify_index(expected: bytes, observed: bytes) -> None:
         raise RuntimeError(message)
 
 
-def _confirm_git_boundary(git: str, repo: Path, head: str, expected_index: bytes) -> None:
+def _confirm_git_boundary(git: str, repo: Path, head: str, branch: str, expected_index: bytes) -> None:
     _verify_index(expected_index, _run_git(git, repo, ("ls-files", "--stage", "-z")))
     if _decode(_run_git(git, repo, ("rev-parse", "HEAD"))) != head:
         message = "HEAD changed during scope capture"
         raise RuntimeError(message)
+    if _decode(_run_git(git, repo, ("branch", "--show-current"))) != branch:
+        message = "branch changed during scope capture"
+        raise RuntimeError(message)
+
+
+def _untracked_paths(git: str, repo: Path, pathspecs: Sequence[str]) -> list[str]:
+    return _decode_zlist(_run_git(git, repo, _with_paths(("ls-files", "--others", "--exclude-standard", "-z"), pathspecs)))
 
 
 def _worktree_paths(git: str, repo: Path, head: str, pathspecs: Sequence[str]) -> tuple[list[str], list[str]]:
     """Read both the complete worktree delta and its nonignored untracked membership."""
-    untracked = _decode_zlist(_run_git(git, repo, _with_paths(("ls-files", "--others", "--exclude-standard", "-z"), pathspecs)))
+    untracked = _untracked_paths(git, repo, pathspecs)
     return sorted(set(_diff_paths(repo, pathspecs, base=head)) | set(untracked)), untracked
 
 
@@ -582,6 +608,14 @@ def _scope_members(  # noqa: PLR0913 - the committed sides, selection mode and l
     return sorted(set(paths).union(untracked))
 
 
+def _verify_snapshot_paths(scope: dict[str, str], worktree: dict[str, str], repository: dict[str, str]) -> None:
+    """Verify both sets of observed file identities against the repository-wide snapshot."""
+    identities = repository.items()
+    if not (scope.items() <= identities and worktree.items() <= identities):
+        message = "captured source changed while deriving path line bounds or collecting the repository snapshot"
+        raise RuntimeError(message)
+
+
 @timed_phase("scope_capture")
 def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Sequence[str]) -> dict[str, object]:
     """Build the manifest fields for the requested review mode and path boundary."""
@@ -593,10 +627,8 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         raise RuntimeError(message)
 
     head = _decode(_run_git(git, repo, ("rev-parse", "HEAD")))
-    branch_bytes = _try_git(git, repo, ("branch", "--show-current"))
-    branch = _decode(branch_bytes) if branch_bytes is not None else ""
-    untracked_arguments = _with_paths(("ls-files", "--others", "--exclude-standard", "-z"), pathspecs)
-    selected_untracked = [] if mode == "staged" else _decode_zlist(_run_git(git, repo, untracked_arguments))
+    branch = _decode(_run_git(git, repo, ("branch", "--show-current")))
+    selected_untracked = [] if mode == "staged" else _untracked_paths(git, repo, pathspecs)
 
     base_ref: str | None = None
     merge_base: str | None = None
@@ -625,30 +657,18 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         staged_index=staged_index,
         scope_identities=scope_identities,
     )
-    confirmed_scope = (
-        scope_fingerprint
-        if mode == "staged"
-        else _worktree_fingerprint(git=git, identity=scope_identity, pathspecs=pathspecs, paths=captured_scope_paths, repo=repo)
-    )
     worktree_identities: dict[str, str] = {}
     captured_worktree_paths, worktree_untracked = _worktree_paths(git, repo, head, pathspecs)
+    worktree_identity = (("head", head.encode()), ("mode", b"worktree"), ("base-ref", b""), ("merge-base", b""))
     captured_worktree_fingerprint = _worktree_fingerprint(
-        git=git,
-        identity=(("head", head.encode()), ("mode", b"worktree"), ("base-ref", b""), ("merge-base", b"")),
-        pathspecs=pathspecs,
-        paths=captured_worktree_paths,
-        repo=repo,
-        path_fingerprints=worktree_identities,
+        git=git, identity=worktree_identity, pathspecs=pathspecs, paths=captured_worktree_paths, repo=repo, path_fingerprints=worktree_identities
     )
     status = _status(repo, pathspecs)
     repository_state_fingerprint, repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
         git=git, repo=repo, head=head, branch=branch, captured_paths=(*captured_scope_paths, *captured_worktree_paths)
     )
     _verify_index(initial_index, index_entries)
-    snapshot_identities = repository_path_fingerprints.items()
-    if confirmed_scope != scope_fingerprint or not (scope_identities.items() <= snapshot_identities and worktree_identities.items() <= snapshot_identities):
-        message = "captured source changed while deriving path line bounds or collecting the repository snapshot"
-        raise RuntimeError(message)
+    _verify_snapshot_paths(scope_identities, worktree_identities, repository_path_fingerprints)
     final_worktree = _worktree_paths(git, repo, head, pathspecs)
     if (mode != "staged" and selected_untracked != worktree_untracked) or final_worktree != (captured_worktree_paths, worktree_untracked):
         message = "worktree path membership changed during scope capture"
@@ -656,7 +676,16 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     if _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=final_worktree[1]) != captured_scope_paths:
         message = "staged index changed during scope capture" if mode == "staged" else "scope path membership changed during capture"
         raise RuntimeError(message)
-    _confirm_git_boundary(git, repo, head, index_entries)
+    identity, paths, fingerprint = (
+        (worktree_identity, captured_worktree_paths, captured_worktree_fingerprint)
+        if mode == "staged"
+        else (scope_identity, captured_scope_paths, scope_fingerprint)
+    )
+    confirmed = _worktree_fingerprint(git=git, identity=identity, pathspecs=pathspecs, paths=paths, repo=repo)
+    _confirm_git_boundary(git, repo, head, branch, index_entries)
+    if confirmed != fingerprint:
+        message = "captured source changed during final scope reconciliation"
+        raise RuntimeError(message)
 
     manifest = {
         "base_ref": base_ref,

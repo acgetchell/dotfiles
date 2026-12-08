@@ -82,12 +82,7 @@ def _git(repo: Path, *args: str) -> bytes:
     if git is None:
         msg = "Git is required"
         raise ValueError(msg)
-    result = run_command_bytes(
-        git, ("--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args), env=_review_environment(), check=False, timeout=120
-    )
-    if result.returncode:
-        raise ValueError(result.stderr.decode(errors="replace") or f"Git comparison failed: {args}")
-    return result.stdout
+    return run_command_bytes(git, ("--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args), env=_review_environment(), timeout=120).stdout
 
 
 def _paths(repo: Path, *args: str) -> list[str]:

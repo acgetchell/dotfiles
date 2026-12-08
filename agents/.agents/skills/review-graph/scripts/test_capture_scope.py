@@ -476,7 +476,8 @@ def test_staged_capture_rejects_index_change_after_deriving_line_bounds(tmp_path
 
 
 @pytest.mark.parametrize("mode", ["branch", "staged"])
-def test_capture_detects_restaging_after_final_membership_queries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+@pytest.mark.parametrize(("change", "expected"), [("restage", "staged index changed"), ("edit", "captured source changed"), ("switch", "branch changed")])
+def test_capture_detects_changes_after_final_membership_queries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, change: str, expected: str) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     _git(repo, "commit", "--allow-empty", "-m", "base")
@@ -486,17 +487,20 @@ def test_capture_detects_restaging_after_final_membership_queries(tmp_path: Path
     select = capture_scope._scope_members
     calls = 0
 
-    def restage(*args: Any, **kwargs: Any) -> list[str]:
+    def change_selection(*args: Any, **kwargs: Any) -> list[str]:
         nonlocal calls
         paths = select(*args, **kwargs)
         calls += 1
-        if calls == 2:
+        if calls == 2 and change == "switch":
+            _git(repo, "switch", "-c", "other")
+        elif calls == 2:
             source.write_text("now two\nlines\n")
-            _git(repo, "add", source.name)
+            if change == "restage":
+                _git(repo, "add", source.name)
         return paths
 
-    monkeypatch.setattr(capture_scope, "_scope_members", restage)
-    with pytest.raises(RuntimeError, match="staged index changed during scope capture"):
+    monkeypatch.setattr(capture_scope, "_scope_members", change_selection)
+    with pytest.raises(RuntimeError, match=expected):
         _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
 
 
