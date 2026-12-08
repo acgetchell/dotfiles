@@ -280,7 +280,9 @@ def test_completed_result_requires_supplier_field_types(invalid: dict[str, Any])
 
 def test_ignored_worktree_copy_of_removed_sibling(tmp_path: Path) -> None:
     run_command_bytes("git", ("-C", str(tmp_path), "init"))
-    (tmp_path / ".git/info/exclude").write_text("old.txt\n")
+    exclude = tmp_path / ".git/info/exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text("old.txt\n")
     _verify_worktree(tmp_path, ["old.txt"])
     (tmp_path / "old.txt").write_text("local copy")
     with pytest.raises(ValueError, match="deleted sibling remains"):

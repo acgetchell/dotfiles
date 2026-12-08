@@ -700,10 +700,14 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
         r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
     )
     date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
-    label = r"(?:published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)(?: on| in)?"
-    labelled = re.findall(rf"\b{label} {date_pattern}", _identity(text))
+    label = r"(published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)"
+    labelled = re.findall(rf"\b{label}(?: on| in)? {date_pattern}", _identity(text))
     if labelled or require_label:
-        return year in labelled
+        years_by_kind: dict[str, set[str]] = {}
+        for statement, value in labelled:
+            kind = statement if statement in {"published online", "published in print", "issued"} else "publication"
+            years_by_kind.setdefault(kind, set()).add(value)
+        return {year} in years_by_kind.values()
     # Journal citations may state the date immediately after the venue and
     # volume/issue/pages, without a separate publication label.
     if venue is not None and (name := _identity(html.unescape(venue))):
