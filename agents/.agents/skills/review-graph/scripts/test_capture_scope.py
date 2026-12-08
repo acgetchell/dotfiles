@@ -7,7 +7,7 @@ import sys
 from collections.abc import Sequence  # noqa: TC003 - keep available for runtime annotation evaluation.
 from dataclasses import asdict
 from io import BytesIO
-from typing import cast
+from typing import Any, cast
 lazy from pathlib import Path
 
 import capture_scope
@@ -531,6 +531,45 @@ def test_capture_rejects_new_untracked_member_during_status(tmp_path: Path, monk
     monkeypatch.setattr(capture_scope, "_status", add_before_snapshot)
     with pytest.raises(RuntimeError, match="worktree path membership changed"):
         _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ("selected",))
+
+
+@pytest.mark.parametrize("mode", ["branch", "worktree"])
+def test_recheck_includes_tracked_files_changed_after_membership_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tracked = repo / "source.py"
+    tracked.write_text("base\n")
+    _commit_all(repo)
+    derive = capture_scope._captured_path_line_bounds
+
+    def edit(**kwargs: Any) -> tuple[dict[str, int], list[str]]:
+        tracked.write_text("updated\n")
+        return derive(**kwargs)
+
+    monkeypatch.setattr(capture_scope, "_captured_path_line_bounds", edit)
+    with pytest.raises(RuntimeError, match="scope path membership changed"):
+        _scope_data(shutil.which("git") or "git", repo, mode, "HEAD" if mode == "branch" else None, ())
+
+
+def test_transient_markdown_edits_cannot_change_line_bounds_or_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    guide = repo / "guide.md"
+    guide.write_bytes(b"original\n")
+    _commit_all(repo)
+    derive = capture_scope._captured_path_line_bounds
+
+    def edit_and_restore(**kwargs: Any) -> tuple[dict[str, int], list[str]]:
+        original = guide.read_bytes()
+        try:
+            guide.write_bytes(b"multiple\nlines\n~~~python\npass\n~~~\n")
+            return derive(**kwargs)
+        finally:
+            guide.write_bytes(original)
+
+    monkeypatch.setattr(capture_scope, "_captured_path_line_bounds", edit_and_restore)
+    with pytest.raises(RuntimeError, match="captured source changed while deriving"):
+        _scope_data(shutil.which("git") or "git", repo, "baseline", None, ())
 
 
 @pytest.mark.parametrize("committed_directory", [False, True])

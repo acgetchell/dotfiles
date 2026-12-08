@@ -135,16 +135,20 @@ def reader_state(dispatch: dict[str, Any], encoded: str) -> tuple[str, str, str]
     raise ValueError(msg)
 
 
+def _add_selectors(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--path", action="append", default=[])
+    parser.add_argument("--glob", action="append", default=[])
+
+
 def _selectors(args: list[str]) -> SourceDiscovery | None:
     """Parse the native reader's literal selector arguments."""
-    if len(args) % 2 or any(args[index] not in {"--path", "--glob"} for index in range(0, len(args), 2)):
-        return None
-    paths = tuple(args[index + 1] for index in range(0, len(args), 2) if args[index] == "--path")
-    globs = tuple(args[index + 1] for index in range(0, len(args), 2) if args[index] == "--glob")
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    _add_selectors(parser)
     try:
-        query = SourceDiscovery(paths or (".",), globs, ())
+        parsed = parser.parse_args(args)
+        query = SourceDiscovery(tuple(parsed.path) or (".",), tuple(parsed.glob), ())
         query.verify()
-    except ValueError:
+    except ValueError, argparse.ArgumentError:
         # Failed selector attempts remain in the ledger without being bound.
         # Capture and integrity failures below must still reject compilation.
         return None
@@ -201,8 +205,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--source-state", required=True)
-    parser.add_argument("--path", action="append", default=[])
-    parser.add_argument("--glob", action="append", default=[])
+    _add_selectors(parser)
     args = parser.parse_args()
     try:
         verify_current_snapshot()

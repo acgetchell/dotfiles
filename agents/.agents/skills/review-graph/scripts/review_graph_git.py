@@ -135,7 +135,13 @@ def _inherited_metadata_context(record: dict[str, Any], root: PurePosixPath) -> 
     return {
         **original,
         **(
-            {"artifact_reads": [proof for proof in original["artifact_reads"] if root / proof["path"] not in rechecked]} if "artifact_reads" in original else {}
+            {
+                "artifact_reads": [
+                    proof for proof in original["artifact_reads"] if proof["operation"] == "cargo-manifest" or root / proof["path"] not in rechecked
+                ]
+            }
+            if "artifact_reads" in original
+            else {}
         ),
         "evidence_id": context["evidence_id"],
         "files_inspected": sorted({*unit["owned_paths"] for unit in units}),

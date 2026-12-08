@@ -89,6 +89,33 @@ def _review_stamps(tree: Path, staged: list[str]) -> str:
     return sha256(json.dumps(stamps, ensure_ascii=True).encode("ascii"))
 
 
+def _base_history(checkout: Path, tree: Path, base: str, tip: str) -> tuple[str, dict[str, str]]:
+    """Verify the same comparison ref in both checkouts and preserve its history."""
+    ref_history = {}
+    resolved_refs = set()
+    for role, repository in (("preparation", checkout), ("review", tree)):
+        ref = os.fsdecode(_git(repository, "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", base)).rstrip("\n")
+        if not ref.startswith(("refs/heads/", "refs/remotes/")):
+            msg = "the live review requires a named comparison branch"
+            raise ValueError(msg)
+        resolved_refs.add(ref)
+        if _git(repository, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip() != tip:
+            msg = f"comparison base tip changed in {repository}"
+            raise ValueError(msg)
+        ref_history[role] = sha256(_git(repository, "reflog", "show", "--format=%H", "--no-patch", ref))
+    # Confirm freshness before and after review, including during terminal reconciliation.
+    if len(resolved_refs) != 1:
+        msg = "comparison branch resolves to different references across the two checkouts"
+        raise ValueError(msg)
+    if "refs/remotes/origin/main" in resolved_refs and _git(tree, "ls-remote", "--exit-code", "origin", "refs/heads/main").split() != [
+        tip.encode(),
+        b"refs/heads/main",
+    ]:
+        msg = "origin/main differs from the remote main branch"
+        raise ValueError(msg)
+    return resolved_refs.pop(), ref_history
+
+
 def _selection(args: argparse.Namespace) -> dict[str, Any]:
     """Recheck the preparation commit, staging projection and live base tip."""
     publication = (args.owner / "publication.json").read_bytes()
@@ -123,28 +150,13 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
     if _paths(tree) or _git(tree, "ls-files", "--others", "--exclude-standard", "-z"):
         msg = "review tree contains unstaged or untracked changes"
         raise ValueError(msg)
-    ref_history = {}
-    for role, repository in (("preparation", args.checkout), ("review", tree)):
-        ref = os.fsdecode(_git(repository, "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", args.base)).rstrip("\n")
-        if not ref.startswith(("refs/heads/", "refs/remotes/")):
-            msg = "the live review requires a named comparison branch"
-            raise ValueError(msg)
-        if _git(repository, "rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip() != args.base_tip:
-            msg = f"comparison base tip changed in {repository}"
-            raise ValueError(msg)
-        ref_history[role] = sha256(_git(repository, "reflog", "show", "--format=%H", "--no-patch", ref))
-    # Confirm freshness before and after review, including during terminal reconciliation.
-    if args.base == "origin/main" and _git(tree, "ls-remote", "--exit-code", "origin", "refs/heads/main").split() != [
-        args.base_tip.encode(),
-        b"refs/heads/main",
-    ]:
-        msg = "origin/main differs from the remote main branch"
-        raise ValueError(msg)
+    canonical_ref, ref_history = _base_history(args.checkout, tree, args.base, args.base_tip)
     return {
         "preparation": preflight.commit,
         "base_ref": args.base,
         "base_tip": args.base_tip,
         "base_reflog_sha256": ref_history,
+        "canonical_base_ref": canonical_ref,
         "merge_base": base,
         "payload": raw,
         "publication_sha256": sha256(publication),

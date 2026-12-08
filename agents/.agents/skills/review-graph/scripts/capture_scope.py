@@ -23,6 +23,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+from contextlib import nullcontext
 from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -69,7 +71,7 @@ def _starts_with_python_heredoc(content: str) -> bool:
     return False
 
 
-def _contains_python_fence(stream: BinaryIO) -> bool:
+def _contains_python_fence(stream: BinaryIO | tempfile.SpooledTemporaryFile[bytes]) -> bool:
     """Read CommonMark block tokens only for files containing a possible Python fence."""
     if not any((b"```" in line or b"~~~" in line or b"<<" in line) and b"py" in line.lower() for line in stream):
         return False
@@ -344,31 +346,37 @@ def _staged_fingerprint(*, entries: bytes, head: str, pathspecs: Sequence[str], 
     return digest.hexdigest()
 
 
-def _worktree_line_bound(path: Path) -> int | None:
-    """Return a stable regular-file line bound, zero for non-files, or None when absent."""
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError, NotADirectoryError:
-        return None
+def _worktree_line_details(path: Path, expected: str, *, markdown: bool) -> tuple[int | None, bool]:
+    """Count and parse exactly the bytes matching the selected worktree object."""
+    if expected == "absent":
+        return None, False
+    if expected.startswith("submodule:"):
+        return 0, False
+    entry = GitPathIdentity.parse(expected)
+    if entry.mode not in {"100644", "100755"}:
+        return 0, False
+    metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode):
-        return 0
+        msg = f"captured source changed while deriving path line bounds: {path}"
+        raise RuntimeError(msg)
+    digest = hashlib.new(entry.algorithm, f"blob {metadata.st_size}\0".encode(), usedforsecurity=False)
     newlines = 0
     bytes_read = 0
     last_byte = b""
-    with path.open("rb") as stream:
+    with path.open("rb") as stream, tempfile.SpooledTemporaryFile(max_size=_CHUNK_SIZE) if markdown else nullcontext(None) as document:
         while chunk := stream.read(_CHUNK_SIZE):
+            digest.update(chunk)
+            if document is not None:
+                document.write(chunk)
             newlines += chunk.count(b"\n")
             bytes_read += len(chunk)
             last_byte = chunk[-1:]
-    final_metadata = path.lstat()
-    if (final_metadata.st_mode, final_metadata.st_size, final_metadata.st_mtime_ns) != (
-        metadata.st_mode,
-        metadata.st_size,
-        metadata.st_mtime_ns,
-    ) or bytes_read != metadata.st_size:
-        message = f"file changed while deriving captured line bounds: {path}"
-        raise RuntimeError(message)
-    return newlines + int(bytes_read > 0 and last_byte != b"\n")
+        if bytes_read != metadata.st_size or digest.hexdigest() != entry.object_id:
+            msg = f"captured source changed while deriving path line bounds: {path}"
+            raise RuntimeError(msg)
+        if document is not None:
+            document.seek(0)
+        return newlines + int(bytes_read > 0 and last_byte != b"\n"), document is not None and _contains_python_fence(document)
 
 
 def _blob_entries(inventory: bytes, *, staged: bool) -> dict[str, tuple[bytes, bytes]]:
@@ -465,7 +473,7 @@ def _git_blob_line_bounds(
 
 @timed_phase("line_bounds")
 def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immutable base independently determine staged line bounds.
-    *, git: str, repo: Path, mode: str, revisions: Sequence[str], paths: Sequence[str], staged_index: bytes | None
+    *, git: str, repo: Path, mode: str, revisions: Sequence[str], paths: Sequence[str], staged_index: bytes | None, scope_identities: Mapping[str, str]
 ) -> tuple[dict[str, int], list[str]]:
     """Derive addressable lines and Markdown Python examples from the captured source sides."""
     if not paths:
@@ -478,11 +486,12 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
         revision_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(inventory, staged=False), paths, None if mode == "baseline" else python_examples))
     bounds: dict[str, int] = {}
     for relative in paths:
-        current = None if mode == "staged" else _worktree_line_bound(repo / relative)
-        if mode != "staged" and bool(current) and relative not in python_examples and Path(relative).suffix.lower() in MARKDOWN_SUFFIXES:
-            with (repo / relative).open("rb") as stream:
-                if _contains_python_fence(stream):
-                    python_examples.add(relative)
+        current = None
+        if mode != "staged":
+            scan_markdown = relative not in python_examples and Path(relative).suffix.lower() in MARKDOWN_SUFFIXES
+            current, has_example = _worktree_line_details(repo / relative, scope_identities[relative], markdown=scan_markdown)
+            if has_example:
+                python_examples.add(relative)
         candidates = [side[relative] for side in (*revision_bounds, index_bounds) if relative in side]
         if current is not None:
             candidates.append(current)
@@ -546,8 +555,25 @@ def _worktree_paths(git: str, repo: Path, head: str, pathspecs: Sequence[str]) -
     return sorted(set(_diff_paths(repo, pathspecs, base=head)) | set(untracked)), untracked
 
 
+def _scope_members(  # noqa: PLR0913 - the committed sides, selection mode and literal path restriction are independent.
+    git: str, repo: Path, mode: str, head: str, merge_base: str | None, *, pathspecs: Sequence[str], untracked: Sequence[str]
+) -> list[str]:
+    """Enumerate the complete selection against fixed commits at either end of capture."""
+    if merge_base is not None:
+        paths = _branch_paths(git, repo, head, merge_base, pathspecs)
+    elif mode == "staged":
+        return sorted(set(_diff_paths(repo, pathspecs, base=head, cached=True)))
+    elif mode == "worktree":
+        paths = _diff_paths(repo, pathspecs, base=head)
+    else:
+        paths = _decode_zlist(_run_git(git, repo, _with_paths(("ls-files", "-z"), pathspecs)))
+        # Staged deletions disappear from ls-files but remain part of a repair.
+        paths.extend(_decode_zlist(_run_git(git, repo, _with_paths(("ls-tree", "--name-only", "-r", "-z", head), pathspecs))))
+    return sorted(set(paths).union(untracked))
+
+
 @timed_phase("scope_capture")
-def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Sequence[str]) -> dict[str, object]:  # noqa: PLR0915
+def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Sequence[str]) -> dict[str, object]:
     """Build the manifest fields for the requested review mode and path boundary."""
     if mode not in _CAPTURE_MODES:
         message = f"unsupported capture mode: {mode}"
@@ -560,31 +586,17 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     branch_bytes = _try_git(git, repo, ("branch", "--show-current"))
     branch = _decode(branch_bytes) if branch_bytes is not None else ""
     untracked_arguments = _with_paths(("ls-files", "--others", "--exclude-standard", "-z"), pathspecs)
-    selected_untracked = _decode_zlist(_run_git(git, repo, untracked_arguments))
+    selected_untracked = [] if mode == "staged" else _decode_zlist(_run_git(git, repo, untracked_arguments))
 
     base_ref: str | None = None
     merge_base: str | None = None
-    staged_index = _run_git(git, repo, ("ls-files", "--stage", "-z")) if mode in {"branch", "staged"} else None
+    initial_index = _run_git(git, repo, ("ls-files", "--stage", "-z"))
+    staged_index = initial_index if mode in {"branch", "staged"} else None
 
     if mode == "branch":
         base_ref = _resolve_base(git, repo, base)
         merge_base = _decode(_run_git(git, repo, ("merge-base", head, base_ref)))
-        paths = _branch_paths(git, repo, head, merge_base, pathspecs)
-        paths.extend(selected_untracked)
-    elif mode == "staged":
-        paths = _diff_paths(repo, pathspecs, base=head, cached=True)
-        selected_untracked = []
-    elif mode == "worktree":
-        paths = _diff_paths(repo, pathspecs, base=head)
-        paths.extend(selected_untracked)
-    else:  # baseline
-        path_arguments = _with_paths(("ls-files", "-z"), pathspecs)
-        paths = _decode_zlist(_run_git(git, repo, path_arguments))
-        # Staged deletions disappear from ls-files but remain part of a repair.
-        paths.extend(_decode_zlist(_run_git(git, repo, _with_paths(("ls-tree", "--name-only", "-r", "-z", head), pathspecs))))
-        paths.extend(selected_untracked)
-
-    captured_scope_paths = sorted(set(paths))
+    captured_scope_paths = _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=selected_untracked)
     scope_identities: dict[str, str] = {}
     scope_identity = (("head", head.encode()), ("mode", mode.encode()), ("base-ref", (base_ref or "").encode()), ("merge-base", (merge_base or "").encode()))
     if mode == "staged" and staged_index is not None:
@@ -601,6 +613,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         revisions=(head, merge_base) if merge_base is not None else (head,),
         paths=captured_scope_paths,
         staged_index=staged_index,
+        scope_identities=scope_identities,
     )
     confirmed_scope = (
         scope_fingerprint
@@ -621,7 +634,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     repository_state_fingerprint, repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
         git=git, repo=repo, head=head, branch=branch, captured_paths=(*captured_scope_paths, *captured_worktree_paths)
     )
-    _confirm_git_boundary(git, repo, head, staged_index, index_entries)
+    _confirm_git_boundary(git, repo, head, initial_index, index_entries)
     snapshot_identities = repository_path_fingerprints.items()
     if confirmed_scope != scope_fingerprint or not (scope_identities.items() <= snapshot_identities and worktree_identities.items() <= snapshot_identities):
         message = "captured source changed while deriving path line bounds or collecting the repository snapshot"
@@ -630,8 +643,8 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     if (mode != "staged" and selected_untracked != worktree_untracked) or final_worktree != (captured_worktree_paths, worktree_untracked):
         message = "worktree path membership changed during scope capture"
         raise RuntimeError(message)
-    if mode == "staged" and sorted(set(_diff_paths(repo, pathspecs, base=head, cached=True))) != captured_scope_paths:
-        message = "staged index changed during scope capture"
+    if _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=final_worktree[1]) != captured_scope_paths:
+        message = "staged index changed during scope capture" if mode == "staged" else "scope path membership changed during capture"
         raise RuntimeError(message)
 
     manifest = {

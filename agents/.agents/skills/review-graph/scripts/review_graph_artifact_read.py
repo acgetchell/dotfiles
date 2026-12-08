@@ -20,6 +20,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from research_repo_tools.release_tags import SEMVER_PATTERN
 from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import _literal_words
@@ -239,9 +240,14 @@ def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
         raise ValueError(msg)
     manifest = _regular_bytes(path)
     package = tomllib.loads(manifest.decode())["package"]
-    name, version = package["name"], package["version"]
+    match package:
+        case {"name": str() as name, "version": str() as version} if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) and re.fullmatch(SEMVER_PATTERN, version):
+            pass
+        case _:
+            msg = "expected a crates.io package name and SemVer version"
+            raise ValueError(msg)
     directory = f"{name}-{version}"
-    if path.parent.name != directory or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+    if path.parent.name != directory:
         msg = "registry directory differs from manifest package"
         raise ValueError(msg)
     entries = tomllib.loads(lock.decode()).get("package")

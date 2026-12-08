@@ -86,13 +86,13 @@ def _clone_preparation(tree: Path, base: str) -> Path:
 
 
 def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: str) -> str:
-    if change != "stale-origin-main":
+    if change not in {"stale-origin-main", "stale-full-origin-main"}:
         return "base"
     run_command_bytes("git", ("-C", str(tree), "remote", "add", "origin", str(checkout)))
     run_command_bytes("git", ("-C", str(checkout), "branch", "main", prep))
     for repository in (tree, checkout):
         run_command_bytes("git", ("-C", str(repository), "update-ref", "refs/remotes/origin/main", base))
-    return "origin/main"
+    return "refs/remotes/origin/main" if change == "stale-full-origin-main" else "origin/main"
 
 
 @pytest.mark.parametrize(
@@ -102,6 +102,7 @@ def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: st
         ("skipped-sibling", "terminal branch review lacks complete coverage", 1),
         ("changed-base", "comparison base tip changed", 0),
         ("stale-origin-main", "differs from the remote main branch", 0),
+        ("stale-full-origin-main", "differs from the remote main branch", 0),
         ("checkout-base-before", "comparison base tip changed", 0),
         ("checkout-base-during", "comparison base tip changed", 1),
         ("restored-base-during", "selection changed during", 1),

@@ -199,7 +199,12 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
         # Declared paths belong to their units; unassigned reader operands
         # remain conservative dependencies of every judgment.
         command_paths = tuple(path for path in inputs.command_read_paths if root / path in unit_paths or root / path not in declared)
-        artifact_reads = tuple(proof for proof in inputs.artifact_reads if root / proof.path in unit_paths or root / proof.path not in declared)
+        # A Cargo proof also covers an external manifest whose owning unit is not recorded.
+        artifact_reads = tuple(
+            proof
+            for proof in inputs.artifact_reads
+            if proof.operation == "cargo-manifest" or root / proof.path in unit_paths or root / proof.path not in declared
+        )
         reason = unit["dependency_uncertainty"]
         deltas = []
         rejected_inputs = []
@@ -284,7 +289,7 @@ def merge_artifact_reads(current: tuple[ArtifactRead, ...], previous: tuple[Arti
     """Combine fresh reads with proofs supporting the units this audit inherited."""
     repository = PurePosixPath(root)
     rechecked = rechecked_only_paths(effective_units(context), repository)
-    return tuple(dict.fromkeys((*current, *(read for read in previous if repository / read.path not in rechecked))))
+    return tuple(dict.fromkeys((*current, *(read for read in previous if read.operation == "cargo-manifest" or repository / read.path not in rechecked))))
 
 
 def combined_findings(payload: dict[str, Any], context: dict[str, Any] | None) -> list[dict[str, Any]]:

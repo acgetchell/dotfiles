@@ -17,7 +17,15 @@ from typing import Any, cast
 import pytest
 from capture_scope import _scope_data
 from research_repo_tools.process import run_command_bytes
-from review_graph_artifact_read import ArtifactRead, _archive_members, artifact_command, bind_artifact_read, inspect_artifact, main as artifact_main
+from review_graph_artifact_read import (
+    ArtifactRead,
+    _archive_members,
+    _cargo_manifest,
+    artifact_command,
+    bind_artifact_read,
+    inspect_artifact,
+    main as artifact_main,
+)
 from review_graph_bootstrap import _capture_command, bootstrap_document
 from review_graph_coverage import coverage_decisions, merge_artifact_reads
 from review_graph_discovery import bind_discovery
@@ -120,6 +128,12 @@ def test_materialized_readers_use_the_verified_post_staging_capture(tmp_path: Pa
     bound = bind_discovery(shlex.join([*discovery, "--glob", "*.py"]), dispatch)
     assert bound is not None
     assert bound[0].selected_paths == ("tool.py",)
+    equals = [*discovery, "--glob=*.py"]
+    assert bind_discovery(shlex.join(equals), dispatch) == bound
+    assert json.loads(run_command_bytes(equals[0], equals[1:]).stdout)["selected_paths"] == ["tool.py"]
+    missing_value = [*discovery, "--glob", "--help"]
+    assert run_command_bytes(missing_value[0], missing_value[1:], check=False).returncode == 2
+    assert bind_discovery(shlex.join(missing_value), dispatch) is None
     command = [*dispatch["artifact_read_command"], "removed-blob", "LICENSE"]
     assert "unchanged baseline fixture" in json.loads(run_command_bytes(command[0], command[1:]).stdout)["result"]
     assert bind_artifact_read(shlex.join(command), dispatch) is not None
@@ -127,6 +141,25 @@ def test_materialized_readers_use_the_verified_post_staging_capture(tmp_path: Pa
     assert bind_artifact_read(shlex.join(command), disconnected) is None
     with pytest.raises(ValueError, match="outside the dispatch metadata chain"):
         bind_discovery(shlex.join(discovery), disconnected)
+
+
+@pytest.mark.parametrize("version", [1, "1.2", "1.2.3-01", "1.2.3-alpha.1+build"])
+def test_cargo_manifest_requires_a_semantic_version(tmp_path: Path, version: int | str) -> None:
+    directory = f"fixture-{version}"
+    manifest = tmp_path / "registry/src/source" / directory / "Cargo.toml"
+    manifest.parent.mkdir(parents=True)
+    package = f'name = "fixture"\nversion = {json.dumps(version)}\n'
+    manifest.write_text("[package]\n" + package)
+    archive = tmp_path / "registry/cache/source" / (directory + ".crate")
+    archive.parent.mkdir(parents=True)
+    _archive(archive, directory + "/Cargo.toml", manifest.read_bytes())
+    digest = digest_bytes(archive.read_bytes())[7:]
+    lock = f'[[package]]\n{package}source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{digest}"\n'.encode()
+    if version == "1.2.3-alpha.1+build":
+        assert _cargo_manifest(lock, manifest)[0] == manifest.read_bytes()
+    else:
+        with pytest.raises(ValueError, match="SemVer version"):
+            _cargo_manifest(lock, manifest)
 
 
 def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> None:
@@ -500,6 +533,38 @@ def test_saved_artifact_proofs_require_their_operation_fields(invalid: dict[str,
     assert ArtifactRead.parse(asdict(proof)) == proof
     with pytest.raises(ValueError, match="invalid artifact read proof"):
         ArtifactRead.parse({**asdict(proof), **invalid})
+
+
+def test_external_manifest_unit_keeps_the_lock_proof(tmp_path: Path) -> None:
+    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    lock = root / "Cargo.lock"
+    lock.write_text('[[package]]\nname = "fixture"\nversion = "1.0.0"\n')
+    manifest = tmp_path / "registry/fixture-1.0.0/Cargo.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('[package]\nname = "fixture"\nversion = "1.0.0"\n')
+    origin = source_snapshot(_scope_data(git, root, "baseline", None, ()))
+    proof = ArtifactRead("cargo-manifest", lock.name, dict(origin.repository_path_fingerprints)[lock.name])
+    owned = (lock.name, "tool.py")
+    inputs = AuditInputIdentity(
+        owned, owned, (str(manifest),), (), runtime_inputs=((str(manifest), digest_bytes(manifest.read_bytes())),), artifact_reads=(proof,)
+    )
+    units = [
+        {
+            "unit_id": path,
+            "owned_paths": [path],
+            "dependency_paths": [str(manifest)] if path == "tool.py" else [],
+            "dependency_uncertainty": "",
+            "finding_indices": [],
+        }
+        for path in owned
+    ]
+    for unchanged in (True, False):
+        if not unchanged:
+            lock.write_text("version = 3\n")
+        target = source_snapshot(_scope_data(git, root, "baseline", None, ()))
+        transition = AuditReuseTransition("audit", origin.source_state, target.source_state, "", "", "", ())
+        decisions = coverage_decisions({"findings": [], "coverage_units": units}, origin, target, inputs, transition)
+        assert all(unit["disposition"] == ("reused" if unchanged else "recheck") for unit in decisions)
 
 
 @pytest.mark.parametrize("assigned", [True, False])
