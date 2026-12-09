@@ -638,7 +638,10 @@ when the index changed. Optional `maintainer_reported_ci` retains the
 maintainer's account of CI alongside validator-owned execution evidence.
 
 Wait for a quiescent handoff journal. The operation compares both captures and
-rechecks the live checkout. The report lists the observed `changed_paths` for
+rechecks the live checkout immediately before atomically linking the receipt.
+Editors and Git can still change the checkout after that observation.
+Supply a fresh current capture for scheduling and delivery so later changes
+are detected. The report lists the observed `changed_paths` for
 each post-handoff verification. Limited verification requires stable Git identity,
 scope, path membership, applicable instructions, and ordinary files with
 unchanged modes. A rejected boundary identifies inputs that require replanning.
@@ -648,9 +651,9 @@ judgments. Follow the returned lifecycle, capture, dispatches and journal for
 scheduling and routine reporting. Repair counters and earlier stage history
 remain available. The new verification generation retains the prior repair counters and shares
 run-wide cancellation with every earlier generation. Write the CLI result outside
-the reviewed checkout and the run control store. An identical retry on the same
-capture recovers the committed verification even if the parent journal has
-since recorded a blocked worker.
+the reviewed checkout and the run control store. Retrying the identical request
+recovers the committed verification even if the checkout changed or the parent
+journal has since recorded a blocked worker.
 After an exhausted mutation, use the lifecycle and journal for the last
 reviewed capture. When the stop received individual evidence sources without
 a journal, verification checks that the supplied journal and plan reproduce

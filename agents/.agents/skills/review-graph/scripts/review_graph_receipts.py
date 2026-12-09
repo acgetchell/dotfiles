@@ -172,6 +172,7 @@ def stage_receipt(operation: str, output_path: Path, output: dict[str, Any]) -> 
         "graph_proof_status",
         "repository_validation_status",
         "repository_readiness",
+        "readiness_blockers",
         "summary",
         "capacity_state",
         "coordinator_node_id",

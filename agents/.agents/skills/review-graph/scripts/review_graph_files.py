@@ -90,11 +90,12 @@ def sync_artifact_tree(directory: Path) -> None:
 
 
 @contextmanager
-def publish_bytes_once(path: Path, content: bytes, *, mode: int) -> Generator[bool]:
+def publish_bytes_once(path: Path, content: bytes, *, mode: int, before_link: Callable[[], None] | None = None) -> Generator[bool]:
     """Link complete bytes at an absent path and roll back a new link if the caller fails.
 
     A false result leaves the existing entry untouched for the caller to verify.
     The directory lock covers the caller's verification and sync through commit or rollback.
+    An optional precondition runs after the temporary file is synced, immediately before the link.
     """
     if sys.platform == "win32":
         raise UnsupportedCoordinatorHostError
@@ -111,6 +112,8 @@ def publish_bytes_once(path: Path, content: bytes, *, mode: int) -> Generator[bo
                 stream.flush()
                 os.fchmod(stream.fileno(), mode)
                 os.fsync(stream.fileno())
+            if before_link is not None:
+                before_link()
             try:
                 path.hardlink_to(temporary)
                 created = True

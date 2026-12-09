@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -157,8 +157,15 @@ def _valid_uri(value: str) -> bool:
         return False
     try:
         parts = urlsplit(value)
+        userinfo, _, hostport = parts.netloc.rpartition("@")
+        # RFC 3986 permits different delimiters in each component. Percent escapes were checked above.
+        components = ((userinfo, ":"), (hostport, ":[]"), (parts.path, ":@/"), (parts.query, ":@/?"), (parts.fragment, ":@/?"))
         # Accessing port checks both its syntax and its allowed range.
-        return bool(parts.scheme) and (parts.port is None or bool(parts.hostname))
+        return (
+            bool(parts.scheme)
+            and (parts.port is None or bool(parts.hostname))
+            and all(quote(part, safe="!$&'()*+,;=%" + delimiters) == part for part, delimiters in components)
+        )
     except ValueError:
         return False
 

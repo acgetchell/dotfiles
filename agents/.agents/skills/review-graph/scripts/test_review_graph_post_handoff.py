@@ -3,7 +3,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import review_graph_runtime as runtime
@@ -14,6 +14,9 @@ from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize,
 from test_support_review_graph_evidence import _execution_payload, _payload, _save
 from test_support_review_graph_handoffs import _delivery_report
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _baseline_planning_inputs, _compile_repair_fixture_entry, _control_args
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 CHANGED_PATHS = ("state.rs", "LICENSE", "cliff.toml", ".codecov.yml")
 
@@ -362,14 +365,15 @@ def test_failed_verification_publication_preserves_parent_and_allows_retry(
     store.mkdir()
     unrelated = store / "another-run.txt"
     unrelated.write_bytes(b"another proof")
-    original_write = runtime._write_review_control_output
+    original_write = runtime._write_bytes_atomically_once
 
-    def fail_commit(path: Path, result: dict[str, Any]) -> None:
+    def fail_commit(path: Path, content: bytes, *, mode: int, before_link: Callable[[], None] | None = None) -> bool:
         """Simulate a persistence failure at the final generation commit."""
-        if phase == "after-commit" or not path.name.endswith(".extension.json"):
-            original_write(path, result)
-        if path.name.endswith(".extension.json"):
-            raise failure(phase)
+        if not path.name.endswith(".extension.json"):
+            return original_write(path, content, mode=mode, before_link=before_link)
+        if phase == "after-commit":
+            original_write(path, content, mode=mode, before_link=before_link)
+        raise failure(phase)
 
     def fail_child_sync(path: Path) -> None:
         """Fail while the new child's resume files still belong to this attempt."""
@@ -380,7 +384,7 @@ def test_failed_verification_publication_preserves_parent_and_allows_retry(
         if phase == "child-sync":
             patch.setattr(runtime, "sync_artifact_tree", fail_child_sync)
         else:
-            patch.setattr(runtime, "_write_review_control_output", fail_commit)
+            patch.setattr(runtime, "_write_bytes_atomically_once", fail_commit)
         with pytest.raises(failure, match=phase):
             runtime.verify_post_handoff(request)
     if phase == "after-commit":
@@ -496,7 +500,7 @@ def test_staging_after_explicit_repair_keeps_its_upgraded_grant(tmp_path: Path) 
     assert {entry["dispatch"]["authorization"] for entry in resumed["dispatch_set"]["dispatches"]} == {"review-and-fix"}
 
 
-@pytest.mark.parametrize("during", ["packet-read", "child-sync"])
+@pytest.mark.parametrize("during", ["packet-read", "child-sync", "marker-preparation"])
 def test_verification_rejects_edits_during_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during: str) -> None:
     git, repository, request, _entries = _handoff(tmp_path)
     source = repository / "state.rs"
@@ -505,6 +509,7 @@ def test_verification_rejects_edits_during_publication(tmp_path: Path, monkeypat
     request.update(new_capture=_scope_data(git, repository, "baseline", None, ()), post_handoff_changes="Corrected state.rs.", verification_request="Verify.")
     read = runtime._inspection_content
     sync = runtime.sync_artifact_tree
+    mkstemp = runtime.tempfile.mkstemp
 
     def transient_edit(root: Path, path: str, identities: dict[str, str] | None) -> bytes | None:
         if path != "state.rs":
@@ -519,11 +524,20 @@ def test_verification_rejects_edits_during_publication(tmp_path: Path, monkeypat
         sync(store)
         source.write_bytes(b"pub fn changed_late() {}\n")
 
+    def edit_while_preparing_marker(*, prefix: str, suffix: str, **kwargs: object) -> tuple[int, str]:
+        if prefix.endswith(".extension.json."):
+            source.write_bytes(b"pub fn changed_while_preparing_marker() {}\n")
+        directory = kwargs["dir"]
+        assert isinstance(directory, Path)
+        return mkstemp(prefix=prefix, suffix=suffix, dir=directory)
+
     with monkeypatch.context() as patch:
         if during == "packet-read":
             patch.setattr(runtime, "_inspection_content", transient_edit)
-        else:
+        elif during == "child-sync":
             patch.setattr(runtime, "sync_artifact_tree", late_edit)
+        else:
+            patch.setattr(runtime.tempfile, "mkstemp", edit_while_preparing_marker)
         with pytest.raises(ValueError, match="recapture the actual state"):
             runtime.verify_post_handoff(request)
     assert not list(Path(request["artifact_store"]).glob("verification-*"))

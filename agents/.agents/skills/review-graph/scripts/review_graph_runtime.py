@@ -213,7 +213,7 @@ from review_graph_validation_outputs import changed_identity_fields, obligation_
 from review_graph_views import audit_coverage_guidance, bind_execution_instructions, execution_view_bytes, materialization_renderer
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from review_graph_reuse import ReviewSourceSnapshot
 
@@ -340,13 +340,13 @@ def _write_text_once(path: Path, content: str) -> None:
     _write_bytes_once(path, content.encode("utf-8"))
 
 
-def _write_bytes_atomically_once(path: Path, content: bytes, *, mode: int) -> bool:
+def _write_bytes_atomically_once(path: Path, content: bytes, *, mode: int, before_link: Callable[[], None] | None = None) -> bool:
     """Publish new bytes atomically and return True if this call created the file.
 
     Return False for an existing regular file with identical bytes. Different
     bytes raise ValueError. The requested mode applies only to a new file.
     """
-    with publish_bytes_once(path, content, mode=mode) as created:
+    with publish_bytes_once(path, content, mode=mode, before_link=before_link) as created:
         if created:
             _fsync_directory(path.parent)
         elif _read_regular_file_no_follow(path) != content:
@@ -6283,17 +6283,16 @@ def _publish_post_handoff(  # noqa: PLR0913 - keep the verified authority and it
             _fsync_directory(directory)
             if directory == existing_parent:
                 break
-        verify_live_source(document["new_capture"])
-        _write_review_control_output(
-            marker,
-            {
-                **receipt,
-                "result_path": str(result_path),
-                "kind": "post-handoff-verification",
-                "journal_head": journal_head,
-                "stop_reason": None,
-                "next_generation": asdict(binding.generation),
-            },
+        extension = {
+            **receipt,
+            "result_path": str(result_path),
+            "kind": "post-handoff-verification",
+            "journal_head": journal_head,
+            "stop_reason": None,
+            "next_generation": asdict(binding.generation),
+        }
+        _write_bytes_atomically_once(
+            marker, (canonical_json(extension) + "\n").encode(), mode=0o444, before_link=lambda: verify_live_source(document["new_capture"])
         )
         return result
     except BaseException:
@@ -6533,6 +6532,7 @@ def _delivery_observation(record: dict[str, Any], source: dict[str, Any], decisi
     return {
         **{key: record[key] for key in ("evidence_id", "artifact_digest", "observed_source_state", "status", "mode", "node_id", "skill_id", "requirement_ids")},
         "findings": record.get("findings", []),
+        **({"finding_source_paths": _historical_finding_paths(record)} if record.get("findings") and record["mode"] in {"audit", "independent-review"} else {}),
         "evidence_source": source,
         "disposition": decision["disposition"],
         "reasons": decision["reasons"],
@@ -6634,8 +6634,84 @@ def _history_resolution(
     }
 
 
+def _finding_source_path(location: str, known: set[str]) -> str:
+    """Match the longest inspected filename followed by an optional diagnostic position or range."""
+    if location in known:
+        return location
+    if location.startswith("`") and location.endswith("`"):
+        location = location[1:-1]
+    parts = location.rsplit(":", 3)  # line:column-end_line:end_column has three separators after the filename.
+    for split in range(len(parts), 0, -1):
+        if split < len(parts) and not re.fullmatch(r"[1-9]\d*(?::\d+)?(?:-[1-9]\d*(?::\d+)?)?", ":".join(parts[split:])):
+            continue
+        candidate = ":".join(parts[:split])
+        if candidate in known:
+            return candidate
+        if candidate.startswith("`") and candidate.endswith("`") and candidate[1:-1] in known:
+            return candidate[1:-1]
+    return location
+
+
+def _historical_finding_paths(record: dict[str, Any]) -> list[str]:
+    """Resolve locations against paths the original reviewer inspected or proved reusable."""
+    known = set(record.get("files_inspected", ())) | set(reused_paths(record.get("coverage_reuse")))
+    return [_finding_source_path(_required_text(finding, "location"), known) for finding in record["findings"]]
+
+
+def _history_finding_groups(observation: dict[str, Any]) -> dict[str | None, list[dict[str, Any]]]:
+    """Recover the original locations for history written before finding paths were recorded."""
+    if observation["mode"] not in {"audit", "independent-review"} or not observation["findings"]:
+        return {None: observation["findings"]}
+    paths = observation.get("finding_source_paths")
+    if paths is None:
+        origin = observation
+        if source := observation.get("evidence_source"):
+            _kind, _expected, _evidence, _content, record = _load_evidence_source(source, require_normalized=True)
+            if not isinstance(record, dict) or record["artifact_digest"] != observation["artifact_digest"]:
+                msg = "historical finding paths require the original verified review"
+                raise ValueError(msg)
+            origin = record
+        paths = _historical_finding_paths(origin)
+    grouped: dict[str | None, list[dict[str, Any]]] = {}
+    for path, finding in zip(paths, observation["findings"], strict=True):
+        grouped.setdefault(path, []).append(finding)
+    return grouped
+
+
+def _history_finding_resolutions(
+    observation: dict[str, Any],
+    contracts: list[tuple[str, str, str]],
+    current: dict[tuple[str, str, str], dict[str, Any]],
+    excluded: dict[tuple[str, str], str],
+    scope: dict[tuple[str, str, str], dict[str, str]],
+) -> Iterator[dict[str, Any]]:
+    """Require substantive coverage of the finding's file by each applicable specialist."""
+    for path, findings in _history_finding_groups(observation).items():
+        owners = {}
+        exclusions = []
+        inherited = False
+        for contract in contracts:
+            _mode, skill, requirement = contract
+            record = current.get(contract)
+            if path is not None and (rule := scope.get((skill, requirement, path))) is not None:
+                exclusions.append(rule)
+            elif record is not None and (path is None or record["artifact_digest"] == observation["artifact_digest"] or path in record["files_inspected"]):
+                owners[contract] = record
+            elif record is not None and path in reused_paths(record.get("coverage_reuse")):
+                owners[contract] = record
+                inherited = True
+        resolution = _history_resolution(observation, contracts, owners, excluded)
+        if inherited and resolution["current_disposition"] == "rechecked":
+            resolution["current_disposition"] = "retained"
+        yield {**resolution, "findings": findings, **({"review_scope_exclusions": exclusions} if exclusions else {})}
+
+
 def _historical_delivery(
-    history: tuple[ControlReference, ...], accepted: dict[str, Any], current_state: tuple[str, str, str], routing: Sequence[RoutingDecision] = ()
+    history: tuple[ControlReference, ...],
+    accepted: dict[str, Any],
+    current_state: tuple[str, str, str],
+    routing: Sequence[RoutingDecision] = (),
+    scope_exclusions: Sequence[dict[str, str]] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Resolve each distinct historical finding or validation outcome against its current owners."""
     observations: dict[tuple[str, str], dict[str, Any]] = {}
@@ -6660,19 +6736,22 @@ def _historical_delivery(
     current = {contract: record for record in accepted.values() for contract in _history_contracts(record)}
     current.update({("", "", node_id): record for node_id, record in accepted.items()})
     excluded = {(item.skill_id, item.requirement_id): item.reason for item in routing if item.disposition == "user-excluded"}
+    routes = {item.catalog_id: item for item in routing}
+    scope = {(route.skill_id, route.requirement_id, rule["path"]): rule for rule in scope_exclusions if (route := routes.get(rule["catalog_id"])) is not None}
     result = []
     for _, observation in sorted(observations.items()):
         contracts = _history_contracts(observation)
         attempts = {
             attempt["artifact_digest"]: attempt for contract in contracts if (attempt := blocked_attempts.get(contract)) is not None and attempt != observation
         }
-        result.append(
+        result.extend(
             {
                 **observation,
-                **_history_resolution(observation, contracts, current, excluded),
+                **resolution,
                 **({"blocked_rechecks": list(attempts.values())} if attempts else {}),
                 "source_content": "unchanged" if tuple(observation["observed_source_state"][:2]) == current_state[:2] else "changed",
             }
+            for resolution in _history_finding_resolutions(observation, contracts, current, excluded, scope)
         )
     return result, verifications
 
@@ -9692,6 +9771,16 @@ def _delivery_snapshot(document: dict[str, Any], snapshots: Sequence[ReviewSourc
     return next((snapshot for snapshot in snapshots if snapshot.source_state == current), None)
 
 
+def _delivery_history_status(
+    plan: GraphPlan, accepted: dict[str, Any], current_state: tuple[str, str, str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Resolve retained findings and identify those still blocking repository readiness."""
+    history, verifications = _historical_delivery(plan.delivery_history, accepted, current_state, plan.routing_decisions, plan.review_scope_exclusions)
+    awaiting = dict.fromkeys(item["evidence_id"] for item in history if item["findings"] and item["current_disposition"] == "awaiting-verification")
+    blockers = [f"historical findings in {evidence_id} are awaiting verification" for evidence_id in awaiting]
+    return history, verifications, blockers
+
+
 def report_delivery(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, PLR0915 - preserve separate typed evidence, source and plan admission gates.
     """Report verified current evidence and outstanding work without certifying a proof."""
     plan = _graph_plan(document["plan"])
@@ -9740,12 +9829,8 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, 
     incomplete = [node.node_id for node in plan.actual_worker_nodes if node.node_id not in accepted or accepted[node.node_id]["status"] == "blocked"]
     pending_semantic = [node.node_id for node in plan.actual_worker_nodes if node.mode != "synthesis" and node.node_id in incomplete]
     transitions = tuple(metadata_transition(item) for item in _records(document, "external_metadata_transitions"))
-    history, verifications = _historical_delivery(plan.delivery_history, accepted, _current_metadata_state(document), plan.routing_decisions)
-    blockers.extend(
-        f"historical findings in {item['evidence_id']} are awaiting verification"
-        for item in history
-        if item["findings"] and item["current_disposition"] == "awaiting-verification"
-    )
+    history, verifications, history_blockers = _delivery_history_status(plan, accepted, _current_metadata_state(document))
+    blockers.extend(history_blockers)
     historical_gates = {item["node_id"] for item in history if item["current_disposition"] == "historical-scheduling-gate"}
     validations = [
         {
@@ -10022,6 +10107,9 @@ def finalize_proof(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, P
             accepted_independent_list.append(evidence_id)
     accepted_independent = tuple(accepted_independent_list)
     final_record = normalized_by_evidence.get(final_synthesis_evidence_id)
+    accepted = {record["node_id"]: record for evidence_id, record in normalized_by_evidence.items() if evidence_id in accepted_ids}
+    _, _, history_blockers = _delivery_history_status(plan, accepted, current_source_state)
+    readiness_blockers = [*blockers, *history_blockers]
     return {
         "artifact_manifest": asdict(manifest),
         "blockers": list(blockers),
@@ -10040,7 +10128,8 @@ def finalize_proof(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, P
         },
         "proof": asdict(proof),
         "repository_validation_status": repository_validation_status,
-        "repository_readiness": final_record.get("readiness_verdict", "blocked") if final_record is not None and not blockers else "blocked",
+        "repository_readiness": final_record.get("readiness_verdict", "blocked") if final_record is not None and not readiness_blockers else "blocked",
+        "readiness_blockers": readiness_blockers,
         "software_doi_resolutions": [item for item in final_record.get("validation_reconciliation", []) if "software_doi_resolution" in item]
         if final_record is not None and not blockers
         else [],

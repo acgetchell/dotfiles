@@ -7,8 +7,8 @@ from typing import Any
 import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
-from test_support_review_graph import _materialize, _run_test_git
-from test_support_review_graph_evidence import _execution_payload, _payload, _save
+from test_support_review_graph import _finalize_fixture_proof, _materialize, _run_test_git
+from test_support_review_graph_evidence import _execution_payload, _payload, _save, _synthesis_payload
 from test_support_review_graph_handoffs import _delivery_report
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry
 
@@ -86,14 +86,122 @@ def test_delivery_of_a_finding_without_a_current_specialist(tmp_path: Path, rout
     assert not report["remaining_findings"]
     (history,) = report["source_history"]
     assert history["findings"][0]["summary"] == "Build regression"
+    for entry in repair["dispatch_set"]["dispatches"]:
+        if entry["dispatch"]["mode"] == "synthesis":
+            bundle = runtime._synthesis_publication_bundle(entry["dispatch"])
+            synthesis = _synthesis_payload(entry["dispatch"], bundle)
+            synthesis["routing_closure"]["user_excluded_catalog_ids"] = bundle["plan_context"]["user_excluded_catalog_ids"]
+            _save(entry, repair["lifecycle_input"], Path(repair["journal_path"]), synthesis)
+    proof = _finalize_fixture_proof(repair, output=tmp_path / "proof.json")
+    assert proof["graph_proof_status"] == "complete", proof["blockers"]
+    assert proof["repository_validation_status"] == "passed"
+    assert proof["readiness_blockers"] == report["blockers"]
     if routing == "user-excluded":
         assert history["current_disposition"] == "user-excluded"
         assert history["user_excluded_requirements"] == {"rust.build": route["reason"]}
         assert report["repository_readiness"] == "verification-complete"
+        assert proof["repository_readiness"] == "ready"
     else:
         assert history["current_disposition"] == "awaiting-verification"
         assert report["repository_readiness"] == "blocked"
+        assert proof["repository_readiness"] == "blocked"
         assert any(history["evidence_id"] in blocker for blocker in report["blockers"])
+
+
+def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path: Path) -> None:
+    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    (repository / "build_helper.rs").write_bytes(b"fn build() {}\n")
+    capture = _scope_data(git, repository, "baseline", None, ())
+    route = next(item for item in template["routing_overrides"] if item["catalog_id"] == "rust.build")
+    route["review_surface"].extend(["build_helper.rs", "tool.py"])
+    plan = runtime.plan_from_document(runtime.bootstrap_document(capture, template), repository_root=repository)
+    lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
+    audit = next(entry for entry in dispatches["dispatches"] if "rust.build" in entry["dispatch"]["requirement_ids"])
+    paths = ["state.rs", "build_helper.rs", "tool.py"]
+    payload = _payload(paths, dispatch=audit["dispatch"])
+    payload.update(
+        status="completed",
+        findings=[
+            {"severity": "P2", "location": f"`{path}:1:3`", "summary": f"Check {path}", "evidence": "Untested target.", "remediation": "Add a target check."}
+            for path in paths
+        ],
+    )
+    journal = tmp_path / "original.jsonl"
+    _save(audit, {**lifecycle, "capture": capture}, journal, payload)
+    exclusion = {
+        "catalog_id": "rust.build",
+        "path": "state.rs",
+        "reason": "Policy limits this audit to build sources.",
+        "policy_source": audit["dispatch"]["skill_path"],
+    }
+    template["review_scope_exclusions"] = [exclusion]
+    route["review_surface"].remove("tool.py")
+    (repository / "build_helper.rs").write_bytes(b"fn build_all_targets() {}\n")
+    repair = runtime.advance_after_mutation(
+        {
+            **lifecycle,
+            "previous_capture": capture,
+            "new_capture": _scope_data(git, repository, "baseline", None, ()),
+            "journal_path": str(journal),
+            "dispatches_path": str(dispatch_file),
+            "artifact_store": str(tmp_path / "repair"),
+            "changed_paths": ["build_helper.rs"],
+            "repair_epoch": 1,
+            "authorization_before": "review-only",
+            "authorization_after": "review-and-fix",
+            "state_verification_command": audit["dispatch"]["state_verification_command"],
+            "planning_template": template,
+        }
+    )
+    for entry in repair["dispatch_set"]["dispatches"]:
+        if "rust.build" in entry["dispatch"]["requirement_ids"]:
+            assert entry["dispatch"]["owned_paths"] == ["build_helper.rs"]
+        if entry["dispatch"]["mode"] != "synthesis":
+            _compile_repair_fixture_entry(entry, repair["lifecycle_input"], Path(repair["journal_path"]))
+    report = _delivery_report(repair, tmp_path / "report.json")
+    assert not report["pending_semantic_node_ids"]
+    assert report["repository_readiness"] == "blocked"
+    by_path = {item["findings"][0]["location"]: item for item in report["source_history"]}
+    assert by_path["`build_helper.rs:1:3`"]["current_disposition"] == "rechecked"
+    untouched = by_path["`state.rs:1:3`"]
+    assert untouched["current_disposition"] == "awaiting-verification"
+    assert untouched["review_scope_exclusions"] == [exclusion]
+    assert untouched["current_evidence_id"] is None
+    assert by_path["`tool.py:1:3`"]["current_disposition"] == "awaiting-verification"
+    assert sum(untouched["evidence_id"] in blocker for blocker in report["blockers"]) == 1
+
+
+def test_literal_paths_and_inherited_coverage_retain_the_prior_finding() -> None:
+    contract = ("audit", "specialist", "build")
+    original = {
+        "node_id": "original",
+        "mode": "audit",
+        "artifact_digest": "original-digest",
+        "files_inspected": ["name:1", "name"],
+        "findings": [{"location": "`name:1`", "summary": "Literal filename"}],
+    }
+    owner = {"node_id": "new", "evidence_id": "new-evidence", "artifact_digest": "new-digest", "status": "completed", "files_inspected": ["name"]}
+    (pending,) = runtime._history_finding_resolutions(original, [contract], {contract: owner}, {}, {})
+    assert pending["current_disposition"] == "awaiting-verification"
+    owner["coverage_reuse"] = {"units": [{"disposition": "reused", "owned_paths": ["name:1"]}]}
+    (retained,) = runtime._history_finding_resolutions(original, [contract], {contract: owner}, {}, {})
+    assert retained["current_disposition"] == "retained"
+    assert retained["current_evidence_id"] == "new-evidence"
+    assert retained["findings"] == original["findings"]
+
+
+def test_historical_positions_and_ranges_use_the_longest_observed_filename() -> None:
+    known = {"src/a.rs", "src/a.rs:12"}
+    assert runtime._finding_source_path("src/a.rs:12", known) == "src/a.rs:12"
+    assert runtime._finding_source_path("`src/a.rs:12:3`", known) == "src/a.rs:12"
+    assert runtime._finding_source_path("src/a.rs:12:3-15:8", known) == "src/a.rs:12"
+    assert runtime._finding_source_path("src/a.rs:9:3-15:8", known) == "src/a.rs"
+    assert runtime._finding_source_path("src/a.rs:9-15", known) == "src/a.rs"
+    assert runtime._finding_source_path("`src/a.rs`:12:3", known) == "src/a.rs"
+    assert runtime._finding_source_path("`src/a.rs:12`:3", known) == "src/a.rs:12"
+    assert runtime._finding_source_path("`literal`:3", {"`literal`", "literal"}) == "`literal`"
+    assert runtime._finding_source_path("`literal`", {"`literal`", "literal"}) == "`literal`"
+    assert runtime._finding_source_path("src/a.rs:unrecognized:3", known) == "src/a.rs:unrecognized:3"
 
 
 @pytest.mark.parametrize("prior_status", ["failed", "blocked"])
@@ -269,9 +377,10 @@ def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rech
         "skill_id": "specialist",
         "node_id": "coalesced",
         "requirement_ids": ["a", "b"],
+        "files_inspected": ["src/a.rs"],
         "status": "completed",
         "observed_source_state": state,
-        "findings": [{"summary": "Original finding"}],
+        "findings": [{"summary": "Original finding", "location": "src/a.rs:1-2"}],
     }
     first = {
         **original,
@@ -280,6 +389,7 @@ def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rech
         "evidence_id": "a",
         "artifact_digest": "fresh-a",
         "findings": [],
+        "files_inspected": ["src/a.rs"],
         "status": "no-findings",
     }
     second = {**first, "node_id": "epoch-b", "requirement_ids": ["b"], "evidence_id": "b", "artifact_digest": "fresh-b"}
