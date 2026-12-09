@@ -990,6 +990,11 @@ def _review_scope_coverage_blockers(dispatch: dict[str, Any], payload: dict[str,
     return tuple(blockers)
 
 
+def _command_read_paths(record: dict[str, Any], protocol_commands: tuple[str, ...] | list[str]) -> set[str]:
+    """Collect source operands recognized by the compiler's command grammar."""
+    return {path for command in record.get("commands_executed", ()) for path in bound_read_operands(command, protocol_commands)}
+
+
 def _compiled_audit_inputs(dispatch: dict[str, Any], payload: dict[str, Any]) -> AuditInputIdentity | None:
     """Assemble direct, inherited, and discovered read evidence for an audit or independent review."""
     if dispatch["mode"] not in {"audit", "independent-review"}:
@@ -1020,7 +1025,7 @@ def _compiled_audit_inputs(dispatch: dict[str, Any], payload: dict[str, Any]) ->
         retained_input_texts(Path(dispatch["repository_root"]), instruction_paths, payload) if "repository_root" in dispatch else (),
         runtime_inputs,
         protocol_commands,
-        tuple(sorted({path for command in payload.get("commands_executed", []) for path in bound_read_operands(command, protocol_commands)})),
+        tuple(sorted(_command_read_paths(payload, protocol_commands))),
         inherited,
         reused_dependency_paths(context),
         discoveries,
@@ -6532,7 +6537,7 @@ def _delivery_observation(record: dict[str, Any], source: dict[str, Any], decisi
     return {
         **{key: record[key] for key in ("evidence_id", "artifact_digest", "observed_source_state", "status", "mode", "node_id", "skill_id", "requirement_ids")},
         "findings": record.get("findings", []),
-        **({"finding_source_paths": _historical_finding_paths(record)} if record.get("findings") and record["mode"] in {"audit", "independent-review"} else {}),
+        **({"finding_read_paths": _historical_finding_paths(record)} if record.get("findings") and record["mode"] in {"audit", "independent-review"} else {}),
         "evidence_source": source,
         "disposition": decision["disposition"],
         "reasons": decision["reasons"],
@@ -6652,17 +6657,28 @@ def _finding_source_path(location: str, known: set[str]) -> str:
     return location
 
 
+def _finding_read_paths(record: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Separate this review's reads from paths backed by its compiler-verified reuse proof."""
+    direct = _command_read_paths(record, record.get("protocol_commands", ()))
+    direct.update(record.get("files_inspected", ()), record.get("nearby_contract_owners", ()))
+    context = record.get("coverage_reuse")
+    inherited = {*reused_paths(context), *reused_dependency_paths(context)}
+    omitted = {item["path"] for item in record.get("scope_limitations", ())}
+    return direct - omitted, inherited - omitted
+
+
 def _historical_finding_paths(record: dict[str, Any]) -> list[str]:
     """Resolve locations against paths the original reviewer inspected or proved reusable."""
-    known = set(record.get("files_inspected", ())) | set(reused_paths(record.get("coverage_reuse")))
+    direct, inherited = _finding_read_paths(record)
+    known = direct | inherited
     return [_finding_source_path(_required_text(finding, "location"), known) for finding in record["findings"]]
 
 
 def _history_finding_groups(observation: dict[str, Any]) -> dict[str | None, list[dict[str, Any]]]:
-    """Recover the original locations for history written before finding paths were recorded."""
+    """Recover locations from the original evidence for history that omitted dependency reads."""
     if observation["mode"] not in {"audit", "independent-review"} or not observation["findings"]:
         return {None: observation["findings"]}
-    paths = observation.get("finding_source_paths")
+    paths = observation.get("finding_read_paths")
     if paths is None:
         origin = observation
         if source := observation.get("evidence_source"):
@@ -6686,7 +6702,12 @@ def _history_finding_resolutions(
     scope: dict[tuple[str, str, str], dict[str, str]],
 ) -> Iterator[dict[str, Any]]:
     """Require substantive coverage of the finding's file by each applicable specialist."""
-    for path, findings in _history_finding_groups(observation).items():
+    groups = _history_finding_groups(observation)
+    if None in groups:
+        yield {**_history_resolution(observation, contracts, current, excluded), "findings": groups[None]}
+        return
+    reads = {contract: _finding_read_paths(current[contract]) for contract in contracts if contract in current}
+    for path, findings in groups.items():
         owners = {}
         exclusions = []
         inherited = False
@@ -6695,9 +6716,9 @@ def _history_finding_resolutions(
             record = current.get(contract)
             if path is not None and (rule := scope.get((skill, requirement, path))) is not None:
                 exclusions.append(rule)
-            elif record is not None and (path is None or record["artifact_digest"] == observation["artifact_digest"] or path in record["files_inspected"]):
+            elif record is not None and path in reads[contract][0]:
                 owners[contract] = record
-            elif record is not None and path in reused_paths(record.get("coverage_reuse")):
+            elif record is not None and path in reads[contract][1]:
                 owners[contract] = record
                 inherited = True
         resolution = _history_resolution(observation, contracts, owners, excluded)

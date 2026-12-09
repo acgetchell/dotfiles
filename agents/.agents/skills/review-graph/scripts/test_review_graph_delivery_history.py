@@ -119,11 +119,13 @@ def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path:
     audit = next(entry for entry in dispatches["dispatches"] if "rust.build" in entry["dispatch"]["requirement_ids"])
     paths = ["state.rs", "build_helper.rs", "tool.py"]
     payload = _payload(paths, dispatch=audit["dispatch"])
+    payload["nearby_contract_owners"].append("LICENSE")
     payload.update(
         status="completed",
+        commands_executed=["cat -- cliff.toml .codecov.yml"],
         findings=[
             {"severity": "P2", "location": f"`{path}:1:3`", "summary": f"Check {path}", "evidence": "Untested target.", "remediation": "Add a target check."}
-            for path in paths
+            for path in [*paths, "LICENSE", "cliff.toml", ".codecov.yml"]
         ],
     )
     journal = tmp_path / "original.jsonl"
@@ -154,15 +156,31 @@ def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path:
         }
     )
     for entry in repair["dispatch_set"]["dispatches"]:
-        if "rust.build" in entry["dispatch"]["requirement_ids"]:
-            assert entry["dispatch"]["owned_paths"] == ["build_helper.rs"]
-        if entry["dispatch"]["mode"] != "synthesis":
+        dispatch = entry["dispatch"]
+        if "rust.build" in dispatch["requirement_ids"]:
+            assert dispatch["owned_paths"] == ["build_helper.rs"]
+            fresh = _payload(dispatch["owned_paths"], dispatch=dispatch)
+            fresh["commands_executed"] = ["cat -- LICENSE state.rs"]
+            fresh["nearby_contract_owners"].append("cliff.toml")
+            source = _save(entry, {**repair["lifecycle_input"], "capture": repair["capture"]}, Path(repair["journal_path"]), fresh)
+            reads = json.loads(Path(source["metadata_path"]).read_bytes())["expectation"]["audit_input_identity"]
+            assert reads["command_read_paths"] == ["LICENSE", "state.rs"]
+            assert "cliff.toml" in reads["nearby_contract_owners"]
+        elif dispatch["mode"] != "synthesis":
             _compile_repair_fixture_entry(entry, repair["lifecycle_input"], Path(repair["journal_path"]))
+    history_file = Path(repair["lifecycle_input"]["plan"]["delivery_history"][-1]["path"])
+    original = next(item for item in json.loads(history_file.read_bytes())["observations"] if item["node_id"] == audit["dispatch"]["node_id"])
+    original.pop("finding_read_paths")
+    original["finding_source_paths"] = [*paths, "LICENSE:1:3", "cliff.toml:1:3", ".codecov.yml:1:3"]
+    assert set(runtime._history_finding_groups(original)) == {*paths, "LICENSE", "cliff.toml", ".codecov.yml"}
     report = _delivery_report(repair, tmp_path / "report.json")
     assert not report["pending_semantic_node_ids"]
     assert report["repository_readiness"] == "blocked"
     by_path = {item["findings"][0]["location"]: item for item in report["source_history"]}
     assert by_path["`build_helper.rs:1:3`"]["current_disposition"] == "rechecked"
+    assert by_path["`LICENSE:1:3`"]["current_disposition"] == "rechecked"
+    assert by_path["`cliff.toml:1:3`"]["current_disposition"] == "rechecked"
+    assert by_path["`.codecov.yml:1:3`"]["current_disposition"] == "awaiting-verification"
     untouched = by_path["`state.rs:1:3`"]
     assert untouched["current_disposition"] == "awaiting-verification"
     assert untouched["review_scope_exclusions"] == [exclusion]
@@ -171,7 +189,8 @@ def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path:
     assert sum(untouched["evidence_id"] in blocker for blocker in report["blockers"]) == 1
 
 
-def test_literal_paths_and_inherited_coverage_retain_the_prior_finding() -> None:
+@pytest.mark.parametrize("inherited_role", ["owned_paths", "dependency_paths"])
+def test_literal_paths_and_inherited_coverage_retain_the_prior_finding(inherited_role: str) -> None:
     contract = ("audit", "specialist", "build")
     original = {
         "node_id": "original",
@@ -183,7 +202,8 @@ def test_literal_paths_and_inherited_coverage_retain_the_prior_finding() -> None
     owner = {"node_id": "new", "evidence_id": "new-evidence", "artifact_digest": "new-digest", "status": "completed", "files_inspected": ["name"]}
     (pending,) = runtime._history_finding_resolutions(original, [contract], {contract: owner}, {}, {})
     assert pending["current_disposition"] == "awaiting-verification"
-    owner["coverage_reuse"] = {"units": [{"disposition": "reused", "owned_paths": ["name:1"]}]}
+    unit = {"disposition": "reused", "owned_paths": ["unchanged.rs"], "dependency_paths": [], inherited_role: ["name:1"]}
+    owner["coverage_reuse"] = {"units": [unit]}
     (retained,) = runtime._history_finding_resolutions(original, [contract], {contract: owner}, {}, {})
     assert retained["current_disposition"] == "retained"
     assert retained["current_evidence_id"] == "new-evidence"
