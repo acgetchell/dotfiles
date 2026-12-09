@@ -366,13 +366,21 @@ def test_legacy_resolver_in_visible_label_reports_wrong_doi() -> None:
 
 
 @pytest.mark.parametrize("link", ["[10.1234/paper](https://doi.org/10.1234/paper{})", "[10.1234/paper][ref]\n\n[ref]: https://doi.org/10.1234/paper{}"])
-def test_doi_labels_respect_prose_and_encoded_punctuation(link: str) -> None:
-    prose = MODULE.extract_entries(link.format(";"))
-    assert {entry.doi.value for entry in prose} == {"10.1234/paper"}
-    assert not prose[0].label_conflicts
-    encoded = MODULE.extract_entries(link.format("%3B"))
-    assert {entry.doi.value for entry in encoded} == {"10.1234/paper%3B"}
-    assert encoded[0].label_conflicts == ("displayed DOI 10.1234/paper on line 1 differs from linked DOI 10.1234/paper%3B",)
+@pytest.mark.parametrize("suffix", [".", ",", ";", "%3B"])
+def test_doi_labels_report_conflicts_with_literal_destination_punctuation(link: str, suffix: str) -> None:
+    entries = MODULE.extract_entries(link.format(suffix))
+    assert {entry.doi.value for entry in entries} == {f"10.1234/paper{suffix}"}
+    assert entries[0].label_conflicts == (f"displayed DOI 10.1234/paper on line 1 differs from linked DOI 10.1234/paper{suffix}",)
+
+
+@pytest.mark.parametrize("suffix", [".", ",", ";"])
+def test_structured_and_raw_destinations_keep_distinct_identities(suffix: str) -> None:
+    doi = f"10.1234/paper{suffix}"
+    url = f"https://doi.org/{doi}"
+    doc = f"DOI: [{doi}](<{url}>)\n\n[{doi}][ref]\n\n[ref]: {url}\n\n<{url}>\n\nDOI: <{url}>\n\nSee {url}"
+    entries = MODULE.extract_entries(doc)
+    assert [(entry.line, entry.doi.value) for entry in entries] == [(1, doi), (3, doi), (5, doi), (7, doi), (9, doi), (11, "10.1234/paper")]
+    assert all(not entry.label_conflicts for entry in entries)
 
 
 @pytest.mark.parametrize("label", ["See (https://doi.org/10.1234/).", "See (10.1234/)."])
@@ -1421,6 +1429,39 @@ def test_cff_doi_is_a_literal_name_and_resolver_paths_decode_once(tmp_path: Path
     result = MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw, citation=citation)
     assert result.status.value == expected
     assert citation.to_json_object()["doi"] == "10.1234/a%62"
+
+
+@pytest.mark.parametrize("root_doi", ["10.not-a-doi", "10.123/work", "10.1234567890/work", "10.1234/", "https://doi.org/10.1234/?download=true"])
+def test_cff_requires_a_complete_root_doi(tmp_path: Path, root_doi: str) -> None:
+    with pytest.raises(ValueError, match="root DOI"):
+        SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_DOI, root_doi).encode())
+
+
+@pytest.mark.parametrize("prefix", ["10.123456789", "10.1234.1.22"])
+@pytest.mark.parametrize("spelling", ["{}/a%62;", "https://doi.org/{}/a%2562;"])
+def test_cff_accepts_complete_doi_names_and_resolver_urls(tmp_path: Path, prefix: str, spelling: str) -> None:
+    root_doi = spelling.format(prefix)
+    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_DOI, root_doi).encode())
+    assert citation.doi.name == f"{prefix}/a%62;"
+
+
+def test_cff_alias_changes_after_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = tmp_path / "original.cff"
+    replacement = tmp_path / "replacement.cff"
+    alias = tmp_path / "CITATION.cff"
+    original.write_bytes(CFF.encode())
+    replacement.write_bytes(CFF.replace(SOFTWARE_DOI, "10.1234/other").encode())
+    alias.symlink_to(original)
+    read_bytes = Path.read_bytes
+
+    def retarget_before_read(path: Path) -> bytes:
+        alias.unlink()
+        alias.symlink_to(replacement)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", retarget_before_read)
+    citation = SoftwareCitation.load(alias)
+    assert citation == SoftwareCitation.from_bytes(original.resolve(), CFF.encode())
 
 
 def test_bare_displayed_doi_keeps_literal_percent_sequences() -> None:

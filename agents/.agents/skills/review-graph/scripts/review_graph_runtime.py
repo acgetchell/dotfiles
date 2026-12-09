@@ -6158,7 +6158,6 @@ def verify_post_handoff(document: dict[str, Any], *, operation_output_path: Path
         document.get("maintainer_reported_ci"),
     )
     transition.verify()
-    verify_live_source(document["new_capture"])
     policy = lifecycle_from_document(document["plan"]["review_lifecycle"])
     parent = require_run_control(policy.run_control)
     repository = Path(transition.before.repository_root).resolve()
@@ -6199,6 +6198,7 @@ def _verify_post_handoff_locked(document: dict[str, Any], transition: PostHandof
         return _replay_review_control(marker, request_identity)
     if reason is not None and not reason.startswith("repair-budget-exhausted"):
         raise ValueError(f"review stopped: {reason}")
+    verify_live_source(document["new_capture"])
     _events, statuses, head = read_execution_journal(
         journal, plan=_graph_plan(document["plan"]), source_state=_state(document, "source_state"), missing_ok=False
     )
@@ -6226,7 +6226,11 @@ def _verify_stopped_handoff(document: dict[str, Any], retained: dict[str, Any], 
         raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
     stopped_plan = _graph_plan(stopped["plan"])
     supplied = replace(_graph_plan(document["plan"]), review_lifecycle=stopped_plan.review_lifecycle)
-    if supplied != stopped_plan or _current_metadata_state(document) != _current_metadata_state(stopped):
+    if (
+        supplied != stopped_plan
+        or _state(document, "source_state") != _state(stopped, "source_state")
+        or _records(document, "external_metadata_transitions") != _records(stopped, "external_metadata_transitions")
+    ):
         msg = "post-handoff verification requires the plan and staging history of the authoritative stopped handoff"
         raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
     if "handoff_source_digests" in retained:
@@ -6661,9 +6665,19 @@ def _refresh_scoped_source_plan(plan: GraphPlan, capture: dict[str, Any]) -> Gra
 
 
 def _continuation_authorization(plan: GraphPlan, dispatch: dict[str, Any]) -> str:
-    """Use the verification generation's review-only grant even when replaying a parent's dispatch."""
-    generation = verify_run_control(plan.review_lifecycle.run_control)
-    return "review-only" if "verification_request" in generation else _required_text(dispatch, "authorization")
+    """A verification stays review-only across budget extensions until a new repair epoch issues fresh dispatches."""
+    policy = plan.review_lifecycle
+    binding = require_run_control(policy.run_control)
+    while True:
+        generation = verify_run_control(binding)
+        if policy.repairs_completed > generation["policy"]["repairs_completed"]:
+            break
+        if "verification_request" in generation:
+            return "review-only"
+        if generation["parent"] is None:
+            break
+        binding = replace(binding, generation=ControlReference.from_document(generation["parent"]))
+    return _required_text(dispatch, "authorization")
 
 
 def _resume_metadata(document: dict[str, Any], transition: MetadataTransition, *, verification_policy: ReviewLifecycle | None = None) -> dict[str, Any]:

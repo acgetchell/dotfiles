@@ -13,7 +13,7 @@ from review_graph_plan import plan_from_document
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git, _sparse_plan_document
 from test_support_review_graph_evidence import _execution_payload, _payload, _save
 from test_support_review_graph_handoffs import _delivery_report
-from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry, _control_args
+from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _baseline_planning_inputs, _compile_repair_fixture_entry, _control_args
 
 CHANGED_PATHS = ("state.rs", "LICENSE", "cliff.toml", ".codecov.yml")
 
@@ -100,6 +100,33 @@ def test_index_transition_keeps_findings_and_validation_history_until_rechecked(
     journal_before = Path(resumed["journal_path"]).read_bytes()
     _assert_historical_outcomes(_delivery_report(resumed, tmp_path / "report.json"), request["source_state"], content="unchanged")
     assert Path(resumed["journal_path"]).read_bytes() == journal_before
+
+
+def test_stopped_handoff_requires_the_retained_staging_chain(tmp_path: Path) -> None:
+    git, repository, request, _entries = _handoff(tmp_path)
+    _run_test_git(git, "-C", str(repository), "add", "state.rs")
+    staged = _scope_data(git, repository, "baseline", None, ())
+    resumed = runtime.resume_after_external_metadata({**request, "new_capture": staged})
+    stopped = runtime.review_control(
+        {**resumed["lifecycle_input"], "action": "begin-repair", "authorization": "review-and-fix", "artifact_store": str(tmp_path / "stop")},
+        _control_args(tmp_path, resumed),
+    )
+    (repository / "state.rs").write_bytes(b"pub fn corrected() {}\n")
+    verification = {
+        **stopped["lifecycle_input"],
+        "previous_capture": staged,
+        "new_capture": _scope_data(git, repository, "baseline", None, ()),
+        "journal_path": stopped["journal_path"],
+        "dispatches_path": stopped["dispatches_path"],
+        "artifact_store": str(tmp_path / "verified"),
+        "verification_request": "Verify the fix.",
+        "post_handoff_changes": "Corrected state.rs.",
+    }
+    (stage,) = stopped["lifecycle_input"]["external_metadata_transitions"]
+    unstage = {"before": stage["after"], "after": stage["before"]}
+    with pytest.raises(ValueError, match="staging history of the authoritative stopped handoff"):
+        runtime.verify_post_handoff({**verification, "external_metadata_transitions": [stage, unstage, stage]})
+    assert runtime.verify_post_handoff(verification)["transition_kind"] == "post-handoff-verification"
 
 
 @pytest.mark.parametrize("stop_action", [None, "begin-repair", "advance-after-mutation", "source-only-mutation"])
@@ -255,6 +282,9 @@ def test_verification_cli_retries_interrupted_result_publication(tmp_path: Path,
         with pytest.raises(KeyboardInterrupt):
             runtime.main(args)
     assert not output.exists()
+    (repository / "state.rs").write_bytes(b"pub fn later_edit() {}\n")
+    with pytest.raises(ValueError, match="already superseded"):
+        runtime.verify_post_handoff({**request, "verification_request": "Verify a different request."})
     assert runtime.main(args) == 0
     saved = output.read_bytes()
     assert json.loads(saved)["transition_kind"] == "post-handoff-verification"
@@ -349,11 +379,23 @@ def test_marker_temp_cleanup_failure_rolls_back_before_directory_commit(tmp_path
     assert json.loads(marker.read_bytes()) == {"schema_version": 1}
 
 
-def test_late_validation_uses_the_verification_child_grant(tmp_path: Path) -> None:
+@pytest.mark.parametrize("extend_budget", [False, True])
+def test_late_validation_uses_the_verification_child_grant(tmp_path: Path, *, extend_budget: bool) -> None:
     git, repository, request, parent = _handoff(tmp_path, authorization="review-and-fix")
     (repository / "LICENSE").write_text("Updated historical placeholder.\n")
     request.update(new_capture=_scope_data(git, repository, "baseline", None, ()), post_handoff_changes="Edited LICENSE.", verification_request="Verify.")
     result = runtime.verify_post_handoff(request)
+    if extend_budget:
+        result = runtime.review_control(
+            {
+                **result["lifecycle_input"],
+                "action": "extend-budget",
+                "additional_epochs": 1,
+                "user_authorization": "Allow one future repair.",
+                "artifact_store": str(tmp_path / "extended"),
+            },
+            _control_args(tmp_path, result),
+        )
     first = result["dispatch_set"]["dispatches"][0]
     assert first == parent[first["node_id"]]
     assert first["dispatch"]["authorization"] == "review-and-fix"
@@ -369,6 +411,55 @@ def test_late_validation_uses_the_verification_child_grant(tmp_path: Path) -> No
     }
     with pytest.raises(ValueError, match="review-only late validation cannot require post-remediation evidence"):
         runtime.reconcile_validation_requirements({**result["lifecycle_input"], "validation_requirements": [requirement]}, _control_args(tmp_path, result))
+
+
+def test_staging_after_explicit_repair_keeps_its_upgraded_grant(tmp_path: Path) -> None:
+    git, repository, template, before, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, _entries, dispatches = _materialize(tmp_path, before, plan, authorization="review-and-fix")
+    journal = tmp_path / "original.jsonl"
+    journal.touch()
+    (repository / "LICENSE").write_bytes(b"Updated placeholder.\n")
+    handoff_capture = _scope_data(git, repository, "baseline", None, ())
+    child = runtime.verify_post_handoff(
+        {
+            **lifecycle,
+            "previous_capture": before,
+            "new_capture": handoff_capture,
+            "dispatches_path": str(dispatches),
+            "journal_path": str(journal),
+            "artifact_store": str(tmp_path / "handoff"),
+            "post_handoff_changes": "Edited LICENSE.",
+            "verification_request": "Verify the edit.",
+        }
+    )
+    (repository / "tool.py").write_bytes(b"value = 3\n")
+    repair_capture = _scope_data(git, repository, "baseline", None, ())
+    repaired = runtime.advance_after_mutation(
+        {
+            **child["lifecycle_input"],
+            "previous_capture": handoff_capture,
+            "new_capture": repair_capture,
+            "planning_template": template,
+            "changed_paths": ["tool.py"],
+            "authorization_before": "review-only",
+            "authorization_after": "review-and-fix",
+            "repair_epoch": 1,
+            "artifact_store": str(tmp_path / "repair"),
+            "state_verification_command": "capture_scope.py --mode baseline",
+        }
+    )
+    _run_test_git(git, "-C", str(repository), "add", "tool.py")
+    resumed = runtime.resume_after_external_metadata(
+        {
+            **repaired["lifecycle_input"],
+            "previous_capture": repair_capture,
+            "new_capture": _scope_data(git, repository, "baseline", None, ()),
+            "dispatches_path": repaired["dispatches_path"],
+            "journal_path": repaired["journal_path"],
+            "artifact_store": str(tmp_path / "staged"),
+        }
+    )
+    assert {entry["dispatch"]["authorization"] for entry in resumed["dispatch_set"]["dispatches"]} == {"review-and-fix"}
 
 
 @pytest.mark.parametrize("during", ["packet-read", "child-sync"])

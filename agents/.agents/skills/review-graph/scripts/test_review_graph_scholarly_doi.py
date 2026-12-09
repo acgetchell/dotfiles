@@ -40,13 +40,14 @@ from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
 
 
 def _scholarly_fixture(
-    tmp_path: Path, *, mixed: bool = False, first_doi: str = "10.24033/rhm.30", adjacent: bool = False
+    tmp_path: Path, *, mixed: bool = False, first_doi: str = "10.24033/rhm.30", first_resolver_url: str | None = None, adjacent: bool = False
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Bind original and verified DOI records to a scholarly citation and its captured source."""
     original, verified, _software = _fixture(tmp_path)
     prefix, separator = ("- ", "\n") if adjacent else ("", "\n\n")
+    first_link = first_resolver_url or f"https://doi.org/{first_doi}"
     references = (
-        f"{prefix}Brezinski. La méthode de Cholesky. (2005). DOI: https://doi.org/{first_doi}{separator}"
+        f"{prefix}Brezinski. La méthode de Cholesky. (2005). DOI: {first_link}{separator}"
         f"{prefix}Golub, Van Loan. Matrix Computations. (2013). DOI: https://doi.org/10.56021/9781421407944\n"
     ).encode()
     if mixed:
@@ -92,7 +93,8 @@ def _scholarly_fixture(
                 "date_provenance": {"issued": resolved},
             }
         )
-        excerpt = f"{', '.join(authors)}. {title}. Publication year {local}. DOI {doi}."
+        printed_doi = first_resolver_url if doi == first_doi and first_resolver_url is not None else doi
+        excerpt = f"{', '.join(authors)}. {title}. Publication year {local}. DOI {printed_doi}."
         primary_path = tmp_path / f"primary-{line}.txt"
         primary_path.write_text(excerpt)
         occurrences.append(
@@ -263,7 +265,11 @@ def test_checker_output_reconciles_doi_digits_and_adjacent_items(tmp_path: Path,
 def test_escaped_inline_doi_reconciles_only_its_retained_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, style: str, punctuation: str, defect: str | None
 ) -> None:
-    original, _verified, resolution, capture = _scholarly_fixture(tmp_path, first_doi="10.1234/PaPer(Part)")
+    doi = "10.1234/PaPer(Part)"
+    encoded_punctuation = "".join(f"%{ord(char):02X}" for char in punctuation)
+    original, _verified, resolution, capture = _scholarly_fixture(
+        tmp_path, first_doi=doi + punctuation, first_resolver_url=f"https://doi.org/{doi}{encoded_punctuation}"
+    )
     rows = json.loads(Path(original["artifacts"][0]["path"]).read_bytes())
     prior = base64.b64decode(rows[0]["source"]["content_base64"]).decode()
     destination = r"https://doi.org/10.1234/PaPer\(Part\)" + punctuation

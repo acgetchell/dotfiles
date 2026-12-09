@@ -37,7 +37,8 @@ DOI_RESOLVER = r"(?ai:https?://(?:dx\.)?doi\.org/)"
 DOI_URL = re.compile(DOI_RESOLVER + r"([^\s?#]+)(?:[?#]\S*)?", re.IGNORECASE)
 _DOI_AUTOLINK = re.compile(r"<" + DOI_RESOLVER + r"([^<>\x00-\x20]+)>", re.IGNORECASE)
 DOI_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
-DISPLAYED_DOI = re.compile(r"(?<![\w/])(?:" + DOI_RESOLVER + r"(?P<path>\S+)|(?P<bare>10\.[0-9]{4,9}/\S+))")
+_DOI_PREFIX = r"10\.[0-9]{4,9}(?:\.[0-9]+)*/"
+DISPLAYED_DOI = re.compile(rf"(?<![\w/])(?:{DOI_RESOLVER}(?P<path>\S+)|(?P<bare>{_DOI_PREFIX}\S+))")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,13 +58,11 @@ class Doi:
         return self.name.translate(DOI_CASE)
 
     @classmethod
-    def parse(cls, raw: str, *, trim_punctuation: bool = False) -> Doi:
+    def parse(cls, raw: str) -> Doi:
         """Parse a raw DOI-ish string into a non-empty DOI label."""
         value = raw.strip()
         resolver = re.match(DOI_RESOLVER, value, flags=re.ASCII | re.IGNORECASE)
         value = value[resolver.end() :].partition("#")[0].partition("?")[0] if resolver else value.replace("%", "%25")
-        if trim_punctuation:
-            value = trim_raw_url_doi(value)
         if not value:
             msg = "DOI label was empty"
             raise ValueError(msg)
@@ -132,7 +131,8 @@ class SoftwareCitation:
     @classmethod
     def load(cls, path: Path) -> SoftwareCitation:
         """Parse only root software metadata, never preferred-citation/references."""
-        return cls.from_bytes(path.resolve(), path.read_bytes())
+        resolved = path.resolve()
+        return cls.from_bytes(resolved, resolved.read_bytes())
 
     @classmethod
     def from_bytes(cls, path: Path, content: bytes) -> SoftwareCitation:
@@ -144,6 +144,10 @@ class SoftwareCitation:
         title, doi = raw.get("title"), raw.get("doi")
         if not isinstance(title, str) or not identity_text(title) or not isinstance(doi, str):
             msg = "CITATION.cff requires a title and root DOI"
+            raise ValueError(msg)
+        root_doi = Doi.parse(doi)
+        if not re.fullmatch(_DOI_PREFIX + r"\S+", root_doi.name):
+            msg = "CITATION.cff requires a root DOI with a valid prefix and nonempty suffix"
             raise ValueError(msg)
         released = raw.get("date-released")
         if isinstance(released, str):
@@ -159,16 +163,11 @@ class SoftwareCitation:
         if any(not isinstance(name, str) or not identity_text(name) for name in names):
             msg = "CITATION.cff authors require family-names or entity names"
             raise ValueError(msg)
-        return cls(str(path), "sha256:" + sha256(content).hexdigest(), Doi.parse(doi), title, tuple(str(name) for name in names), str(released.year), content)
+        return cls(str(path), "sha256:" + sha256(content).hexdigest(), root_doi, title, tuple(str(name) for name in names), str(released.year), content)
 
     def to_json_object(self) -> dict[str, object]:
         """Expose the checked identity alongside its file digest."""
         return {"path": self.path, "digest": self.digest, "doi": self.doi.name, "title": self.title, "authors": list(self.authors), "year": self.year}
-
-
-def trim_raw_url_doi(value: str) -> str:
-    """Trim punctuation that commonly follows a raw DOI URL in prose."""
-    return value.rstrip(".,;")
 
 
 def trim_prose_doi(value: str) -> str:
@@ -194,7 +193,7 @@ def displayed_dois(text: str) -> Iterator[tuple[re.Match[str], Doi]]:
             doi = Doi.parse(match.group())
         except ValueError:
             continue
-        if re.match(r"10\.[0-9]{4,9}/.+", doi.name):
+        if re.match(_DOI_PREFIX + r".+", doi.name):
             yield match, doi
 
 
@@ -774,7 +773,7 @@ def publication_years(entry: str, doi: str) -> tuple[str, ...]:
     """Extract stated years while excluding DOI identifiers and URL destinations."""
     text = re.sub(re.escape(doi), "", entry, flags=re.IGNORECASE)
     text = re.sub(r"https?://[^\s<>]+", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\b10\.\d{4,9}/\S+", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b" + _DOI_PREFIX + r"\S+", "", text, flags=re.IGNORECASE)
     return tuple(sorted({match.group() for match in re.finditer(r"\b(?:1[0-9]{3}|2[0-9]{3})\b", text)}))
 
 
@@ -821,12 +820,12 @@ def _linked_dois(lines: list[str], parsed: tuple[ReferenceDefinition, ...]) -> t
 
     for link in links:
         if link.visible_label and (match := DOI_URL.fullmatch(link.destination)):
-            destination = trim_raw_url_doi(match[1])
+            destination = match[1]
             key = (Doi(destination).identity, link.line)
             conflicts.setdefault(key, []).extend(_label_conflicts(destination, link.text, link.text_line, parsed))
     for use in reference_uses(lines, parsed):
         if match := DOI_URL.match(use.destination):
-            destination = trim_raw_url_doi(match[1])
+            destination = match[1]
             inline_content.setdefault(use.line, []).append(match.group())
             key = (Doi(destination).identity, use.line)
             conflicts.setdefault(key, []).extend(_label_conflicts(destination, use.text, use.line, parsed))
@@ -884,7 +883,7 @@ def extract_inline_dois(
             for offset, label_line in enumerate(mask_images(link.text, parsed).split("\n")):
                 destinations.setdefault(link.text_line + offset, []).extend(raw_doi_urls(label_line))
         if link.visible_label:
-            destination = trim_raw_url_doi(match[1]) if match else None
+            destination = match[1] if match else None
             if (explicit := _explicit_doi_label(text, link.start, link.text, parsed, destination)) is not None:
                 destinations.setdefault(link.text_line, []).append(explicit)
     for link in sorted(links, key=lambda link: link.start, reverse=True):
@@ -914,7 +913,7 @@ def doi_occurrences(lines: list[str], parsed: tuple[ReferenceDefinition, ...]) -
         line_dois: dict[str, Doi] = {}
         for raw in candidates:
             try:
-                doi = Doi.parse(raw, trim_punctuation=True)
+                doi = Doi.parse(raw)
             except ValueError:
                 continue
             line_dois.setdefault(doi.identity, doi)
