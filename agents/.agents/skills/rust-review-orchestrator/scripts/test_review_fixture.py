@@ -90,6 +90,9 @@ def test_callback_probe_with_explicit_cargo_target(tmp_path: Path, monkeypatch: 
     [
         ("", "Expected one warmup_fixture rlib"),
         ("{malformed", "Expecting property name"),
+        ('{"reason":"compiler-artifact","target":null}', "Malformed Cargo compiler-artifact"),
+        ('{"reason":"compiler-artifact","target":{"name":"warmup_fixture"},"filenames":"one.rlib"}', "Malformed Cargo compiler-artifact"),
+        ('{"reason":"compiler-artifact","target":{"name":"warmup_fixture"},"filenames":["one.rlib",null]}', "Malformed Cargo compiler-artifact"),
         ('{"reason":"compiler-artifact","target":{"name":"warmup_fixture"},"filenames":["one.rlib","two.rlib"]}', "Expected one warmup_fixture rlib"),
     ],
 )

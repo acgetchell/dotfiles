@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
@@ -143,8 +144,42 @@ def _source_content(path: Path, *, gitlink: bytes | None, include_untracked: boo
     return kind, content
 
 
-def git_source_names(git: str, repository: Path, *, include_untracked: bool, timeout: int) -> list[bytes]:
-    """List unique Git filenames in byte order without decoding or quoting them."""
+@dataclass(frozen=True, slots=True)
+class GitSourcePath:
+    """A raw index name and its corresponding relative path on this host."""
+
+    name: bytes
+
+    def __post_init__(self) -> None:
+        """Require canonical relative components and keep repository metadata outside the inventory."""
+        if (
+            not self.name
+            or b"\0" in self.name
+            or any(part.lower() in {b"", b".", b"..", b".git"} for part in self.name.split(b"/"))
+            or self.relative.anchor
+            or (os.name == "nt" and b"\\" in self.name)
+        ):
+            msg = "Source identity unavailable; Git returned a noncanonical source path."
+            raise ValueError(msg)
+
+    @property
+    def relative(self) -> Path:
+        """Decode native filenames losslessly, including non-UTF-8 bytes on POSIX."""
+        return Path(os.fsdecode(self.name))
+
+    def in_checkout(self, repository: Path) -> Path:
+        """Reject a tracked directory replaced by a link before opening the selected file."""
+        path = repository
+        for part in self.relative.parts[:-1]:
+            path /= part
+            if path.is_symlink() or path.is_junction():
+                msg = "Source identity unavailable; a selected path crosses a linked directory."
+                raise ValueError(msg)
+        return path / self.relative.name
+
+
+def git_source_paths(git: str, repository: Path, *, include_untracked: bool, timeout: int) -> list[GitSourcePath]:
+    """Parse unique Git filenames in byte order before path consumers can access them."""
     listing = subprocess.run(  # noqa: S603 - fixed, read-only Git enumeration.
         [git, "ls-files", "--cached", *(["--others", "--exclude-standard"] if include_untracked else []), "-z"],
         check=True,
@@ -155,7 +190,7 @@ def git_source_names(git: str, repository: Path, *, include_untracked: bool, tim
     if listing and not listing.endswith(b"\0"):
         msg = "Source identity unavailable; Git file listing is incomplete."
         raise ValueError(msg)
-    return sorted(set(listing.split(b"\0")) - {b""})
+    return [GitSourcePath(name) for name in sorted(set(listing.split(b"\0")[:-1]))]
 
 
 def source_identity(repository: Path | None = None, *, include_untracked: bool = True) -> SourceIdentity:
@@ -166,7 +201,7 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
         msg = "Source identity unavailable; Git is required."
         raise ValueError(msg)
     try:
-        names = git_source_names(git, repository, include_untracked=include_untracked, timeout=10)
+        entries = git_source_paths(git, repository, include_untracked=include_untracked, timeout=10)
         head = subprocess.run(  # noqa: S603 - read HEAD from the same checkout as the file enumeration.
             [git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10, cwd=repository
         )
@@ -174,15 +209,15 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
     except OSError, subprocess.SubprocessError:
         msg = "Source identity unavailable; Git file enumeration or HEAD read failed."
         raise ValueError(msg) from None
-    commit = head.stdout.strip()
-    if not commit or commit == "unavailable":
+    commit = head.stdout.removesuffix("\n")
+    if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) is None:
         msg = "Source identity unavailable; Git HEAD could not be read."
         raise ValueError(msg)
     digest = hashlib.sha256(b"dotfiles/linux-source/v2\0")
-    for name in names:
-        path = repository / os.fsdecode(name)
-        digest.update(name + b"\0")
-        kind, content = _source_content(path, gitlink=gitlinks.get(name), include_untracked=include_untracked)
+    for entry in entries:
+        path = entry.in_checkout(repository)
+        digest.update(entry.name + b"\0")
+        kind, content = _source_content(path, gitlink=gitlinks.get(entry.name), include_untracked=include_untracked)
         digest.update(kind + b"\0" + str(len(content)).encode() + b"\0" + content)
     return {"commit": commit, "content_digest": f"sha256:{digest.hexdigest()}"}
 
@@ -246,7 +281,11 @@ def inventory() -> EnvironmentInventory:
         if sysroot.is_absolute():
             bundled = command_output([str(sysroot / "bin/cargo"), "--version"])
     cargo = bundled.split()
-    expected.update(rustc=rust_version, cargo=cargo[1] if len(cargo) >= 2 and cargo[0] == "cargo" else "unavailable")
+    cargo_version = cargo[1] if len(cargo) >= 2 and cargo[0] == "cargo" else ""
+    expected.update(
+        rustc=rust_version,
+        cargo=cargo_version if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", cargo_version) else "unavailable",
+    )
     just = shutil.which("just")
     for name in ("just", "dprint", "rumdl"):
         expected[name] = command_output([just, "--evaluate", f"{name}_version"]) if just is not None else "unavailable"
@@ -255,12 +294,9 @@ def inventory() -> EnvironmentInventory:
         executable = shutil.which(name)
         lines = command_output([executable, "--version"]).splitlines() if executable is not None else []
         identity = next(iter(lines), "unavailable")
-        match = re.search(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", identity)
-        pin_matches = name not in expected or bool(match and match.group() == expected[name])
-        if name == "rustc":
-            pin_matches = identity.split()[:2] == [name, rust_version]
-        elif name == "cargo":
-            pin_matches = expected[name] != "unavailable" and match is not None and identity == bundled
+        pin_matches = name not in expected or (expected[name] != "unavailable" and identity.split()[:2] == [name, expected[name]])
+        if name == "cargo":
+            pin_matches = pin_matches and identity == bundled
         tools[name] = {
             "executable": executable,
             "identity": identity,

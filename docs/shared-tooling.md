@@ -1,7 +1,7 @@
 # Shared tooling adoption
 
-Dotfiles pins version 0.3.5 of the published [research-repo-tools](https://pypi.org/project/research-repo-tools/)
-package for shared tooling. This repo owns policy, machine provisioning, fixtures,
+Dotfiles selects the published [research-repo-tools](https://pypi.org/project/research-repo-tools/)
+release in [dependency-sources.toml](../dependency-sources.toml). This repo owns policy, machine provisioning, fixtures,
 and skill protocols. See the [upstream repository](https://github.com/acgetchell/research-repo-tools).
 
 ## Evolving the shared boundary
@@ -24,7 +24,7 @@ files. The cloud startup launcher also fingerprints source while restoring a
 missing project environment. It runs on the base interpreter, so the shared
 Linux and cloud fingerprint implementation uses the standard library. It binds
 the parent index's gitlinks and the contents of checked-out submodules. The
-[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.5/docs/files-api.md#native-path-observations)
+[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/files-api.md#native-path-observations)
 requires an installed package and leaves Git and submodule selection to the caller.
 The review graph's native Git-object identities and
 reuse policy remain its own protocol contract.
@@ -46,7 +46,7 @@ reuse policy remain its own protocol contract.
 | Notebooks | Published inspection/advice/lint/cleanup/execution in the Jupyter skill; its consumer template prohibits dependency installs inside cells |
 | Reviews | Shared opt-in CodeRabbit wrapper defaults to verified `origin/main`; no review is sent merely by running CI |
 | Review-graph helpers | Public exact-byte hashing, subprocess, and index-preserving status/diff APIs; graph serialization and immutable publication retain their protocol contracts |
-| Dependabot | SHA-pinned v0.3.5 reusable workflow, byte-identical to the previously reviewed workflow. See [the rollout guide](../.github/DEPENDABOT.md). |
+| Dependabot | Reusable workflow pinned to the commit for the selected RRT release. See [the rollout guide](../.github/DEPENDABOT.md). |
 
 ## Python authority and upgrades
 
@@ -76,21 +76,21 @@ The installed release supplies its Python requirement and development minor.
 Ruff and ty have no duplicated Python target pins. CI reads the selector; the
 host's unversioned Homebrew Python is independent of the uv project environment.
 
-Run these commands to adopt a specific RRT release and its Python and Rust pins.
+To upgrade RRT, change `[sources.tooling].version` in
+[dependency-sources.toml](../dependency-sources.toml), then run:
 
 ```sh
-just shared-python-plan VERSION
-just shared-python-update VERSION
-# Set [sources.tooling].version in dependency-sources.toml to VERSION.
+just shared-python-plan
+just shared-python-update
 just ci
 just security
 ```
 
-Preview resolves a temporary candidate and may download packages or Python.
-Apply updates all direct shared-package pins, both Python mirrors, the Rust
-channel, the lockfile, and the environment with upstream's recovery protocol. It runs outside the old
-environment, so upgrading to Python 3.15 does not require editing dotfiles'
-Python literals by hand. Review the resulting diff.
+Preview resolves the selected release in an isolated environment. Apply updates
+the dependency pins, lockfile, Python and Rust toolchains, standalone skill
+helper, versioned documentation links and Dependabot workflow commit. Both
+recipes also accept an explicit version. A successful explicit update records
+that version in the supplier policy.
 
 The v0.1.9 adoption sets Python 3.15 as the floor. `just python-check` uses
 the published `python check` pipeline: one complete inventory, then format,
@@ -100,8 +100,8 @@ scope to preserve deliberately invalid Semgrep fixtures.
 
 Native scan recipes and the shared fixture runner use the root Python 3.15
 environment. The root dev group requests `research-repo-tools[semgrep]`
-and carries the published compatibility constraints, including Windows pywin32,
-patched MCP, and the consistent OpenTelemetry family. The tooling-only group
+and carries the five published Semgrep overrides for jsonschema, MCP, Windows
+pywin32, tomli, and wcmatch. Semgrep supplies its OpenTelemetry requirements. The tooling-only group
 keeps the base package. The scanner installation requires a wheel because the
 source distribution lacks the native engine. The shared package pins
 `rust-just` to the version in `just_version`. A consumer test checks both
@@ -124,8 +124,8 @@ and `just shared-python-update VERSION` applies it. Linux `just update`
 provisions the committed compiler after pulling these changes. Dotfiles owns
 the Rust profile and any requested components or targets.
 
-The same dependency update advances root development pins. Dotfiles owns its Ruff, ty and
-pytest pins, which are newer than the v0.3.5 optional `python-tools` profile.
+The same dependency update advances the Ruff, ty and pytest versions declared
+in the root development group.
 New managed review helpers use the locked versions in a fresh directory. Notebook skill
 assets are consumer templates and are never synchronized as projects.
 `just python-sync` restores the locked environment. Native scan recipes and shared
@@ -141,7 +141,7 @@ The obsolete override-detection preflight has been removed. Each successful
 project update remains applied if a later project fails; inspect the diff and
 retry the same recipe after resolving the failure.
 
-The v0.3.5 updater skips the generated `.uv-cache/` and
+The updater skips the generated `.uv-cache/` and
 `.research-repo-tools/` directories during supplier adoption. Ordinary
 updates can use `just update-python-dependencies` with those caches in place.
 
@@ -171,7 +171,7 @@ blanket `persist-credentials: false` policy, which remains in Semgrep. The share
 allowlist command covers reusable-workflow calls independently of zizmor's
 `forbidden-uses` audit.
 
-`just actions-check` invokes the installed v0.3.5 checker with no environment sync,
+`just actions-check` invokes the installed checker with no environment sync,
 Python download, or network access. `.github/action-updates.toml` requires the
 `astral-sh/setup-uv` full SHAs and version comments in CI and zizmor to match.
 Both shared Actions checks scan `actions_inputs = .github/workflows`, matching
@@ -181,11 +181,8 @@ deliberately selects no competing updater or explicit version tag. Add any futur
 composite metadata paths to the checker scope and approval policy together.
 
 The macOS update includes the supplier check. Linux profile updates restore the
-checked-in lock. The reusable approval
-workflow is an independent SHA-pinned dependency. Its v0.3.5 workflow blob
-`23a810c620d0692b28c9bc535e3be699364ffcdb` matches the v0.3.1 blob, preserving
-the approval behavior on this upgrade. Required checks and reviews still gate
-merge; local validation does not establish hosted acceptance for the new pin.
+checked-in lock. The approval job records the full Git commit resolved from the
+selected RRT release tag. Review any upstream workflow changes when that pin moves.
 
 The published checker replaces `scripts/check_workflow_allowlist.py` as part of
 [dotfiles #105](https://github.com/acgetchell/dotfiles/issues/105). Generic YAML
@@ -193,8 +190,7 @@ parsing and malformed-policy regressions live in the
 [upstream Actions tests](https://github.com/acgetchell/research-repo-tools/blob/v0.2.3/tests/dependencies/test_actions.py).
 Dotfiles retains installed-package consumer tests for its actual workflows,
 unapproved action and reusable-call mutations with file/line diagnostics,
-committed policy authority, and recipe/CI wiring. The shared Dependabot workflow's
-commit pin is independent of the Python package migration.
+committed policy authority, and recipe/CI wiring. The shared Dependabot workflow uses the same release as the Python package.
 
 Semgrep retains version-comment, locked-command, explicit checkout, bootstrap,
 portability, safe skill YAML loading, selective Python runtime settings, and

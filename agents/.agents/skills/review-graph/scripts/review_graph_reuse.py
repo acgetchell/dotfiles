@@ -3,14 +3,14 @@
 import base64
 import re
 from dataclasses import asdict, dataclass, field as dataclass_field
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath
 from typing import Any, Literal, override
 
 from research_repo_tools.evidence import sha256
 from review_graph_artifact_read import ArtifactRead  # noqa: TC002 - serialized dataclass annotations remain available at runtime.
 from review_graph_discovery import SourceDiscovery  # noqa: TC002 - keep saved dataclass annotations available for runtime consumers.
-from review_graph_git_objects import GitPathIdentity, git_object_id, source_tree_id
-from review_graph_integrity import canonical_json
+from review_graph_git_objects import CaptureMode, GitPathIdentity, git_object_id, source_tree_id
+from review_graph_integrity import canonical_json, changed_identity_keys
 from review_graph_read_provenance import verify_runtime_inputs
 from review_graph_results import EvaluationBoundaryError, RejectionKind
 
@@ -48,13 +48,21 @@ def _repository_path(path: str) -> bool:
     )
 
 
+def repository_relative_read_path(path: str, root: PurePath | None) -> str:
+    """Use the capture's spelling for absolute reads inside its repository."""
+    candidate = PurePosixPath(path)
+    if root is not None and candidate.is_absolute() and candidate.is_relative_to(root):
+        return candidate.relative_to(root).as_posix()
+    return path
+
+
 @dataclass(frozen=True)
 class ReviewSourceSnapshot:
     """A capture whose repository fingerprint commits to its path identities."""
 
     repository_state_format: str
     repository_root: str
-    capture_mode: str
+    capture_mode: CaptureMode
     head: str
     branch: str | None
     base_ref: str | None
@@ -67,6 +75,10 @@ class ReviewSourceSnapshot:
     index_fingerprint: str
     repository_path_fingerprints: tuple[tuple[str, str], ...]
     repository_symlink_paths: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        """Restore the closed capture mode from its existing JSON spelling."""
+        object.__setattr__(self, "capture_mode", CaptureMode(self.capture_mode))
 
     @property
     def repository_selection_paths(self) -> tuple[str, ...] | None:
@@ -158,6 +170,14 @@ class StagedIndexSnapshot(WorktreeSelectionSnapshot):
     staged_index_base64: str = ""
 
     @override
+    def __post_init__(self) -> None:
+        """Keep retained index records bound to a staged selection across replacements."""
+        super().__post_init__()
+        if self.capture_mode is not CaptureMode.STAGED or not isinstance(self.staged_index_base64, str):
+            msg = "retained index requires a staged selection and base64-encoded stage records"
+            raise ValueError(msg)
+
+    @override
     def retained_index(self) -> bytes:
         entries = base64.b64decode(self.staged_index_base64, validate=True)
         if sha256(entries) != self.index_fingerprint:
@@ -209,7 +229,7 @@ def _snapshot_with_selection(fields: dict[str, Any]) -> ReviewSourceSnapshot:
     if selected is not None:
         fields["repository_selection_paths"] = tuple(selected)
     if "staged_index_base64" in fields:
-        if fields["capture_mode"] != "staged" or selected is None or not isinstance(fields["staged_index_base64"], str):
+        if selected is None:
             msg = "retained index requires a staged selection and base64-encoded stage records"
             raise ValueError(msg)
         constructor = StagedIndexSnapshot
@@ -277,9 +297,6 @@ class ExternalMetadataTransition(_TransitionEndpoints):
         """Permit branch/index metadata changes with identical source and comparison."""
         self.before.verify()
         self.after.verify()
-        if self.before.capture_mode not in {"baseline", "worktree", "branch", "staged"}:
-            msg = "external metadata resume requires a supported captured scope"
-            raise ValueError(msg)
         before, after = asdict(self.before), asdict(self.after)
         for field in ("branch", "index_fingerprint", "repository_state_fingerprint"):
             before.pop(field)
@@ -318,7 +335,7 @@ class ScopedSourceChange(_TransitionEndpoints):
             msg = "external source continuation requires unchanged Git and review selection; replan changed inputs: " + ", ".join(changed_fields)
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
         before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
-        changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+        changed = changed_identity_keys(before, after)
         if not changed or not changed <= set(self.before.captured_scope_paths):
             msg = "external source continuation requires changed content entirely inside the captured scope"
             raise ValueError(msg)
@@ -431,7 +448,7 @@ class ObservedSourceTransition(_TransitionEndpoints):
             msg = "observed source bridge requires unchanged Git, scope and proven selection"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
         before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
-        changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+        changed = changed_identity_keys(before, after)
         if not changed or not changed <= set(self.before.captured_scope_paths):
             msg = "observed source bridge requires changed content entirely inside the saved scope"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
@@ -468,7 +485,7 @@ class InterleavedRepairTransition(_TransitionEndpoints):
             msg = "interleaved repair requires an observed index change; use the ordinary repair continuation"
             raise ValueError(msg)
         before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
-        changed = tuple(sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path)))
+        changed = tuple(sorted(changed_identity_keys(before, after)))
         if not changed or changed != self.repair_paths or not set(changed) <= set(self.before.captured_scope_paths):
             msg = "interleaved repair requires exact attributed repair_paths entirely inside the unchanged scope"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
@@ -712,7 +729,7 @@ def verify_reuse_inputs(  # noqa: C901 - fail-closed source, metadata, instructi
     if instruction_delta_paths.intersection(inputs.owned_paths):
         msg = "instruction reconciliation cannot waive changed owned source"
         raise ValueError(msg)
-    changed_instructions = {path for path in old_instructions.keys() | new_instructions.keys() if old_instructions.get(path) != new_instructions.get(path)}
+    changed_instructions = changed_identity_keys(old_instructions, new_instructions)
     allowed_instructions = {str(root / path) for path in instruction_delta_paths}
     paths = {*inputs.owned_paths, *inputs.inspected_paths, *inputs.nearby_contract_owners, *inputs.command_read_paths, *inputs.inherited_dependency_paths}
     for binding in inputs.runtime_inputs:
@@ -721,7 +738,7 @@ def verify_reuse_inputs(  # noqa: C901 - fail-closed source, metadata, instructi
         except (OSError, ValueError) as error:
             raise ReuseInputError([{"path": binding[0], "classification": "invalid-frozen-runtime-binding"}]) from error
     paths.difference_update(path for path, _digest in inputs.runtime_inputs)
-    paths = {str(PurePosixPath(path).relative_to(root)) if PurePosixPath(path).is_relative_to(root) else path for path in paths}
+    paths = {repository_relative_read_path(path, root) for path in paths}
     for path, _digest_value in inputs.instruction_digests:
         instruction = PurePosixPath(path)
         if instruction.is_relative_to(root):

@@ -292,13 +292,23 @@ def require_schema(value: object, schema_path: Path, *, allow_legacy_duplicates:
         raise SchemaValidationError(str(schema.get("$id", schema_path)), diagnostics)
 
 
-def require_schema_definition(value: object, schema_path: Path, definition_name: str) -> None:
-    """Validate against one named definition in a published schema bundle."""
+def require_schema_definition(value: object, schema_path: Path, definition_name: str, *, omit_context: frozenset[str] = frozenset()) -> None:
+    """Validate a named wire shape, optionally omitting transient request context on restore."""
     root = load_schema(schema_path)
     definitions = root.get("$defs")
     if not isinstance(definitions, dict) or not isinstance(definitions.get(definition_name), dict):
         msg = f"schema definition does not exist: {schema_path}#/$defs/{definition_name}"
         raise TypeError(msg)
+    if omit_context:
+        definition = definitions[definition_name]
+        definitions = {
+            **definitions,
+            definition_name: {
+                **definition,
+                "properties": {key: spec for key, spec in definition["properties"].items() if key not in omit_context},
+                "required": [key for key in definition["required"] if key not in omit_context],
+            },
+        }
     schema = {"$defs": definitions, "$id": f"{root.get('$id', schema_path)}#/$defs/{definition_name}", "$ref": f"#/$defs/{definition_name}"}
     diagnostics = schema_diagnostics(value, schema)
     if diagnostics:

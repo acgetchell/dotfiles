@@ -1,6 +1,5 @@
 """Proof and reconciliation for the optional authorized commit/CI handoff."""
 
-import json
 import re
 import shlex
 import shutil
@@ -12,6 +11,7 @@ from capture_scope import _run_git, _scope_data, _status, committed_tree_entries
 from review_graph_git import _source_discovery_command, fixed_branch_comparison, metadata_audit_blockers
 from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
+from review_graph_results import parse_json_object, parse_json_value
 from review_graph_reuse import CommitHandoffTransition, source_snapshot
 from review_graph_schema import require_schema_definition
 from review_graph_validation import VerifiedValidationRecord
@@ -30,13 +30,14 @@ def verify_commit_transition(transition: CommitHandoffTransition) -> None:
     retained = {}
     for item in proof["preserved_files"]:
         path = Path(item["path"])
-        if path.resolve() != path or path.is_symlink() or not path.is_file() or digest_bytes(path.read_bytes()) != item["digest"]:
+        content = path.read_bytes() if path.resolve() == path and path.is_file() else None
+        if content is None or digest_bytes(content) != item["digest"]:
             msg = f"commit handoff history missing or changed: {path}"
             raise ValueError(msg)
         if path.name in retained:
             msg = f"commit handoff history has a duplicate name: {path.name}"
             raise ValueError(msg)
-        retained[path.name] = path.read_bytes()
+        retained[path.name] = content
     declarations = _history_object(retained, "reconciliation.json")
     if any(proof[key] != declarations.get(key) for key in ("authorization", "native_ci")):
         msg = "commit handoff policy differs from immutable reconciliation history"
@@ -68,7 +69,7 @@ def _history_object(retained: dict[str, bytes], name: str) -> dict[str, Any]:
     if name not in retained:
         msg = f"commit handoff history is missing {name}"
         raise ValueError(msg)
-    return _history_mapping(json.loads(retained[name]), name)
+    return _history_mapping(parse_json_value(retained[name]), name)
 
 
 def _history_record(retained: dict[str, bytes], name: str) -> dict[str, Any]:
@@ -338,8 +339,9 @@ def history_files(document: dict[str, Any], sources: dict[str, dict[str, Any]]) 
         {key: document.get(key, {}) for key in ("authorization", "validation_records", "independent_reviews", "native_ci", "external_metadata_transitions")}
     ).encode()
     for node_id, source in sources.items():
-        metadata = json.loads(Path(source["metadata_path"]).read_bytes())
+        metadata_bytes = Path(source["metadata_path"]).read_bytes()
+        metadata = parse_json_object(metadata_bytes)
         for key, path in {**source, "worker_payload_path": metadata.get("worker_payload_path")}.items():
             if path:
-                result[f"{node_id}.{key}"] = Path(path).read_bytes()
+                result[f"{node_id}.{key}"] = metadata_bytes if key == "metadata_path" else Path(path).read_bytes()
     return result

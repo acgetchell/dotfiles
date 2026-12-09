@@ -1,21 +1,43 @@
 """Report hosted results separately from coverage of the delivered source."""
 
-import re
 import shutil
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from capture_scope import _run_git, committed_path_identities
 from research_repo_tools.process import ExecutableNotFoundError
+from review_graph_integrity import GIT_OBJECT_ID_RE
 
 if TYPE_CHECKING:
     from review_graph_reuse import ReviewSourceSnapshot
 
 
+@dataclass(frozen=True, slots=True)
+class _TestedTree:
+    head_sha: str
+    git_tree_id: str
+
+    @classmethod
+    def resolve(cls, git: str, repository: Path, head: str) -> _TestedTree | None:
+        if GIT_OBJECT_ID_RE.fullmatch(head) is None:
+            return None
+        try:
+            output = _run_git(git, repository, ("rev-parse", "--verify", head + "^{tree}"))
+            tree = output.removesuffix(b"\r\n") if output.endswith(b"\r\n") else output.removesuffix(b"\n")
+            oid = tree.decode("ascii")
+        except ExecutableNotFoundError, OSError, RuntimeError, UnicodeDecodeError:
+            return None
+        if len(oid) != len(head) or GIT_OBJECT_ID_RE.fullmatch(oid) is None:
+            return None
+        algorithm = "sha1" if len(head) == 40 else "sha256"
+        return cls(head, f"git:{algorithm}:tree:{oid}")
+
+
 def _matches_committed_source(git: str, snapshot: ReviewSourceSnapshot, tree_id: str) -> bool:
     """Compare opaque gitlinks against clean committed identities when needed."""
-    if snapshot.git_tree_id is not None:
-        return snapshot.git_tree_id == tree_id
+    if (captured_tree_id := snapshot.git_tree_id) is not None:
+        return captured_tree_id == tree_id
     committed = committed_path_identities(git, Path(snapshot.repository_root), snapshot.head)
     return committed == {path: identity for path, identity in snapshot.repository_path_fingerprints if identity != "absent"}
 
@@ -30,18 +52,10 @@ def hosted_coverage(record: dict[str, Any], snapshot: ReviewSourceSnapshot | Non
         snapshot.verify()
         git = shutil.which("git")
         if git is not None:
-            for head in heads:
-                if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) is None:
-                    continue
-                try:
-                    tree = _run_git(git, Path(snapshot.repository_root), ("rev-parse", "--verify", head + "^{tree}")).decode().strip()
-                except ExecutableNotFoundError, OSError, RuntimeError:
-                    continue
-                algorithm = "sha1" if len(head) == 40 else "sha256"
-                identities.append({"head_sha": head, "git_tree_id": f"git:{algorithm}:tree:{tree}"})
+            identities = [tree for head in heads if (tree := _TestedTree.resolve(git, Path(snapshot.repository_root), head)) is not None]
             if heads == [snapshot.head] and len(identities) == 1:
                 try:
-                    covers_current = _matches_committed_source(git, snapshot, identities[0]["git_tree_id"])
+                    covers_current = _matches_committed_source(git, snapshot, identities[0].git_tree_id)
                 except ExecutableNotFoundError, OSError, RuntimeError:
                     covers_current = False  # Unavailable committed identities cannot establish coverage.
     succeeded = all(item["conclusion"] == "success" for item in results) and record.get("status") in {"passed", "reused"}
@@ -53,7 +67,7 @@ def hosted_coverage(record: dict[str, Any], snapshot: ReviewSourceSnapshot | Non
         "tested_targets": sorted({item["target"] for item in results}),
         "results": results,
         "limitations": record.get("limitations", []),
-        "covered_source_identity": identities,
+        "covered_source_identity": [asdict(tree) for tree in identities],
         "delivered_source_state": list(snapshot.source_state) if snapshot is not None else None,
         "coverage_status": "current-source" if covers_current else "committed-baseline-only" if identities else "unverified",
         "delivered_source_status": ("passed" if succeeded else "failed") if covers_current else "pending",

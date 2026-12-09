@@ -10,11 +10,6 @@ resolution-markers = [
 overrides = [
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "mcp", specifier = "==1.30.0" },
-    { name = "opentelemetry-api", specifier = "==1.45.2" },
-    { name = "opentelemetry-exporter-otlp-proto-http", specifier = "==1.45.2" },
-    { name = "opentelemetry-instrumentation-requests", specifier = "==0.66b2" },
-    { name = "opentelemetry-instrumentation-threading", specifier = "==0.66b2" },
-    { name = "opentelemetry-sdk", specifier = "==1.45.2" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = "==312" },
     { name = "tomli", specifier = "==2.5.0" },
     { name = "wcmatch", specifier = "==11.2" },

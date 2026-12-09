@@ -118,6 +118,7 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
     repository.mkdir()
     environment = {key: value for key, value in os.environ.items() if not key.startswith(("UV_", "PYTHON")) and key not in SELECTORS}
     python = _editable(repository, environment)
+    (repository / "dependency-sources.toml").write_text(f'[sources.tooling]\npackage = "research-repo-tools"\nversion = "{VERSION}"\n')
     wheel = _wheel(tmp_path / "wheelhouse")
     skills = _skills(tmp_path / "skills")
     destination = tmp_path / "runtime"
@@ -191,6 +192,10 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
     assert Path(origin["package"]).is_relative_to(Path(origin["prefix"]))
     assert origin["version"] == origin["helper_version"] == VERSION
     frozen_script = destination / "skills/review-graph/scripts/capture_scope.py"
+    for scripts in (skills / "review-graph/scripts", frozen_script.parent):
+        pin = _run([str(python), "-I", "-S", str(scripts / "review_graph_environment.py"), "--print-helper-version"], repository, environment)
+        assert pin.returncode == 0, pin.stderr
+        assert pin.stdout.splitlines() == [STANDALONE_HELPER_VERSION]
     retained = _run([str(helper), "-E", "-s", str(frozen_script)], repository, environment)
     assert retained.returncode == 0, retained.stderr
     output = json.loads(retained.stdout)
@@ -305,10 +310,11 @@ def test_documented_helper_matches_dependency_policy_and_all_runtime_imports() -
         item for group in ("dev", "tooling") for item in policy["dependency-groups"][group] if isinstance(item, str) and item.startswith("research-repo-tools")
     ]
     assert pins
-    assert all(pin.endswith("==" + version("research-repo-tools")) for pin in pins)
+    assert version("research-repo-tools") == STANDALONE_HELPER_VERSION
+    assert all(pin.endswith("==" + STANDALONE_HELPER_VERSION) for pin in pins)
     guide = (SCRIPTS.parent / "references/python-environment.md").read_text()
-    assert set(re.findall(r"research-repo-tools==([\d.]+)", guide)) == {STANDALONE_HELPER_VERSION}
-    assert set(re.findall(r"--helper-version ([\d.]+)", guide)) == {STANDALONE_HELPER_VERSION}
+    assert set(re.findall(r"research-repo-tools==([^\s`'\"\\]+)", guide)) == {"$RRT_VERSION"}
+    assert set(re.findall(r"--helper-version ([^\s\\]+)", guide)) == {'"$RRT_VERSION"'}
     for path in SCRIPTS.glob("*.py"):
         if path.name.startswith("test"):
             continue
@@ -327,7 +333,7 @@ def _assert_markdown_pin(python: Path, repository: Path, environment: dict[str, 
         "--repository",
         str(repository),
         "--helper-version",
-        version("research-repo-tools"),
+        STANDALONE_HELPER_VERSION,
         "--markdown-version",
     ]
     wrong = _run([*probe, "0.0.0"], repository, environment)
@@ -395,7 +401,7 @@ def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path:
             "-s",
             str(SCRIPTS / "review_graph_bootstrap.py"),
             "--helper-version",
-            version("research-repo-tools"),
+            STANDALONE_HELPER_VERSION,
             "--capture",
             str(capture),
             "--input",
@@ -409,7 +415,7 @@ def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path:
     assert result.returncode == 0, result.stderr
     bundle = json.loads(output.read_bytes())
     origin = json.loads((Path(bundle["runtime_snapshot"]["path"]).parent / ORIGIN_FILE).read_bytes())
-    assert origin["version"] == version("research-repo-tools")
+    assert origin["version"] == STANDALONE_HELPER_VERSION
     assert origin["executable"] == str(python)
     dispatched = _run(json.loads(result.stdout)["next_command"], repository, environment)
     assert dispatched.returncode == 0, dispatched.stderr

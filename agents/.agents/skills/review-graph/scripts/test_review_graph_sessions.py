@@ -7,7 +7,7 @@ import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import review_graph_runtime as runtime
@@ -40,6 +40,15 @@ def test_runtime_reference_rejects_ambiguous_manifest_path(tmp_path: Path) -> No
     path.write_text('{"path":"/first","path":"/second","digest":"sha256:' + "a" * 64 + '"}')
     with pytest.raises(ValueError, match="duplicate field 'path'"):
         session._read_reference(path)
+
+
+def test_runtime_manifest_requires_parsed_interpreter_and_usable_paths() -> None:
+    digest = "sha256:" + "a" * 64
+    raw: Any = {"path": "/python", "digest": digest, "version": "3.15"}
+    with pytest.raises(TypeError, match="interpreter identity"):
+        session.RuntimeManifest(raw, (("worker.py", digest),))
+    with pytest.raises(ValueError, match="canonical relative path"):
+        session.RuntimeManifest.parse({"format": "review-graph-runtime-v1", "interpreter": raw, "files": {"bad\0name": digest}})
 
 
 def test_bootstrap_freezes_resources_and_recovers_signed_dispatch_publication(tmp_path: Path) -> None:  # noqa: PLR0915 - frozen recovery through capture, publication and final proof.

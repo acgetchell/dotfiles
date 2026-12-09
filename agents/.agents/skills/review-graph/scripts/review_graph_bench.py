@@ -71,7 +71,7 @@ def benchmark_identity(command: str) -> BenchmarkCommand | None:  # noqa: C901
         word = arguments[cursor]
         if word in {"--bench", "--features", "-F"}:
             cursor += 1
-            if cursor == len(arguments):
+            if cursor == len(arguments) or arguments[cursor].startswith("-"):
                 return None
             value = arguments[cursor]
             if word == "--bench":
@@ -100,12 +100,26 @@ def _has_recipe_attributes(lines: list[str], index: int) -> bool:
     return preceding >= 0 and lines[preceding].lstrip().startswith("[")
 
 
-def benchmark_recipes(repository: Path) -> dict[str, tuple[str, str]]:
+@dataclass(frozen=True, slots=True)
+class _VariadicParameter:
+    name: str
+    required: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkRecipe:
+    """A literal Just recipe with its optional argument-forwarding parameter."""
+
+    command: str
+    parameter: _VariadicParameter | None = None
+
+
+def benchmark_recipes(repository: Path) -> dict[str, BenchmarkRecipe]:
     """Recognize literal commands only where Just execution context is understood."""
     path = repository / "justfile"
     if not path.is_file():
         return {}
-    recipes: dict[str, tuple[str, str]] = {}
+    recipes: dict[str, BenchmarkRecipe] = {}
     lines = path.read_text(encoding="utf-8").splitlines()
     if any(
         re.match(r"^(?:set|export|unexport|import|mod)\b", line) and not re.fullmatch(r"set\s+quiet(?:\s*:=\s*(?:true|false))?\s*(?:#.*)?", line)
@@ -113,7 +127,7 @@ def benchmark_recipes(repository: Path) -> dict[str, tuple[str, str]]:
     ):
         return {}  # Global settings, exports, and imported recipes can change execution.
     for index, line in enumerate(lines):
-        match = re.fullmatch(r"(bench-[\w-]+)(?:\s+([*+]\w+))?:\s*", line)
+        match = re.fullmatch(r"(bench-[\w-]+)(?:\s+([*+])(\w+))?:\s*", line)
         if match is None:
             continue
         if _has_recipe_attributes(lines, index) or (index + 1 < len(lines) and lines[index + 1].lstrip().startswith("#!")):
@@ -125,23 +139,22 @@ def benchmark_recipes(repository: Path) -> dict[str, tuple[str, str]]:
             if following.strip() and not following.lstrip().startswith("#"):
                 body.append(following.strip().removeprefix("@"))
         if len(body) == 1:
-            recipes[match[1]] = (body[0], match[2] or "")
+            recipes[match[1]] = BenchmarkRecipe(body[0], _VariadicParameter(match[3], required=match[2] == "+") if match[2] else None)
     return recipes
 
 
-def equivalent_recipe(requested: BenchmarkCommand, recipe: tuple[str, str], name: str) -> str | None:
+def equivalent_recipe(requested: BenchmarkCommand, recipe: BenchmarkRecipe, name: str) -> str | None:
     """Require a recipe only when its literal expansion preserves requested behavior."""
-    command, variadic = recipe
-    parameter = variadic[1:]
+    command = recipe.command
     forwarded: tuple[str, ...] = ()
-    if parameter:
-        marker = re.compile(r"{{\s*" + re.escape(parameter) + r"\s*}}")
+    if (parameter := recipe.parameter) is not None:
+        marker = re.compile(r"{{\s*" + re.escape(parameter.name) + r"\s*}}")
         if len(marker.findall(command)) != 1:
             return None
         base = benchmark_identity(marker.sub("", command))
         if base is None:
             return None
-        if re.search(r"--\s*{{\s*" + re.escape(parameter), command):
+        if re.search(r"--\s*{{\s*" + re.escape(parameter.name), command):
             forwarded = requested.harness_arguments
         else:
             # Only append arguments; never discard recipe options or infer arbitrary Just expressions.
@@ -150,7 +163,7 @@ def equivalent_recipe(requested: BenchmarkCommand, recipe: tuple[str, str], name
             forwarded = requested.cargo_arguments[len(base.cargo_arguments) :]
             if requested.harness_arguments:
                 forwarded += ("--", *requested.harness_arguments)
-        if (variadic.startswith("+") and not forwarded) or any(re.fullmatch(r"[A-Za-z0-9_./:=,+@%\-]+", argument) is None for argument in forwarded):
+        if (parameter.required and not forwarded) or any(re.fullmatch(r"[A-Za-z0-9_./:=,+@%\-]+", argument) is None for argument in forwarded):
             return None  # Just interpolates raw values; shell quoting at invocation is lost.
         command = marker.sub(lambda _match: " ".join(forwarded), command)
     if not requested.shell_expansion_free or benchmark_identity(command) != requested:

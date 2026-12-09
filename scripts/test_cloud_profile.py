@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import cloud_profile
+from test_support_git import commit_fixture
 
 PROFILE_UV_PIN = tomllib.loads((cloud_profile.ROOT / "pyproject.toml").read_text())["tool"]["uv"]["required-version"].removeprefix("==")
 
@@ -29,14 +30,7 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (root / "pyproject.toml").write_text(f'[project]\nname="fixture"\nversion="1.0.0"\n[tool.uv]\nrequired-version="=={pin}"\n')
     (root / "uv.lock").write_text('version=1\n[[package]]\nname="fixture"\nversion="1.0.0"\n[package.source]\neditable="."\n')
     (root / ".gitignore").write_text(".venv/\n")
-    git = shutil.which("git")
-    assert git is not None
-    for arguments in (
-        ["init", "-q"],
-        ["add", "."],
-        ["-c", "commit.gpgSign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"],
-    ):
-        subprocess.run([git, *arguments], cwd=root, check=True, capture_output=True, timeout=10)  # noqa: S603 - disposable fixture only.
+    commit_fixture(root, ".", monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     binaries = tmp_path / "bin"
     binaries.mkdir()

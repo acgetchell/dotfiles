@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING, cast, override
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
 _BOUNDARY = re.compile(
@@ -164,6 +165,10 @@ class SoftwareCitation:
             msg = "CITATION.cff authors require family-names or entity names"
             raise ValueError(msg)
         return cls(str(path), "sha256:" + sha256(content).hexdigest(), root_doi, title, tuple(str(name) for name in names), str(released.year), content)
+
+    def matches_authors(self, resolved: Iterable[str]) -> bool:
+        """Compare normalized author names in any order, counting each contributor."""
+        return Counter(map(identity_text, self.authors)) == Counter(map(identity_text, resolved))
 
     def to_json_object(self) -> dict[str, object]:
         """Expose the checked identity alongside its file digest."""
@@ -699,6 +704,13 @@ def _definition_destinations(parsed: tuple[ReferenceDefinition, ...]) -> dict[st
     return definitions
 
 
+def _mask_ranges(text: str, spans: Iterable[tuple[int, int]]) -> str:
+    """Replace selected characters with spaces, preserving newlines and source offsets."""
+    for start, end in spans:
+        text = text[:start] + re.sub(r"[^\n]", " ", text[start:end]) + text[end:]
+    return text
+
+
 def mask_images(text: str, parsed: tuple[ReferenceDefinition, ...] = (), *, include_links: bool = False) -> str:
     """Exclude balanced image descriptions while retaining source offsets."""
     matches = _link_matches(text, _definition_destinations(parsed))
@@ -706,9 +718,7 @@ def mask_images(text: str, parsed: tuple[ReferenceDefinition, ...] = (), *, incl
     spans = [(image.start, image.end) for image in images]
     if include_links:
         spans.extend((match.start, match.end) for match in matches if not match.image and any(match.text == text[image.start : image.end] for image in images))
-    for start, end in sorted(spans, reverse=True):
-        text = text[:start] + re.sub(r"[^\n]", " ", text[start:end]) + text[end:]
-    return text
+    return _mask_ranges(text, spans)
 
 
 def replace_html_breaks(text: str) -> str:
@@ -852,9 +862,7 @@ def extract_inline_dois(
             visible = visible_label(mask_images(link.text, parsed), keep_autolink_delimiters=True)
             for start, url in raw_doi_urls(visible.text):
                 destinations.setdefault(link.text_line + visible.lines[start], []).append(url)
-    for link in sorted(links, key=lambda link: link.start, reverse=True):
-        text = text[: link.start] + re.sub(r"[^\n]", " ", text[link.start : link.end]) + text[link.end :]
-    return destinations, text
+    return destinations, _mask_ranges(text, ((link.start, link.end) for link in links))
 
 
 def raw_doi_urls(line: str) -> Iterator[tuple[int, str]]:

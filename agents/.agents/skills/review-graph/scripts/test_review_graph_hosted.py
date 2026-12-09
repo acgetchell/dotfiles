@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 
 import pytest
+import review_graph_hosted
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
@@ -69,6 +70,18 @@ def test_unstructured_hosted_observation_cannot_claim_delivered_coverage() -> No
     summary = hosted_coverage({"status": "passed", "limitations": ["Observed a green workflow."]}, None)
     assert summary["delivered_source_status"] == "pending"
     assert summary["coverage_status"] == "unverified"
+
+
+@pytest.mark.parametrize("output", [b"a" * 64 + b"\n", b"a" * 40 + b"\nextra\n", b"\xff" * 40 + b"\n"])
+def test_malformed_git_tree_cannot_bind_hosted_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: bytes) -> None:
+    _git, _repo, capture = _captured_baseline_repository(tmp_path)
+    snapshot = source_snapshot(capture)
+    monkeypatch.setattr(type(snapshot), "git_tree_id", property(lambda _self: None))
+    monkeypatch.setattr(review_graph_hosted, "_run_git", lambda *_args: output)
+    result = {"target": "linux", "head_sha": snapshot.head, "conclusion": "success"}
+    report = hosted_coverage({"status": "passed", "native_ci": [result]}, snapshot)
+    assert report["covered_source_identity"] == []
+    assert (report["coverage_status"], report["delivered_source_status"]) == ("unverified", "pending")
 
 
 def test_delivery_capture_can_bind_hosted_results_without_an_evidence_snapshot(tmp_path: Path) -> None:

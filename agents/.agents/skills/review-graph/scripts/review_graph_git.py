@@ -9,7 +9,7 @@ from review_graph_artifact_read import ArtifactRead
 from review_graph_discovery import changed_discovery
 from review_graph_handoffs import literal_command_words
 from review_graph_instruction_delta import effective_units
-from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH
+from review_graph_integrity import GIT_OBJECT_ID_RE, MAX_NATIVE_IDENTIFIER_LENGTH
 from review_graph_read_provenance import verify_runtime_inputs
 from review_graph_reads import bound_read_operands, source_read_operands
 from review_graph_selection import CaptureSelection
@@ -221,7 +221,7 @@ def _metadata_context_blockers(record: dict[str, Any], transition: MetadataTrans
 
 def literal_diff_base(prefix: list[str]) -> str | None:
     """Recognize a literal worktree diff with one fixed revision and no path operands yet."""
-    revisions = [arg for arg in prefix if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", arg)]
+    revisions = [arg for arg in prefix if GIT_OBJECT_ID_RE.fullmatch(arg)]
     if len(revisions) != 1 or "--literal-pathspecs" not in prefix or {"--", "HEAD", "--cached", "--staged"}.intersection(prefix):
         return None
     base = revisions[0]
@@ -246,7 +246,7 @@ def _selected_diff(command: str) -> tuple[str, CaptureSelection] | None:
 
 def fixed_branch_comparison(command: str, base: str | None, requested_paths: Sequence[str] | None = None) -> bool:
     """Prove a plain worktree diff against a captured immutable branch base."""
-    if base is None or re.fullmatch(r"[0-9a-f]{40,64}", base) is None:
+    if base is None or GIT_OBJECT_ID_RE.fullmatch(base) is None:
         return False
     if retained := _selected_diff(command):
         revision, reference = retained

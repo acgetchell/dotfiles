@@ -74,10 +74,9 @@ def test_exact_commands_publish_compile_and_verify(tmp_path: Path, command: str,
     assert validation_command_identity_digest(unit) != validation_command_identity_digest(replace(unit, commands=(command + " ",)))
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata))
-    kind, _expectation, _evidence, verified, normalized = runtime._load_evidence_source(entry, require_normalized=True)
-    assert kind == "validation"
-    assert verified == content
+    normalized = runtime._load_evidence_source(entry, require_normalized=True)
     assert isinstance(normalized, runtime.VerifiedValidationRecord)
+    assert normalized.artifact_bytes == content
     assert normalized.to_document() == metadata["normalized_record"]
     assert Path(entry["worker_payload_path"]).read_bytes() == saved
 
@@ -167,9 +166,7 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
     assert runtime.main(arguments) == 0
     result = json.loads(output.read_bytes())
     assert result["journal_event"]["status"] == "accepted"
-    kind, _expectation, _evidence, _content, normalized = runtime._load_evidence_source(entry, require_normalized=True)
-    assert kind == "validation"
-    assert normalized is not None
+    normalized = runtime._load_evidence_source(entry, require_normalized=True)
     assert isinstance(normalized, runtime.VerifiedValidationRecord)
     assert normalized.to_document()["executions"] == payload["executions"]
     metadata = json.loads(Path(entry["metadata_path"]).read_bytes())

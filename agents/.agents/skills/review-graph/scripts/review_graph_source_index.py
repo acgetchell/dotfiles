@@ -1,11 +1,12 @@
 """Budgeted lexical source navigation, never semantic inspection evidence."""
 
-import json
 import re
 from bisect import bisect_right
 from itertools import zip_longest
 from pathlib import PurePosixPath
 from typing import Any
+
+from review_graph_integrity import canonical_json
 
 _RUST_TOKENS = re.compile(r"//[^\n]*|/\*|(?:br|cr|r)(?P<hashes>\#*)\".*?\"(?P=hashes)|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\\n])'", re.DOTALL)
 _RUST_BLOCK_DELIMITERS = re.compile(r"/\*|\*/")
@@ -94,7 +95,7 @@ def _rust_locations(content: bytes) -> list[dict[str, Any]]:
 
 def navigation_bytes(navigation: dict[str, Any]) -> int:
     """Count the complete compact navigation JSON, including its metadata."""
-    return len(json.dumps(navigation, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
+    return len(canonical_json(navigation))
 
 
 def source_excerpt(path: str, content: bytes, budget: int) -> tuple[dict[str, Any], int]:

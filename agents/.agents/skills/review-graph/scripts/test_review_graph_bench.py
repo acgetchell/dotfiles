@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from research_repo_tools.just_inspect import dry_run
-from review_graph_bench import benchmark_identity, benchmark_recipes, equivalent_recipe
+from review_graph_bench import BenchmarkRecipe, benchmark_identity, benchmark_recipes, equivalent_recipe
 from review_graph_plan import ValidationRequirement
 from review_graph_runtime import _expanded_validation_plan, _late_validation_quality_blockers
 from test_support_review_graph_evidence import _compile_materialized_evidence
@@ -23,6 +23,8 @@ from test_support_review_graph_lifecycle import _late_validation_plan, _late_val
         "cargo --color bench",
         "cargo --help bench",
         "cargo --unknown bench",
+        "cargo bench --bench --features",
+        "cargo bench --features --all-features",
     ],
 )
 def test_non_benchmark_subcommands_and_option_values_are_not_benchmarks(command: str) -> None:
@@ -66,7 +68,7 @@ def test_quiet_setting_preserves_recipe_validation(tmp_path: Path, setting: str)
     requested = benchmark_identity(command)
     assert requested is not None
     recipes = benchmark_recipes(tmp_path)
-    assert recipes == {"bench-interval": (command, "")}
+    assert recipes == {"bench-interval": BenchmarkRecipe(command)}
     assert equivalent_recipe(requested, recipes["bench-interval"], "bench-interval") == "just bench-interval"
 
 

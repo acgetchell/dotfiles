@@ -63,14 +63,13 @@ for tool in git bash zsh stow jq; do
 done
 
 tool_version() {
-  local version_pattern='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
-  "$1" --version 2>/dev/null | sed -nE "s/^[^0-9]*(${version_pattern}).*/\1/p" | head -1
+  "$1" --version 2>/dev/null | awk -v tool="$2" 'NR == 1 && $1 == tool {print $2}'
 }
 
 install_release() {
   local tool="$1" version="$2" url="$3" asset="$4" sums="$5" member="${6:-$1}"
   local installed="" stage pending expected actual archive_member
-  if command -v "$tool" >/dev/null; then installed="$(tool_version "$tool" || true)"; fi
+  if command -v "$tool" >/dev/null; then installed="$(tool_version "$tool" "$tool" || true)"; fi
   [[ "$installed" != "$version" ]] || return 0
   [[ "$mode" == setup ]] || fail "'$tool' missing or wrong version (expected $version). Run bin/linux-review.sh setup on a connected provisioning host."
   for prerequisite in curl tar unzip sha256sum; do
@@ -103,7 +102,7 @@ install_release() {
   pending="$(mktemp -d "$DOTFILES_REVIEW_PREFIX/bin/.$tool.XXXXXX")"
   cp "$stage/executable" "$pending/executable"
   chmod 700 "$pending/executable"
-  if [[ "$(tool_version "$pending/executable")" != "$version" ]]; then
+  if [[ "$(tool_version "$pending/executable" "$tool")" != "$version" ]]; then
     rm -rf "$stage" "$pending"
     fail "Downloaded $tool cannot run at the pinned version on this host."
   fi

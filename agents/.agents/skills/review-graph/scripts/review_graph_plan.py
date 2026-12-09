@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -11,10 +12,12 @@ import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
+from enum import StrEnum
 from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from capture_scope import MARKDOWN_SUFFIXES, _scope_data, captured_head_changes
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes
@@ -23,11 +26,11 @@ from review_graph_coverage import coverage_reference, reused_dependency_paths, r
 from review_graph_executor import executor_permissions
 from review_graph_frontmatter import frontmatter_text, parse_frontmatter
 from review_graph_git import covers_captured_worktree
-from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, canonical_json, digest_bytes, digest_json
+from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, SHA256_DIGEST_RE, canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_path_inventory import captured_path_inventory, normalize_repository_path
 from review_graph_provenance import audit_input_reference, metadata_transition_reference, review_scope_body
-from review_graph_results import EvaluationRejection, parse_json_value, read_json_object
+from review_graph_results import EvaluationRejection, object_records, parse_json_value, read_json_object
 from review_graph_reuse import (
     AuditInputIdentity,
     AuditReuseTransition,
@@ -82,7 +85,6 @@ MAX_NATIVE_RESULT_BYTES = 1_048_576
 MAX_NATIVE_EVIDENCE_BLOCK_BYTES = 65_536
 MAX_NATIVE_SECTION_BYTES = 65_536
 MAX_NATIVE_IDENTIFIER_COUNT = 1_024
-_SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 VALIDATION_ARTIFACT_DIGEST_MODES = frozenset(
     {"bounded-directory-metadata-v3", "content-sha256-v1", "recursive-content-sha256-v2", "special-metadata-v1", "symlink-target-v1"}
 )
@@ -323,6 +325,24 @@ class ReusedReviewEvidencePlan:
     planned_paths: tuple[str, ...] = ()
     planned_path_line_bounds: tuple[tuple[str, int], ...] = ()
 
+    def matches_review(self, review: ReviewEvidenceExpectation | ReviewEvidence) -> bool:
+        """Match the routed skill and exact instruction digests against either side of the evidence."""
+        return (self.mode, self.skill_id, self.skill_path, self.skill_digest, self.reference_digests) == (
+            review.mode,
+            review.skill_id,
+            review.skill_path,
+            review.skill_digest,
+            review.reference_digests,
+        )
+
+    def matches_target(self, expectation: ReviewEvidenceExpectation) -> bool:
+        """Independent reuse also binds the target and the planned line bounds."""
+        return self.mode != "independent-review" or (self.change_target, self.planned_paths, self.planned_path_line_bounds) == (
+            expectation.change_target,
+            expectation.planned_paths,
+            expectation.planned_path_line_bounds,
+        )
+
 
 @dataclass(frozen=True)
 class RoutingLedgerAssessment(Assessment):
@@ -503,6 +523,11 @@ class ValidationUnit:
             raise ValueError(msg)
         _validate_coverage_product_pins(self.allowed_artifacts)
 
+    @property
+    def needs_workspace_snapshots(self) -> bool:
+        """Return whether verifying this unit requires before and after workspace snapshots."""
+        return bool(self.allowed_artifacts or self.expected_workspace_effects or self.requires_isolation or self.isolation_root)
+
 
 @dataclass(frozen=True)
 class ValidationEvidenceMapping:
@@ -521,6 +546,24 @@ class ValidationRequirementBinding:
     requirement_id: str
     requirement_digest: str
     planned_requirement_id: str
+
+
+class ExecutionProfile(StrEnum):
+    """Supported worker scheduling and isolation profiles."""
+
+    GROUPED = "grouped"
+    ISOLATED = "isolated"
+    ISOLATED_ONLY = "isolated-only"
+    MIXED = "mixed"
+
+    @classmethod
+    def parse(cls, value: object) -> ExecutionProfile:
+        """Require a supported wire value when constructing or restoring a plan."""
+        try:
+            return cls(value)
+        except ValueError as error:
+            msg = "execution_profile must be exactly grouped, isolated, isolated-only, or mixed"
+            raise ValueError(msg) from error
 
 
 @dataclass(frozen=True)
@@ -578,11 +621,47 @@ class ValidationExclusion:
     reason: str
 
 
+class _ValidationRecovery(TypedDict):
+    """Persisted fields shared by admitted launch and execution recoveries."""
+
+    node_id: str
+    source_state: list[str]
+    attempt_id: str
+    failure_kind: str
+    reason: str
+    remedy: str
+    environment: str
+    permission_change: str
+    previous_environment: str
+    previous_plan_digest: str
+    previous_journal_head: str
+    preserved_files: list[dict[str, str]]
+    executor_permissions: NotRequired[str]
+    previous_features: NotRequired[list[str]]
+
+
+class LaunchRecovery(_ValidationRecovery):
+    """Retry a validator that never started its checks."""
+
+    checks_started: Literal[False]
+
+
+class ExecutionRecovery(_ValidationRecovery):
+    """Retry a failed execution with the earlier evidence and observations retained."""
+
+    checks_started: Literal[True]
+    previous_evidence_id: str
+    failure_evidence: dict[str, str]
+
+
+type ValidationRecovery = LaunchRecovery | ExecutionRecovery
+
+
 @dataclass(frozen=True)
 class GraphPlan:
     """Complete required graph, partitioned only for isolated scheduling."""
 
-    execution_profile: str
+    execution_profile: ExecutionProfile
     worker_budget: int
     recovery_finalization_reserve: int
     selected_review_requirements: tuple[str, ...]
@@ -614,7 +693,7 @@ class GraphPlan:
     validation_requirement_bindings: tuple[ValidationRequirementBinding, ...] = field(default=(), kw_only=True)
     audit_delta_reviews: tuple[dict[str, Any], ...] = ()
     delivery_history: tuple[ControlReference, ...] = field(default=(), kw_only=True)
-    validation_recoveries: tuple[dict[str, Any], ...] = ()
+    validation_recoveries: tuple[ValidationRecovery, ...] = ()
     audit_replacements: tuple[dict[str, Any], ...] = field(default=(), kw_only=True)
     audit_continuations: tuple[dict[str, Any], ...] = field(default=(), kw_only=True)
     review_scope_exclusions: tuple[dict[str, str], ...] = field(default=(), kw_only=True)
@@ -2099,7 +2178,7 @@ def coalesce_validation_requirements(
                 or artifact.repository_status not in {"ignored", "outside-repository"}
                 or artifact.status_source not in {"isolated-output-directory", "repository-rule"}
                 or (artifact.artifact_id is not None and (not _nonempty_text(artifact.artifact_id) or len(artifact.artifact_id) > MAX_NATIVE_IDENTIFIER_LENGTH))
-                or (artifact.artifact_digest is not None and _SHA256_DIGEST_RE.fullmatch(artifact.artifact_digest) is None)
+                or (artifact.artifact_digest is not None and SHA256_DIGEST_RE.fullmatch(artifact.artifact_digest) is None)
                 or (artifact.artifact_digest_mode is not None and artifact.artifact_digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES)
                 or ((artifact.artifact_digest is None) != (artifact.artifact_digest_mode is None))
                 for artifact in item.allowed_artifacts
@@ -2309,6 +2388,9 @@ def validate_worker_dag(nodes: Sequence[WorkerNode]) -> None:
     """Require unique worker IDs and a closed, acyclic set of dependencies without reordering the plan."""
     _validate_unique_ids((node.node_id for node in nodes), label="worker node")
     node_ids = {node.node_id for node in nodes}
+    if any(node_id in {".", ".."} or "/" in node_id or "\\" in node_id or ntpath.isreserved(node_id) for node_id in node_ids):
+        msg = "worker node IDs must be portable single filename components"
+        raise ValueError(msg)
     missing = sorted({predecessor for node in nodes for predecessor in node.predecessors if predecessor not in node_ids})
     if missing:
         msg = "worker nodes reference missing predecessors: " + ", ".join(missing)
@@ -2425,9 +2507,7 @@ def plan_graph(  # noqa: PLR0913
     under the external control_root or a temporary directory. Omitting the
     repository root leaves a new plan unbound. A supplied lifecycle retains its binding.
     """
-    if not isinstance(execution_profile, str) or execution_profile not in {"grouped", "isolated", "isolated-only", "mixed"}:
-        msg = "execution_profile must be exactly grouped, isolated, isolated-only, or mixed"
-        raise ValueError(msg)
+    execution_profile = ExecutionProfile.parse(execution_profile)
     budget = budget or WorkerBudget()
     if type(independent_review_after_audits) is not bool:
         msg = "independent_review_after_audits must be a boolean"
@@ -2586,6 +2666,11 @@ def _runtime_isinstance(value: object, expected: type) -> bool:
     return isinstance(value, expected)
 
 
+def _current_evidence_schema(value: object) -> bool:
+    """Recognize the current integer evidence version at each ingress."""
+    return isinstance(value, int) and not isinstance(value, bool) and value == EVIDENCE_SCHEMA_VERSION
+
+
 def _has_three_fingerprints(values: Sequence[object]) -> bool:
     """Check that all three source identity fields are present and nonblank."""
     return len(values) == 3 and all(_nonempty_text(value) for value in values)
@@ -2626,55 +2711,58 @@ def validate_isolation_root(isolation_root: str, repository_root: Path) -> None:
         raise ValueError(msg)
 
 
-def _native_heading_blockers(text: str, *, expected_heading: str, required_sections: Sequence[str]) -> tuple[str, ...]:
-    """Check the document heading and require each expected section exactly once in order."""
-    blockers: list[str] = []
-    lines = text.splitlines()
-    if not lines or lines[0] != expected_heading:
-        blockers.append(f"native result top heading must be exactly {expected_heading}")
-    unexpected_sections = tuple(line for line in lines if line.startswith("## ") and line not in required_sections)
-    if unexpected_sections:
-        blockers.append("native result contains unexpected level-two sections: " + ", ".join(sorted(set(unexpected_sections))))
-    prior_position = -1
-    for heading in required_sections:
-        positions = tuple(index for index, line in enumerate(lines) if line == heading)
+class NativeHeadings:
+    """Line-indexed level-two headings from a single decoded native report."""
+
+    def __init__(self, text: str) -> None:
+        """Index every level-two heading, retaining duplicate positions for diagnostics."""
+        self.lines = text.splitlines()
+        self.positions: dict[str, list[int]] = {}
+        for index, line in enumerate(self.lines):
+            if line.startswith("## "):
+                self.positions.setdefault(line, []).append(index)
+
+    def heading_blockers(self, expected_heading: str, required_sections: Sequence[str]) -> tuple[str, ...]:
+        """Require the exact top heading and one occurrence of each required section in order."""
+        blockers: list[str] = []
+        if not self.lines or self.lines[0] != expected_heading:
+            blockers.append(f"native result top heading must be exactly {expected_heading}")
+        if unexpected := self.positions.keys() - required_sections:
+            blockers.append("native result contains unexpected level-two sections: " + ", ".join(sorted(unexpected)))
+        prior_position = -1
+        for heading in required_sections:
+            positions = self.positions.get(heading, [])
+            if len(positions) != 1:
+                blockers.append(f"native result must contain exactly one {heading} section")
+                continue
+            if positions[0] <= prior_position:
+                blockers.append(f"native result section is out of order: {heading}")
+            prior_position = positions[0]
+        return tuple(blockers)
+
+    def section_bodies(self, required_sections: Sequence[str]) -> tuple[Mapping[str, str] | None, tuple[str, ...]]:
+        """Extract bounded section bodies up to the final machine-evidence heading."""
+        if any(len(self.positions.get(heading, ())) != 1 for heading in required_sections):
+            return None, ()
+        section_bodies: dict[str, str] = {}
+        blockers: list[str] = []
+        for heading, following in pairwise(required_sections):
+            start = self.positions[heading][0] + 1
+            body = "\n".join(self.lines[start : self.positions[following][0]]).strip()
+            if len(body.encode("utf-8")) > MAX_NATIVE_SECTION_BYTES:
+                blockers.append(f"native result {heading} section exceeds the maximum size")
+            section_bodies[heading] = body
+        return section_bodies, tuple(blockers)
+
+    def preamble(self, first_section: str) -> tuple[str | None, tuple[str, ...]]:
+        """Extract the bounded body between the exact H1 and first required H2."""
+        positions = self.positions.get(first_section, ())
         if len(positions) != 1:
-            blockers.append(f"native result must contain exactly one {heading} section")
-            continue
-        if positions[0] <= prior_position:
-            blockers.append(f"native result section is out of order: {heading}")
-        prior_position = positions[0]
-    return tuple(blockers)
-
-
-def _native_section_bodies(text: str, required_sections: Sequence[str]) -> tuple[Mapping[str, str] | None, tuple[str, ...]]:
-    """Extract the exact bounded bodies of an already validated section sequence."""
-    lines = text.splitlines()
-    positions = tuple(tuple(index for index, line in enumerate(lines) if line == heading) for heading in required_sections)
-    if any(len(matches) != 1 for matches in positions):
-        return None, ()
-    section_bodies: dict[str, str] = {}
-    blockers: list[str] = []
-    for index, heading in enumerate(required_sections[:-1]):
-        start = positions[index][0] + 1
-        end = positions[index + 1][0]
-        body = "\n".join(lines[start:end]).strip()
+            return None, ()
+        body = "\n".join(self.lines[1 : positions[0]]).strip()
         if len(body.encode("utf-8")) > MAX_NATIVE_SECTION_BYTES:
-            blockers.append(f"native result {heading} section exceeds the maximum size")
-        section_bodies[heading] = body
-    return section_bodies, tuple(blockers)
-
-
-def _native_preamble(text: str, first_section: str) -> tuple[str | None, tuple[str, ...]]:
-    """Extract the bounded body between the exact H1 and first required H2."""
-    lines = text.splitlines()
-    positions = tuple(index for index, line in enumerate(lines) if line == first_section)
-    if len(positions) != 1:
-        return None, ()
-    body = "\n".join(lines[1 : positions[0]]).strip()
-    if len(body.encode("utf-8")) > MAX_NATIVE_SECTION_BYTES:
-        return None, ("native result header exceeds the maximum size",)
-    return body, ()
+            return None, ("native result header exceeds the maximum size",)
+        return body, ()
 
 
 def _native_json_block(text: str) -> tuple[Mapping[str, Any] | None, tuple[str, ...]]:
@@ -2695,8 +2783,8 @@ def _native_json_block(text: str) -> tuple[Mapping[str, Any] | None, tuple[str, 
     if len(raw_block.encode("utf-8")) > MAX_NATIVE_EVIDENCE_BLOCK_BYTES:
         return None, (*blockers, "native result evidence block exceeds the maximum size")
     try:
-        parsed = json.loads(raw_block)
-    except json.JSONDecodeError, RecursionError:
+        parsed = parse_json_value(raw_block)
+    except ValueError:
         return None, (*blockers, "native result evidence block is not valid JSON")
     if not isinstance(parsed, Mapping):
         return None, (*blockers, "native result evidence block must be a JSON object")
@@ -2710,21 +2798,32 @@ def _native_json_block(text: str) -> tuple[Mapping[str, Any] | None, tuple[str, 
     return parsed, tuple(blockers)
 
 
-def _parse_native_result(
-    content: bytes, *, expected_heading: str, required_sections: Sequence[str]
-) -> tuple[Mapping[str, Any] | None, str | None, Mapping[str, str] | None, tuple[str, ...]]:
+@dataclass(frozen=True, slots=True)
+class _NativeResult:
+    """The envelope, preamble, and sections extracted from one worker artifact."""
+
+    payload: Mapping[str, Any]
+    preamble: str
+    sections: Mapping[str, str]
+
+
+def _parse_native_result(content: bytes, *, expected_heading: str, required_sections: Sequence[str]) -> tuple[_NativeResult | None, tuple[str, ...]]:
     """Parse one bounded canonical evidence block from a native Markdown result."""
     if len(content) > MAX_NATIVE_RESULT_BYTES:
-        return None, None, None, ("native result exceeds the maximum artifact size",)
+        return None, ("native result exceeds the maximum artifact size",)
     try:
         text = content.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
-        return None, None, None, ("native result is not valid UTF-8",)
-    heading_blockers = _native_heading_blockers(text, expected_heading=expected_heading, required_sections=required_sections)
-    preamble, preamble_blockers = _native_preamble(text, required_sections[0])
-    section_bodies, section_blockers = _native_section_bodies(text, required_sections)
+        return None, ("native result is not valid UTF-8",)
+    headings = NativeHeadings(text)
+    heading_blockers = headings.heading_blockers(expected_heading, required_sections)
+    preamble, preamble_blockers = headings.preamble(required_sections[0])
+    section_bodies, section_blockers = headings.section_bodies(required_sections)
     payload, block_blockers = _native_json_block(text)
-    return payload, preamble, section_bodies, (*heading_blockers, *preamble_blockers, *section_blockers, *block_blockers)
+    blockers = (*heading_blockers, *preamble_blockers, *section_blockers, *block_blockers)
+    if payload is None or preamble is None or section_bodies is None:
+        return None, blockers
+    return _NativeResult(payload, preamble, section_bodies), blockers
 
 
 def _native_identifier_list_blockers(value: object, *, field_name: str) -> tuple[str, ...]:
@@ -2753,8 +2852,7 @@ def _native_payload_shape_blockers(payload: Mapping[str, Any], *, expected_keys:
         if extra:
             detail.append("unexpected " + ", ".join(extra))
         blockers.append("native result evidence fields do not match schema: " + "; ".join(detail))
-    schema_version = payload.get("schema_version")
-    if not isinstance(schema_version, int) or isinstance(schema_version, bool) or schema_version != EVIDENCE_SCHEMA_VERSION:
+    if not _current_evidence_schema(payload.get("schema_version")):
         blockers.append(f"native result evidence schema must be exactly {EVIDENCE_SCHEMA_VERSION}")
     bool_fields = ("source_mutated", "git_mutated")
     blockers.extend(f"native result evidence {field_name} must be a boolean" for field_name in bool_fields if not isinstance(payload.get(field_name), bool))
@@ -3350,7 +3448,7 @@ def _validation_artifact_blockers(  # noqa: C901
         artifact_digest = None if artifact_digest == "none" else artifact_digest
         artifact_digest_mode = fields.get("Artifact digest mode")
         artifact_digest_mode = None if artifact_digest_mode == "none" else artifact_digest_mode
-        if artifact_digest is None or _SHA256_DIGEST_RE.fullmatch(artifact_digest) is None:
+        if artifact_digest is None or SHA256_DIGEST_RE.fullmatch(artifact_digest) is None:
             blockers.append(f"native validation result artifact {path} requires a lowercase SHA-256 digest")
         if artifact_digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES | {"absent-v1"}:
             blockers.append(f"native validation result artifact {path} requires a recognized digest mode")
@@ -3414,7 +3512,7 @@ def _validation_execution_artifact_reference_blockers(value: str | None, artifac
             or not _nonempty_text(path)
             or (artifact_id is not None and not isinstance(artifact_id, str))
             or not isinstance(artifact_digest, str)
-            or _SHA256_DIGEST_RE.fullmatch(artifact_digest) is None
+            or SHA256_DIGEST_RE.fullmatch(artifact_digest) is None
             or artifact_digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES
         ):
             blockers.append(f"native validation result Execution {execution_id} has a malformed artifact reference")
@@ -3565,7 +3663,7 @@ def validation_execution_result_blockers(*, result: str, exit_code: object, elap
     blockers: list[str] = []
     exit_text = "none" if exit_code is None else str(exit_code)
     elapsed_text = "none" if elapsed is None else str(elapsed).strip(" \t")
-    nonzero_exit = re.fullmatch(r"-?\d+", exit_text) is not None and int(exit_text) != 0
+    nonzero_exit = re.fullmatch(r"-?0*[1-9][0-9]*", exit_text) is not None
     if result == "passed" and exit_text != "0":
         blockers.append(f"{label}.exit_code: passed execution requires exit code 0")
     if result == "failed" and not nonzero_exit:
@@ -3797,14 +3895,15 @@ def _validation_native_header_blockers(body: str, evidence: ValidationEvidence) 
 def _review_native_result_blockers(content: bytes, expectation: ReviewEvidenceExpectation, evidence: ReviewEvidence) -> tuple[str, ...]:
     """Parse the native review report and reconcile its envelope and mode-specific sections."""
     independent = evidence.mode == "independent-review"
-    payload, preamble, sections, parse_blockers = _parse_native_result(
+    report, parse_blockers = _parse_native_result(
         content,
         expected_heading="# Repository Independent Review" if independent else "# Review Node Result",
         required_sections=_INDEPENDENT_RESULT_SECTIONS if independent else _REVIEW_RESULT_SECTIONS,
     )
+    if report is None:
+        return parse_blockers
     blockers = list(parse_blockers)
-    if payload is None or preamble is None or sections is None:
-        return tuple(blockers)
+    payload, preamble, sections = report.payload, report.preamble, report.sections
     if independent:
         if preamble:
             blockers.append("native independent result must not contain an untyped result header")
@@ -3859,12 +3958,11 @@ def _review_native_result_blockers(content: bytes, expectation: ReviewEvidenceEx
 
 def _validation_native_result_blockers(content: bytes, expectation: ValidationEvidenceExpectation, evidence: ValidationEvidence) -> tuple[str, ...]:
     """Parse the native validation report and reconcile its envelope, fields, and evidence sections."""
-    payload, preamble, sections, parse_blockers = _parse_native_result(
-        content, expected_heading="# Validation Result", required_sections=_VALIDATION_RESULT_SECTIONS
-    )
+    report, parse_blockers = _parse_native_result(content, expected_heading="# Validation Result", required_sections=_VALIDATION_RESULT_SECTIONS)
+    if report is None:
+        return parse_blockers
     blockers = list(parse_blockers)
-    if payload is None or preamble is None or sections is None:
-        return tuple(blockers)
+    payload, preamble, sections = report.payload, report.preamble, report.sections
     blockers.extend(_validation_native_header_blockers(preamble, evidence))
     blockers.extend(_native_payload_shape_blockers(payload, expected_keys=_VALIDATION_NATIVE_EVIDENCE_KEYS))
     expected_payload: dict[str, Any] = {
@@ -3974,7 +4072,7 @@ def create_artifact_manifest(*, manifest_id: str, verifier_id: str, artifacts: S
 def assess_review_evidence(expectation: ReviewEvidenceExpectation, evidence: ReviewEvidence) -> EvidenceAssessment:  # noqa: C901, PLR0912, PLR0915
     """Accept the same persisted proof envelope for worker or coordinator review."""
     blockers: list[str] = []
-    if not _runtime_isinstance(evidence.schema_version, int) or isinstance(evidence.schema_version, bool) or evidence.schema_version != EVIDENCE_SCHEMA_VERSION:
+    if not _current_evidence_schema(evidence.schema_version):
         blockers.append(f"review evidence schema must be exactly {EVIDENCE_SCHEMA_VERSION}")
     for value, label in (
         (evidence.evidence_id, "evidence ID"),
@@ -4036,7 +4134,7 @@ def assess_review_evidence(expectation: ReviewEvidenceExpectation, evidence: Rev
         blockers.append("review evidence expectation has an invalid authorization")
     if expectation.mode == "fix" and expectation.authorization != "review-and-fix":
         blockers.append("fix evidence expectation requires review-and-fix authorization")
-    if expectation.execution_profile not in {"grouped", "isolated", "isolated-only", "mixed"}:
+    if expectation.execution_profile not in ExecutionProfile:
         blockers.append("review evidence expectation has an invalid execution profile")
     if expectation.mode not in {"audit", "synthesis", "fix", "revalidation", "independent-review"}:
         blockers.append("review evidence expectation has an invalid mode")
@@ -4113,7 +4211,7 @@ def assess_validation_evidence(  # noqa: C901, PLR0912, PLR0915
 ) -> EvidenceAssessment:
     """Accept a persisted review-validator result without transferring trust blindly."""
     blockers: list[str] = []
-    if not _runtime_isinstance(evidence.schema_version, int) or isinstance(evidence.schema_version, bool) or evidence.schema_version != EVIDENCE_SCHEMA_VERSION:
+    if not _current_evidence_schema(evidence.schema_version):
         blockers.append(f"validation evidence schema must be exactly {EVIDENCE_SCHEMA_VERSION}")
     for value, label in (
         (evidence.evidence_id, "evidence ID"),
@@ -4156,7 +4254,7 @@ def assess_validation_evidence(  # noqa: C901, PLR0912, PLR0915
         blockers.append("validation evidence environment digest does not match its exact validation unit dispatch")
     if evidence.execution_profile != expectation.execution_profile:
         blockers.append("validation evidence execution profile does not match its dispatch")
-    if expectation.execution_profile not in {"grouped", "isolated", "isolated-only", "mixed"}:
+    if expectation.execution_profile not in ExecutionProfile:
         blockers.append("validation evidence expectation has an invalid execution profile")
     if evidence.execution_location != expectation.execution_location or evidence.execution_location not in {"worker", "coordinator"}:
         blockers.append("validation evidence execution location does not match its dispatch")
@@ -4279,7 +4377,7 @@ def assess_repository_review_proof(  # noqa: C901, PLR0912
     blockers: list[str] = []
     if not isinstance(expectation, RepositoryReviewProofExpectation):
         return Assessment(feasible=False, blockers=("repository review proof requires a typed planner-derived expectation",))
-    if not _runtime_isinstance(proof.schema_version, int) or isinstance(proof.schema_version, bool) or proof.schema_version != EVIDENCE_SCHEMA_VERSION:
+    if not _current_evidence_schema(proof.schema_version):
         blockers.append(f"repository review proof schema must be exactly {EVIDENCE_SCHEMA_VERSION}")
     for value, label in (
         (proof.proof_id, "proof ID"),
@@ -4459,16 +4557,10 @@ def _review_bundle_blockers(  # noqa: C901, PLR0912
         if record is None:
             continue
         record_expectation, envelope = record
-        expected_identity = (reuse.skill_id, reuse.skill_path, reuse.skill_digest, reuse.reference_digests, reuse.mode)
         for owner, identity in (("expectation", record_expectation), ("envelope", envelope)):
-            observed = (identity.skill_id, identity.skill_path, identity.skill_digest, identity.reference_digests, identity.mode)
-            if observed != expected_identity:
+            if not reuse.matches_review(identity):
                 blockers.append(f"exactly reused review evidence {owner} identity does not match routed requirement {reuse.requirement_id}")
-        if reuse.mode == "independent-review" and (
-            record_expectation.change_target != reuse.change_target
-            or record_expectation.planned_paths != reuse.planned_paths
-            or record_expectation.planned_path_line_bounds != reuse.planned_path_line_bounds
-        ):
+        if not reuse.matches_target(record_expectation):
             blockers.append(f"exactly reused independent-review evidence expectation provenance does not match routed requirement {reuse.requirement_id}")
     return tuple(blockers), by_id
 
@@ -4658,7 +4750,7 @@ def _artifact_manifest_blockers(  # noqa: C901, PLR0912, PLR0915
     if not isinstance(manifest, ArtifactManifest):
         blockers.append("artifact verification requires a typed manifest")
         return tuple(blockers)
-    if not _runtime_isinstance(manifest.schema_version, int) or isinstance(manifest.schema_version, bool) or manifest.schema_version != EVIDENCE_SCHEMA_VERSION:
+    if not _current_evidence_schema(manifest.schema_version):
         blockers.append(f"artifact manifest schema must be exactly {EVIDENCE_SCHEMA_VERSION}")
     if manifest.manifest_id != proof.artifact_manifest_id:
         blockers.append("artifact manifest ID does not match the repository review proof")
@@ -4941,7 +5033,7 @@ def assess_completion(evidence: CompletionEvidence) -> Assessment:  # noqa: C901
     )
     if documentation_blocker is not None:
         blockers.append(documentation_blocker)
-    valid_execution_profile = isinstance(evidence.execution_profile, str) and evidence.execution_profile in {"grouped", "isolated", "isolated-only", "mixed"}
+    valid_execution_profile = evidence.execution_profile in ExecutionProfile
     if not valid_execution_profile:
         blockers.append("final execution profile must be exactly grouped, isolated, isolated-only, or mixed")
     elif bound and evidence.execution_profile != expectation.plan.execution_profile:
@@ -5067,51 +5159,94 @@ def _context_paths(value: object, path: str = "$") -> tuple[str, ...]:
     return tuple(matches)
 
 
-def _required_capacity_metadata_blocker(metadata: Mapping[str, Any]) -> str | None:
-    """Validate the aggregate fields required to start one worker."""
-    source = metadata.get("source")
-    concurrent_limit = metadata.get("concurrent_worker_limit")
-    active_workers = metadata.get("active_workers")
-    if not isinstance(source, str) or not source.strip():
-        return "capacity evidence source is unknown or invalid"
-    if not isinstance(concurrent_limit, int) or isinstance(concurrent_limit, bool) or concurrent_limit < 1:
-        return "concurrent-worker capacity is unknown or invalid"
-    if not isinstance(active_workers, int) or isinstance(active_workers, bool) or active_workers < 0:
-        return "active-worker count is unknown or invalid"
-    if active_workers > concurrent_limit:
-        return "active-worker count exceeds the concurrent-worker limit"
-    return None
+@dataclass(frozen=True, slots=True)
+class WorkerSlots:
+    """One authoritative aggregate observation shared by planning and scheduling."""
+
+    concurrent_limit: int
+    active_workers: int
+
+    def __post_init__(self) -> None:
+        """Reject invalid slot counts before computing free capacity."""
+        if type(self.concurrent_limit) is not int or self.concurrent_limit < 1:
+            msg = "concurrent-worker capacity is unknown or invalid"
+            raise ValueError(msg)
+        if type(self.active_workers) is not int or self.active_workers < 0:
+            msg = "active-worker count is unknown or invalid"
+            raise ValueError(msg)
+        if self.active_workers > self.concurrent_limit:
+            msg = "active-worker count exceeds the concurrent-worker limit"
+            raise ValueError(msg)
+
+    @property
+    def free_slots(self) -> int:
+        """Return the available slots at the time of this observation."""
+        return self.concurrent_limit - self.active_workers
+
+    @classmethod
+    def from_document(cls, metadata: Mapping[str, Any]) -> WorkerSlots:
+        """Read one identified observation without coercing strings or booleans."""
+        source = metadata.get("source")
+        if not isinstance(source, str) or not source.strip():
+            msg = "capacity evidence source is unknown or invalid"
+            raise ValueError(msg)
+        return cls(metadata.get("concurrent_worker_limit", 0), metadata.get("active_workers", -1))
 
 
-def _optional_lifetime_metadata_blocker(metadata: Mapping[str, Any]) -> str | None:
-    """Validate lifetime metadata only when the runtime supplies it."""
-    lifetime_fields = {"fresh_worker_creations_remaining", "lifecycle_semantics"}
-    present = lifetime_fields & set(metadata)
-    if present and present != lifetime_fields:
-        return "optional lifetime-capacity evidence is incomplete"
-    if not present:
-        return None
-    remaining = metadata["fresh_worker_creations_remaining"]
-    lifecycle = metadata["lifecycle_semantics"]
-    if not isinstance(remaining, int) or isinstance(remaining, bool) or remaining < 0:
-        return "fresh total-worker creation capacity is invalid"
-    if not isinstance(lifecycle, str) or lifecycle not in {"bounded-total", "release-on-completion"}:
-        return "worker lifecycle semantics are invalid"
-    return None
+@dataclass(frozen=True, slots=True)
+class _PlanningCapacity:
+    """The usable slot observation and optional lifetime forecast."""
 
+    slots: WorkerSlots
+    remaining: int | None
 
-def _capacity_metadata_blocker(metadata: Mapping[str, Any]) -> str | None:
-    """Validate safe concurrency metadata and optional lifetime metadata."""
-    exposed_context = _context_paths(metadata)
-    if exposed_context:
-        return "isolation-failure: capacity evidence exposed task context at " + ", ".join(exposed_context)
-    unexpected = sorted(set(metadata) - _CAPACITY_FIELDS)
-    if unexpected:
-        return "capacity evidence contains unsupported fields: " + ", ".join(unexpected)
-    missing = sorted(_REQUIRED_CAPACITY_FIELDS - set(metadata))
-    if missing:
-        return "capacity evidence is missing required fields: " + ", ".join(missing)
-    return _required_capacity_metadata_blocker(metadata) or _optional_lifetime_metadata_blocker(metadata)
+    @classmethod
+    def from_document(cls, metadata: object) -> _PlanningCapacity:
+        """Read aggregate capacity, guarding task isolation before exposing diagnostics."""
+        exposed_context = _context_paths(metadata)
+        if exposed_context:
+            msg = "isolation-failure: capacity evidence exposed task context at " + ", ".join(exposed_context)
+            raise ValueError(msg)
+        if not isinstance(metadata, Mapping) or any(not isinstance(key, str) for key in metadata):
+            msg = "capacity evidence must be an object with string fields"
+            raise ValueError(msg)
+        unexpected = sorted(set(metadata) - _CAPACITY_FIELDS)
+        if unexpected:
+            msg = "capacity evidence contains unsupported fields: " + ", ".join(unexpected)
+            raise ValueError(msg)
+        missing = sorted(_REQUIRED_CAPACITY_FIELDS - set(metadata))
+        if missing:
+            msg = "capacity evidence is missing required fields: " + ", ".join(missing)
+            raise ValueError(msg)
+        slots = WorkerSlots.from_document(metadata)
+        lifetime_fields = _OPTIONAL_CAPACITY_FIELDS.intersection(metadata)
+        if not lifetime_fields:
+            return cls(slots, None)
+        if lifetime_fields != _OPTIONAL_CAPACITY_FIELDS:
+            msg = "optional lifetime-capacity evidence is incomplete"
+            raise ValueError(msg)
+        remaining = metadata["fresh_worker_creations_remaining"]
+        if type(remaining) is not int or remaining < 0:
+            msg = "fresh total-worker creation capacity is invalid"
+            raise ValueError(msg)
+        if metadata["lifecycle_semantics"] not in ("bounded-total", "release-on-completion"):
+            msg = "worker lifecycle semantics are invalid"
+            raise ValueError(msg)
+        return cls(slots, remaining)
+
+    def assess(self, required_creations: int, required_peak: int) -> CapacityAssessment:
+        """Check an already-bounded plan against this observation."""
+        remaining = self.remaining
+        free_slots = self.slots.free_slots
+        blockers: list[str] = []
+        if required_creations > 0 and remaining == 0:
+            blockers.append("no fresh-worker creation capacity remains")
+        elif remaining is not None and remaining < required_creations:
+            blockers.append(f"known fresh-worker capacity is smaller than the bounded plan: requires {required_creations}, has {remaining}")
+        if free_slots < required_peak:
+            blockers.append(f"insufficient concurrent-worker capacity: requires {required_peak}, has {free_slots}")
+        guaranteed = None if remaining is None else remaining >= required_creations
+        return CapacityAssessment(not blockers, tuple(blockers), remaining, required_creations, free_slots, required_peak, guaranteed)
 
 
 def _blocked_capacity(reason: str, *, required_fresh_worker_creations: int, required_peak_workers: int) -> CapacityAssessment:
@@ -5138,27 +5273,11 @@ def assess_worker_capacity(metadata: Mapping[str, Any], *, required_fresh_worker
         msg = "worker requirements must be nonnegative with a positive peak"
         raise ValueError(msg)
 
-    blocker = _capacity_metadata_blocker(metadata)
-    if blocker is not None:
-        return _blocked_capacity(blocker, required_fresh_worker_creations=required_fresh_worker_creations, required_peak_workers=required_peak_workers)
-
-    raw_remaining = metadata.get("fresh_worker_creations_remaining")
-    remaining = int(raw_remaining) if raw_remaining is not None else None
-    concurrent_limit = int(metadata["concurrent_worker_limit"])
-    active_workers = int(metadata["active_workers"])
-
-    free_slots = max(0, concurrent_limit - active_workers)
-    blockers: list[str] = []
-    if required_fresh_worker_creations > 0 and remaining == 0:
-        blockers.append("no fresh-worker creation capacity remains")
-    elif remaining is not None and remaining < required_fresh_worker_creations:
-        blockers.append(f"known fresh-worker capacity is smaller than the bounded plan: requires {required_fresh_worker_creations}, has {remaining}")
-    if free_slots < required_peak_workers:
-        blockers.append(f"insufficient concurrent-worker capacity: requires {required_peak_workers}, has {free_slots}")
-    full_plan_guaranteed = None if remaining is None else remaining >= required_fresh_worker_creations
-    return CapacityAssessment(
-        not blockers, tuple(blockers), remaining, required_fresh_worker_creations, free_slots, required_peak_workers, full_plan_guaranteed
-    )
+    try:
+        capacity = _PlanningCapacity.from_document(metadata)
+    except ValueError as error:
+        return _blocked_capacity(str(error), required_fresh_worker_creations=required_fresh_worker_creations, required_peak_workers=required_peak_workers)
+    return capacity.assess(required_fresh_worker_creations, required_peak_workers)
 
 
 def _malformed_execution_profile_assessment(
@@ -5233,17 +5352,16 @@ def select_execution_profile(  # noqa: C901, PLR0912
     if capacity_metadata is None:
         blockers.append("safe aggregate worker-capacity metadata is unavailable")
     else:
-        metadata_blocker = _capacity_metadata_blocker(capacity_metadata)
-        if metadata_blocker is not None:
-            blockers.append(metadata_blocker)
+        try:
+            capacity = _PlanningCapacity.from_document(capacity_metadata)
+        except ValueError as error:
+            blockers.append(str(error))
         else:
-            remaining = capacity_metadata.get("fresh_worker_creations_remaining")
-            if remaining is None:
+            if capacity.remaining is None:
                 blockers.append("authoritative lifetime fresh-worker capacity is unavailable")
             else:
-                effective_budget = min(selected_budget.total, int(remaining))
-                capacity = assess_worker_capacity(capacity_metadata, required_fresh_worker_creations=max(1, effective_budget))
-                blockers.extend(capacity.blockers)
+                effective_budget = min(selected_budget.total, capacity.remaining)
+                blockers.extend(capacity.assess(max(1, effective_budget), 1).blockers)
                 if effective_budget <= selected_budget.recovery_finalization_reserve:
                     blockers.append("effective fresh-worker budget must exceed the recovery/finalization reserve")
 
@@ -5764,11 +5882,10 @@ def _verified_captured_source(
         msg = "captured source manifest does not match independent recapture: " + ", ".join(mismatches)
         raise ValueError(msg)
     raw_derived = manifest.get("captured_path_line_bounds")
-    if not isinstance(raw_derived, Mapping) or any(not isinstance(path, str) or not isinstance(bound, int) for path, bound in raw_derived.items()):
+    if not isinstance(raw_derived, Mapping):
         msg = "trusted capture did not produce typed captured_path_line_bounds"
-        raise ValueError(msg)
-    derived = tuple(sorted((path, bound) for path, bound in raw_derived.items() if isinstance(path, str) and isinstance(bound, int)))
-    if tuple(declared_bounds) != derived:
+        raise ValueError(msg)  # noqa: TRY004 - capture schema violations use the public ValueError contract.
+    if tuple(declared_bounds) != _normalized_line_bounds(raw_derived.items()):
         msg = "captured_path_line_bounds do not match independently recaptured source bytes"
         raise ValueError(msg)
     return manifest
@@ -5926,7 +6043,7 @@ def _routing_decisions_from_document(document: Mapping[str, Any], repository_roo
             owners=_tuple_field(item, "owners"),
             evidence_id=(_text_field(item, "evidence_id") if item.get("evidence_id") is not None else None),
         )
-        for item in document.get("routing_decisions", [])
+        for item in object_records(document, "routing_decisions")
     )
 
 
@@ -5939,7 +6056,7 @@ def _routing_discoveries_from_document(document: Mapping[str, Any]) -> tuple[Rou
             catalog_id=_text_field(item, "catalog_id"),
             evidence=_text_field(item, "evidence"),
         )
-        for item in document.get("routing_discoveries", [])
+        for item in object_records(document, "routing_discoveries")
     )
 
 
@@ -5972,10 +6089,7 @@ def _compact_routing_overrides_from_document(
 ) -> tuple[Mapping[str, Any], ...]:
     """Copy compact overrides and resolve any instruction and static-reference paths they declare."""
     overrides: list[Mapping[str, Any]] = []
-    for raw in document.get("routing_overrides", []):
-        if not isinstance(raw, Mapping):
-            msg = "routing_overrides entries must be objects"
-            raise TypeError(msg)
+    for raw in object_records(document, "routing_overrides"):
         item = dict(raw)
         if "instruction_paths" in item:
             item["instruction_paths"] = _resolved_instruction_tuple(item, "instruction_paths", repository_root, skill_roots)
@@ -6052,7 +6166,7 @@ def validation_requirements_from_document(document: Mapping[str, Any], repositor
             ),
             isolation_root=_optional_bounded_text_field(item, "isolation_root"),
         )
-        for item in document.get("validation_requirements", [])
+        for item in object_records(document, "validation_requirements")
     )
     for item in requirements:
         _validate_validation_isolation(item)
@@ -6096,9 +6210,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = "fresh restart planning requires the explicitly authorized replacement capture"
         raise ValueError(msg)
     execution_profile = document.get("execution_profile", "grouped")
-    if not isinstance(execution_profile, str) or execution_profile not in {"grouped", "isolated", "isolated-only", "mixed"}:
-        msg = "execution_profile must be exactly grouped, isolated, isolated-only, or mixed"
-        raise ValueError(msg)
+    execution_profile = ExecutionProfile.parse(execution_profile)
     release_readiness = _boolean_field(document, "release_readiness", default=False)
     repository_root = _validated_repository_root(repository_root)
     if control_root is not None and repository_root is not None:
@@ -6285,7 +6397,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 validation_requirement_ids=_tuple_field(item, "validation_requirement_ids"),
                 owners=_tuple_field(item, "owners"),
             )
-            for item in document.get("review_requirements", [])
+            for item in object_records(document, "review_requirements")
         )
     validation_requirements = validation_requirements_from_document(document, repository_root)
     synthesis_nodes = (
@@ -6305,7 +6417,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 instruction_paths=_resolved_instruction_tuple(item, "instruction_paths", repository_root, skill_roots),
                 static_references=_resolved_reference_tuple(item, "static_references", skill_roots),
             )
-            for item in document.get("synthesis_nodes", [])
+            for item in object_records(document, "synthesis_nodes")
         )
     )
     if routing_decisions:
@@ -6327,7 +6439,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
             msg = "declared synthesis nodes do not match exhaustive routing: " + "; ".join(details)
             raise ValueError(msg)
     declared_additional_nodes: list[WorkerNode] = []
-    for item in document.get("additional_nodes", []):
+    for item in object_records(document, "additional_nodes"):
         node_id = _text_field(item, "node_id")
         mode = _text_field(item, "mode")
         coverage = _tuple_field(item, "coverage")
@@ -6397,31 +6509,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         document = read_json_object(args.input)
         bundle_fields = {"lifecycle_input", "materialization_input", "plan", "planning_input", "schema_version"}
         if bundle_fields <= set(document):
+            from review_graph_runtime import _graph_plan  # noqa: PLC0415 - runtime restoration uses the planner's domain types.
+
             plan_document = document.get("plan")
             planning_input = document.get("planning_input")
             materialization_input = document.get("materialization_input")
             lifecycle_input = document.get("lifecycle_input")
+            terminal = canonical_json(plan_document)
             if (
                 type(document["schema_version"]) is not int
                 or document["schema_version"] != 1
-                or not isinstance(plan_document, Mapping)
+                or not isinstance(plan_document, dict)
                 or not isinstance(planning_input, Mapping)
                 or not isinstance(materialization_input, Mapping)
                 or not isinstance(lifecycle_input, Mapping)
-                or materialization_input.get("plan") != plan_document
-                or lifecycle_input.get("plan") != plan_document
+                or canonical_json(materialization_input.get("plan")) != terminal
+                or canonical_json(lifecycle_input.get("plan")) != terminal
             ):
                 msg = "bootstrap bundle plan and stage inputs must contain one identical terminal plan"
                 raise ValueError(msg)
-            dispatch_allowed = plan_document.get("dispatch_allowed")
-            if not isinstance(dispatch_allowed, bool):
-                msg = "bootstrap bundle terminal plan requires dispatch_allowed=true or false"
-                raise ValueError(msg)
-            print(json.dumps(plan_document, indent=2, sort_keys=True))
-            return 0 if dispatch_allowed else 2
-        plan = plan_from_document(
-            document, catalog_path=args.catalog, skill_roots=tuple(args.skill_root or (DEFAULT_SKILL_ROOT,)), repository_root=args.repository_root
-        )
+            plan = _graph_plan(plan_document)
+        else:
+            plan = plan_from_document(
+                document, catalog_path=args.catalog, skill_roots=tuple(args.skill_root or (DEFAULT_SKILL_ROOT,)), repository_root=args.repository_root
+            )
     except (ExecutableNotFoundError, OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(
             json.dumps(

@@ -365,6 +365,32 @@ def test_malformed_retained_handoff_history_is_rejected(tmp_path: Path, damage: 
         metadata_transition(transition)
 
 
+def test_handoff_parses_the_authenticated_bytes_and_rejects_duplicate_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    request, _entries, _sources = _commit_fixture(tmp_path)
+    result = runtime.resume_after_authorized_commit(request)
+    transition = result["lifecycle_input"]["plan"]["commit_handoffs"][-1]
+    item = next(item for item in transition["commit_handoff"]["preserved_files"] if Path(item["path"]).name == "reconciliation.json")
+    path = Path(item["path"])
+    original = path.read_bytes()
+    duplicate = b'{"authorization":{},' + original.lstrip()[1:]
+    read_bytes = Path.read_bytes
+    reads = 0
+
+    def read_history(file: Path) -> bytes:
+        nonlocal reads
+        if file != path:
+            return read_bytes(file)
+        reads += 1
+        return original if reads == 1 else duplicate
+
+    monkeypatch.setattr(Path, "read_bytes", read_history)
+    metadata_transition(transition)
+    assert reads == 1
+    item["digest"] = digest_bytes(duplicate)
+    with pytest.raises(ValueError, match="duplicate field 'authorization'"):
+        metadata_transition(transition)
+
+
 def test_committed_symlink_identity_and_executable_mode(tmp_path: Path) -> None:
     git, repository = _baseline_repository(tmp_path)
     (repository / "link").symlink_to("tool.py")

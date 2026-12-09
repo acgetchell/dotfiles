@@ -39,7 +39,10 @@ def test_ci_requires_full_python_inventory_and_shared_baseline() -> None:
         ("_check-semgrep", "semgrep-test"),
     ):
         assert child in {dependency["recipe"] for dependency in recipes[parent]["dependencies"]}
-    assert recipes["python-check"]["body"] == [["uv run --locked --group dev research-repo-tools python check"]]
+    assert recipes["python-check"]["body"] == [
+        ["uv run --locked --offline --no-sync --no-python-downloads python scripts/rrt_release.py check"],
+        ["uv run --locked --group dev research-repo-tools python check"],
+    ]
     assert recipes["python-typecheck"]["body"] == [["uv run --locked --group dev research-repo-tools python typecheck"]]
 
 

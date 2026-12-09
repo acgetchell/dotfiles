@@ -93,7 +93,9 @@ def test_checkout_cannot_receive_benchmark_artifacts() -> None:
     assert not output.exists()
 
 
-@pytest.mark.parametrize("failure", ["findings", "matching-invalid-findings", "source", "jit", "numeric-jit", "missing-timing"])
+@pytest.mark.parametrize(
+    "failure", ["findings", "later-pair", "typed-finding-field", "matching-invalid-findings", "source", "jit", "numeric-jit", "missing-timing"]
+)
 def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     """Semantic drift, source edits, and unavailable JIT are evidence failures."""
     calls = []
@@ -103,8 +105,10 @@ def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatc
         mode = kwargs["env"]["PYTHON_JIT"] == "1"
         calls.append(mode)
         evidence = _worker_evidence()
-        if mode and failure == "findings":
+        if (mode and failure == "findings") or (len(calls) > 2 and failure == "later-pair"):
             evidence["findings"][0]["evidence"] = "Changed compiled evidence."
+        if failure == "typed-finding-field":
+            evidence["findings"][0]["extra"] = True if mode else 1
         if failure == "matching-invalid-findings":
             evidence = {"findings": [None], "seeded_findings": 0}
         trial = {
@@ -124,6 +128,8 @@ def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatc
     output = tmp_path / "results"
     expected = {
         "findings": "changed compiled findings",
+        "later-pair": "changed compiled findings",
+        "typed-finding-field": "changed compiled findings",
         "matching-invalid-findings": "all four seeded findings",
         "source": "source changed",
         "jit": "requested JIT mode",
@@ -162,7 +168,14 @@ def test_worker_report_rejects_invalid_seed_evidence(fault: str) -> None:
 
     trial = {"jit_available": True, "jit_enabled": True, **evidence}
     with pytest.raises(ValueError, match="seeded"):
-        benchmark._worker_trial(json.dumps(trial), jit_enabled=True)
+        benchmark._worker_trial(json.dumps(trial), jit_enabled=True, process_seconds=1.0, pair_index=0)
+
+
+def test_worker_rejects_duplicate_mode_before_aggregating() -> None:
+    evidence = json.dumps({"jit_available": True, "jit_enabled": True, **_worker_evidence()})
+    ambiguous = evidence.replace('"jit_enabled": true', '"jit_enabled": false, "jit_enabled": true')
+    with pytest.raises(ValueError, match="duplicate field 'jit_enabled'"):
+        benchmark._worker_trial(ambiguous, jit_enabled=True, process_seconds=1.0, pair_index=0)
 
 
 def test_summary_preserves_samples_and_robust_dispersion() -> None:

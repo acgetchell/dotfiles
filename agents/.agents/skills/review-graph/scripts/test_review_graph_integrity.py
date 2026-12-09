@@ -1,6 +1,5 @@
 """Shared helper integration preserves graph identities and Python environments."""
 
-import hashlib
 import importlib.metadata
 import json
 import shlex
@@ -25,13 +24,14 @@ from review_graph_receipts import artifact_reference
 from review_graph_usage import digest, parse_json
 from test_support_review_graph import _baseline_capture, _sparse_plan_document, _worker_input_fixture
 from test_support_review_graph_capture import _git, _init_repo
+from test_support_review_graph_integrity import fixture_digest
 
 
 @pytest.mark.parametrize("content", [b"", b"first\r\nsecond\n\xff\x00last\r"])
 def test_shared_hashes_preserve_existing_exact_byte_artifact_identities(tmp_path: Path, content: bytes) -> None:
     artifact = tmp_path / "artifact.bin"
     artifact.write_bytes(content)
-    expected = "sha256:" + hashlib.sha256(content).hexdigest()
+    expected = fixture_digest(content)
 
     assert digest_bytes(content) == expected
     assert _file_identity_digest(str(artifact)) == expected
@@ -42,7 +42,7 @@ def test_shared_hashes_preserve_existing_exact_byte_artifact_identities(tmp_path
 def test_shared_hashing_preserves_compact_ascii_json_without_a_final_newline() -> None:
     value = {"z": [1, True, None], "a": "é"}
     original_bytes = b'{"a":"\\u00e9","z":[1,true,null]}'
-    expected = "sha256:" + hashlib.sha256(original_bytes).hexdigest()
+    expected = fixture_digest(original_bytes)
 
     assert canonical_json(value).encode() == original_bytes
     assert digest_json(value) == digest(value) == expected

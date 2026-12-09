@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Literal
 
 from linux_review import source_identity
 from profile_rust import RustToolchain, checkout_toolchain
-from skills_install import SELECTORS, uv_pin
+from skills_install import SELECTORS, review_prefix, uv_pin
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -34,12 +34,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def names(value: object, label: str) -> tuple[str, ...]:
     """Parse unique command-free identifiers from an inventory boundary."""
-    if not isinstance(value, list) or any(not isinstance(item, str) or not NAME.fullmatch(item) for item in value):
-        raise ValueError(f"{label} must be an array of simple names")
-    result = tuple(str(item) for item in value)
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be an array of simple names")  # noqa: TRY004
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not NAME.fullmatch(item):
+            raise ValueError(f"{label} must be an array of simple names")
+        result.append(item)
     if len(set(result)) != len(result):
         raise ValueError(f"{label} must not contain duplicates")
-    return result
+    return tuple(result)
 
 
 def immutable_tool_pairs(value: object) -> tuple[tuple[str, str], ...]:
@@ -55,15 +59,6 @@ def immutable_tool_pairs(value: object) -> tuple[tuple[str, str], ...]:
         parsed = names(list(pair), "tool recipes")
         result.append((parsed[0], parsed[1]))
     return tuple(result)
-
-
-def review_prefix() -> Path:
-    """Locate persistent tools and the isolated dotfiles review environment."""
-    prefix = Path(os.environ.get("DOTFILES_REVIEW_PREFIX", Path.home() / ".local/share/dotfiles-review"))
-    if not prefix.is_absolute():
-        msg = "DOTFILES_REVIEW_PREFIX must be absolute"
-        raise ValueError(msg)
-    return prefix
 
 
 @dataclass(frozen=True, slots=True)

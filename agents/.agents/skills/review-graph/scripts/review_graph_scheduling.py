@@ -2,6 +2,8 @@
 
 from typing import Any, cast
 
+from review_graph_plan import WorkerSlots
+
 _PARALLEL_MODES = frozenset({"audit", "independent-review", "synthesis"})
 
 
@@ -9,23 +11,11 @@ def _capacity_state(capacity: dict[str, Any] | None, occupied_workers: int) -> t
     """Return the capacity state and free worker count, allowing one provisional slot for unknown capacity."""
     if capacity is None:
         return "unknown", 1
-    source = capacity.get("source")
-    if not isinstance(source, str) or not source.strip():
-        msg = "worker capacity requires an authoritative aggregate evidence source"
-        raise ValueError(msg)
-    limit = capacity.get("concurrent_worker_limit")
-    active = capacity.get("active_workers")
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or not isinstance(active, int) or isinstance(active, bool) or active < 0:
-        msg = "worker capacity requires a positive integer limit and nonnegative integer active count"
-        raise ValueError(msg)
-    if active < occupied_workers:
+    slots = WorkerSlots.from_document(capacity)
+    if slots.active_workers < occupied_workers:
         msg = "worker capacity understates journal-bound in-flight workers"
         raise ValueError(msg)
-    free = limit - active
-    if free < 0:
-        msg = "active_workers exceeds concurrent_worker_limit"
-        raise ValueError(msg)
-    return ("known-exhausted" if free == 0 else "known-available"), free
+    return ("known-exhausted" if slots.free_slots == 0 else "known-available"), slots.free_slots
 
 
 def _failure_action(failure: dict[str, Any] | None, capacity_state: str) -> str | None:

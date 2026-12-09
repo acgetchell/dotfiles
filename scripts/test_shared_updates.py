@@ -56,8 +56,20 @@ def test_shared_updater_reconciles_dotfiles_mapping(tmp_path: Path, monkeypatch:
         assert pins["assignments"][pin]["value"] == expected
 
 
+def _update_stage(call: list[str]) -> str:
+    """Identify the release projection separately from the toolchain sync."""
+    if call == ["uv", "run", "--locked", "--only-group", "tooling", "--inexact", "python", "scripts/rrt_release.py", "sync"]:
+        return "release-sync"
+    if "deps" in call:
+        return call[call.index("deps") + 1]
+    if "research-repo-tools" in call:
+        return call[-1]
+    return "brew" if call[0] == "brew" else call[1]
+
+
 @pytest.mark.parametrize(
-    ("overrides", "failure"), [(overrides, failure) for overrides in (False, True) for failure in (None, "check-uv", "sync", "update-python", "install-update")]
+    ("overrides", "failure"),
+    [(False, None), (True, None), (True, "check-uv"), (True, "sync"), (True, "update-python"), (True, "release-sync"), (True, "install-update")],
 )
 def test_update_orders_managers_and_stops_after_failures(tmp_path: Path, *, overrides: bool, failure: str | None) -> None:
     checkout = tmp_path / "checkout"
@@ -98,7 +110,7 @@ elif name == "brew" and args in (["--prefix", "uv"], ["--prefix", "icu4c"]):
 else:
     with Path({str(log)!r}).open("a", encoding="utf-8") as stream:
         stream.write(json.dumps([name, *args]) + "\\n")
-    if {failure!r} is not None and {failure!r} in args:
+    if {failure!r} is not None and ({failure!r} in args or ({failure!r} == "release-sync" and "scripts/rrt_release.py" in args)):
         raise SystemExit(23)
     if name == "uv" and args[-2:] == ["deps", "update-uv"]:
         manifest.write_text(manifest.read_text().replace({f'required-version = "=={uv_version}"'!r}, {f'required-version = "=={upgraded_uv}"'!r}))
@@ -113,11 +125,8 @@ else:
     result = subprocess.run([just, "update"], cwd=checkout, env=environment, check=False, capture_output=True, text=True, timeout=30)  # noqa: S603
     assert log.is_file(), result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    stages = [
-        call[call.index("deps") + 1] if "deps" in call else call[-1] if "research-repo-tools" in call else "brew" if call[0] == "brew" else call[1]
-        for call in calls
-    ]
-    expected = ["check-uv", "brew", "update-uv", "check-uv", "sync", "update-python", "install-update", "update-tools", "upgrade"]
+    stages = [_update_stage(call) for call in calls]
+    expected = ["check-uv", "brew", "update-uv", "check-uv", "sync", "update-python", "release-sync", "install-update", "update-tools", "upgrade"]
     if failure is not None:
         expected = expected[: expected.index(failure) + 1]
     assert (result.returncode == 0) == (failure is None), result.stderr

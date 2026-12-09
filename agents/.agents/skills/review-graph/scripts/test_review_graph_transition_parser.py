@@ -4,12 +4,23 @@ from dataclasses import asdict, replace
 from typing import Any
 
 import pytest
-from review_graph_reuse import SNAPSHOT_FORMAT, ReviewSourceSnapshot, metadata_transition, regular_file_fingerprint, source_snapshot
+from review_graph_reuse import (
+    SNAPSHOT_FORMAT,
+    CaptureMode,
+    ReviewSourceSnapshot,
+    StagedIndexSnapshot,
+    metadata_transition,
+    regular_file_fingerprint,
+    source_snapshot,
+)
+from test_support_review_graph_integrity import fixture_digest
 
 
 def _metadata_change() -> dict[str, Any]:
     """Build a pair of self-consistent snapshots for a Git metadata transition."""
-    before = ReviewSourceSnapshot(SNAPSHOT_FORMAT, "/fixture", "baseline", "head", "main", None, None, (), (), "a" * 64, "b" * 64, "", "c" * 64, (), ())
+    before = ReviewSourceSnapshot(
+        SNAPSHOT_FORMAT, "/fixture", CaptureMode.BASELINE, "head", "main", None, None, (), (), "a" * 64, "b" * 64, "", "c" * 64, (), ()
+    )
     before = replace(before, repository_state_fingerprint=before.computed_fingerprint())
     after = replace(before, index_fingerprint="d" * 64)
     after = replace(after, repository_state_fingerprint=after.computed_fingerprint())
@@ -29,6 +40,27 @@ def test_metadata_parser_does_not_discard_unowned_evidence(extra: dict[str, Any]
 def test_regular_identity_rejects_nul_path() -> None:
     with pytest.raises(ValueError, match="repository path"):
         regular_file_fingerprint("source\0.py", b"source")
+
+
+def test_source_snapshot_cannot_restore_an_unknown_mode_or_relabel_a_retained_index() -> None:
+    before = _metadata_change()["before"]
+    with pytest.raises(ValueError, match="CaptureMode"):
+        source_snapshot({**before, "capture_mode": "custom"})
+    staged = source_snapshot(
+        {
+            **before,
+            "capture_mode": "staged",
+            "index_fingerprint": fixture_digest(b"").removeprefix("sha256:"),
+            "repository_selection_paths": [],
+            "staged_index_base64": "",
+        }
+    )
+    assert isinstance(staged, StagedIndexSnapshot)
+    staged = replace(staged, repository_state_fingerprint=staged.computed_fingerprint())
+    staged.verify()
+    assert staged.capture_mode is CaptureMode.STAGED
+    with pytest.raises(ValueError, match="retained index requires a staged selection"):
+        replace(staged, capture_mode=CaptureMode.WORKTREE)
 
 
 def test_saved_capture_cannot_claim_scope_without_a_path_identity() -> None:

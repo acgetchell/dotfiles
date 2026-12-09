@@ -1,6 +1,5 @@
 """Declared caches stay bounded while source and ordinary output remain content-bound."""
 
-import hashlib
 import io
 import json
 import os
@@ -22,6 +21,7 @@ from review_graph_runtime import (
     preflight_validation,
 )
 from test_support_review_graph import _run_test_git
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
 from test_support_review_graph_scheduling import _preflight_request
 
@@ -201,11 +201,14 @@ def test_coverage_products_stream_exact_bytes_and_detect_changes_to_retained_fil
     assert max(read_sizes) < len(data)
     records = {item["path"]: item for item in after}
     for output, content in ((outputs[0], updated), (outputs[1], data)):
-        assert records[output.path]["digest"] == "sha256:" + hashlib.sha256(content).hexdigest()
+        assert records[output.path]["digest"] == fixture_digest(content)
         assert records[output.path]["snapshot_mode"] == "content-sha256-v1"
     assert _validation_workspace_audit({**dispatch, "workspace_before": before, "workspace_after": after}, unit)["changed_paths"] == ["coverage/cobertura.xml"]
     with pytest.raises(ValueError, match="coverage product requires exact file content"):
         _validation_artifacts_body({"status": "passed"}, unit, _workspace_snapshot({"workspace_after": before}, "workspace_after"))
+    substituted = [{**item, "snapshot_mode": records["coverage"]["snapshot_mode"]} if item["path"] == outputs[0].path else item for item in after]
+    with pytest.raises(ValueError, match="requires an artifact snapshot"):
+        _validation_artifacts_body({"status": "passed"}, unit, _workspace_snapshot({"workspace_after": substituted}, "workspace_after"))
     timestamp = report.stat().st_mtime_ns
     report.write_bytes(updated.upper())
     os.utime(report, ns=(timestamp, timestamp))
@@ -350,7 +353,11 @@ def test_nested_coverage_products_preserve_retained_entries(tmp_path: Path, pare
     assert audit["changed_paths"] == sorted(products)
     snapshots = _workspace_snapshot({"workspace_after": after}, "workspace_after")
     for path in products:
-        assert snapshots[path] == ("ignored", "sha256:" + hashlib.sha256(path.encode()).hexdigest(), True, "content-sha256-v1")
+        observed = snapshots[path]
+        assert observed.status == "ignored"
+        assert observed.digest == fixture_digest(path.encode())
+        assert observed.exists
+        assert observed.snapshot_mode == "content-sha256-v1"
 
     unexpected = coverage / "native" / "undeclared.txt"
     unexpected.write_bytes(b"extra")

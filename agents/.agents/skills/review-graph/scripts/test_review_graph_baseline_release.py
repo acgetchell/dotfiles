@@ -342,6 +342,21 @@ def _assert_verification_namespace(original: dict[str, Any], verification: dict[
     assert all(node["node_id"] not in node["replaces_node_ids"] for node in verification["replacement_lineage"])
 
 
+def test_verification_followup_rejects_substituted_repair_origin_types(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Reject values Python compares equal to their issued JSON counterparts."""
+    _request, result, _metrics = _repair(tmp_path, capsys)
+    document = {**result["lifecycle_input"], "previous_capture": result["capture"]}
+    substituted = tmp_path / "substituted-repair.json"
+    for epoch, diagnostic in (
+        ({**result["repair_epoch"], "ordinal": True}, "immediately prior ordinary repair"),
+        ({**result["repair_epoch"], "fix_nodes": [{**result["repair_epoch"]["fix_nodes"][0], "serialized": 1}]}, "runtime-issued repair origin"),
+    ):
+        substituted.write_text(json.dumps({**result, "repair_epoch": epoch}))
+        reference = {"path": str(substituted), "digest": digest_bytes(substituted.read_bytes())}
+        with pytest.raises(ValueError, match=diagnostic):
+            verify_followup_origin(document, {"reason": "Recheck the affected scientific expression.", "previous_repair": reference})
+
+
 def test_verification_followup_keeps_batch_and_rejects_repeated_or_expanded_work(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Corrupt and restore earlier evidence, then check that only one follow-up can cover the remaining paths."""
     request, result, _metrics = _repair(tmp_path, capsys)
@@ -380,7 +395,7 @@ def test_verification_followup_keeps_batch_and_rejects_repeated_or_expanded_work
     with pytest.raises(ValueError, match="cyclic audit evidence"):
         runtime._load_evidence_source(source, require_normalized=True)
     metadata_path.write_bytes(original_metadata)
-    assert runtime._load_evidence_source(source, require_normalized=True)[4] is not None
+    assert runtime._load_evidence_source(source, require_normalized=True).to_document() is not None
     followup = {
         "previous_repair": {"path": str(previous_path), "digest": digest_bytes(previous_path.read_bytes())},
         "finding_evidence_id": scientific["dispatch"]["evidence_id"],

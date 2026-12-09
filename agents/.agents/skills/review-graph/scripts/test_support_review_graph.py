@@ -2,7 +2,6 @@
 
 import json
 import shutil
-import subprocess
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -190,7 +189,7 @@ def _assessed_fixture_candidates(paths: list[str], routers: list[str], selected:
 
 def _run_test_git(git: str, *arguments: str) -> None:
     """Run a fixture Git command and raise on a failed setup step."""
-    subprocess.run([git, *arguments], check=True, capture_output=True)  # noqa: S603 - resolved Git test fixture.
+    run_command_bytes(git, arguments)
 
 
 def _baseline_capture() -> dict[str, Any]:

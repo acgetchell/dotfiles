@@ -12,18 +12,32 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, Literal, ReadOnly, TypedDict
 
 from research_repo_tools.evidence import fingerprint_files
 from research_repo_tools.selection import select_files
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agents/.agents/skills/review-graph/scripts"))
+from review_graph_benchmark_evidence import SEED_SUMMARIES, seeded_findings_identity
+from review_graph_results import parse_json_object
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-GRAPH = REPOSITORY / "agents/.agents/skills/review-graph/scripts"
-_SEED_SUMMARIES = frozenset(f"Seeded regression {index}" for index in range(4))
+type Metric = Literal["planner", "cold_replay", "warm_replay", "whole_process"]
+_METRICS: Final[tuple[Metric, ...]] = ("planner", "cold_replay", "warm_replay", "whole_process")
+
+
+class TrialMeasurements(TypedDict):
+    """The four validated per-process observations used in every comparison."""
+
+    planner: ReadOnly[float]
+    cold_replay: ReadOnly[float]
+    warm_replay: ReadOnly[float]
+    whole_process: ReadOnly[float]
 
 
 def outside_repository(path: Path) -> Path:
@@ -56,29 +70,6 @@ def source_identity() -> str:
     return fingerprint_files(REPOSITORY, [Path(name) for name in select_files(REPOSITORY)])
 
 
-def _seeded_findings(raw: object) -> list[dict[str, Any]]:
-    """Require one complete compiled finding for each seeded regression."""
-    if not isinstance(raw, list) or len(raw) != len(_SEED_SUMMARIES):
-        msg = "benchmark must report all four seeded findings"
-        raise ValueError(msg)
-    ids: set[str] = set()
-    summaries: set[str] = set()
-    for finding in raw:
-        if (
-            not isinstance(finding, dict)
-            or finding.get("severity") != "P2"
-            or not all(isinstance(finding.get(key), str) and finding[key].strip() for key in ("finding_id", "summary", "location", "evidence", "remediation"))
-        ):
-            msg = "benchmark must report complete compiled records for its seeded findings"
-            raise ValueError(msg)
-        ids.add(finding["finding_id"])
-        summaries.add(finding["summary"])
-    if summaries != _SEED_SUMMARIES or len(ids) != len(raw):
-        msg = "benchmark must report each seeded finding exactly once"
-        raise ValueError(msg)
-    return raw
-
-
 def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     """Prepare outside timing, then measure cold and warm real domain operations."""
     if scale < 1:
@@ -90,7 +81,6 @@ def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     # Fresh private subtrees keep fixture and sidecar writes away from existing links.
     root = Path(tempfile.mkdtemp(prefix="fixture-", dir=root))
     output = Path(tempfile.mkdtemp(prefix="replays-", dir=output))
-    sys.path.insert(0, str(GRAPH))
     benchmark = importlib.import_module("review_graph_benchmark")
     runtime = importlib.import_module("review_graph_runtime")
     document, build_plan = benchmark.prepare_benchmark_fixture(root / "repository", scale=scale)
@@ -105,7 +95,7 @@ def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     expected_findings = None
     for index in range(4):
         trial = benchmark._trial(runtime, document, output / f"trial-{index}")  # noqa: SLF001 - canonical owned benchmark boundary.
-        findings = _seeded_findings(trial["findings"])
+        findings = seeded_findings_identity(trial["findings"])
         if expected_findings is not None and findings != expected_findings:
             msg = "protocol replay changed the seeded findings"
             raise ValueError(msg)
@@ -121,8 +111,8 @@ def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
         "planner_seconds": plan_samples,
         "cold_replay_seconds": replay_samples[0],
         "warm_replay_seconds": replay_samples[1:],
-        "seeded_findings": len(expected_findings or []),
-        "findings": expected_findings,
+        "seeded_findings": len(SEED_SUMMARIES),
+        "findings": trial["findings"],
         "nodes": len(plan.actual_worker_nodes),
     }
 
@@ -155,7 +145,7 @@ def summary(samples: list[float]) -> dict[str, object]:
     return {"samples_seconds": samples, "median_seconds": median, "mad_seconds": mad}
 
 
-def trial_metrics(trial: dict[str, Any]) -> dict[str, float]:
+def trial_metrics(trial: Mapping[str, object]) -> TrialMeasurements:
     """Return one value in seconds per metric for a single worker process.
 
     Reduce repeated planner and warm replay samples to their respective medians.
@@ -189,12 +179,16 @@ def paired_effects(off: list[dict[str, Any]], on: list[dict[str, Any]]) -> dict[
     Return on-minus-off differences in seconds and on/off ratios for each metric.
     Require at least one pair, equal run counts, and finite positive timings and ratios.
     """
-    pairs = [(trial_metrics(before), trial_metrics(after)) for before, after in zip(off, on, strict=True)]
+    return _paired_measurements([(trial_metrics(before), trial_metrics(after)) for before, after in zip(off, on, strict=True)])
+
+
+def _paired_measurements(pairs: list[tuple[TrialMeasurements, TrialMeasurements]]) -> dict[str, object]:
+    """Summarize already parsed worker measurements without reprocessing raw trials."""
     if not pairs:
         msg = "benchmark comparison requires at least one pair"
         raise ValueError(msg)
     effects = {}
-    for metric in pairs[0][0]:
+    for metric in _METRICS:
         ratios = list(_positive_durations([after[metric] / before[metric] for before, after in pairs]))
         median, mad = _median_and_mad(ratios)
         effects[metric] = {
@@ -228,18 +222,28 @@ def write_portable_report(output: Path, report: dict[str, Any]) -> None:
     (output / "report.json").write_text(portable + "\n", encoding="utf-8", errors="backslashreplace")
 
 
-def _worker_trial(output: str, *, jit_enabled: bool) -> dict[str, Any]:
-    """Admit a worker's JSON result only for the requested execution mode."""
-    trial = json.loads(output)
-    if not isinstance(trial, dict) or trial.get("jit_available") is not True or trial.get("jit_enabled") is not jit_enabled:
+@dataclass(frozen=True, slots=True)
+class _WorkerTrial:
+    """Separate parent-measured timings and checked finding evidence from report-only worker metadata."""
+
+    measurements: TrialMeasurements
+    finding_identity: str
+    report: dict[str, object]
+
+
+def _worker_trial(output: str, *, jit_enabled: bool, process_seconds: float, pair_index: int) -> _WorkerTrial:
+    """Admit the child's capture and attach the parent's measured duration and ordering."""
+    trial = parse_json_object(output)
+    if trial.get("jit_available") is not True or trial.get("jit_enabled") is not jit_enabled:
         msg = "interpreter did not honor the requested JIT mode"
         raise ValueError(msg)
-    findings = _seeded_findings(trial.get("findings"))
+    findings = seeded_findings_identity(trial.get("findings"))
     count = trial.get("seeded_findings")
-    if type(count) is not int or count != len(findings):
+    if type(count) is not int or count != len(SEED_SUMMARIES):
         msg = "benchmark worker's seeded_findings count differs from its compiled records"
         raise ValueError(msg)
-    return trial
+    report = {**trial, "process_seconds": process_seconds, "pair_index": pair_index}
+    return _WorkerTrial(trial_metrics(report), findings, report)
 
 
 def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
@@ -250,8 +254,7 @@ def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
     output = outside_repository(output)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     before = source_identity()
-    trials: dict[str, list[dict[str, Any]]] = {"off": [], "on": []}
-    measurements: dict[str, list[dict[str, float]]] = {"off": [], "on": []}
+    trials: dict[str, list[_WorkerTrial]] = {"off": [], "on": []}
     pair_order = []
     for index in range(repeats):
         modes = ("off", "on") if index % 2 == 0 else ("on", "off")
@@ -279,27 +282,27 @@ def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
             if result.returncode:
                 msg = f"JIT {mode} worker exited {result.returncode}; diagnostics: {store}"
                 raise ValueError(msg)
-            trial = _worker_trial(result.stdout, jit_enabled=mode == "on")
-            trial["process_seconds"] = process_seconds
-            trial["pair_index"] = index
-            measurements[mode].append(trial_metrics(trial))
+            trial = _worker_trial(result.stdout, jit_enabled=mode == "on", process_seconds=process_seconds, pair_index=index)
             trials[mode].append(trial)
-        if trials["off"][-1]["findings"] != trials["on"][-1]["findings"]:
+        if any(trials[mode][-1].finding_identity != trials["off"][0].finding_identity for mode in modes):
             msg = "JIT modes changed compiled findings"
             raise ValueError(msg)
     if before != source_identity():
         msg = "source changed during benchmark"
         raise ValueError(msg)
     results = {}
-    for mode, samples in measurements.items():
-        results[mode] = {**{metric: summary([row[metric] for row in samples]) for metric in samples[0]}, "trials": trials[mode]}
+    for mode, samples in trials.items():
+        results[mode] = {
+            **{metric: summary([trial.measurements[metric] for trial in samples]) for metric in _METRICS},
+            "trials": [trial.report for trial in samples],
+        }
     report = {
         "schema_version": 2,
         "source_sha256": before,
         "repeats": repeats,
         "scale": scale,
         "pair_order": pair_order,
-        "paired": paired_effects(trials["off"], trials["on"]),
+        "paired": _paired_measurements([(off.measurements, on.measurements) for off, on in zip(trials["off"], trials["on"], strict=True)]),
         "results": results,
         "limits": "Sequential alternating subprocesses on one interpreter/build. Planner setup and imports are excluded from operation times; "
         "whole-process times include imports, fixture preparation, and cold/warm operations. No model work, live validators, or Git mutations. "

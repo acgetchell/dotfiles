@@ -1597,6 +1597,16 @@ def test_one_incomplete_resolver_author_prevents_canonical_software_success(soft
     assert result.resolved_authors == ("Getchell",)
 
 
+@pytest.mark.parametrize("families", [("Getchell", "Team"), ("Team", "GETCHELL", "Getchell")])
+def test_canonical_software_counts_authors_with_the_same_family_name(tmp_path: Path, families: tuple[str, ...]) -> None:
+    content = CFF.replace("date-released:", "  - family-names: Getchell\n    given-names: Sam\n  - name: Team\ndate-released:")
+    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", content.encode())
+    raw = {**software_metadata(), "author": [{"family": name} for name in families]}
+    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1, 0.45, lambda *_: raw, citation=citation)
+    expected = MODULE.AuditStatus.OK if len(families) == 3 else MODULE.AuditStatus.MISMATCH
+    assert result.status == expected
+
+
 @pytest.mark.parametrize(
     "content",
     [

@@ -1,10 +1,9 @@
 """Account for captured files separately from semantic specialist routing closure."""
 
-import re
 from pathlib import PurePosixPath
 from typing import Any, cast
 
-from review_graph_integrity import digest_json
+from review_graph_integrity import SHA256_DIGEST_RE, digest_json
 
 
 def normalize_repository_path(value: str, *, label: str) -> str:
@@ -114,7 +113,7 @@ def restore_path_inventory(raw: object, ownership: dict[str, tuple[str, ...]], *
         # Blocked routing can include review surfaces outside the capture. Their
         # names cannot be recovered from the inventory's count and digest.
         digest = raw.get("captured_paths_digest")
-        if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
+        if not isinstance(digest, str) or SHA256_DIGEST_RE.fullmatch(digest) is None:
             msg = "captured_path_inventory requires a captured paths SHA-256 digest"
             raise ValueError(msg)
         inventory.update(captured_path_count=count, assigned_captured_path_count=assigned, captured_paths_digest=digest)

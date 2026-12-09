@@ -2,7 +2,7 @@
 
 import difflib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from review_graph_git_objects import GitPathIdentity
 from review_graph_integrity import digest_bytes
@@ -88,13 +88,18 @@ def instruction_delta_candidate(  # noqa: PLR0913 - source/target proof and opti
     return deltas
 
 
+def resolved_unit(unit: dict[str, Any], disposition: Literal["recheck", "reused"]) -> dict[str, Any]:
+    """Keep instruction-review inputs on the original proof after deciding a unit."""
+    return {**{key: value for key, value in unit.items() if key != "input_deltas"}, "disposition": disposition}
+
+
 def effective_units(context: dict[str, Any]) -> list[dict[str, Any]]:
     """Apply only compiler-bound worker decisions; pending units remain rechecks."""
     if any(item["disposition"] != "source-independent" for item in context.get("validation_reassessments", [])):
-        return [{**unit, "disposition": "recheck"} for unit in context["units"]]
+        return [resolved_unit(unit, "recheck") for unit in context["units"]]
     decisions = {item["unit_id"]: item for item in context.get("instruction_reconciliations", [])}
     return [
-        {**unit, "disposition": "reused" if decisions.get(unit["unit_id"], {}).get("disposition") == "unchanged" else "recheck"}
+        resolved_unit(unit, "reused" if decisions.get(unit["unit_id"], {}).get("disposition") == "unchanged" else "recheck")
         if unit["disposition"] == "instruction-review"
         else unit
         for unit in context["units"]

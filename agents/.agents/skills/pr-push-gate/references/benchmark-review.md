@@ -20,9 +20,8 @@ below in place of its `just review` line. Retain the receipt and review log
 before removing the review worktree.
 Use a review worktree only where the consumer's local worktree policy permits
 it. If that setup is unavailable, use full local review or hold the push.
-RRT 0.3.6 rejects submodules anywhere in the index or HEAD during its own
-preflight, including unchanged submodules. Such a checkout requires another
-supported full-review path or the push must wait.
+If candidate preflight rejects a submodule anywhere in the index or HEAD,
+including an unchanged submodule, use a supported full-review path or hold the push.
 Keep the review tree exclusive and its comparison branch stable for the whole invocation. The helper checks
 file and index change timestamps as well as Git identities to catch ordinary
 edits that are reverted during review. The provider reports the reviewed paths;
@@ -46,7 +45,7 @@ A cached result supplies no independent evidence of the bytes reviewed in the ea
 Choose an absolute evidence directory outside both the preparation and review
 worktrees so creating the output files preserves both clean-checkout checks.
 Set `tooling_python` to the absolute Python executable in a trusted, already
-installed environment outside both worktrees with RRT 0.3.6. Set `SKILLS_ROOT`
+installed environment outside both worktrees with the consumer's pinned RRT. Set `SKILLS_ROOT`
 to the trusted installed skills directory. The helper still invokes the
 consumer's own review recipe in its review worktree.
 Prepare the consumer recipe's dependencies before starting the helper. For a

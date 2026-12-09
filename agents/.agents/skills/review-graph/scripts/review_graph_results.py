@@ -5,9 +5,12 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from review_graph_schema import SchemaValidationError, require_schema_definition
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 OUTCOME_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "review-outcome-v1.schema.json"
 
@@ -152,6 +155,15 @@ def parse_json_value(content: str | bytes) -> object:
     if nonfinite:
         _reject_nonfinite(value)
     return value
+
+
+def object_records(item: Mapping[str, Any], name: str) -> tuple[dict[str, Any], ...]:
+    """Read an ordered list of objects, defaulting an absent collection to an empty tuple."""
+    value = item.get(name, [])
+    if not isinstance(value, list) or any(not isinstance(entry, dict) for entry in value):
+        msg = f"{name} must be a list of objects"
+        raise ValueError(msg)
+    return tuple(value)
 
 
 def parse_json_object(content: str | bytes) -> dict[str, Any]:

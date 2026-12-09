@@ -93,11 +93,13 @@ def broad_audit(tmp_path: Path) -> dict[str, Any]:
 def test_broad_audit_compacts_without_changing_provenance(broad_audit: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     source = broad_audit["source"]
     metadata = json.loads(Path(source["metadata_path"]).read_bytes())
-    _kind, expectation, evidence, content, record = runtime._load_evidence_source(source, require_normalized=True)
+    bound = runtime._load_evidence_source(source, require_normalized=True)
+    assert isinstance(bound, runtime.LoadedReviewSource)
+    expectation = bound.expectation
+    evidence = bound.evidence
+    content = bound.artifact_bytes
+    record = bound.to_document()
     assert isinstance(record, dict)
-    assert isinstance(expectation, runtime.ReviewEvidenceExpectation)
-    assert isinstance(evidence, runtime.ReviewEvidence)
-    assert record is not None
     assert len(broad_audit["payload"]["nearby_contract_owners"]) == 124 + len(broad_audit["dispatch"]["required_read_paths"])
     assert expectation.canonical_worker_payload == broad_audit["payload"]
     assert runtime._canonical_worker_payload(content, expectation=expectation) == broad_audit["payload"]
@@ -125,6 +127,10 @@ def test_broad_audit_compacts_without_changing_provenance(broad_audit: dict[str,
     assert inline_metadata["evidence"]["fingerprints"] == metadata["evidence"]["fingerprints"]
     assert inline_metadata["normalized_record"] == {**record, "artifact_digest": inline_metadata["artifact_digest"]}
     assert not plan._review_native_result_blockers(content, expectation, evidence)
+    record["coverage_units"].clear()
+    exported = bound.to_document()
+    assert exported is not None
+    assert exported["coverage_units"] == broad_audit["payload"]["coverage_units"]
 
 
 @pytest.mark.parametrize(
@@ -136,6 +142,7 @@ def test_broad_audit_compacts_without_changing_provenance(broad_audit: dict[str,
         "partition",
         "input-identity",
         "normalized",
+        "normalized-boolean",
         "reference",
         "summary",
         "competing-inline",
@@ -162,6 +169,8 @@ def test_broad_audit_rejects_missing_or_changed_bound_evidence(broad_audit: dict
         metadata["expectation"]["audit_input_identity"]["owned_paths"].append("uninspected.rs")
     elif damage == "normalized":
         metadata["normalized_record"]["coverage_units"] = []
+    elif damage == "normalized-boolean":
+        metadata["normalized_record"]["command_policy_attested"] = int(metadata["normalized_record"]["command_policy_attested"])
     elif damage in {"reference", "summary", "competing-inline"}:
         if damage == "reference":
             native = native.replace(metadata["payload_digest"], "sha256:" + "0" * 64)
@@ -194,6 +203,23 @@ def test_broad_audit_rejects_missing_or_changed_bound_evidence(broad_audit: dict
         runtime._load_evidence_source(source, require_normalized=True)
 
 
+def test_inline_review_requires_sealed_payload_to_match_compiled_artifact(tmp_path: Path) -> None:
+    lifecycle, dispatches = _worker_input_fixture(tmp_path)
+    audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "audit")
+    payload = _compact_audit_payload(audit)
+    source = _save(audit, lifecycle, tmp_path / "journal.jsonl", payload)
+    metadata_path = Path(source["metadata_path"])
+    metadata = json.loads(metadata_path.read_bytes())
+    assert metadata["expectation"]["canonical_worker_payload"] is None
+    sealed = tmp_path / "sealed.json"
+    content = json.dumps({**payload, "limitations": ["Different review."]}).encode()
+    sealed.write_bytes(content)
+    metadata.update(worker_payload_path=str(sealed), worker_payload_digest=digest_bytes(content), worker_payload_byte_count=len(content))
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(ValueError, match="canonical payload differs from sealed worker bytes"):
+        runtime._load_evidence_source(source, require_normalized=True)
+
+
 def test_compact_reference_cannot_verify_without_bound_payload(broad_audit: dict[str, Any]) -> None:
     content = Path(broad_audit["source"]["artifact_path"]).read_bytes()
     with pytest.raises(ValueError, match="bound canonical worker payload"):
@@ -215,7 +241,10 @@ def test_retained_audit_with_legacy_duplicate_facts_verifies_without_rewriting(t
 
     artifact = Path(source["artifact_path"])
     sealed = artifact.read_bytes()
-    _kind, _expectation, _evidence, verified, record = runtime._load_evidence_source(source, require_normalized=True)
+    bound = runtime._load_evidence_source(source, require_normalized=True)
+    assert isinstance(bound, runtime.LoadedReviewSource)
+    verified = bound.artifact_bytes
+    record = bound.to_document()
     assert record is not None
     assert verified == sealed == artifact.read_bytes()
     assert runtime._canonical_worker_payload(verified)["execution_facts"] == payload["execution_facts"]
@@ -254,7 +283,10 @@ def test_independent_instruction_provenance_is_bounded_and_verified(tmp_path: Pa
     artifact.write_bytes(content)
     meta.write_text(json.dumps(metadata))
     source = {"artifact_path": str(artifact), "metadata_path": str(meta)}
-    _kind, expectation, evidence, _content, _record = runtime._load_evidence_source(source, require_normalized=True)
+    bound = runtime._load_evidence_source(source, require_normalized=True)
+    assert isinstance(bound, runtime.LoadedReviewSource)
+    expectation = bound.expectation
+    evidence = bound.evidence
     assert isinstance(expectation, runtime.ReviewEvidenceExpectation)
     assert isinstance(evidence, runtime.ReviewEvidence)
     assert expectation.audit_input_identity is not None

@@ -3,11 +3,11 @@
 from contextlib import suppress
 from dataclasses import asdict
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 from review_graph_git import intervening_metadata_blockers, rechecked_only_paths
 from review_graph_instruction_delta import effective_units, instruction_delta_candidate
-from review_graph_integrity import canonical_json, digest_json
+from review_graph_integrity import canonical_json, changed_identity_keys, digest_json
 from review_graph_read_provenance import normalized_read_provenance
 from review_graph_reuse import AuditInputIdentity, AuditReuseTransition, ReuseInputError, ReviewSourceSnapshot, verify_reuse_inputs
 
@@ -63,12 +63,13 @@ def coverage_execution_view(context: dict[str, Any], reference: dict[str, str]) 
 
 def coverage_reference(context: dict[str, Any]) -> dict[str, Any]:
     """Bind native output to verified metadata and its external proof, if any."""
+    units = effective_units(context)
     return {
         "schema_version": 1,
         "metadata_field": "expectation.coverage_reuse",
         "digest": digest_json(context),
-        "reused_units": sum(unit["disposition"] == "reused" for unit in effective_units(context)),
-        "recheck_units": sum(unit["disposition"] == "recheck" for unit in effective_units(context)),
+        "reused_units": sum(unit["disposition"] == "reused" for unit in units),
+        "recheck_units": sum(unit["disposition"] == "recheck" for unit in units),
     }
 
 
@@ -201,6 +202,48 @@ def _continued_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentit
     return units
 
 
+class _Verified(TypedDict):
+    disposition: Literal["reused"]
+    reason: str
+
+
+class _Rejected(TypedDict):
+    reason: str
+    rejected_inputs: NotRequired[list[dict[str, str]]]
+
+
+class _Recheck(_Rejected):
+    disposition: Literal["recheck"]
+
+
+class _InstructionReview(_Rejected):
+    disposition: Literal["instruction-review"]
+    input_deltas: list[dict[str, Any]]
+
+
+def _verify_unit(  # noqa: PLR0913 - bind the selected partition and retained bytes to both sources.
+    unit: dict[str, Any],
+    origin: ReviewSourceSnapshot,
+    target: ReviewSourceSnapshot,
+    inputs: AuditInputIdentity,
+    transition: AuditReuseTransition,
+    *,
+    retained_after: dict[str, str] | None,
+) -> _Verified | _Recheck | _InstructionReview:
+    try:
+        verify_reuse_inputs(origin, target, inputs, transition)
+    except ValueError as error:
+        failure: _Rejected = {"reason": str(error) or "Coverage inputs could not be verified."}
+        if isinstance(error, ReuseInputError) and error.rejected_inputs:
+            failure["rejected_inputs"] = error.rejected_inputs
+        # Missing bytes or ambiguous dependencies require source reinspection.
+        with suppress(OSError, ValueError, KeyError, UnicodeError):
+            if deltas := instruction_delta_candidate(unit, origin, target, inputs, transition, retained_after=retained_after):
+                return {**failure, "disposition": "instruction-review", "input_deltas": deltas}
+        return {**failure, "disposition": "recheck"}
+    return {"disposition": "reused", "reason": "Exact content, modes, dependencies, and instructions are unchanged."}
+
+
 def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional retained replay bytes.
     payload: dict[str, Any],
     origin: ReviewSourceSnapshot,
@@ -226,9 +269,6 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
             for proof in inputs.artifact_reads
             if proof.operation == "cargo-manifest" or root / proof.path in unit_paths or root / proof.path not in declared
         )
-        reason = unit["dependency_uncertainty"]
-        deltas = []
-        rejected_inputs = []
         metadata_blockers = intervening_metadata_blockers(
             {
                 **payload,
@@ -239,46 +279,31 @@ def coverage_decisions(  # noqa: PLR0913 - shared provenance proof plus optional
             },
             transition.metadata_transitions,
         )
-        if metadata_blockers:
-            reason = canonical_json(metadata_blockers)
-        if not reason:
-            unit_inputs = AuditInputIdentity(
-                tuple(unit["owned_paths"]),
-                tuple(unit["owned_paths"]),
-                tuple(unit["dependency_paths"]),
-                inputs.instruction_digests,
-                inputs.retained_inputs,
-                inputs.runtime_inputs,
-                inputs.protocol_commands,
-                command_paths,
-                source_discoveries=inputs.source_discoveries,
-                artifact_reads=artifact_reads,
-            )
-            try:
-                verify_reuse_inputs(origin, target, unit_inputs, transition)
-            except ValueError as error:
-                reason = str(error)
-                if isinstance(error, ReuseInputError):
-                    rejected_inputs = error.rejected_inputs
-                # Missing bytes or ambiguous dependencies require source reinspection.
-                with suppress(OSError, ValueError, KeyError, UnicodeError):
-                    deltas = instruction_delta_candidate(unit, origin, target, unit_inputs, transition, retained_after=retained_after)
-        decisions.append(
-            {
-                **unit,
-                "disposition": "instruction-review" if deltas else "recheck" if reason else "reused",
-                **({"input_deltas": deltas} if deltas else {}),
-                **({"rejected_inputs": rejected_inputs} if rejected_inputs else {}),
-                "reason": reason or "Exact content, modes, dependencies, and instructions are unchanged.",
-            }
+        reason = canonical_json(metadata_blockers) if metadata_blockers else unit["dependency_uncertainty"]
+        if reason:
+            decisions.append({**unit, "disposition": "recheck", "reason": reason})
+            continue
+        unit_inputs = AuditInputIdentity(
+            tuple(unit["owned_paths"]),
+            tuple(unit["owned_paths"]),
+            tuple(unit["dependency_paths"]),
+            inputs.instruction_digests,
+            inputs.retained_inputs,
+            inputs.runtime_inputs,
+            inputs.protocol_commands,
+            command_paths,
+            source_discoveries=inputs.source_discoveries,
+            artifact_reads=artifact_reads,
         )
+        decision = _verify_unit(unit, origin, target, unit_inputs, transition, retained_after=retained_after)
+        decisions.append({**unit, **decision})
     return decisions
 
 
 def coverage_decision_report(units: list[dict[str, Any]], origin: ReviewSourceSnapshot, target: ReviewSourceSnapshot) -> list[dict[str, Any]]:
     """Explain changed whole-file inputs without changing immutable proof decisions."""
     before, after = dict(origin.repository_path_fingerprints), dict(target.repository_path_fingerprints)
-    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    changed = changed_identity_keys(before, after)
     return [
         {
             **unit,

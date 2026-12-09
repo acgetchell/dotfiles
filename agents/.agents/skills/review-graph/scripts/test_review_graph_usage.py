@@ -201,6 +201,20 @@ def test_unknown_finish_keeps_the_ledger_usable(tmp_path: Path, capsys: pytest.C
     assert usage.summarize([ledger])["groups"][0]["succeeded"] == 1
 
 
+def test_invalid_ledger_event_is_rejected_before_append_and_on_restore(tmp_path: Path) -> None:
+    path = tmp_path / "usage.jsonl"
+    invalid = {"event": "started", "id": "r", "stage": [], "provider": "local", "model": None}
+    with pytest.raises(usage.AccountingInputError, match="group identity"):
+        usage.append_event(path, invalid)
+    assert not path.exists()
+    path.write_text('{"event":"started"}\n', encoding="utf-8")
+    with pytest.raises(usage.AccountingInputError, match="request id"):
+        usage.summarize([path])
+    path.write_text('{"event":"started","id":"r","stage":"review","provider":"local","model":null,"started_at":NaN}\n', encoding="utf-8")
+    with pytest.raises(usage.AccountingInputError, match="non-finite numbers"):
+        usage.summarize([path])
+
+
 def test_finish_rejects_duplicate_starts_before_appending(tmp_path: Path) -> None:
     ledger = tmp_path / "usage.jsonl"
     request_id = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
@@ -245,6 +259,29 @@ def test_finish_retry_preserves_the_first_completion(tmp_path: Path, capsys: pyt
     group = usage.summarize([ledger])["groups"][0]
     assert group["succeeded"] == 1
     assert group["input_tokens_known"] == 4
+
+
+def test_retry_preserves_legacy_fields_and_distinguishes_absence_from_null(tmp_path: Path) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    request = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    legacy = {"event": "finished", "id": request, "status": "succeeded", "measurement_source": "fixture", "provider_metadata": {"version": 2}}
+    usage.append_event(ledger, legacy)
+    original = ledger.read_bytes()
+    usage.append_event(ledger, {**legacy, "finished_at": 10})
+    for change in ({"cost_usd": None}, {"provider_metadata": {"version": 3}}):
+        with pytest.raises(usage.AccountingInputError, match="conflicts"):
+            usage.append_event(ledger, {**legacy, **change})
+    assert ledger.read_bytes() == original
+    assert usage.summarize([ledger])["groups"][0]["unknown_cost_attempts"] == 1
+
+
+def test_malformed_completion_is_rejected_before_append(tmp_path: Path) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    request = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    original = ledger.read_bytes()
+    with pytest.raises(usage.AccountingInputError, match="requires a supplied cost_usd"):
+        usage.append_event(ledger, {"event": "finished", "id": request, "status": "succeeded", "cost_basis": "estimated", "measurement_source": "fixture"})
+    assert ledger.read_bytes() == original
 
 
 def test_finish_retry_resynchronizes_the_first_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

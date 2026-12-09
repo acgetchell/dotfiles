@@ -109,6 +109,12 @@ def test_fixed_branch_base_does_not_hide_index_moving_ref_or_compound_dependenci
     assert fixed_branch_comparison(f"git --no-pager diff {base} -- tool.py", base)
 
 
+@pytest.mark.parametrize(("width", "fixed"), [(40, True), (41, False), (63, False), (64, True)])
+def test_fixed_branch_base_requires_a_complete_git_object_id(width: int, fixed: bool) -> None:
+    base = "a" * width
+    assert fixed_branch_comparison(f"git diff {base} -- tool.py", base) is fixed
+
+
 @pytest.mark.parametrize("comparison", ["HEAD -- .", "HEAD", "HEAD -- tool.py state.rs"])
 def test_whole_worktree_comparison_recognizes_bound_source(comparison: str) -> None:
     capture = {"head": "a" * 40, "requested_paths": [], "captured_scope_paths": ["tool.py", "state.rs"]}
@@ -145,7 +151,7 @@ def test_source_discovery_preserves_accepted_bytes_and_explains_each_node(tmp_pa
             assert decisions[entry["node_id"]]["reasons"][0]["reason_code"] == expected_reason
     for key, path in source.items():
         assert Path(path).read_bytes() == originals[key]
-    _kind, _expectation, _evidence, _content, record = _load_evidence_source(source, require_normalized=True)
+    record = _load_evidence_source(source, require_normalized=True).to_document()
     assert record is not None
     assert not _metadata_evidence_blockers(result["lifecycle_input"], [record])
     capture = request["new_capture"]
@@ -228,7 +234,7 @@ def test_semantic_dependencies_recheck_with_exact_reasons_and_current_state_acce
     assert audit["node_id"] in result["recheck_node_ids"]
     decision = next(item for item in result["node_decisions"] if item["node_id"] == audit["node_id"])
     assert decision["reasons"][0].get("command", command) == command
-    _kind, _expectation, _evidence, _content, record = _load_evidence_source(source, require_normalized=True)
+    record = _load_evidence_source(source, require_normalized=True).to_document()
     assert record is not None
     assert _metadata_evidence_blockers(result["lifecycle_input"], [record])
     dispatch = {

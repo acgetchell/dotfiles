@@ -2,7 +2,6 @@
 
 import argparse
 import os
-import re
 import shlex
 import shutil
 import sys
@@ -10,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from review_graph_integrity import digest_json
+from review_graph_integrity import SHA256_DIGEST_RE, digest_json
 from review_graph_results import read_json_object
 from review_graph_session import runtime_command, verify_current_snapshot
 
@@ -51,7 +50,7 @@ class CaptureSelection:
     @classmethod
     def from_tail(cls, words: list[str]) -> CaptureSelection | None:
         """Recognize the generated trailing reference, including its pinned digest."""
-        if len(words) < 4 or words[-4] != "--paths-from-capture" or words[-2] != "--paths-digest" or not re.fullmatch(r"sha256:[0-9a-f]{64}", words[-1]):
+        if len(words) < 4 or words[-4] != "--paths-from-capture" or words[-2] != "--paths-digest" or SHA256_DIGEST_RE.fullmatch(words[-1]) is None:
             return None
         return cls(Path(words[-3]), words[-1])
 

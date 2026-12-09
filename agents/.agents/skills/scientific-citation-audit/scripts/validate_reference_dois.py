@@ -546,7 +546,7 @@ def _reconcile_software(result: DoiResult, metadata: CslMetadata, citation: Soft
         problems.append("resolved DOI differs from canonical software DOI")
     if identity_text(metadata.title) != identity_text(citation.title):
         problems.append("resolved title differs from canonical software title")
-    if metadata.author_families and {identity_text(name) for name in metadata.author_families} != {identity_text(name) for name in citation.authors}:
+    if metadata.author_families and not citation.matches_authors(metadata.author_families):
         problems.append("resolved authors differ from canonical software authors")
     if metadata.year is not None and metadata.year != citation.year:
         problems.append("resolved year differs from canonical software year")

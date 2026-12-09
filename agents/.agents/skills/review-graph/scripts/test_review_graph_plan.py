@@ -1,6 +1,5 @@
 """Regression tests for deterministic review-graph planning contracts."""
 
-import hashlib
 import json
 import shutil
 import subprocess
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import review_graph_runtime as runtime
 from review_graph_bootstrap import PLANNING_SCHEMA
 from review_graph_plan import (
     EVIDENCE_SCHEMA_VERSION,
@@ -81,9 +81,12 @@ from review_graph_plan import (
     validation_command_identity_digest,
     validation_environment_digest,
     validation_evidence_expectation,
+    validation_execution_result_blockers,
 )
 from review_graph_schema import SchemaValidationError, require_schema_definition
-from test_support_review_graph import _captured_rust_repository, _sparse_plan, _sparse_plan_document
+from test_support_review_graph import _captured_rust_repository, _sparse_plan, _sparse_plan_document, _worker_input_document
+from test_support_review_graph_evidence import _compact_independent_payload
+from test_support_review_graph_integrity import fixture_digest
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 ROUTING_CATALOG = Path(__file__).resolve().parents[1] / "references" / "routing-catalog.json"
@@ -547,7 +550,7 @@ def _validation_result_payload(expectation: ValidationEvidenceExpectation, evide
 
 def _result_digest(evidence_id: str) -> str:
     """Derive a deterministic fixture digest from the evidence identifier."""
-    return "sha256:" + hashlib.sha256(evidence_id.encode()).hexdigest()
+    return fixture_digest(evidence_id.encode())
 
 
 def _capacity(*, remaining: int | None = None, active: int = 1) -> dict[str, object]:
@@ -600,6 +603,17 @@ def test_capacity_evidence_rejects_prior_reports_without_echoing_them() -> None:
     assert result.blockers[0].startswith("isolation-failure:")
     assert "$.workers[0].final_report" in result.blockers[0]
     assert prior_text not in result.blockers[0]
+
+
+@pytest.mark.parametrize(("field", "value"), [("concurrent_worker_limit", "4"), ("active_workers", True), ("fresh_worker_creations_remaining", 3.5)])
+def test_capacity_observation_rejects_coercion_in_both_planning_paths(field: str, value: object) -> None:
+    metadata = {**_capacity(remaining=4), field: value}
+    capacity = assess_worker_capacity(metadata, required_fresh_worker_creations=1)
+    profile = select_execution_profile(isolated_only=True, fresh_workers_supported=True, capacity_metadata=metadata)
+    assert capacity.blockers
+    assert profile.blockers == capacity.blockers
+    assert not capacity.feasible
+    assert profile.profile == "blocked"
 
 
 def test_grouped_delivery_is_the_default_without_capacity_diagnosis() -> None:
@@ -1150,6 +1164,44 @@ def test_exact_review_reuse_is_typed_nonexecutable_evidence(
     )
     assert requirement_id not in dict(plan.requirement_to_node)
     assert all(evidence_id not in node.predecessors for node in plan.actual_worker_nodes)
+
+
+def test_journal_replays_independent_exact_reuse_only_for_its_routed_target(rust_capture: dict[str, Any], tmp_path: Path) -> None:
+    repository = Path(rust_capture["repository_root"])
+    document = _exhaustive_rust_document(rust_capture)
+    selected = plan_from_document(document, repository_root=repository)
+    request = _worker_input_document(tmp_path / "initial-proof", selected, repository=repository)
+    entry = next(item for item in runtime.materialize_dispatches(request)["dispatches"] if item["dispatch"]["mode"] == "independent-review")
+    state = request["source_state"]
+    dispatch = {**entry["dispatch"], "before_state": state, "after_state": state}
+    payload = {**_compact_independent_payload(dispatch), "before_state": state, "after_state": state}
+    content, metadata = runtime.compile_independent_payload({"dispatch": dispatch, "payload": payload})
+    Path(entry["artifact_path"]).write_bytes(content)
+    Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")
+    source = {"artifact_path": entry["artifact_path"], "metadata_path": entry["metadata_path"]}
+    decision = next(item for item in cast("list[dict[str, Any]]", document["routing_decisions"]) if item["catalog_id"] == "repo.independent")
+    decision.update(disposition="exact-evidence-reused", evidence_id=dispatch["evidence_id"])
+    plan = plan_from_document(document, repository_root=repository)
+    reused = _worker_input_document(tmp_path / "reuse-proof", plan, repository=repository)
+    dispatches = runtime.materialize_dispatches({**reused, "sources": [source]})
+    entries = runtime._dispatches_by_node(dispatches, plan=plan, source_state=tuple(state))
+    journal = runtime._accepted_journal_sources(plan, tuple(state), (), entries)
+    assert journal.sources[entry["node_id"]] == source
+    assert [runtime._record_document(record)["evidence_id"] for record in journal.records] == [dispatch["evidence_id"]]
+
+    (identity,) = plan.reused_review_identities
+    other_target = replace(plan, reused_review_identities=(replace(identity, change_target="different captured edit"),))
+    with pytest.raises(ValueError, match="independent review target"):
+        runtime._explicit_synthesis_reuse_sources(other_target, tuple(state), entries)
+    unowned = replace(
+        plan,
+        exact_reused_review_evidence=(("other-requirement", identity.evidence_id),),
+        reused_review_identities=(replace(identity, requirement_id="other-requirement"),),
+    )
+    with pytest.raises(ValueError, match="does not own"):
+        runtime._explicit_synthesis_reuse_sources(unowned, tuple(state), entries)
+    with pytest.raises(ValueError, match="same source state"):
+        runtime._explicit_synthesis_reuse_sources(plan, ("other", "worktree", "repository"), entries)
 
 
 def test_repository_synthesis_derives_every_surface_synthesis_predecessor() -> None:
@@ -1806,6 +1858,8 @@ def test_graph_document_rejects_non_boolean_legacy_fixture_escape_hatch(allow_le
         ("{", "Expecting property name enclosed in double quotes"),
         ("[]", "input root must be a JSON object"),
         ("{}", "graph documents require exhaustive routing_decisions"),
+        ('{"allow_legacy_fixture":true,"validation_requirements":[5]}', "validation_requirements must be a list of objects"),
+        ('{"allow_legacy_fixture":true,"additional_nodes":{}}', "additional_nodes must be a list of objects"),
     ],
 )
 def test_main_reports_malformed_input_without_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str], contents: str, expected_message: str) -> None:
@@ -3663,11 +3717,11 @@ def _bind_artifacts(
 ) -> _EvidenceBundle:
     """Hash the rendered artifacts and bind their records and proof to the resulting manifest."""
     finalized_review_records = tuple(
-        (expectation, replace(evidence, raw_result_digest="sha256:" + hashlib.sha256(_review_result_payload(expectation, evidence)).hexdigest()))
+        (expectation, replace(evidence, raw_result_digest=fixture_digest(_review_result_payload(expectation, evidence))))
         for expectation, evidence in review_records
     )
     finalized_validation_records = tuple(
-        (expectation, replace(evidence, raw_result_digest="sha256:" + hashlib.sha256(_validation_result_payload(expectation, evidence)).hexdigest()))
+        (expectation, replace(evidence, raw_result_digest=fixture_digest(_validation_result_payload(expectation, evidence))))
         for expectation, evidence in validation_records
     )
     records = {evidence.evidence_id: (expectation, evidence) for expectation, evidence in (*finalized_review_records, *finalized_validation_records)}
@@ -4150,6 +4204,13 @@ def test_artifact_manifest_rejects_missing_tampered_and_unknown_verifier_claims(
     assert "repository review proof names an unknown verifier: unknown-verifier" in unknown_verifier_result.blockers
 
 
+def test_failed_execution_uses_the_json_decimal_grammar_without_integer_conversion() -> None:
+    assert validation_execution_result_blockers(result="failed", exit_code="0" * 5_000 + "1", elapsed="1s", label="run") == ()
+    assert validation_execution_result_blockers(result="failed", exit_code="\u0661", elapsed="1s", label="run") == (
+        "run.exit_code: failed execution requires a nonzero exit code",
+    )
+
+
 def test_native_artifact_gate_rejects_arbitrary_malformed_truncated_duplicate_and_incomplete_markdown() -> None:
     fixture = _evidence_bundle_fixture()
     evidence_id = "review:audit-001:repository"
@@ -4158,6 +4219,8 @@ def test_native_artifact_gate_rejects_arbitrary_malformed_truncated_duplicate_an
     variants = (
         (b"review:audit-001:repository", "native result top heading must be exactly # Review Node Result"),
         (_replace_native_block(original, "{"), "native result evidence block is not valid JSON"),
+        (_replace_native_block(original, '{"schema_version":NaN}'), "native result evidence block is not valid JSON"),
+        (_replace_native_block(original, '{"schema_version":2,"schema_version":2}'), "native result evidence block is not valid JSON"),
         (original.replace(NATIVE_EVIDENCE_BLOCK_CLOSE.encode(), b"", 1), "native result evidence block is truncated"),
         (
             original + f"\n{NATIVE_EVIDENCE_BLOCK_OPEN}{{}}{NATIVE_EVIDENCE_BLOCK_CLOSE}\n".encode(),
@@ -4608,3 +4671,33 @@ def test_graph_document_propagates_validation_parser_rejection(rust_capture: dic
 
     with pytest.raises(ValueError, match="environment must be a bounded non-empty string"):
         plan_from_document(document, repository_root=repository)
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value", "error"),
+    [
+        ("execution_profile", "unrecognized", "execution_profile"),
+        ("disposition", "unrecognized", "unknown disposition"),
+        ("node_id", "NUL", "portable single filename"),
+        ("node_id", "nested/name", "portable single filename"),
+        ("node_id", r"nested\name", "portable single filename"),
+        ("complete_node_count", 0, "complete_node_count"),
+        ("worker_budget", 0, "worker budget"),
+    ],
+)
+def test_materialization_rejects_invalid_saved_plan_before_publication(tmp_path: Path, field: str, bad_value: object, error: str) -> None:
+    store = tmp_path / "workers"
+    request = _worker_input_document(store, _sparse_plan())
+    plan = request["plan"]
+    owner = plan["routing_decisions"][0] if field == "disposition" else plan["actual_worker_nodes"][0] if field == "node_id" else plan
+    owner[field] = bad_value
+    with pytest.raises(ValueError, match=error):
+        runtime.materialize_dispatches(request)
+    assert not store.exists()
+
+
+def test_materialization_accepts_nested_paths_only_under_the_requested_store(tmp_path: Path) -> None:
+    store = tmp_path / "workers"
+    assert runtime._materialization_relative_path(store / "history" / "report.json", store) == Path("history/report.json")
+    with pytest.raises(ValueError, match="escapes its requested store"):
+        runtime._materialization_relative_path(store / ".." / "report.json", store)

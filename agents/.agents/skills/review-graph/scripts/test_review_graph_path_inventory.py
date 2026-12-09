@@ -13,12 +13,20 @@ from review_graph_integrity import digest_bytes
 from review_graph_path_inventory import captured_path_inventory
 from review_graph_plan import plan_from_document
 from review_graph_reuse import ExternalMetadataTransition, source_snapshot
-from review_graph_starter import prepare_release
+from review_graph_starter import main as starter_main, prepare_release
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _run_test_git, _sparse_plan, _sparse_plan_document
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_reuse import _audit_request
 
 FIXTURE = Path(__file__).parent / "fixtures" / "baseline_path_inventory.json"
+
+
+def test_release_starter_rejects_ambiguous_capture_before_writing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    capture, output = tmp_path / "capture.json", tmp_path / "choices.json"
+    capture.write_text('{"repository_root":"first","repository_root":"second"}', encoding="utf-8")
+    assert starter_main(["baseline-release", "--capture", str(capture), "--artifact-root", str(tmp_path), "--output", str(output)]) == 2
+    assert "duplicate field 'repository_root'" in capsys.readouterr().err
+    assert not output.exists()
 
 
 def _mixed_baseline(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any]]:

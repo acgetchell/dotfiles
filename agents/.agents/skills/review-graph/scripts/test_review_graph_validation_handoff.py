@@ -54,7 +54,18 @@ def _source_only_payload(command: str) -> dict[str, Any]:
 
 @pytest.mark.parametrize(
     "command",
-    ["just git-config-check", "just git-config", "python scripts/git.py", "python /tmp/git/check.py", "python scripts/HEAD.py", "python scripts/GIT_CONFIG.py"],
+    [
+        "just git-config-check",
+        "just git-config",
+        "python scripts/git.py",
+        "python /tmp/git/check.py",
+        "python scripts/HEAD.py",
+        "python scripts/GIT_CONFIG.py",
+        "sh -c 'just git-config-check'",
+        "bash -eo pipefail check.sh -c 'git status'",
+        "bash +o pipefail -- -c 'git status'",
+        "bash -o pipefail -c 'just check' -c 'git status'",
+    ],
 )
 def test_source_only_validation_accepts_recipe_and_path_words(command: str) -> None:
     payload = ValidationPayload.from_raw(_source_only_payload(command))
@@ -70,6 +81,15 @@ def test_source_only_validation_accepts_recipe_and_path_words(command: str) -> N
         "'/path with spaces/git' status",
         "git.exe status",
         "true&&git status",
+        "sh -c 'git diff --cached --quiet'",
+        "bash -o pipefail -c 'git status'",
+        "bash +o pipefail -c 'git status'",
+        "bash -eoc pipefail 'git status'",
+        "bash -c -o pipefail -- 'git status'",
+        "bash --rcfile startup.sh +O extglob -c 'git status'",
+        "zsh -opipefail -c 'git status'",
+        "ksh -co pipefail 'git status'",
+        "true && /bin/bash -l -ec \"sh -c 'git status'\"",
         "just check HEAD",
         "GIT_CONFIG_COUNT=0 just check",
         "env GIT_INDEX_FILE=/tmp/index just check",
@@ -206,7 +226,7 @@ def test_standard_source_only_record_survives_metadata_handoff_without_rerunning
     assert entry["node_id"] in result["preserved_node_ids"]
     assert current["repository_git_tree_id"] == capture["repository_git_tree_id"]
     assert {key: Path(entry[key]).read_bytes() for key in saved} == saved
-    verified = runtime._load_evidence_source({key: entry[key] for key in ("artifact_path", "metadata_path")}, require_normalized=True)[4]
+    verified = runtime._load_evidence_source({key: entry[key] for key in ("artifact_path", "metadata_path")}, require_normalized=True)
     assert isinstance(verified, VerifiedValidationRecord)
     assert not runtime._metadata_evidence_blockers(result["lifecycle_input"], [verified])
     ready = runtime.next_ready_nodes(
@@ -492,10 +512,10 @@ def test_accepted_journal_collection_loads_each_incoming_record_once(tmp_path: P
         return original(*args, **kwargs)
 
     monkeypatch.setattr(runtime, "_load_evidence_source", counted)
-    sources, records = runtime._accepted_journal_sources(plan, state, events, dispatches)
-    assert set(sources) == {entry["node_id"]}
+    journal = runtime._accepted_journal_sources(plan, state, events, dispatches)
+    assert set(journal.sources) == {entry["node_id"]}
     assert len(reads) == 1
-    assert isinstance(records[0], VerifiedValidationRecord)
+    assert isinstance(journal.records[0], VerifiedValidationRecord)
 
 
 def test_loader_binds_semantics_to_sealed_worker_bytes_even_if_their_digest_is_relabelled(tmp_path: Path) -> None:

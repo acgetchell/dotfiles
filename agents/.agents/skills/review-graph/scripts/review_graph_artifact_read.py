@@ -16,17 +16,17 @@ import tomllib
 import zlib
 from contextlib import suppress
 from dataclasses import asdict, dataclass
-from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from research_repo_tools.archives import ArchiveLimits
+from research_repo_tools.evidence import sha256
 from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import validate_semver
 from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import literal_command_words
-from review_graph_integrity import digest_bytes
+from review_graph_integrity import GIT_OBJECT_ID_RE, digest_bytes
 from review_graph_results import parse_json_object
 from review_graph_session import runtime_command, verify_current_snapshot
 
@@ -302,7 +302,7 @@ def _staged_path_identity(snapshot: ReviewSourceSnapshot, path: str, *, live_ind
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             msg = f"could not verify staged index for {path}: {error}"
             raise ValueError(msg) from error
-        if sha256(index).hexdigest() != snapshot.index_fingerprint:
+        if sha256(index) != snapshot.index_fingerprint:
             msg = "index no longer matches the staged capture"
             raise ValueError(msg)
     for record in index.split(b"\0"):
@@ -467,7 +467,7 @@ def _comparison_blob(snapshot: ReviewSourceSnapshot, path: str) -> tuple[str, Gi
     """Use the first regular blob at this path in the merge base or captured HEAD."""
     root = Path(snapshot.repository_root)
     for comparison in dict.fromkeys((snapshot.merge_base or snapshot.head, snapshot.head)):
-        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", comparison):
+        if GIT_OBJECT_ID_RE.fullmatch(comparison) is None:
             msg = "comparison requires Git and a full immutable commit ID"
             raise ValueError(msg)
         record = _git_bytes(root, "ls-tree", "-z", comparison, "--", path)

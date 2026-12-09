@@ -114,13 +114,23 @@ class RuntimeManifest:
 
     def __post_init__(self) -> None:
         """Reject invalid identities and traversal before resource reads/writes."""
+        if not isinstance(self.interpreter, InterpreterIdentity):
+            msg = "runtime manifest requires a parsed interpreter identity"
+            raise TypeError(msg)
         _require_inventory(self.files)
         if not self.files or len({path for path, _digest in self.files}) != len(self.files):
             msg = "runtime manifest requires a nonempty unique inventory"
             raise ValueError(msg)
         for relative, digest in self.files:
             path = Path(relative)
-            if path.is_absolute() or path.as_posix() != relative or not path.parts or set(path.parts) & {"..", "."} or relative in {_MANIFEST, _REFERENCE}:
+            if (
+                "\0" in relative
+                or path.is_absolute()
+                or path.as_posix() != relative
+                or not path.parts
+                or ".." in path.parts
+                or relative in {_MANIFEST, _REFERENCE}
+            ):
                 msg = f"runtime manifest resource must be a canonical relative path: {relative}"
                 raise ValueError(msg)
             _digest_value(digest)

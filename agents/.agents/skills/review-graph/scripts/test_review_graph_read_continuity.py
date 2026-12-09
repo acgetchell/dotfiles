@@ -185,7 +185,7 @@ def test_live_staging_span_keeps_actual_reader_ledger(tmp_path: Path, reader: st
     result = runtime.resume_after_external_metadata(request)
     assert audit["node_id"] in result["preserved_node_ids"]
     assert Path(source["artifact_path"]).read_bytes() == original
-    record = runtime._load_evidence_source(source, require_normalized=True)[4]
+    record = runtime._load_evidence_source(source, require_normalized=True).to_document()
     assert isinstance(record, dict)
     assert record["commands_executed"] == [reader]
 

@@ -13,8 +13,8 @@ from typing import Any
 
 ORIGIN_FILE = "python-origin.json"
 _PACKAGE = "research_repo_tools"
-# Tested pin for standalone skill installations without the dotfiles lockfile.
-STANDALONE_HELPER_VERSION = "0.3.5"
+# Generated from the dotfiles supplier pin for standalone and frozen skill copies.
+STANDALONE_HELPER_VERSION = "0.3.6"
 REQUIRED_APIS = {
     "archives": ("ArchiveLimits",),
     "evidence": ("sha256",),
@@ -146,6 +146,7 @@ def check_retained_origin(destination: Path, helper_version: str | None) -> None
 def main() -> int:
     """Print a read-only provenance probe without importing graph runtime dependencies."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--print-helper-version", action="version", version=STANDALONE_HELPER_VERSION, help="print this skill's standalone RRT pin and exit")
     parser.add_argument("--repository", type=Path, required=True)
     parser.add_argument("--helper-version", required=True)
     parser.add_argument("--markdown-version", help="require the managed helper's locked markdown-it-py version")

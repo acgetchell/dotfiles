@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import yaml
 from research_repo_tools.process import ExecutableNotFoundError
@@ -93,15 +93,14 @@ def validate_skill(skill_path: Path | str) -> tuple[bool, str]:
     if not valid_frontmatter:
         return False, frontmatter_message
 
-    skill_name = cast("str", frontmatter["name"])
-    if skill_name != skill_dir.name:
-        return False, f"Frontmatter name '{skill_name}' must match skill directory '{skill_dir.name}'"
+    if frontmatter["name"] != skill_dir.name:
+        return False, f"Frontmatter name '{frontmatter['name']}' must match skill directory '{skill_dir.name}'"
 
     openai_metadata, metadata_message = load_openai_metadata(skill_dir)
     if openai_metadata is None:
         return False, metadata_message
 
-    return validate_openai_metadata(openai_metadata, skill_name)
+    return validate_openai_metadata(openai_metadata, skill_dir.name)
 
 
 def load_openai_metadata(skill_path: Path | str) -> tuple[dict[str, object] | None, str]:
@@ -123,18 +122,18 @@ def validate_openai_metadata(metadata: dict[str, object], skill_name: str) -> tu
     loaded_interface = metadata.get("interface")
     if not isinstance(loaded_interface, dict):
         return False, "agents/openai.yaml must contain an 'interface' dictionary"
-    interface = cast("dict[str, object]", loaded_interface)
-
+    interface: dict[str, str] = {}
     for field in ("display_name", "short_description", "default_prompt"):
-        value = interface.get(field)
+        value = loaded_interface.get(field)
         if not isinstance(value, str) or not value.strip():
             return False, f"interface.{field} must be a non-empty string"
+        interface[field] = value.strip()
 
-    short_description = cast("str", interface["short_description"]).strip()
+    short_description = interface["short_description"]
     if not MIN_SHORT_DESCRIPTION_LENGTH <= len(short_description) <= MAX_SHORT_DESCRIPTION_LENGTH:
         return False, (f"interface.short_description must be {MIN_SHORT_DESCRIPTION_LENGTH}-{MAX_SHORT_DESCRIPTION_LENGTH} characters")
 
-    default_prompt = cast("str", interface["default_prompt"])
+    default_prompt = interface["default_prompt"]
     invocation = f"${skill_name}"
     if re.search(rf"{re.escape(invocation)}(?![a-z0-9-])", default_prompt) is None:
         return False, f"interface.default_prompt must mention {invocation}"

@@ -157,6 +157,16 @@ def _compile_args(result: dict[str, Any], entry: dict[str, Any], output: Path) -
     ]
 
 
+def _compile_audit_record(result: dict[str, Any], entry: dict[str, Any], output: Path) -> dict[str, Any]:
+    """Compile the published worker payload through the CLI and reload the verified audit."""
+    assert runtime.main(_compile_args(result, entry, output)) == 0
+    source = runtime._load_evidence_source(entry, require_normalized=True)
+    assert isinstance(source, runtime.LoadedReviewSource)
+    record = source.to_document()
+    assert isinstance(record, dict)
+    return record
+
+
 def _proof_fixture(  # noqa: PLR0915 - complete partitioned audit and repair fixture.
     tmp_path: Path, *, validation_change: str | None = None, stage_after_repair: bool = False, unrelated_paths: int = 1
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:

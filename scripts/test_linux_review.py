@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -15,8 +14,10 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from research_repo_tools.tool_pins import pin_assignment
 
 import linux_review
+from skills_install import uv_pin
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RUST_PIN = tomllib.loads((REPOSITORY / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
@@ -41,15 +42,6 @@ def release_fixture(directory: Path, asset: str, member: str, body: str, sums: s
             info.size = len(content)
             archive.addfile(info, io.BytesIO(content))
     (directory / sums).write_text(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {asset}\n")
-
-
-def pin(pattern: str, path: Path) -> str:
-    """Read a repository pin for the isolated release fixture."""
-    match = re.search(pattern, path.read_text(), re.MULTILINE)
-    assert match is not None
-    value = match.group(1)
-    assert isinstance(value, str)
-    return value
 
 
 @pytest.fixture
@@ -103,8 +95,9 @@ done""",
         'url="${@: -3:1}"\noutput="${@: -1}"\nasset="${url##*/}"\n'
         'printf "%s\\n" "$asset" >> "$DOWNLOAD_LOG"\ncp "$RELEASES/$asset" "$output"',
     )
-    pins = {name: pin(rf'^{name}_version := "([^"]+)"', REPOSITORY / "justfile") for name in ("just", "dprint", "rumdl")}
-    pins["uv"] = pin(r'^required-version = "==([^"]+)"', REPOSITORY / "pyproject.toml")
+    justfile = (REPOSITORY / "justfile").read_text(encoding="utf-8")
+    pins = {name: pin_assignment(justfile, f"{name}_version")["version"] for name in ("just", "dprint", "rumdl")}
+    pins["uv"] = uv_pin(REPOSITORY, "Linux fixture")
     uv_asset = "uv-x86_64-unknown-linux-gnu.tar.gz"
     release_fixture(
         releases,
@@ -603,7 +596,7 @@ def test_empty_version_output_is_an_unavailable_tool(monkeypatch: pytest.MonkeyP
     assert all(not tool["available"] for tool in tools.values())
 
 
-@pytest.mark.parametrize("identity", ["1.2.3", "1.2.3-rc.1+build.2"])
+@pytest.mark.parametrize("identity", ["1.2.3", "1.2.3-rc.1+build.2", "1.2.3.4"])
 def test_version_probe_preserves_cargo_suffixes(tmp_path: Path, identity: str) -> None:
     """Exercise the installer's actual probe without provisioning host tools."""
     tool = tmp_path / "tool"
@@ -611,13 +604,13 @@ def test_version_probe_preserves_cargo_suffixes(tmp_path: Path, identity: str) -
     source = (REPOSITORY / "bin/linux-review.sh").read_text()
     probe = "tool_version() {" + source.split("tool_version() {", 1)[1].split("\ninstall_release()", 1)[0]
     result = subprocess.run(  # noqa: S603 - isolated binary and the repository's read-only version probe.
-        ["/bin/bash", "-c", probe + '\ntool_version "$1"', "probe", str(tool)], capture_output=True, text=True, check=False
+        ["/bin/bash", "-c", probe + '\ntool_version "$1" tool', "probe", str(tool)], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == identity
 
 
-@pytest.mark.parametrize("actual", ["1.2.3", "1.2.3-rc.1+build.2", "1.2.3-rc.2+build.2"])
+@pytest.mark.parametrize("actual", ["1.2.3", "1.2.3-rc.1+build.2", "1.2.3-rc.2+build.2", "1.2.3-rc.1+build.2/unknown"])
 def test_inventory_compares_the_complete_tool_version(monkeypatch: pytest.MonkeyPatch, actual: str) -> None:
     expected = "1.2.3-rc.1+build.2"
     original = linux_review.command_output
@@ -662,6 +655,24 @@ def test_source_digest_preserves_raw_git_filenames(tmp_path: Path, monkeypatch: 
     source.write_bytes(b"after")
     after = linux_review.source_identity()
     assert before["content_digest"] != after["content_digest"]
+
+
+@pytest.mark.parametrize("name", [b"", b"../outside", b"/absolute", b"nested//file", b".git/index", b"embedded\0separator"])
+def test_git_source_paths_require_canonical_relative_names(name: bytes) -> None:
+    with pytest.raises(ValueError, match="noncanonical source path"):
+        linux_review.GitSourcePath(name)
+
+
+@pytest.mark.parametrize("commit", ["0" * 64, "short-id", " " + "a" * 40])
+def test_source_identity_requires_a_full_git_object_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit: str) -> None:
+    git = tmp_path / "git"
+    executable(git, f'case "$1" in rev-parse) echo {shlex.quote(commit)} ;; esac')
+    monkeypatch.setattr(linux_review.shutil, "which", lambda _: str(git))
+    if commit == "0" * 64:
+        assert linux_review.source_identity(tmp_path)["commit"] == commit
+    else:
+        with pytest.raises(ValueError, match="Git HEAD"):
+            linux_review.source_identity(tmp_path)
 
 
 def test_failed_git_enumeration_cannot_publish_a_passing_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

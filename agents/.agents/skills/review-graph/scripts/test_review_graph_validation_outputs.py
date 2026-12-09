@@ -60,7 +60,7 @@ def test_repair_log_relocation_retains_source_audit_and_requires_fresh_validatio
     assert plan.coalesced_validation_units[0].evidence_ids == ()
     assert plan.pre_review_validation_nodes
     assert str(replacement_log) in plan.coalesced_validation_units[0].commands[0]
-    record = runtime._load_evidence_source(source, require_normalized=True)[4]
+    record = runtime._load_evidence_source(source, require_normalized=True).to_document()
     assert record is not None
     reconciliation = runtime._validation_reconciliation(plan, [record])
     assert reconciliation["blockers"] == []
@@ -101,3 +101,19 @@ def test_output_normalization_preserves_semantic_changes(tmp_path: Path, change:
     else:
         after[change] = "changed"
     assert obligation_identity(before, str(root)) != obligation_identity(after, str(root))
+
+
+@pytest.mark.parametrize(
+    "command",
+    ['dir={directory}; test ! -e "$dir/expected.log"', 'test ! -e "$LOG_PATH"', """sh -c 'test ! -e "$LOG_PATH"'""", "cat {directory}/expect'ed'.log"],
+)
+def test_log_destination_can_be_an_input_to_the_command(tmp_path: Path, command: str) -> None:
+    identities = []
+    for name in ("other.log", "expected.log"):
+        path = tmp_path / name
+        unit = {
+            "commands": [command.format(directory=shlex.quote(str(tmp_path))) + " > " + shlex.quote(str(path))],
+            "allowed_artifacts": [runtime.asdict(_external_log(path))],
+        }
+        identities.append(obligation_identity(unit, str(tmp_path / "repository")))
+    assert identities[0] != identities[1]

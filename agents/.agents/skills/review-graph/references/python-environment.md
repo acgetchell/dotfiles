@@ -7,22 +7,29 @@ On Windows, the [standalone validation timing helper](../../review-validator/ref
 accepts Windows paths and runs the specified command in its working directory.
 
 In dotfiles, `just skills-helper-setup` reads the tooling pins from `uv.lock`
-and prepares a versioned helper directory.
-The standalone commands below use a tested pair of exact pins. Markdown scope
-capture uses `markdown-it-py` to recognize CommonMark fences. Consuming repositories
+and prepares a versioned helper directory. For standalone use, set `SKILLS_ROOT`
+to the installed skills directory. In the same shell as the examples, use a
+trusted Python 3.15 or newer to read the RRT pin shipped with that skill copy.
+The query uses only the Python standard library.
+
+```sh
+RRT_VERSION="$(python3 -I -S "$SKILLS_ROOT/review-graph/scripts/review_graph_environment.py" --print-helper-version)"
+```
+
+Markdown scope capture uses `markdown-it-py` to recognize CommonMark fences. Consuming repositories
 can declare both tooling dependencies in an environment supporting Python
 3.15. Use the consumer's migration recipes when upgrading an existing pin;
 reconcile its Python selector and requirement before adding the dependency:
 
 ```sh
-uv add --group dev 'research-repo-tools==0.3.5' 'markdown-it-py==4.3.0'
+uv add --group dev "research-repo-tools==$RRT_VERSION" 'markdown-it-py==4.3.0'
 uv run --locked python "$SKILLS_ROOT/review-graph/scripts/capture_scope.py" --help
 ```
 
 For a repository without those dependencies, supply them for the invocation:
 
 ```sh
-uv run --python 3.15 --with 'research-repo-tools==0.3.5' --with 'markdown-it-py==4.3.0' \
+uv run --python 3.15 --with "research-repo-tools==$RRT_VERSION" --with 'markdown-it-py==4.3.0' \
   python "$SKILLS_ROOT/review-graph/scripts/review_graph_runtime.py" --help
 ```
 
@@ -93,13 +100,13 @@ an approved external proof store with a new helper directory:
   export UV_CACHE_DIR="$PROOF_STORE/helper-cache"
   uv venv --no-project --no-config --python 3.15 "$PROOF_STORE/helper"
   uv pip install --no-config --python "$PROOF_STORE/helper/bin/python" \
-    --link-mode copy 'research-repo-tools==0.3.5' 'markdown-it-py==4.3.0'
+    --link-mode copy "research-repo-tools==$RRT_VERSION" 'markdown-it-py==4.3.0'
   "$PROOF_STORE/helper/bin/python" -E -s \
     "$SKILLS_ROOT/review-graph/scripts/capture_scope.py" \
     --repo "$PWD" --mode baseline --output "$PROOF_STORE/initial.capture.json"
   "$PROOF_STORE/helper/bin/python" -E -s \
     "$SKILLS_ROOT/review-graph/scripts/review_graph_bootstrap.py" \
-    --helper-version 0.3.5 \
+    --helper-version "$RRT_VERSION" \
     --capture "$PROOF_STORE/initial.capture.json" --input "$PROOF_STORE/planning.json" \
     --output "$PROOF_STORE/bootstrap.json"
 )
@@ -121,10 +128,11 @@ For offline regression checks from a prepared dotfiles checkout, replace the
 that checkout. This installs only its locked, published tooling dependencies
 into the new helper. Set `UV_CACHE_DIR` to the cache containing those locked artifacts;
 offline `uv pip install` also needs registry index metadata that locked setup
-does not populate. Pass the research-repo-tools version from that checkout's
-`uv.lock` to both `--helper-version` invocations.
+does not populate. In the same shell, read the supplier version from that
+dotfiles checkout for the helper probe and bootstrap commands.
 
 ```sh
+RRT_VERSION="$(python3 -I -S "$DOTFILES_ROOT/scripts/rrt_release.py" version)"
 UV_OFFLINE=1 UV_PROJECT_ENVIRONMENT="$PROOF_STORE/helper" uv sync --locked \
   --project "$DOTFILES_ROOT" --only-group tooling --no-default-groups --link-mode copy
 ```
@@ -140,7 +148,7 @@ dispatch command. After setup, a read-only probe is:
 ```sh
 "$PROOF_STORE/helper/bin/python" -E -s \
   "$SKILLS_ROOT/review-graph/scripts/review_graph_environment.py" \
-  --repository "$PWD" --helper-version 0.3.5
+  --repository "$PWD" --helper-version "$RRT_VERSION"
 ```
 
 Omit `--python-runner` to retain that helper interpreter directly. Keep its

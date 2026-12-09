@@ -391,7 +391,7 @@ def test_structured_independent_compiles_and_verifies(materialized: dict[str, An
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")
     source = {"artifact_path": entry["artifact_path"], "metadata_path": entry["metadata_path"], "kind": "review"}
-    assert runtime._load_evidence_source(source, require_normalized=True)[4] == metadata["normalized_record"]
+    assert runtime._load_evidence_source(source, require_normalized=True).to_document() == metadata["normalized_record"]
     metadata["payload_digest"] = "sha256:" + "0" * 64
     Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")
     with pytest.raises(ValueError, match="canonical payload digest"):

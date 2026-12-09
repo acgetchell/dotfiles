@@ -4,7 +4,6 @@ import json
 from argparse import Namespace
 from copy import deepcopy
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +29,7 @@ from review_graph_runtime import (
 )
 from test_support_review_graph import _json_plan, _prepare_all_fixture_timing, _sparse_plan, _worker_input_document, _worker_input_fixture
 from test_support_review_graph_evidence import _compact_audit_payload
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _continuation_fixture, _late_validation_plan
 from test_support_review_graph_recovery import _block_validator, _interrupt_recovery_write, _recovery_fixture
 
@@ -324,15 +324,7 @@ def test_blocked_commandless_validation_and_absent_outputs_compile(tmp_path: Pat
     dispatches = materialize_dispatches(document)
     entry = next(item for item in dispatches["dispatches"] if item["node_id"] == unit.node_id)
     assert entry["dispatch"]["owned_paths"] == list(unit.captured_paths)
-    snapshot = [
-        {
-            "path": artifact.path,
-            "status": "outside-repository",
-            "exists": False,
-            "digest": "sha256:" + sha256(b"absent").hexdigest(),
-            "snapshot_mode": "absent-v1",
-        }
-    ]
+    snapshot = [{"path": artifact.path, "status": "outside-repository", "exists": False, "digest": fixture_digest(b"absent"), "snapshot_mode": "absent-v1"}]
     dispatch = {
         **entry["dispatch"],
         "before_state": document["source_state"],

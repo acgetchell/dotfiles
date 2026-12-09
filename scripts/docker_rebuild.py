@@ -1,13 +1,12 @@
 """Exercise the current public working files in a credential-free disposable Linux image."""
 
 import json
-import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from linux_review import SourceIdentity, git_source_names, source_identity
+from linux_review import SourceIdentity, git_source_paths, source_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,11 +18,11 @@ def snapshot(destination: Path) -> SourceIdentity:
     if git is None:
         msg = "Git is required for read-only source selection"
         raise ValueError(msg)
-    for name in git_source_names(git, ROOT, include_untracked=False, timeout=30):
-        path = Path(os.fsdecode(name))
-        if path.is_absolute() or ".." in path.parts or ".git" in path.parts or path.name.endswith(".local"):
+    for entry in git_source_paths(git, ROOT, include_untracked=False, timeout=30):
+        path = entry.relative
+        if path.name.endswith(".local"):
             raise ValueError(f"Nonportable Docker source selection: {path}")
-        source, target = ROOT / path, destination / path
+        source, target = entry.in_checkout(ROOT), destination / path
         if not source.exists() and not source.is_symlink():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)

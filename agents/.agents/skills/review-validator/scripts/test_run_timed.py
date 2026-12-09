@@ -1,6 +1,6 @@
 """Native process and shell checks for validation timing without third-party packages."""
 
-# ruff: noqa: PT009 -- unittest also runs in the dependency-free Windows CI job.
+# ruff: noqa: PT009, PT027 -- unittest also runs in the dependency-free Windows CI job.
 
 import io
 import json
@@ -50,6 +50,13 @@ class TestTimingRunner(unittest.TestCase):
             json.dumps({"schema_version": 1, "argv": [sys.executable, "-c", code, *arguments], "working_directory": str(self.root)}), encoding="utf-8"
         )
         return [sys.executable, str(RUNNER), "--input", str(self.source), "--receipt", str(self.receipt)]
+
+    def test_direct_launch_requires_valid_arguments_and_directory(self) -> None:
+        """A caller constructing a launch directly has the same preconditions as the CLI."""
+        with self.assertRaisesRegex(ValueError, "argv"):
+            run_timed.Launch(("",), str(self.root))
+        with self.assertRaisesRegex(ValueError, "working_directory"):
+            run_timed.Launch((sys.executable,), str(self.root / "missing"))
 
     def events(self) -> list[dict[str, object]]:
         """Read only complete lines from the bounded per-command receipt."""

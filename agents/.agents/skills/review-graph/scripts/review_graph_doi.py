@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, override
 
 from review_graph_git_objects import GitPathIdentity
-from review_graph_integrity import digest_bytes
+from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes
 from review_graph_results import EvaluationBoundaryError, RejectionKind, parse_json_object, parse_json_value
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
 from review_graph_schema import require_schema_definition
@@ -360,10 +360,11 @@ def _canonical_match(row: dict[str, Any], cff: Path, captured_inputs: dict[str, 
     if not isinstance(canonical, dict) or canonical.get("path") != str(cff):
         msg = "canonical identity does not name the executed CITATION.cff"
         raise _reject(msg)
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(canonical.get("digest", ""))):
+    digest = canonical.get("digest")
+    if not isinstance(digest, str) or SHA256_DIGEST_RE.fullmatch(digest) is None:
         msg = "canonical metadata has no content digest"
         raise _reject(msg)
-    if canonical["digest"] != captured_inputs.get(str(cff)):
+    if digest != captured_inputs.get(str(cff)):
         msg = "canonical metadata digest does not match captured CFF bytes"
         raise _reject(msg)
     citation = _reported_citation(canonical, cff, _retained_input_bytes(canonical))
@@ -381,7 +382,7 @@ def _canonical_match(row: dict[str, Any], cff: Path, captured_inputs: dict[str, 
     if any(not isinstance(name, str) for name in resolved):
         msg = "invalid canonical or resolved author"
         raise _reject(msg)
-    if {parser["identity_text"](name) for name in citation.authors} != {parser["identity_text"](name) for name in resolved}:
+    if not citation.matches_authors(resolved):
         msg = "canonical authors do not match resolved identity"
         raise _reject(msg)
 
@@ -407,7 +408,12 @@ def _reconcile_reports(original: dict[str, Any], verified: dict[str, Any], check
             msg = "canonical check has unresolved DOI results"
             raise _reject(msg)
         source = new.get("source", {})
-        if not isinstance(source, dict) or source.get("path") != str(new_input) or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(source.get("digest", ""))):
+        if (
+            not isinstance(source, dict)
+            or source.get("path") != str(new_input)
+            or not isinstance(digest := source.get("digest"), str)
+            or SHA256_DIGEST_RE.fullmatch(digest) is None
+        ):
             msg = "canonical report lacks a bound Markdown source"
             raise _reject(msg)
         if "source" in old and any(old["source"].get(field) != source.get(field) for field in ("path", "digest")):

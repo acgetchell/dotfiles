@@ -6,7 +6,6 @@ import shlex
 from argparse import Namespace
 from copy import deepcopy
 from dataclasses import asdict, replace
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +40,7 @@ from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, 
 from test_support_review_graph_capture import _capture, _commit_all, _init_repo
 from test_support_review_graph_doi import CFF_CONTENT, _fixture, _requirement, _save_report, _source_capture
 from test_support_review_graph_evidence import _synthesis_payload
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
 from test_support_review_graph_recovery import _block_validator
 
@@ -108,8 +108,19 @@ def test_resolution_rejects_ambiguous_status_in_retained_report(tmp_path: Path) 
     path = Path(artifact["path"])
     content = path.read_bytes().replace(b'"status": "OK"', b'"status": "MISMATCH", "status": "OK"')
     path.write_bytes(content)
-    artifact["artifact_digest"] = "sha256:" + sha256(content).hexdigest()
+    artifact["artifact_digest"] = fixture_digest(content)
     with pytest.raises(ValueError, match="duplicate field 'status'"):
+        validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
+def test_resolution_rejects_extra_resolver_author_with_the_same_family_name(tmp_path: Path) -> None:
+    original, verified, resolution = _fixture(tmp_path)
+    for record in (original, verified):
+        path = Path(record["artifacts"][0]["path"])
+        rows = json.loads(path.read_bytes())
+        rows[0]["resolved_authors"].append("Getchell")
+        record["artifacts"] = [_save_report(path, rows)]
+    with pytest.raises(ValueError, match="canonical authors do not match"):
         validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
 
 
@@ -231,7 +242,7 @@ def test_cff_binding_uses_actual_capture_after_current_file_is_removed(tmp_path:
     _original, verified, _resolution = _fixture(repo)
     verified["observed_source_state"] = list(source_snapshot(capture).source_state)
     (repo / "CITATION.cff").unlink()
-    assert captured_software_inputs(verified, capture) == {str(repo / "CITATION.cff"): "sha256:" + sha256(CFF_CONTENT).hexdigest()}
+    assert captured_software_inputs(verified, capture) == {str(repo / "CITATION.cff"): fixture_digest(CFF_CONTENT)}
 
 
 @pytest.mark.parametrize("redirect", [">", "1>", None, "unbound"])
@@ -265,7 +276,7 @@ def test_canonical_compilation_preserves_results_with_unrelated_reports(tmp_path
     assert record["status"] == "passed"
     assert record["executions"] == verified["executions"]
     if redirect in {">", "1>"}:
-        assert record["captured_software_inputs"] == {str(tmp_path / "CITATION.cff"): "sha256:" + sha256(CFF_CONTENT).hexdigest()}
+        assert record["captured_software_inputs"] == {str(tmp_path / "CITATION.cff"): fixture_digest(CFF_CONTENT)}
     else:
         assert "captured_software_inputs" not in record
 
@@ -284,12 +295,12 @@ def test_unusable_canonical_report_does_not_discard_other_execution_evidence(tmp
     _original, verified, _resolution = _fixture(tmp_path)
     path = tmp_path / "unusable.json"
     path.write_bytes(content)
-    artifact = {**verified["artifacts"][0], "path": str(path), "artifact_digest": "sha256:" + sha256(content).hexdigest()}
+    artifact = {**verified["artifacts"][0], "path": str(path), "artifact_digest": fixture_digest(content)}
     execution = {**verified["executions"][0], "artifact_paths": [str(path)]}
     verified["artifacts"] = [artifact, *verified["artifacts"]] if valid_report else [artifact]
     verified["executions"] = [execution, *verified["executions"]] if valid_report else [execution]
     before = deepcopy(verified)
-    expected = {str(tmp_path / "CITATION.cff"): "sha256:" + sha256(CFF_CONTENT).hexdigest()} if valid_report else {}
+    expected = {str(tmp_path / "CITATION.cff"): fixture_digest(CFF_CONTENT)} if valid_report else {}
     assert captured_software_inputs(verified, _source_capture(tmp_path)) == expected
     assert verified == before
 

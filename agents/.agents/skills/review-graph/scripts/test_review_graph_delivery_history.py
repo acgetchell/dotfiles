@@ -1,7 +1,8 @@
 """Exercise source-bound handoff history across repairs and subsequent verification."""
 
 import json
-from pathlib import Path
+import shlex
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -10,7 +11,7 @@ from capture_scope import _scope_data
 from test_support_review_graph import _finalize_fixture_proof, _materialize, _run_test_git
 from test_support_review_graph_evidence import _execution_payload, _payload, _save, _synthesis_payload
 from test_support_review_graph_handoffs import _delivery_report
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry
+from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _baseline_planning_inputs, _compile_repair_fixture_entry
 
 
 def _continuation(result: dict[str, Any], store: Path) -> dict[str, Any]:
@@ -108,8 +109,19 @@ def test_delivery_of_a_finding_without_a_current_specialist(tmp_path: Path, rout
         assert any(history["evidence_id"] in blocker for blocker in report["blockers"])
 
 
+def _assert_legacy_dependency_paths(repair: dict[str, Any], node_id: str, repository: Path) -> None:
+    """Recompute older caches from the immutable audit that recorded the dependency reads."""
+    history_file = Path(repair["lifecycle_input"]["plan"]["delivery_history"][-1]["path"])
+    original = next(item for item in json.loads(history_file.read_bytes())["observations"] if item["node_id"] == node_id)
+    paths = ["state.rs", "build_helper.rs", "tool.py", "LICENSE", "cliff.toml", ".codecov.yml"]
+    assert original.pop("repository_finding_paths") == paths
+    original["finding_read_paths"] = [(repository / "state.rs").as_posix(), *paths[1:3], "LICENSE:1:3", (repository / "cliff.toml").as_posix(), paths[5]]
+    original["finding_source_paths"] = [*paths[:3], "LICENSE:1:3", "cliff.toml:1:3", ".codecov.yml:1:3"]
+    assert set(runtime._history_finding_groups(original, repository_root=repository)) == set(paths)
+
+
 def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path: Path) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "build_helper.rs").write_bytes(b"fn build() {}\n")
     capture = _scope_data(git, repository, "baseline", None, ())
     route = next(item for item in template["routing_overrides"] if item["catalog_id"] == "rust.build")
@@ -118,14 +130,17 @@ def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path:
     lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
     audit = next(entry for entry in dispatches["dispatches"] if "rust.build" in entry["dispatch"]["requirement_ids"])
     paths = ["state.rs", "build_helper.rs", "tool.py"]
+    absolute_state = (repository / "state.rs").as_posix()
+    absolute_license = (repository / "LICENSE").as_posix()
+    absolute_cliff = (repository / "cliff.toml").as_posix()
     payload = _payload(paths, dispatch=audit["dispatch"])
-    payload["nearby_contract_owners"].append("LICENSE")
+    payload["nearby_contract_owners"].append(absolute_license)
     payload.update(
         status="completed",
         commands_executed=["cat -- cliff.toml .codecov.yml"],
         findings=[
             {"severity": "P2", "location": f"`{path}:1:3`", "summary": f"Check {path}", "evidence": "Untested target.", "remediation": "Add a target check."}
-            for path in [*paths, "LICENSE", "cliff.toml", ".codecov.yml"]
+            for path in [absolute_state, "build_helper.rs", "tool.py", "LICENSE", absolute_cliff, ".codecov.yml"]
         ],
     )
     journal = tmp_path / "original.jsonl"
@@ -160,28 +175,26 @@ def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path:
         if "rust.build" in dispatch["requirement_ids"]:
             assert dispatch["owned_paths"] == ["build_helper.rs"]
             fresh = _payload(dispatch["owned_paths"], dispatch=dispatch)
-            fresh["commands_executed"] = ["cat -- LICENSE state.rs"]
+            fresh["commands_executed"] = [shlex.join(["cat", "--", absolute_license, absolute_state])]
             fresh["nearby_contract_owners"].append("cliff.toml")
             source = _save(entry, {**repair["lifecycle_input"], "capture": repair["capture"]}, Path(repair["journal_path"]), fresh)
             reads = json.loads(Path(source["metadata_path"]).read_bytes())["expectation"]["audit_input_identity"]
-            assert reads["command_read_paths"] == ["LICENSE", "state.rs"]
+            assert set(reads["command_read_paths"]) == {absolute_license, absolute_state}
             assert "cliff.toml" in reads["nearby_contract_owners"]
         elif dispatch["mode"] != "synthesis":
             _compile_repair_fixture_entry(entry, repair["lifecycle_input"], Path(repair["journal_path"]))
-    history_file = Path(repair["lifecycle_input"]["plan"]["delivery_history"][-1]["path"])
-    original = next(item for item in json.loads(history_file.read_bytes())["observations"] if item["node_id"] == audit["dispatch"]["node_id"])
-    original.pop("finding_read_paths")
-    original["finding_source_paths"] = [*paths, "LICENSE:1:3", "cliff.toml:1:3", ".codecov.yml:1:3"]
-    assert set(runtime._history_finding_groups(original)) == {*paths, "LICENSE", "cliff.toml", ".codecov.yml"}
+    _assert_legacy_dependency_paths(repair, audit["node_id"], repository)
     report = _delivery_report(repair, tmp_path / "report.json")
     assert not report["pending_semantic_node_ids"]
     assert report["repository_readiness"] == "blocked"
     by_path = {item["findings"][0]["location"]: item for item in report["source_history"]}
+    for finding, path in zip(payload["findings"], [*paths, "LICENSE", "cliff.toml", ".codecov.yml"], strict=True):
+        assert by_path[finding["location"]]["repository_finding_paths"] == [path]
     assert by_path["`build_helper.rs:1:3`"]["current_disposition"] == "rechecked"
     assert by_path["`LICENSE:1:3`"]["current_disposition"] == "rechecked"
-    assert by_path["`cliff.toml:1:3`"]["current_disposition"] == "rechecked"
+    assert by_path[f"`{absolute_cliff}:1:3`"]["current_disposition"] == "rechecked"
     assert by_path["`.codecov.yml:1:3`"]["current_disposition"] == "awaiting-verification"
-    untouched = by_path["`state.rs:1:3`"]
+    untouched = by_path[f"`{absolute_state}:1:3`"]
     assert untouched["current_disposition"] == "awaiting-verification"
     assert untouched["review_scope_exclusions"] == [exclusion]
     assert untouched["current_evidence_id"] is None
@@ -191,23 +204,56 @@ def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path:
 
 @pytest.mark.parametrize("inherited_role", ["owned_paths", "dependency_paths"])
 def test_literal_paths_and_inherited_coverage_retain_the_prior_finding(inherited_role: str) -> None:
+    root = PurePosixPath("/work/repository")
     contract = ("audit", "specialist", "build")
     original = {
         "node_id": "original",
         "mode": "audit",
+        "skill_id": "specialist",
+        "requirement_ids": ["build"],
         "artifact_digest": "original-digest",
-        "files_inspected": ["name:1", "name"],
+        "files_inspected": [str(root / "name:1"), "name"],
         "findings": [{"location": "`name:1`", "summary": "Literal filename"}],
     }
     owner = {"node_id": "new", "evidence_id": "new-evidence", "artifact_digest": "new-digest", "status": "completed", "files_inspected": ["name"]}
-    (pending,) = runtime._history_finding_resolutions(original, [contract], {contract: owner}, {}, {})
+    (pending,) = runtime._history_finding_resolutions(original, {contract: owner}, {}, {}, repository_root=root)
     assert pending["current_disposition"] == "awaiting-verification"
-    unit = {"disposition": "reused", "owned_paths": ["unchanged.rs"], "dependency_paths": [], inherited_role: ["name:1"]}
+    unit = {"disposition": "reused", "owned_paths": ["unchanged.rs"], "dependency_paths": [], inherited_role: [str(root / "name:1")]}
     owner["coverage_reuse"] = {"units": [unit]}
-    (retained,) = runtime._history_finding_resolutions(original, [contract], {contract: owner}, {}, {})
+    (retained,) = runtime._history_finding_resolutions(original, {contract: owner}, {}, {}, repository_root=root)
     assert retained["current_disposition"] == "retained"
     assert retained["current_evidence_id"] == "new-evidence"
     assert retained["findings"] == original["findings"]
+
+
+@pytest.mark.parametrize("other", ["/work/repository-copy/src/a.rs", "/work/repository/../repository/src/a.rs"])
+def test_unbound_dependency_paths_cannot_recheck_a_repository_file(other: str) -> None:
+    root = PurePosixPath("/work/repository")
+    contract = ("audit", "specialist", "build")
+    original = {
+        "node_id": "original",
+        "evidence_id": "old-evidence",
+        "mode": "audit",
+        "skill_id": "specialist",
+        "requirement_ids": ["build"],
+        "status": "completed",
+        "artifact_digest": "original-digest",
+        "files_inspected": [str(root / "src/a.rs")],
+        "findings": [{"location": "src/a.rs:1", "summary": "Unchecked target."}],
+    }
+    (same,) = runtime._history_finding_resolutions(original, {contract: original}, {}, {}, repository_root=root)
+    assert same["current_disposition"] == "retained"
+    owner = {**original, "artifact_digest": "new-digest", "files_inspected": [], "nearby_contract_owners": [other], "findings": []}
+    (pending,) = runtime._history_finding_resolutions(original, {contract: owner}, {}, {}, repository_root=root)
+    assert pending["current_disposition"] == "awaiting-verification"
+    assert pending["current_evidence_id"] is None
+
+    # A later audit reading a literal filename cannot bind a diagnostic the original audit never located.
+    unread = {**original, "files_inspected": []}
+    literal = {**owner, "files_inspected": ["src/a.rs:1"]}
+    (pending,) = runtime._history_finding_resolutions(unread, {contract: literal}, {}, {}, repository_root=root)
+    assert pending["current_disposition"] == "awaiting-verification"
+    assert pending["repository_finding_paths"] == [None]
 
 
 def test_historical_positions_and_ranges_use_the_longest_observed_filename() -> None:
@@ -221,7 +267,7 @@ def test_historical_positions_and_ranges_use_the_longest_observed_filename() -> 
     assert runtime._finding_source_path("`src/a.rs:12`:3", known) == "src/a.rs:12"
     assert runtime._finding_source_path("`literal`:3", {"`literal`", "literal"}) == "`literal`"
     assert runtime._finding_source_path("`literal`", {"`literal`", "literal"}) == "`literal`"
-    assert runtime._finding_source_path("src/a.rs:unrecognized:3", known) == "src/a.rs:unrecognized:3"
+    assert runtime._finding_source_path("src/a.rs:unrecognized:3", known) is None
 
 
 @pytest.mark.parametrize("prior_status", ["failed", "blocked"])
@@ -400,7 +446,7 @@ def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rech
         "files_inspected": ["src/a.rs"],
         "status": "completed",
         "observed_source_state": state,
-        "findings": [{"summary": "Original finding", "location": "src/a.rs:1-2"}],
+        "findings": [{"summary": "Original finding", "location": "src/a.rs:1-2"}, {"summary": "Second finding", "location": "src/a.rs:3"}],
     }
     first = {
         **original,
@@ -428,4 +474,5 @@ def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rech
     assert reported([{**first, "status": "blocked"}, second])["current_disposition"] == "awaiting-verification"
     result = reported([first, second])
     assert result["current_disposition"] == "rechecked"
+    assert result["repository_finding_paths"] == ["src/a.rs", "src/a.rs"]
     assert [owner["evidence_id"] for owner in result["current_owners"]] == ["a", "b"]
