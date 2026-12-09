@@ -116,8 +116,8 @@ def benchmark_recipes(repository: Path) -> dict[str, tuple[str, str]]:
         match = re.fullmatch(r"(bench-[\w-]+)(?:\s+([*+]\w+))?:\s*", line)
         if match is None:
             continue
-        if _has_recipe_attributes(lines, index):
-            continue  # Platform and execution attributes require more than a literal body.
+        if _has_recipe_attributes(lines, index) or (index + 1 < len(lines) and lines[index + 1].lstrip().startswith("#!")):
+            continue  # Attributes and shebangs can change how the body executes.
         body: list[str] = []
         for following in lines[index + 1 :]:
             if following and not following[0].isspace():

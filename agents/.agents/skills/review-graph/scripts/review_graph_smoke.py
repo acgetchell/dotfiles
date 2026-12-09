@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from review_graph_files import require_coordinator_host
 from review_graph_integrity import digest_bytes
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, GraphPlan, ValidationRequirement, plan_from_document
 from review_graph_runtime import (
@@ -105,6 +106,9 @@ def fixture_plan(repository: Path) -> GraphPlan:
 
 def stop_validation(process: subprocess.Popen[bytes]) -> None:
     """Let the timing helper record interruption, then remove surviving group members."""
+    if os.name != "posix":
+        msg = "Timed graph smoke requires POSIX process groups on Linux/macOS."
+        raise ValueError(msg)
     with contextlib.suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGINT)
     try:
@@ -220,6 +224,7 @@ def review_payload(entry: dict[str, Any], plan: GraphPlan) -> dict[str, Any]:
 
 def run_smoke(output: Path) -> dict[str, Any]:
     """Publish immutable worker payloads, compile artifacts, and reload them for final proof."""
+    require_coordinator_host()
     output.mkdir(parents=True, exist_ok=False)
     repository = output / "fixture"
     repository.mkdir()

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from review_graph_doi import captured_software_inputs, validate_software_doi_resolution
+from review_graph_doi import captured_software_inputs, inspect_manual_doi_check, validate_software_doi_resolution
 from review_graph_doi_gate import SoftwareDoiRecheck
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_phases import pending_validation_barrier
@@ -111,6 +111,36 @@ def test_resolution_rejects_ambiguous_status_in_retained_report(tmp_path: Path) 
     artifact["artifact_digest"] = "sha256:" + sha256(content).hexdigest()
     with pytest.raises(ValueError, match="duplicate field 'status'"):
         validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
+def test_report_compares_resolver_spelling_with_literal_cff_name(tmp_path: Path) -> None:
+    original, verified, resolution = _fixture(tmp_path)
+    literal = "10.1234/a%62"
+    cff = CFF_CONTENT.replace(b"10.5281/zenodo.123", literal.encode())
+    capture = _source_capture(tmp_path, cff)
+    for record, spelling in ((original, "10.1234/A%2562"), (verified, "10.1234/a%2562")):
+        path = Path(record["artifacts"][0]["path"])
+        rows = json.loads(path.read_bytes())
+        rows[0]["doi"] = spelling
+        if record is verified:
+            rows[0]["canonical_software"].update(doi=literal, digest=digest_bytes(cff), content_base64=base64.b64encode(cff).decode())
+        record["artifacts"] = [_save_report(path, rows)]
+        record["observed_source_state"] = list(source_snapshot(capture).source_state)
+    verified["captured_software_inputs"] = captured_software_inputs(verified, capture)
+    validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
+@pytest.mark.parametrize(("other", "duplicate"), [("strasse", False), ("STRAßE", True), ("stra%C3%9Fe", True)])
+def test_report_keys_follow_doi_identity_on_one_line(tmp_path: Path, other: str, duplicate: bool) -> None:
+    original, _verified, _resolution = _fixture(tmp_path)
+    path = Path(original["artifacts"][0]["path"])
+    (row,) = json.loads(path.read_bytes())
+    original["artifacts"] = [_save_report(path, [{**row, "doi": f"10.1234/{name}"} for name in ("straße", other)])]
+    if duplicate:
+        with pytest.raises(ValueError, match="repeats a DOI occurrence"):
+            inspect_manual_doi_check(original, 0, str(path))
+    else:
+        inspect_manual_doi_check(original, 0, str(path))
 
 
 def _validate_recheck_path(path: str) -> None:

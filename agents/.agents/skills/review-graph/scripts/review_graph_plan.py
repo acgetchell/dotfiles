@@ -12,6 +12,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +25,7 @@ from review_graph_frontmatter import frontmatter_text, parse_frontmatter
 from review_graph_git import covers_captured_worktree
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, ReviewLifecycle, SourceRestart, lifecycle_from_document
-from review_graph_path_inventory import captured_path_inventory
+from review_graph_path_inventory import captured_path_inventory, normalize_repository_path
 from review_graph_provenance import audit_input_reference, metadata_transition_reference, review_scope_body
 from review_graph_results import EvaluationRejection, parse_json_value, read_json_object
 from review_graph_reuse import (
@@ -2304,14 +2305,19 @@ def _additional_nodes(nodes: Sequence[WorkerNode]) -> tuple[WorkerNode, ...]:
     return tuple(nodes)
 
 
-def _validate_plan_edges(nodes: Sequence[WorkerNode]) -> None:
-    """Reject duplicate worker IDs and dependencies on workers absent from the plan."""
+def validate_worker_dag(nodes: Sequence[WorkerNode]) -> None:
+    """Require unique worker IDs and a closed, acyclic set of dependencies without reordering the plan."""
     _validate_unique_ids((node.node_id for node in nodes), label="worker node")
     node_ids = {node.node_id for node in nodes}
     missing = sorted({predecessor for node in nodes for predecessor in node.predecessors if predecessor not in node_ids})
     if missing:
         msg = "worker nodes reference missing predecessors: " + ", ".join(missing)
         raise ValueError(msg)
+    try:
+        TopologicalSorter({node.node_id: node.predecessors for node in nodes}).prepare()
+    except CycleError as error:
+        msg = "selected worker graph contains a dependency cycle"
+        raise ValueError(msg) from error
 
 
 def _file_identity_digest(path: str) -> str:
@@ -2493,7 +2499,7 @@ def plan_graph(  # noqa: PLR0913
     if evidence_overlap:
         msg = "exactly reused evidence identities overlap executable nodes: " + ", ".join(evidence_overlap)
         raise ValueError(msg)
-    _validate_plan_edges(all_nodes)
+    validate_worker_dag(all_nodes)
     scheduled = _schedule_with_validation_barrier(all_nodes, early)
     epochs = _partition_execution_epochs(scheduled, budget) if execution_profile in {"isolated", "isolated-only", "mixed"} else ()
     current_epoch_ids = epochs[0].node_ids if epochs else ()
@@ -5637,25 +5643,9 @@ def _boolean_field(item: Mapping[str, Any], name: str, *, default: bool, label: 
     return value
 
 
-def _normalize_repository_path(value: str, *, label: str) -> str:
-    """Normalize a concrete repository-relative POSIX path and reject absolute paths or traversal."""
-    if not value.strip() or "\\" in value:
-        msg = f"{label} must contain portable repository-relative paths"
-        raise ValueError(msg)
-    path = PurePosixPath(value)
-    if path.is_absolute() or ".." in path.parts:
-        msg = f"{label} must contain portable repository-relative paths"
-        raise ValueError(msg)
-    normalized = str(path)
-    if normalized in {"", "."}:
-        msg = f"{label} must contain concrete repository paths"
-        raise ValueError(msg)
-    return normalized
-
-
 def _normalized_repository_paths(values: Sequence[str], *, label: str) -> tuple[str, ...]:
     """Normalize paths in input order and reject duplicates after normalization."""
-    normalized = tuple(_normalize_repository_path(value, label=label) for value in values)
+    normalized = tuple(normalize_repository_path(value, label=label) for value in values)
     if len(normalized) != len(set(normalized)):
         msg = f"{label} must not contain duplicate normalized paths"
         raise ValueError(msg)
@@ -5669,7 +5659,7 @@ def _normalized_line_bounds(pairs: Iterable[tuple[object, object]]) -> tuple[tup
         if not isinstance(raw_path, str):
             msg = "captured_path_line_bounds keys must be repository-relative path strings"
             raise ValueError(msg)  # noqa: TRY004 - JSON schema violations use one public ValueError contract.
-        path = _normalize_repository_path(raw_path, label="captured_path_line_bounds")
+        path = normalize_repository_path(raw_path, label="captured_path_line_bounds")
         if path in normalized:
             msg = "captured_path_line_bounds must not contain duplicate normalized paths"
             raise ValueError(msg)
@@ -5700,7 +5690,7 @@ def _captured_path_line_bounds_from_document(document: Mapping[str, Any], captur
 def _capture_pathspecs_from_document(document: Mapping[str, Any]) -> tuple[str, ...]:
     """Normalize requested capture paths while preserving the repository-wide dot selector."""
     raw_pathspecs = _tuple_field(document, "requested_paths")
-    normalized = tuple("." if path == "." else _normalize_repository_path(path, label="requested_paths") for path in raw_pathspecs)
+    normalized = tuple("." if path == "." else normalize_repository_path(path, label="requested_paths") for path in raw_pathspecs)
     if len(normalized) != len(set(normalized)):
         msg = "requested_paths must not contain duplicate normalized paths"
         raise ValueError(msg)

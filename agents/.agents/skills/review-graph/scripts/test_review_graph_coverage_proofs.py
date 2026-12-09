@@ -7,10 +7,31 @@ from pathlib import Path
 import pytest
 import review_graph_runtime as runtime
 from review_graph_coverage import coverage_execution_view
-from review_graph_integrity import canonical_json, digest_bytes
+from review_graph_integrity import canonical_json, digest_bytes, digest_json
+from review_graph_plan import graph_plan_digest
 from review_graph_views import execution_view_bytes
 from test_support_review_graph_evidence import _payload
 from test_support_review_graph_reuse import _compile, _proof_fixture
+
+
+def test_restored_delta_coverage_detaches_original_evidence_and_rejects_incomplete_history(tmp_path: Path) -> None:
+    _fresh, _replacement, result, _payload = _proof_fixture(tmp_path)
+    saved = json.loads(json.dumps(result["new_plan"]))
+    restored = runtime._graph_plan(saved)
+    assert graph_plan_digest(restored) == digest_json(saved)
+    context = saved["audit_delta_reviews"][0]
+    context["original_findings"][0]["summary"] = "Changed after restore"
+    context["units"][0]["owned_paths"].clear()
+    assert graph_plan_digest(restored) == digest_json(result["new_plan"])
+    with pytest.raises(ValueError, match="owned_paths"):
+        runtime._graph_plan(saved)
+    context["units"][0]["owned_paths"] = ["pyproject.toml"]
+    context["units"][0]["finding_indices"] = [len(context["original_findings"]) + 1]
+    with pytest.raises(ValueError, match="assign every finding exactly once"):
+        runtime._graph_plan(saved)
+    saved["audit_delta_reviews"] = [{}]
+    with pytest.raises(ValueError, match="coverage proof node_id"):
+        runtime._graph_plan(saved)
 
 
 def test_repair_then_staging_reports_discarded_partial_coverage(tmp_path: Path) -> None:

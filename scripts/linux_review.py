@@ -87,7 +87,10 @@ class ProbeResult(TypedDict, closed=True):
 
 
 def command_output(argv: list[str]) -> str:
-    """Read only fixed public tool identities; suppress arbitrary failure output."""
+    """Run argv in the repository and return stripped stdout, which may be empty.
+
+    Return "unavailable" on a launch error, a ten-second timeout, or a nonzero exit.
+    """
     try:
         result = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=10, cwd=REPOSITORY)  # noqa: S603
     except OSError, subprocess.SubprocessError:
@@ -211,7 +214,8 @@ def scanner_inventory() -> ScannerIdentity:
     python_available = (
         python.is_file() and isinstance(python_version, str) and bool(python_version) and isinstance(python_executable, str) and bool(python_executable)
     )
-    semgrep_available = semgrep.is_file() and isinstance(semgrep_version, str) and bool(semgrep_version)
+    semgrep_executable = semgrep.is_file() and os.access(semgrep, os.X_OK)
+    semgrep_available = semgrep_executable and isinstance(semgrep_version, str) and bool(semgrep_version)
     version = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:(?:a|b|rc)[0-9]+)?", python_version) if isinstance(python_version, str) else None
     return {
         "environment": str(environment),
@@ -223,7 +227,7 @@ def scanner_inventory() -> ScannerIdentity:
             "pin_matches": bool(python_available and version and list(version.groups())[: len(selector.split("."))] == selector.split(".")),
         },
         "semgrep": {
-            "executable": str(semgrep) if semgrep.is_file() else None,
+            "executable": str(semgrep) if semgrep_executable else None,
             "identity": f"semgrep {semgrep_version}" if semgrep_available else "unavailable",
             "expected_version": expected,
             "available": semgrep_available,

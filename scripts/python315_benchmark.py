@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 GRAPH = REPOSITORY / "agents/.agents/skills/review-graph/scripts"
+_SEED_SUMMARIES = frozenset(f"Seeded regression {index}" for index in range(4))
 
 
 def outside_repository(path: Path) -> Path:
@@ -55,6 +56,29 @@ def source_identity() -> str:
     return fingerprint_files(REPOSITORY, [Path(name) for name in select_files(REPOSITORY)])
 
 
+def _seeded_findings(raw: object) -> list[dict[str, Any]]:
+    """Require one complete compiled finding for each seeded regression."""
+    if not isinstance(raw, list) or len(raw) != len(_SEED_SUMMARIES):
+        msg = "benchmark must report all four seeded findings"
+        raise ValueError(msg)
+    ids: set[str] = set()
+    summaries: set[str] = set()
+    for finding in raw:
+        if (
+            not isinstance(finding, dict)
+            or finding.get("severity") != "P2"
+            or not all(isinstance(finding.get(key), str) and finding[key].strip() for key in ("finding_id", "summary", "location", "evidence", "remediation"))
+        ):
+            msg = "benchmark must report complete compiled records for its seeded findings"
+            raise ValueError(msg)
+        ids.add(finding["finding_id"])
+        summaries.add(finding["summary"])
+    if summaries != _SEED_SUMMARIES or len(ids) != len(raw):
+        msg = "benchmark must report each seeded finding exactly once"
+        raise ValueError(msg)
+    return raw
+
+
 def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     """Prepare outside timing, then measure cold and warm real domain operations."""
     if scale < 1:
@@ -81,8 +105,8 @@ def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     expected_findings = None
     for index in range(4):
         trial = benchmark._trial(runtime, document, output / f"trial-{index}")  # noqa: SLF001 - canonical owned benchmark boundary.
-        findings = trial["findings"]
-        if len(findings) != 4 or (expected_findings is not None and findings != expected_findings):
+        findings = _seeded_findings(trial["findings"])
+        if expected_findings is not None and findings != expected_findings:
             msg = "protocol replay changed the seeded findings"
             raise ValueError(msg)
         expected_findings = findings
@@ -210,8 +234,10 @@ def _worker_trial(output: str, *, jit_enabled: bool) -> dict[str, Any]:
     if not isinstance(trial, dict) or trial.get("jit_available") is not True or trial.get("jit_enabled") is not jit_enabled:
         msg = "interpreter did not honor the requested JIT mode"
         raise ValueError(msg)
-    if not isinstance(trial.get("findings"), list) or not trial["findings"]:
-        msg = "benchmark worker must report its seeded findings"
+    findings = _seeded_findings(trial.get("findings"))
+    count = trial.get("seeded_findings")
+    if type(count) is not int or count != len(findings):
+        msg = "benchmark worker's seeded_findings count differs from its compiled records"
         raise ValueError(msg)
     return trial
 

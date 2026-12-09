@@ -8,7 +8,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 from review_graph_integrity import digest_bytes
 from review_graph_reads import ledger_commands
 from review_graph_results import parse_json_object
@@ -163,7 +163,7 @@ def changed_discovery(command: str, before: ReviewSourceSnapshot, after: ReviewS
         if "review_graph_discovery.py" not in line:
             continue
         try:
-            words = _literal_words(line)
+            words = literal_command_words(line)
         except ValueError:
             # The compiler only binds native discovery when this literal parse succeeds.
             continue
@@ -185,7 +185,7 @@ def bind_discovery(command: str, dispatch: dict[str, Any]) -> tuple[SourceDiscov
     if context is None:
         return None
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
     except ValueError:
         return None
     if words[: len(context["command"])] != context["command"]:

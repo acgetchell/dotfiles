@@ -12,6 +12,22 @@ import pytest
 import python315_benchmark as benchmark
 
 
+def _worker_evidence() -> dict[str, Any]:
+    """Supply four distinct compiled seed records for simulated worker responses."""
+    findings = [
+        {
+            "finding_id": f"audit-{index}-finding-1",
+            "summary": f"Seeded regression {index}",
+            "severity": "P2",
+            "location": "fixture.py:1",
+            "evidence": "A seeded regression.",
+            "remediation": "Preserve this finding verbatim.",
+        }
+        for index in range(4)
+    ]
+    return {"seeded_findings": len(findings), "findings": findings}
+
+
 def test_source_identity_frames_inventory_and_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(benchmark, "REPOSITORY", tmp_path)
     names = ["a"]
@@ -77,7 +93,7 @@ def test_checkout_cannot_receive_benchmark_artifacts() -> None:
     assert not output.exists()
 
 
-@pytest.mark.parametrize("failure", ["findings", "source", "jit", "numeric-jit", "missing-timing"])
+@pytest.mark.parametrize("failure", ["findings", "matching-invalid-findings", "source", "jit", "numeric-jit", "missing-timing"])
 def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     """Semantic drift, source edits, and unavailable JIT are evidence failures."""
     calls = []
@@ -86,10 +102,15 @@ def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatc
         """Produce per-mode worker reports with the selected fault and record which JIT modes ran."""
         mode = kwargs["env"]["PYTHON_JIT"] == "1"
         calls.append(mode)
+        evidence = _worker_evidence()
+        if mode and failure == "findings":
+            evidence["findings"][0]["evidence"] = "Changed compiled evidence."
+        if failure == "matching-invalid-findings":
+            evidence = {"findings": [None], "seeded_findings": 0}
         trial = {
             "jit_available": failure != "jit",
             "jit_enabled": int(mode) if failure == "numeric-jit" else mode,
-            "findings": ["changed" if mode and failure == "findings" else "preserved"],
+            **evidence,
             "planner_seconds": [0.1],
             "cold_replay_seconds": 0.2,
             "warm_replay_seconds": [0.1],
@@ -103,6 +124,7 @@ def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatc
     output = tmp_path / "results"
     expected = {
         "findings": "changed compiled findings",
+        "matching-invalid-findings": "all four seeded findings",
         "source": "source changed",
         "jit": "requested JIT mode",
         "numeric-jit": "requested JIT mode",
@@ -110,9 +132,37 @@ def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatc
     }
     with pytest.raises(ValueError, match=expected[failure]):
         benchmark.run(output, 2, 1)
-    if failure in {"numeric-jit", "missing-timing"}:
+    if failure in {"numeric-jit", "missing-timing", "matching-invalid-findings"}:
         assert calls == [False]
     assert not (output / "report.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["null-record", "partial", "wrong-seed", "duplicate-id", "missing-evidence", "absent-count", "wrong-count", "numeric-count"])
+def test_worker_report_rejects_invalid_seed_evidence(fault: str) -> None:
+    evidence = _worker_evidence()
+    findings = evidence["findings"]
+    match fault:
+        case "null-record":
+            findings[0] = None
+        case "partial":
+            findings.pop()
+            evidence["seeded_findings"] = len(findings)
+        case "wrong-seed":
+            findings[0]["summary"] = "Unknown regression"
+        case "duplicate-id":
+            findings[0]["finding_id"] = findings[1]["finding_id"]
+        case "missing-evidence":
+            del findings[0]["evidence"]
+        case "absent-count":
+            del evidence["seeded_findings"]
+        case "wrong-count":
+            evidence["seeded_findings"] = 0
+        case "numeric-count":
+            evidence["seeded_findings"] = 4.0
+
+    trial = {"jit_available": True, "jit_enabled": True, **evidence}
+    with pytest.raises(ValueError, match="seeded"):
+        benchmark._worker_trial(json.dumps(trial), jit_enabled=True)
 
 
 def test_summary_preserves_samples_and_robust_dispersion() -> None:
@@ -131,7 +181,7 @@ def test_median_of_large_finite_ratios_can_be_published(tmp_path: Path, monkeypa
         trial = {
             "jit_available": True,
             "jit_enabled": enabled,
-            "findings": ["preserved"],
+            **_worker_evidence(),
             "planner_seconds": [1.0],
             "cold_replay_seconds": 1.0 if enabled else 1e-308,
             "warm_replay_seconds": [1.0],
@@ -254,7 +304,7 @@ def test_successful_report_records_pairs_identity_and_equal_process_weight(
         trial = {
             "jit_available": True,
             "jit_enabled": enabled,
-            "findings": ["preserved"],
+            **_worker_evidence(),
             "planner_seconds": [2.0, 4.0, 100.0] if pair == 0 else [8.0],
             "cold_replay_seconds": 6.0 if enabled else 3.0,
             "warm_replay_seconds": [2.0] if enabled else [4.0],

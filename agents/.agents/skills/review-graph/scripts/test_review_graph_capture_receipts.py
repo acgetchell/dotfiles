@@ -9,7 +9,7 @@ import capture_scope
 import pytest
 import review_graph_runtime as runtime
 from review_graph_bootstrap import bootstrap_document
-from review_graph_handoffs import _literal_words, audit_observations, validation_observations
+from review_graph_handoffs import audit_observations, literal_command_words, validation_observations
 from review_graph_plan import plan_from_document
 from review_graph_read_provenance import bind_runtime_reads
 from review_graph_session import runtime_command
@@ -159,7 +159,7 @@ def test_literal_argument_decoding_matches_native_shell(argument: str) -> None:
     """Compare literal parsing with actual shell quote removal, not shlex itself."""
     command = "printf '%s' " + argument
     result = subprocess.run(["/bin/bash", "-c", command], check=True, capture_output=True, timeout=30)  # noqa: S603 - fixed literal-only fixture parameters.
-    assert _literal_words(command)[-1].encode() == result.stdout
+    assert literal_command_words(command)[-1].encode() == result.stdout
 
 
 @pytest.mark.parametrize("argument", ["~", "~/source", "name=~/source", "name=one:~/source"])

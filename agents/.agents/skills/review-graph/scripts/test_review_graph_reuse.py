@@ -293,10 +293,10 @@ def test_multiline_audit_reason_is_rejected_at_every_boundary(tmp_path: Path, mo
         content, metadata = runtime.compile_review({"dispatch": dispatch, "payload": payload})
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata))
-    with pytest.raises(ValueError, match="reason must be one non-empty line"):
+    with pytest.raises(ValueError, match="reason must be nonblank text without a line feed"):
         runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
-    with pytest.raises(ValueError, match="reason must be one non-empty line"):
+    with pytest.raises(ValueError, match="reason must be nonblank text without a line feed"):
         runtime.compile_review({"dispatch": dispatch, "payload": payload})
-    with pytest.raises(ValueError, match="reason must be one non-empty line"):
+    with pytest.raises(ValueError, match="reason must be nonblank text without a line feed"):
         runtime._load_evidence_source({key: entry[key] for key in ("artifact_path", "metadata_path")}, require_normalized=True)
     assert not Path(entry["worker_payload_path"]).exists()

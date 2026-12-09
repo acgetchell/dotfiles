@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from review_graph_artifact_read import ArtifactRead
 from review_graph_discovery import changed_discovery
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 from review_graph_instruction_delta import effective_units
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH
 from review_graph_read_provenance import verify_runtime_inputs
@@ -54,7 +54,7 @@ _DIFF_OPTIONS = frozenset(
 def _source_discovery_command(command: str) -> bool:
     """Recognize plain local diffs; never interpret arbitrary shell or Git options."""
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
     except ValueError:
         return False
     if words[:2] == ["git", "--no-pager"]:
@@ -233,7 +233,7 @@ def _selected_diff(command: str) -> tuple[str, CaptureSelection] | None:
     if "--paths-from-capture" not in command:
         return None
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
         selection = CaptureSelection.from_tail(words)
         if selection is None or len(words) < 7:
             return None
@@ -256,7 +256,7 @@ def fixed_branch_comparison(command: str, base: str | None, requested_paths: Seq
             return False
         return revision == base and (requested_paths is None or paths == list(requested_paths))
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
     except ValueError:
         return False
     options = words[: words.index("--")] if "--" in words else words
@@ -284,7 +284,7 @@ def refresh_comparison_scope(command: str, previous: dict[str, Any], current: di
     ):
         msg = "repair changed comparison scope; provide a plain git diff against the captured immutable base before dispatch"
         raise ValueError(msg)
-    words = _literal_words(command)
+    words = literal_command_words(command)
     boundary = words.index("--") if "--" in words else len(words)
     prefix = words[:boundary]
     if current.get("requested_paths"):
@@ -316,7 +316,7 @@ def branch_comparison(prefix: list[str], requested_paths: list[str], *, selectio
 def compact_branch_target(command: str, base: str, paths: list[str], selection: CaptureSelection) -> str:
     """Compact an explicit template only when its operands already select these literal paths."""
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
         boundary = words.index("--")
     except ValueError:
         return command
@@ -331,7 +331,7 @@ def compact_branch_target(command: str, base: str, paths: list[str], selection: 
 def covers_captured_worktree(command: str, capture: Mapping[str, Any]) -> bool:
     """Recognize a full captured HEAD-to-worktree comparison without executing text."""
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
     except ValueError:
         return False
     boundary = words.index("--") if "--" in words else len(words)

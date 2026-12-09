@@ -87,6 +87,7 @@ from test_support_review_graph import (
     _run_test_git,
     _sparse_plan,
     _sparse_plan_document,
+    _worker_input_document,
     _worker_input_fixture,
 )
 from test_support_review_graph_evidence import (
@@ -3982,6 +3983,27 @@ def test_schedule_rejects_incomplete_bootstrap_before_creating_files(tmp_path: P
 def test_plan_digest_survives_current_format_round_trip() -> None:
     plan = _sparse_plan()
     assert graph_plan_digest(_graph_plan(_json_plan(plan))) == graph_plan_digest(plan) == digest_json(asdict(plan))
+
+
+@pytest.mark.parametrize(("damage", "diagnostic"), [("duplicate", "IDs must be unique"), ("dangling", "missing predecessors"), ("cycle", "dependency cycle")])
+def test_materialization_requires_a_closed_worker_dag_before_writing(tmp_path: Path, damage: str, diagnostic: str) -> None:
+    store = tmp_path / "proof"
+    plan = _sparse_plan()
+    request = _worker_input_document(store, plan)
+    workers = request["plan"]["actual_worker_nodes"]
+    synthesis = next(node for node in workers if node["mode"] == "synthesis")
+    if damage == "duplicate":
+        workers.append(synthesis)
+    elif damage == "dangling":
+        synthesis["predecessors"].append("absent-worker")
+    else:
+        predecessor = next(node for node in workers if node["node_id"] == synthesis["predecessors"][0])
+        predecessor["predecessors"].append(synthesis["node_id"])
+    with pytest.raises(ValueError, match=diagnostic):
+        materialize_dispatches(request)
+    assert not store.exists()
+    restored = materialize_dispatches(_worker_input_document(store, plan))
+    assert [entry["node_id"] for entry in restored["dispatches"]] == [node.node_id for node in plan.actual_worker_nodes]
 
 
 @pytest.mark.parametrize(

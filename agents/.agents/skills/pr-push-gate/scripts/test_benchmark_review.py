@@ -10,7 +10,7 @@ from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 from typing import Any
 
 import pytest
-from benchmark_review import GIT_LOCATION_VARIABLES, _completed_review, _run_review, _verify_worktree, main, reconcile_review
+from benchmark_review import GIT_LOCATION_VARIABLES, _completed_review, _run_review, _terminal_record, _verify_worktree, main, reconcile_review
 from research_repo_tools.candidate_reuse import CandidatePreflight
 from research_repo_tools.evidence import sha256
 from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
@@ -24,7 +24,7 @@ def _isolate_fixture_repositories(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: Path, sibling: str, change: str) -> list[tuple[str, ...]]:
-    """Return the recorded outcome from precisely the normal review invocation."""
+    """Install a fake review runner and return the call list it appends to during reconciliation."""
     calls: list[tuple[str, ...]] = []
     reviewed = [] if change == "skipped-sibling" else [sibling]
     terminal = {
@@ -276,6 +276,12 @@ def test_completed_result_requires_supplier_field_types(invalid: dict[str, Any])
             _completed_review({field: value for field, value in terminal.items() if field != key})
     with pytest.raises(ValueError, match="terminal branch review"):
         _completed_review({**terminal, **invalid})
+
+
+def test_terminal_result_rejects_conflicting_finding_counts() -> None:
+    output = b'{"type":"rrt_review_result","findings":1,"findings":0}\nBranch review complete.\n'
+    with pytest.raises(ValueError, match="duplicate field"):
+        _terminal_record(output)
 
 
 def test_ignored_worktree_copy_of_removed_sibling(tmp_path: Path) -> None:

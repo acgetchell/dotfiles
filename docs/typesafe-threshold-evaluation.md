@@ -169,6 +169,7 @@ Extract the retained packet/result/assessment triples without authentication:
 ```sh
 uv run python - <<'PY'
 import json
+import shlex
 import tempfile
 from pathlib import Path
 
@@ -179,12 +180,10 @@ for entry in records["live_results"]:
     case.mkdir()
     for name in ("packet", "result", "assessment"):
         (case / f"{name}.json").write_text(json.dumps(entry[name], indent=2) + "\n")
-    print(f"just review-routing-experiment --replay-case {case} --inclusion-threshold 0.5")
-    print(
-        f"just review-routing-experiment --replay-case {case} "
-        f"--inclusion-threshold 0.7 --coordinator-floor 0.5 "
-        f"--coordinator-assessment {case / 'assessment.json'}"
-    )
+    replay = ["just", "review-routing-experiment", "--replay-case", str(case)]
+    assessment = ["--coordinator-floor", "0.5", "--coordinator-assessment", str(case / "assessment.json")]
+    print(shlex.join([*replay, "--inclusion-threshold", "0.5"]))
+    print(shlex.join([*replay, "--inclusion-threshold", "0.7", *assessment]))
 PY
 ```
 

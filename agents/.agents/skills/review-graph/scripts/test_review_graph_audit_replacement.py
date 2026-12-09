@@ -221,7 +221,7 @@ def test_saved_replacement_records_reject_malformed_history_and_copy_containers(
     for field, value in malformed_values.items():
         malformed = deepcopy(raw)
         malformed["audit_replacements"][0][field] = value
-        with pytest.raises(ValueError, match=field if field != "replacement_node_ids" else "must be one non-empty line"):
+        with pytest.raises(ValueError, match=field if field != "replacement_node_ids" else "must be nonblank text without a line feed"):
             runtime._graph_plan(malformed)
     for field in ("replacement_node_ids", "preserved_files", "forbidden_artifacts"):
         malformed = deepcopy(raw)

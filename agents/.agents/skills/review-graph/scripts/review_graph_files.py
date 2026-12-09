@@ -2,20 +2,58 @@
 
 import os
 import stat
+import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+
+if sys.platform != "win32":
+    import fcntl
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-    from typing import BinaryIO
+    from collections.abc import Callable, Generator
+    from typing import IO, Any, BinaryIO
 
 
-def open_regular_file(path: Path, *, requirement: str, wrap_open_error: bool = False) -> BinaryIO:
+class UnsupportedCoordinatorHostError(OSError):
+    """The host lacks the POSIX file guarantees required by the coordinator."""
+
+    def __init__(self) -> None:
+        """Name the supported coordinator hosts in CLI diagnostics."""
+        super().__init__("the review graph coordinator requires macOS or Linux for POSIX file locks and durable publication")
+
+
+def require_coordinator_host() -> None:
+    """Reject an unsupported coordinator before creating run artifacts."""
+    if sys.platform == "win32":
+        raise UnsupportedCoordinatorHostError
+
+
+@contextmanager
+def locked_file[Stream: IO[Any]](opener: Callable[[], Stream], *, shared: bool = False, distinct_from: os.stat_result | None = None) -> Generator[Stream]:
+    """Keep the stream locked through its final flush, then release it and close the descriptor."""
+    if sys.platform == "win32":
+        raise UnsupportedCoordinatorHostError
+    with closing(opener()) as stream:
+        if distinct_from is not None and os.path.samestat(os.fstat(stream.fileno()), distinct_from):
+            msg = "journal lock must be distinct from the run admission lock"
+            raise ValueError(msg)
+        fcntl.flock(stream.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        try:
+            yield stream
+        finally:
+            stream.flush()
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def open_regular_file(path: Path, *, requirement: str, wrap_open_error: bool = False, mode: Literal["rb", "a+b"] = "rb") -> BinaryIO:
     """Return an owned binary stream after checking the opened file without following links."""
+    if sys.platform == "win32":
+        raise UnsupportedCoordinatorHostError
+    flags = os.O_RDONLY if mode == "rb" else os.O_CREAT | os.O_RDWR | os.O_APPEND
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        descriptor = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
     except OSError as error:
         if wrap_open_error:
             raise ValueError(f"{requirement}: {path}") from error
@@ -23,7 +61,7 @@ def open_regular_file(path: Path, *, requirement: str, wrap_open_error: bool = F
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f"{requirement}: {path}")
-        return os.fdopen(descriptor, "rb")
+        return os.fdopen(descriptor, mode)
     except BaseException:
         os.close(descriptor)
         raise
@@ -31,6 +69,8 @@ def open_regular_file(path: Path, *, requirement: str, wrap_open_error: bool = F
 
 def fsync_directory(path: Path) -> None:
     """Flush directory entry changes to storage and always close the descriptor."""
+    if sys.platform == "win32":
+        raise UnsupportedCoordinatorHostError
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
@@ -56,6 +96,7 @@ def publish_bytes_once(path: Path, content: bytes, *, mode: int) -> Generator[bo
     A false result leaves the existing entry untouched for the caller to verify.
     The caller syncs the directory according to its replay contract.
     """
+    require_coordinator_host()
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
     created = False

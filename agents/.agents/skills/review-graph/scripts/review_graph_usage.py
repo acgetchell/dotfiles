@@ -3,16 +3,17 @@
 __lazy_modules__ = ("argparse", "time", "uuid")
 
 import argparse
-import fcntl
 import json
 import math
 import os
 import sys
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from review_graph_files import UnsupportedCoordinatorHostError, locked_file
 from review_graph_integrity import digest_json
 
 if TYPE_CHECKING:
@@ -107,16 +108,21 @@ def write_json(path: Path, value: object) -> None:
 
 
 def _completion_exists(stream: TextIO, event: dict[str, Any]) -> bool:
-    """Find a matching completion while the caller holds the ledger's write lock."""
+    """Require one matching start and identify an identical completion under the write lock."""
     stream.seek(0)
     expected = {key: value for key, value in event.items() if key != "finished_at"}
     found = False
+    starts = 0
     for line in stream:
         existing = json.loads(line, object_pairs_hook=_unique_object)
         if not isinstance(existing, dict):
             msg = "ledger event must be a JSON object"
             raise AccountingInputError(msg)
-        if existing.get("event") != "finished" or existing.get("id") != event["id"]:
+        if existing.get("id") != event["id"]:
+            continue
+        if existing.get("event") == "started":
+            starts += 1
+        if existing.get("event") != "finished":
             continue
         if found:
             msg = "ledger already contains duplicate completions"
@@ -125,16 +131,33 @@ def _completion_exists(stream: TextIO, event: dict[str, Any]) -> bool:
             msg = "usage retry conflicts with the recorded completion"
             raise AccountingInputError(msg)
         found = True
+    if starts == 0:
+        msg = "usage completion has no matching start"
+        raise AccountingInputError(msg)
+    if starts > 1:
+        msg = "ledger contains duplicate starts for this request"
+        raise AccountingInputError(msg)
     return found
 
 
 def append_event(path: Path, event: dict[str, Any]) -> None:
     """Durably append one event, reusing an identical completion on retry."""
     content = json.dumps(event, sort_keys=True, allow_nan=False) + "\n"
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a+", encoding="utf-8") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        if event.get("event") != "finished" or not _completion_exists(stream, event):
+    finishing = event["event"] == "finished"
+
+    def open_ledger() -> TextIO:
+        """Only a start event may create the ledger."""
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_APPEND | (0 if finishing else os.O_CREAT), 0o600)
+        except FileNotFoundError as error:
+            if finishing:
+                msg = "usage completion has no matching start"
+                raise AccountingInputError(msg) from error
+            raise
+        return os.fdopen(fd, "a+", encoding="utf-8")
+
+    with locked_file(open_ledger) as stream:
+        if not finishing or not _completion_exists(stream, event):
             stream.write(content)
             stream.flush()
         os.fsync(stream.fileno())
@@ -248,8 +271,7 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
     starts: dict[str, dict[str, Any]] = {}
     ends: dict[str, dict[str, Any]] = {}
     for path in paths:
-        with path.open(encoding="utf-8") as ledger:
-            fcntl.flock(ledger, fcntl.LOCK_SH)
+        with locked_file(partial(path.open, encoding="utf-8"), shared=True) as ledger:
             for line in ledger:
                 event = json.loads(line, object_pairs_hook=_unique_object)
                 target = starts if event["event"] == "started" else ends if event["event"] == "finished" else None
@@ -371,7 +393,7 @@ Never infer tokens or costs from byte counts or account-wide allowances.""",
             finish_request(args.ledger, args.id, status=args.status, usage=_read_usage(args.usage))
         else:
             print(json.dumps(summarize(args.ledgers), indent=2, allow_nan=False))
-    except AccountingInputError as error:
+    except (AccountingInputError, UnsupportedCoordinatorHostError) as error:
         print(f"review_graph_usage: {error}", file=sys.stderr)
         return 2
     except OSError:

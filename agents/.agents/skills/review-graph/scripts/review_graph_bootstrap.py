@@ -12,7 +12,7 @@ from typing import Any
 
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
 from review_graph_git import compact_branch_target
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_json
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, plan_from_document
 from review_graph_receipts import artifact_reference, stage_receipt
@@ -67,7 +67,7 @@ def _long_selection(capture: dict[str, Any], capture_path: Path, template: dict[
 
 def recapture_selection(command: str, capture: dict[str, Any]) -> CaptureSelection | None:
     """Rebind a compact recapture to its original selection before rebuilding a repair plan."""
-    words = _literal_words(command)
+    words = literal_command_words(command)
     if "--paths-from-capture" not in words and "--paths-digest" not in words:
         return None
     selection = CaptureSelection.from_tail(words)

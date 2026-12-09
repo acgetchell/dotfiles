@@ -532,6 +532,20 @@ def test_scanner_inventory_marks_a_missing_environment_unavailable(tmp_path: Pat
     assert not scanner["semgrep"]["available"]
 
 
+def test_scanner_inventory_requires_an_executable_launcher(linux_boundary: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
+    environment = Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "venv"
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(environment))
+    launcher = environment / "bin/semgrep"
+    launcher.chmod(0o600)
+    scanner = linux_review.scanner_inventory()
+    assert scanner["python"]["pin_matches"]
+    assert not scanner["semgrep"]["available"]
+    assert not scanner["semgrep"]["pin_matches"]
+    assert scanner["semgrep"]["executable"] is None
+    launcher.chmod(0o700)
+    assert linux_review.scanner_inventory()["semgrep"]["pin_matches"]
+
+
 @pytest.mark.parametrize(
     "packages", ["", '[[package]]\nname = "semgrep"\n', '[[package]]\nname = "semgrep"\nversion = "1"\n[[package]]\nname = "semgrep"\nversion = "2"\n']
 )

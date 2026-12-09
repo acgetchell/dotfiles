@@ -25,7 +25,7 @@ from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import validate_semver
 from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 from review_graph_integrity import digest_bytes
 from review_graph_results import parse_json_object
 from review_graph_session import runtime_command, verify_current_snapshot
@@ -554,7 +554,7 @@ def bind_artifact_read(command: str, dispatch: dict[str, Any]) -> tuple[Artifact
     if "review_graph_artifact_read.py" not in command or not dispatch.get("artifact_read_command"):
         return None
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
         prefix = artifact_command(dispatch)
         if prefix != dispatch["artifact_read_command"] or words[: len(prefix)] != prefix:
             return None

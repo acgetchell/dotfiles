@@ -255,12 +255,21 @@ def _completed_review(terminal: object) -> CompletedReview:
     raise ValueError(msg)
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject JSON records with ambiguous member values."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        msg = "duplicate field in branch review output"
+        raise ValueError(msg)
+    return fields
+
+
 def _terminal_record(stdout: bytes) -> dict[str, Any]:
     """Find one RRT outcome, allowing the recipe to print a plain-text footer."""
     terminal = None
     for line in stdout.splitlines():
         try:
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=_unique_fields)
         except json.JSONDecodeError, UnicodeDecodeError:
             continue
         if terminal is not None:

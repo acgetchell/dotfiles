@@ -13,6 +13,7 @@ from review_graph_doi import (
     _issuer_anchor,
     _primary_publication_year,
     _scholarly_discrepancy,
+    _source_row,
     _verify_primary,
     _verify_primary_author,
     captured_doi_inputs,
@@ -33,7 +34,7 @@ from review_graph_runtime import (
 from review_graph_schema import load_schema, schema_diagnostics
 from review_graph_synthesis import validate_synthesis
 from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, _json_plan, _sparse_plan_document
-from test_support_review_graph_doi import _fixture, _requirement, _save_report, _source_capture
+from test_support_review_graph_doi import CFF_CONTENT, _fixture, _requirement, _save_report, _source_capture
 from test_support_review_graph_evidence import _synthesis_payload
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
 
@@ -165,6 +166,27 @@ def test_compact_and_retained_reports_reconcile_the_same_source(tmp_path: Path, 
     validate_scholarly_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
 
 
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("cff", [b"title: 'Project: Scientific software'\n", CFF_CONTENT.replace(b"Getchell", b"Other")])
+def test_report_cannot_supply_identity_missing_from_captured_cff(tmp_path: Path, compact: bool, cff: bytes) -> None:
+    original, verified, resolution, capture = _scholarly_fixture(tmp_path, mixed=True)
+    capture["repository_path_fingerprints"]["CITATION.cff"] = regular_file_fingerprint("CITATION.cff", cff)
+    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    original["observed_source_state"] = verified["observed_source_state"] = list(source_snapshot(capture).source_state)
+    report = Path(verified["artifacts"][0]["path"])
+    rows = json.loads(report.read_bytes())
+    citation = rows[-1]["canonical_software"]
+    citation.update(digest="sha256:" + sha256(cff).hexdigest(), content_base64=base64.b64encode(cff).decode())
+    verified["artifacts"] = [_save_report(report, rows)]
+    if compact:
+        verified["artifacts"] = [_save_report(report, _compact_report(report))]
+    assert captured_software_inputs(verified, capture) == {}
+    # Previously accepted digest bindings also require corroboration at synthesis.
+    verified["captured_software_inputs"] = {citation["path"]: citation["digest"]}
+    with pytest.raises(ValueError, match="captured CFF bytes"):
+        validate_scholarly_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
 @pytest.mark.parametrize("field", ["source", "canonical_software"])
 @pytest.mark.parametrize("defect", ["missing", "wrong-bytes", "invalid-base64", "unknown-digest"])
 def test_compact_report_rejects_invalid_referenced_capture(tmp_path: Path, field: str, defect: str) -> None:
@@ -193,6 +215,16 @@ def test_compact_followup_requires_the_recorded_markdown_binding(tmp_path: Path)
     del verified["captured_doi_inputs"]
     with pytest.raises(ValueError, match="differs from captured Markdown source"):
         validate_scholarly_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
+def test_scholarly_source_uses_complete_checker_occurrences(tmp_path: Path) -> None:
+    content = "DOI: [10.1234/straße%62](https://example.org/work).\n".encode()
+    markdown = tmp_path / "README.md"
+    row = {"line": 1, "doi": "10.1234/stra%C3%9Fe%2562"}
+    assert _source_row(row, markdown, {}, content)["local_years"] == []
+    for other in ("10.1234/strasse%2562", "10.1234/stra%C3%9Feb", "10.1234/stra"):
+        with pytest.raises(ValueError, match="DOI occurrence is absent"):
+            _source_row({**row, "doi": other}, markdown, {}, content)
 
 
 def _checker_report(markdown: str, rows: list[dict[str, Any]], source: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:

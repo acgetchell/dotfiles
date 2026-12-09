@@ -9,13 +9,16 @@ from datetime import date
 from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, override
+from typing import TYPE_CHECKING, Any, cast, override
 
 from review_graph_git_objects import GitPathIdentity
 from review_graph_integrity import digest_bytes
 from review_graph_results import EvaluationBoundaryError, RejectionKind, parse_json_object, parse_json_value
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
 from review_graph_schema import require_schema_definition
+
+if TYPE_CHECKING:
+    from bibliography_context import SoftwareCitation
 
 SYNTHESIS_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/synthesis-payload-v1.schema.json"
 
@@ -31,7 +34,7 @@ def _reject(detail: str) -> ValueError:
 
 @cache
 def _bibliography_parser() -> dict[str, Any]:
-    """Load the citation checker's dependency-free context parser without path mutation."""
+    """Load citation parsers from the same skills installation without path mutation."""
     path = Path(__file__).parents[2] / "scientific-citation-audit" / "scripts" / "bibliography_context.py"
     return runpy.run_path(str(path))
 
@@ -141,7 +144,7 @@ def _resolve_capture(reference: Any, captures: dict[str, str]) -> None:
 
 
 def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, markdown: Path | None = None) -> dict[tuple[str, int], dict[str, Any]]:
-    """Verify the report artifact and index its rows by case-folded DOI and source line, rejecting duplicate occurrences."""
+    """Verify the report artifact and index each occurrence by DOI identity and source line."""
     artifacts = [item for item in record.get("artifacts", []) if item["path"] == path]
     if path not in execution.get("artifact_paths", []) or len(artifacts) != 1:
         msg = "report is not bound to the accepted execution"
@@ -167,7 +170,7 @@ def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, mar
         if not isinstance(row, dict) or not isinstance(row.get("doi"), str) or type(row.get("line")) is not int or row["line"] < 1:
             msg = "report has an invalid DOI occurrence"
             raise _UnusableReportError(f"software DOI reconciliation: {msg}")
-        key = (row["doi"].casefold(), row["line"])
+        key = (_bibliography_parser()["Doi"](row["doi"]).identity, row["line"])
         if key in indexed:
             msg = "report repeats a DOI occurrence"
             raise _UnusableReportError(f"software DOI reconciliation: {msg}")
@@ -204,26 +207,44 @@ def _identity(value: str) -> str:
     return re.sub(r"\W+", " ", value.casefold()).strip()
 
 
-def _captured_cff_digest(canonical: dict[str, Any], cff: Path, capture: ReviewSourceSnapshot) -> str:
-    """Prove retained CFF bytes against the captured path without reading today's file."""
+def _retained_input_bytes(reference: dict[str, Any]) -> bytes:
+    """Decode the bytes that the checker retained for a given input."""
+    encoded = reference.get("content_base64")
+    if not isinstance(encoded, str):
+        msg = "checker report lacks retained input bytes"
+        raise _reject(msg)
     try:
-        relative = cff.relative_to(capture.repository_root).as_posix()
-        encoded = canonical.get("content_base64")
-        if not isinstance(encoded, str):
-            msg = "canonical report lacks retained CFF bytes"
-            raise TypeError(msg)
-        content = base64.b64decode(encoded, validate=True)
-    except (TypeError, ValueError) as exc:
-        raise _reject(f"cannot verify captured CFF bytes: {exc}") from exc
+        return base64.b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise _reject(f"invalid retained input bytes: {exc}") from exc
+
+
+def _captured_input_bytes(reference: dict[str, Any], path: Path, capture: ReviewSourceSnapshot) -> bytes:
+    """Prove retained checker input against its captured path without reading today's file."""
+    content = _retained_input_bytes(reference)
+    relative = path.relative_to(capture.repository_root).as_posix()
     captured = dict(capture.repository_path_fingerprints).get(relative)
     if captured is None:
-        msg = "CITATION.cff is absent from the captured source"
+        msg = "checker input is absent from the captured source"
         raise _reject(msg)
     algorithm = GitPathIdentity.parse(captured).algorithm
     if captured not in {regular_file_fingerprint(relative, content, executable=executable, algorithm=algorithm) for executable in (False, True)}:
-        msg = "retained CFF bytes do not match the captured source"
+        msg = "retained input bytes do not match the captured source"
         raise _reject(msg)
-    return digest_bytes(content)
+    return content
+
+
+def _reported_citation(canonical: dict[str, Any], cff: Path, content: bytes) -> SoftwareCitation:
+    """Bind the report's canonical identity claims to the checker's interpretation of the CFF bytes."""
+    try:
+        citation_type = cast("type[SoftwareCitation]", _bibliography_parser()["SoftwareCitation"])
+        citation = citation_type.from_bytes(cff, content)
+    except ValueError as exc:
+        raise _reject(f"invalid captured CFF bytes: {exc}") from exc
+    if any(canonical.get(field) != value for field, value in citation.to_json_object().items()):
+        msg = "canonical metadata differs from the captured CFF bytes"
+        raise _reject(msg)
+    return citation
 
 
 def _canonical_report_path(record: dict[str, Any], execution: dict[str, Any]) -> str | None:
@@ -283,7 +304,8 @@ def captured_software_inputs(record: dict[str, Any], capture: dict[str, Any]) ->
     unproven: set[str] = set()
     for cff, canonical in rows:
         try:
-            bindings[str(cff)] = _captured_cff_digest(canonical, cff, snapshot)
+            content = _captured_input_bytes(canonical, cff, snapshot)
+            bindings[str(cff)] = _reported_citation(canonical, cff, content).digest
         except ValueError:
             unproven.add(str(cff))
     return {path: digest for path, digest in bindings.items() if path not in unproven}
@@ -325,7 +347,7 @@ def _bibliography_digest(rows: dict[tuple[str, int], dict[str, Any]], markdown: 
         if not isinstance(source, dict) or source.get("path") != str(markdown):
             msg = "report source differs from executed Markdown input"
             raise _reject(msg)
-        digest = _captured_cff_digest(source, markdown, snapshot)
+        digest = digest_bytes(_captured_input_bytes(source, markdown, snapshot))
         if source.get("digest") != digest:
             msg = "bibliography digest differs from retained bytes"
             raise _reject(msg)
@@ -344,22 +366,22 @@ def _canonical_match(row: dict[str, Any], cff: Path, captured_inputs: dict[str, 
     if canonical["digest"] != captured_inputs.get(str(cff)):
         msg = "canonical metadata digest does not match captured CFF bytes"
         raise _reject(msg)
-    fields = (("doi", "doi"), ("title", "resolved_title"), ("year", "resolved_year"))
-    for expected, actual in fields:
-        left, right = canonical.get(expected), row.get(actual)
-        if not isinstance(left, str) or not isinstance(right, str) or not _identity(left):
-            raise _reject(f"canonical {expected} is missing")
-        matches = left.casefold() == right.casefold() if expected == "doi" else _identity(left) == _identity(right)
-        if not matches:
-            raise _reject(f"canonical {expected} does not match resolved identity")
-    authors, resolved = canonical.get("authors"), row.get("resolved_authors")
-    if not isinstance(authors, list) or not authors or not isinstance(resolved, list) or not resolved:
+    citation = _reported_citation(canonical, cff, _retained_input_bytes(canonical))
+    parser = _bibliography_parser()
+    if parser["Doi"](row["doi"]).identity != citation.doi.identity:
+        msg = "canonical doi does not match resolved identity"
+        raise _reject(msg)
+    title, resolved = row.get("resolved_title"), row.get("resolved_authors")
+    if not isinstance(title, str) or parser["identity_text"](title) != parser["identity_text"](citation.title) or row.get("resolved_year") != citation.year:
+        msg = "canonical title or year does not match resolved identity"
+        raise _reject(msg)
+    if not isinstance(resolved, list) or not resolved:
         msg = "canonical or resolved authors are missing"
         raise _reject(msg)
-    if any(not isinstance(name, str) or not _identity(name) for name in [*authors, *resolved]):
+    if any(not isinstance(name, str) for name in resolved):
         msg = "invalid canonical or resolved author"
         raise _reject(msg)
-    if {_identity(name) for name in authors} != {_identity(name) for name in resolved}:
+    if {parser["identity_text"](name) for name in citation.authors} != {parser["identity_text"](name) for name in resolved}:
         msg = "canonical authors do not match resolved identity"
         raise _reject(msg)
 
@@ -453,7 +475,8 @@ def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
         msg = "primary evidence requires an authority appropriate to the disputed field"
         raise _reject(msg)
     date.fromisoformat(primary["retrieved_on"])
-    if primary["doi"].casefold() != row["doi"].casefold() or _identity(primary["title"]) != _identity(row["resolved_title"]):
+    doi = _bibliography_parser()["Doi"]
+    if doi.parse(primary["doi"]).identity != doi(row["doi"]).identity or _identity(primary["title"]) != _identity(row["resolved_title"]):
         msg = "primary evidence identifies a different DOI or title"
         raise _reject(msg)
     _primary_excerpt(primary, row=row, field=occurrence["field"])
@@ -761,12 +784,8 @@ def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any], r
     index = row["line"] - 1
     parser = _bibliography_parser()
     parsed = parser["reference_definitions"](lines)
-    destinations = [use.destination for use in parser["reference_uses"](lines, parsed) if use.line == index]
-    destinations.extend(link.destination for link in parser["inline_links"]("\n".join(lines), parsed) if link.line == index)
-    if not 0 <= index < len(lines) or (
-        row["doi"].casefold() not in lines[index].casefold()
-        and f"https://doi.org/{row['doi']}".casefold() not in {destination.rstrip(".,;").casefold() for destination in destinations}
-    ):
+    occurrences = next((dois for line, dois in parser["doi_occurrences"](lines, parsed) if line == index), ())
+    if parser["Doi"](row["doi"]).identity not in {doi.identity for doi in occurrences}:
         msg = "DOI occurrence is absent from captured bibliography line"
         raise _reject(msg)
     entry = parser["collect_claims"](lines, index, parsed)
@@ -831,7 +850,7 @@ def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict
         execution = _execution(original, check["execution_index"], "failed")
         markdown, _cff = _command_inputs(execution)
         rows = _report(original, execution, check["original_report"], markdown=markdown)
-        occurrences = {(item["doi"].casefold(), item["line"]): item for item in check["occurrences"]}
+        occurrences = {(_bibliography_parser()["Doi"](item["doi"]).identity, item["line"]): item for item in check["occurrences"]}
         if len(occurrences) != len(check["occurrences"]):
             msg = "scholarly resolution repeats an occurrence"
             raise _reject(msg)

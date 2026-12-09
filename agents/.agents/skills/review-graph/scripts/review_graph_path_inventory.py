@@ -1,9 +1,26 @@
 """Account for captured files separately from semantic specialist routing closure."""
 
+import re
 from pathlib import PurePosixPath
 from typing import Any, cast
 
 from review_graph_integrity import digest_json
+
+
+def normalize_repository_path(value: str, *, label: str) -> str:
+    """Normalize a concrete repository-relative POSIX path and reject absolute paths or traversal."""
+    if not value.strip() or "\\" in value:
+        msg = f"{label} must contain portable repository-relative paths"
+        raise ValueError(msg)
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts:
+        msg = f"{label} must contain portable repository-relative paths"
+        raise ValueError(msg)
+    normalized = str(path)
+    if normalized in {"", "."}:
+        msg = f"{label} must contain concrete repository paths"
+        raise ValueError(msg)
+    return normalized
 
 
 def _disposition(item: Any, selected_catalog_ids: set[str]) -> dict[str, Any]:
@@ -72,6 +89,39 @@ def captured_path_inventory(
         "unassessed_captured_paths": sorted(unassigned - assessed),
         "dispositions": sorted(records, key=lambda item: item["paths"]),
     }
+
+
+def restore_path_inventory(raw: object, ownership: dict[str, tuple[str, ...]], *, dispatch_allowed: bool) -> dict[str, Any]:
+    """Rebuild the saved inventory from routed ownership and its remaining captured paths."""
+    if not isinstance(raw, dict):
+        msg = "captured_path_inventory must be an object"
+        raise TypeError(msg)
+    if not raw:
+        return {}
+    unassigned = raw.get("unassigned_captured_paths")
+    if not isinstance(unassigned, list) or any(
+        not isinstance(path, str) or normalize_repository_path(path, label="captured_path_inventory") != path for path in unassigned
+    ):
+        msg = "captured_path_inventory requires exact unassigned repository paths"
+        raise ValueError(msg)
+    owned = {path for paths in ownership.values() for path in paths}
+    inventory = captured_path_inventory(tuple(owned.union(unassigned)), ownership, set(ownership), raw.get("dispositions"))
+    count, assigned = raw.get("captured_path_count"), raw.get("assigned_captured_path_count")
+    if type(count) is not int or type(assigned) is not int or not 0 <= assigned <= len(owned) or count != assigned + len(unassigned):
+        msg = "captured_path_inventory has inconsistent captured path counts"
+        raise ValueError(msg)
+    if not dispatch_allowed and assigned < len(owned):
+        # Blocked routing can include review surfaces outside the capture. Their
+        # names cannot be recovered from the inventory's count and digest.
+        digest = raw.get("captured_paths_digest")
+        if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
+            msg = "captured_path_inventory requires a captured paths SHA-256 digest"
+            raise ValueError(msg)
+        inventory.update(captured_path_count=count, assigned_captured_path_count=assigned, captured_paths_digest=digest)
+    if inventory != raw or (dispatch_allowed and inventory["unassessed_captured_paths"]):
+        msg = "captured_path_inventory differs from the routed assignments and path dispositions"
+        raise ValueError(msg)
+    return inventory
 
 
 def dependency_paths(inventory: dict[str, Any], catalog_ids: set[str]) -> tuple[str, ...]:

@@ -1,7 +1,6 @@
 """Materialize, compile, schedule, and verify deterministic review-graph artifacts."""
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -17,8 +16,9 @@ import time
 import tomllib
 import unicodedata
 from collections import Counter
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import asdict, dataclass, fields, replace
 from io import BytesIO
 from pathlib import Path
@@ -43,6 +43,7 @@ from review_graph_commit import (
 from review_graph_continuation import MissingIntermediateCapture, NextReadyAction
 from review_graph_control import (
     control_marker_paths,
+    exclusive_regular_lock,
     extend_run_control,
     journal_lock_path,
     preparing_generation,
@@ -70,7 +71,7 @@ from review_graph_doi import captured_doi_inputs, captured_software_inputs, insp
 from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resolved_records
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
 from review_graph_executor import executor_permissions, remedied_features
-from review_graph_files import fsync_directory as _fsync_directory, open_regular_file, publish_bytes_once, sync_artifact_tree
+from review_graph_files import fsync_directory as _fsync_directory, open_regular_file, publish_bytes_once, require_coordinator_host, sync_artifact_tree
 from review_graph_git import (
     audit_git_context,
     discovery_reconciliation,
@@ -89,7 +90,7 @@ from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_isolation import ISOLATION_INSTRUCTIONS, IsolationPublicationError, IsolationViolationError, forbidden_artifacts, isolation_violations
 from review_graph_lifecycle import ComprehensiveRestart, ControlReference, RepairBudgetExtension, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_metrics import projected_waves, source_demand
-from review_graph_path_inventory import captured_path_inventory, dependency_paths
+from review_graph_path_inventory import captured_path_inventory, dependency_paths, restore_path_inventory
 from review_graph_phases import pending_validation_barrier, phase_accounting, require_validation_barrier, validate_validation_barrier
 from review_graph_plan import (
     _COMPACT_ROUTING_OVERRIDE_FIELDS,
@@ -162,6 +163,7 @@ from review_graph_plan import (
     required_routing_texts,
     review_requirements_from_routing,
     review_source_state_blockers,
+    validate_worker_dag,
     validation_command_field,
     validation_evidence_expectation,
     validation_execution_result_blockers,
@@ -430,19 +432,19 @@ def _publish_materialization_with_result(
 
 
 def _required_text(item: dict[str, Any], name: str) -> str:
-    """Read a required nonblank, single-line field and preserve its original spelling."""
+    """Read nonblank text without a line feed, preserving its original spelling."""
     value = item.get(name)
     if not isinstance(value, str) or not value.strip() or "\n" in value:
-        msg = f"{name} must be one non-empty line"
+        msg = f"{name} must be nonblank text without a line feed"
         raise ValueError(msg)
     return value
 
 
 def _defaulted_text(item: dict[str, Any], name: str, default: str) -> str:
-    """Apply the default for an absent field and require the resulting text to be nonblank and single-line."""
+    """Read nonblank text without a line feed, using the default only for an absent field."""
     value = item.get(name, default)
     if not isinstance(value, str) or not value.strip() or "\n" in value:
-        msg = f"{name} must be one non-empty line"
+        msg = f"{name} must be nonblank text without a line feed"
         raise ValueError(msg)
     return value
 
@@ -516,8 +518,8 @@ def _validation_records(payload: dict[str, Any]) -> tuple[tuple[str, dict[str, A
         requirement_id = _required_text(requirement, "requirement_id")
         _required_text(requirement, "owner")
         for field_name in ("reason", "expected_evidence"):
-            value = _required_text(requirement, field_name)
-            if value.splitlines() != [value]:
+            value = requirement.get(field_name)
+            if not isinstance(value, str) or not value.strip() or value.splitlines() != [value]:
                 msg = f"{field_name} must be one non-empty line"
                 raise ValueError(msg)
         if "planned_validation_digest" in requirement:
@@ -2955,12 +2957,35 @@ def _audit_replacement_record(raw: dict[str, Any], *, partial: bool = False) -> 
     return record
 
 
+def _audit_ownership(plan: GraphPlan) -> dict[str, tuple[str, ...]]:
+    """Map selected and exactly reused audit leaves to their routed paths."""
+    requirements = {requirement for node in plan.actual_worker_nodes if node.mode == "audit" for requirement in node.requirement_ids}
+    requirements.update(item.requirement_id for item in plan.reused_review_identities if item.mode == "audit")
+    return {item.catalog_id: item.review_surface for item in plan.routing_decisions if item.requirement_id in requirements}
+
+
+def _restored_audit_deltas(raw: dict[str, Any], workers: tuple[WorkerNode, ...]) -> tuple[dict[str, Any], ...]:
+    """Restore one detached inline coverage proof per affected audit worker."""
+    available = {node.node_id for node in workers if node.mode == "audit"}
+    contexts = []
+    for context in _records(raw, "audit_delta_reviews"):
+        _check_coverage_proof(context)
+        node_id = context["node_id"]
+        if node_id not in available:
+            msg = f"audit_delta_reviews must bind each proof to a distinct planned audit node: {node_id}"
+            raise ValueError(msg)
+        available.remove(node_id)
+        contexts.append(deepcopy(context))
+    return tuple(contexts)
+
+
 def _graph_plan(raw: dict[str, Any]) -> GraphPlan:
     """Rebuild the typed plan and check its validation barriers and requirement bindings before returning it."""
     if missing := {field.name for field in fields(GraphPlan)} - raw.keys():
         msg = "saved review plan is missing current fields; restart the review: " + ", ".join(sorted(missing))
         raise ValueError(msg)
-    worker_nodes = _records(raw, "actual_worker_nodes")
+    worker_nodes = tuple(_worker_node(node) for node in _records(raw, "actual_worker_nodes"))
+    validate_worker_dag(worker_nodes)
     epochs = _records(raw, "execution_epochs")
     validation_units = _records(raw, "coalesced_validation_units")
     validation_mappings = _records(raw, "validation_evidence_mapping")
@@ -2972,7 +2997,7 @@ def _graph_plan(raw: dict[str, Any]) -> GraphPlan:
         recovery_finalization_reserve=_required_int(raw, "recovery_finalization_reserve"),
         selected_review_requirements=_string_tuple(raw, "selected_review_requirements"),
         complete_node_count=_required_int(raw, "complete_node_count"),
-        actual_worker_nodes=tuple(_worker_node(node) for node in worker_nodes),
+        actual_worker_nodes=worker_nodes,
         execution_epochs=tuple(
             ExecutionEpoch(
                 ordinal=_required_int(epoch, "ordinal"),
@@ -3008,7 +3033,6 @@ def _graph_plan(raw: dict[str, Any]) -> GraphPlan:
         routing_completion_blockers=_string_tuple(raw, "routing_completion_blockers"),
         dispatch_allowed=_required_bool(raw, "dispatch_allowed"),
         blockers=_string_tuple(raw, "blockers"),
-        captured_path_inventory=dict(raw.get("captured_path_inventory", {})),
         audit_reuse_transitions=tuple(
             AuditReuseTransition(
                 evidence_id=_required_text(item, "evidence_id"),
@@ -3023,7 +3047,7 @@ def _graph_plan(raw: dict[str, Any]) -> GraphPlan:
             for item in _records(raw, "audit_reuse_transitions")
         ),
         reuse_source_snapshots=tuple(source_snapshot(item) for item in _records(raw, "reuse_source_snapshots")),
-        audit_delta_reviews=_records(raw, "audit_delta_reviews"),
+        audit_delta_reviews=_restored_audit_deltas(raw, worker_nodes),
         delivery_history=tuple(ControlReference.from_document(item) for item in _records(raw, "delivery_history")),
         validation_recoveries=_records(raw, "validation_recoveries"),
         audit_replacements=tuple(_audit_replacement_record(item) for item in _records(raw, "audit_replacements")),
@@ -3045,6 +3069,12 @@ def _graph_plan(raw: dict[str, Any]) -> GraphPlan:
         ),
         validation_requirement_bindings=tuple(_validation_requirement_binding(item) for item in _records(raw, "validation_requirement_bindings")),
     )
+    if plan.dispatch_allowed != (not plan.blockers):
+        msg = "saved review plan dispatch_allowed must agree with its blockers"
+        raise ValueError(msg)
+    if raw["captured_path_inventory"] != {}:
+        inventory = restore_path_inventory(raw["captured_path_inventory"], _audit_ownership(plan), dispatch_allowed=plan.dispatch_allowed)
+        plan = replace(plan, captured_path_inventory=inventory)
     validate_validation_barrier(plan)
     _validation_binding_map(plan)
     return plan
@@ -4526,7 +4556,12 @@ def persist_worker_payload(contract_document: dict[str, Any], candidate_path: Pa
 def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     document: dict[str, Any], *, preserved_entries: dict[str, dict[str, Any]] | None = None, operation_output_path: Path | None = None
 ) -> dict[str, Any]:
-    """Derive exact per-node dispatch bases from one accepted graph plan."""
+    """Publish per-node dispatch files to document["artifact_store"] and return the dispatch set.
+
+    A retry can reuse a populated store when every expected file has identical bytes.
+    An incomplete or conflicting store raises ValueError. If supplied, operation_output_path
+    also receives the JSON result and must be outside the store.
+    """
     raw_plan = document.get("plan")
     if not isinstance(raw_plan, dict):
         msg = "materialize-dispatches requires a plan object"
@@ -5406,6 +5441,97 @@ def _carry_forward_audits(  # noqa: C901, PLR0912, PLR0913, PLR0915 - preserve p
     return routed, list(decisions.values())
 
 
+def _check_coverage_proof(proof: dict[str, Any]) -> None:
+    """Check the inline evidence shape before replay against retained artifacts."""
+    if "proof_reference" in proof:
+        msg = "coverage proof artifact must contain a complete inline proof object"
+        raise ValueError(msg)
+    required_fields = {
+        "node_id": str,
+        "evidence_id": str,
+        "artifact_path": str,
+        "metadata_path": str,
+        "artifact_digest": str,
+        "origin": dict,
+        "target": dict,
+        "units": list,
+        "original_findings": list,
+        "original_validation_requirements": list,
+        "original_handoffs": list,
+        "instruction_digests": list,
+        "metadata_transitions": list,
+    }
+    required_fields.update({field: dict for field in ("original_audit_context", "original_git_context", "partial_audit") if field in proof})
+    for field, expected_type in required_fields.items():
+        if field not in proof:
+            msg = f"coverage proof {field} is required"
+            raise ValueError(msg)
+        if not isinstance(proof.get(field), expected_type):
+            msg = f"coverage proof {field} must be a {expected_type.__name__}"
+            raise TypeError(msg)
+    node_id = _required_text(proof, "node_id")
+    for field in ("evidence_id", "artifact_path", "metadata_path"):
+        _required_text(proof, field)
+    _sha256_digest(proof["artifact_digest"], "artifact_digest")
+    source_snapshot(proof["origin"])
+    source_snapshot(proof["target"])
+    _string_pairs(proof, "instruction_digests")
+    for transition in _records(proof, "metadata_transitions"):
+        metadata_transition(transition)
+    _check_coverage_history(proof, node_id)
+
+
+def _check_coverage_history(proof: dict[str, Any], node_id: str) -> None:
+    """Require usable inherited findings, obligations, and partition decisions."""
+    for _ordinal, finding in _finding_records({"findings": proof["original_findings"]}, node_id):
+        _required_text(finding, "finding_id")
+    _validation_records({"validation_requirements": proof["original_validation_requirements"]})
+    for _ordinal, handoff in _handoff_records({"handoffs": proof["original_handoffs"]}, node_id):
+        _required_text(handoff, "handoff_id")
+    units = _records(proof, "units")
+    for unit in units:
+        _check_delta_unit(unit)
+    paths = tuple(path for unit in units for path in unit["owned_paths"])
+    if not units:
+        msg = "coverage proof must contain at least one unit"
+        raise ValueError(msg)
+    try:
+        validate_coverage_units({"coverage_units": list(units), "findings": proof["original_findings"]}, paths)
+    except ValueError as error:
+        msg = f"coverage proof differs from verified unit decisions: {error}"
+        raise ValueError(msg) from error
+    if "partial_audit" in proof:
+        scope_exclusions(proof["partial_audit"].get("review_scope_exclusions"))
+    if _records(proof, "validation_reassessment"):
+        try:
+            verify_reassessment_candidates(proof, repository_root=proof["target"]["repository_root"])
+        except (KeyError, TypeError, AttributeError) as error:
+            msg = "coverage proof validation_reassessment requires complete execution identities"
+            raise ValueError(msg) from error
+
+
+def _check_delta_unit(unit: dict[str, Any]) -> None:
+    """Require the partition fields used to project and replay an inherited judgment."""
+    _required_text(unit, "unit_id")
+    _text_list(unit, "owned_paths", required=True)
+    if "dependency_paths" not in unit or not isinstance(unit.get("dependency_uncertainty"), str):
+        msg = "coverage proof unit requires dependency_paths and dependency_uncertainty"
+        raise ValueError(msg)
+    _text_list(unit, "dependency_paths")
+    indices = unit.get("finding_indices")
+    if not isinstance(indices, list) or any(type(index) is not int or index < 1 for index in indices):
+        msg = "coverage proof finding_indices must be one-based indices"
+        raise ValueError(msg)
+    if unit.get("disposition") not in ("reused", "recheck", "instruction-review"):
+        msg = "coverage proof unit must contain a known disposition"
+        raise ValueError(msg)
+    for delta in _records(unit, "input_deltas"):
+        _required_text(delta, "path")
+        if any(not isinstance(delta.get(field), str) for field in ("before", "after")):
+            msg = "coverage proof input_deltas require before and after text"
+            raise ValueError(msg)
+
+
 def _coverage_proof(context: dict[str, Any]) -> dict[str, Any]:
     """Load a digest-bound full proof and reject a divergent worker projection."""
     if "proof_reference" not in context:
@@ -5424,28 +5550,7 @@ def _coverage_proof(context: dict[str, Any]) -> dict[str, Any]:
         msg = "coverage proof digest differs from its bound execution view"
         raise ValueError(msg)
     proof = parse_json_object(content)
-    if not isinstance(proof, dict) or "proof_reference" in proof:
-        msg = "coverage proof artifact must contain a complete inline proof object"
-        raise ValueError(msg)
-    required_fields = {
-        "node_id": str,
-        "evidence_id": str,
-        "artifact_path": str,
-        "metadata_path": str,
-        "artifact_digest": str,
-        "origin": dict,
-        "target": dict,
-        "units": list,
-        "original_findings": list,
-        "original_validation_requirements": list,
-        "original_handoffs": list,
-        "instruction_digests": list,
-        "metadata_transitions": list,
-    }
-    for field, expected_type in required_fields.items():
-        if not isinstance(proof.get(field), expected_type):
-            msg = f"coverage proof {field} must be a {expected_type.__name__}"
-            raise TypeError(msg)
+    _check_coverage_proof(proof)
     try:
         expected = coverage_execution_view(proof, reference)
     except (KeyError, TypeError, AttributeError) as error:
@@ -6481,8 +6586,8 @@ def _history_resolution(observation: dict[str, Any], owners: list[dict[str, Any]
 def _historical_delivery(
     history: tuple[ControlReference, ...], accepted: dict[str, Any], current_state: tuple[str, str, str]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Keep the last substantive observation for each requirement through blocked rechecks and replanning."""
-    latest: dict[tuple[str, str, str], dict[str, Any]] = {}
+    """Resolve each distinct historical finding or validation outcome against its current owners."""
+    observations: dict[tuple[str, str], dict[str, Any]] = {}
     blocked_attempts: dict[tuple[str, str, str], dict[str, Any]] = {}
     verifications = []
     for reference in history:
@@ -6494,23 +6599,18 @@ def _historical_delivery(
         if verification := entry.get("post_handoff_verification"):
             verifications.append(verification)
         for observation in entry["observations"]:
+            if observation["mode"] == "validation" or observation["findings"]:
+                observations[observation["node_id"], observation["artifact_digest"]] = observation
             for contract in _history_contracts(observation):
                 if observation["status"] == "blocked":
                     blocked_attempts[contract] = observation
-                    latest.setdefault(contract, observation)
                 else:
-                    latest[contract] = observation
                     blocked_attempts.pop(contract, None)
     current = {contract: record for record in accepted.values() for contract in _history_contracts(record)}
     current.update({("", "", node_id): record for node_id, record in accepted.items()})
-    grouped: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
-    for contract, record in latest.items():
-        grouped.setdefault((record["node_id"], record["artifact_digest"]), []).append(contract)
     result = []
-    for _, contracts in sorted(grouped.items()):
-        observation = latest[contracts[0]]
-        if observation["mode"] != "validation" and not observation["findings"]:
-            continue
+    for _, observation in sorted(observations.items()):
+        contracts = _history_contracts(observation)
         attempts = {
             attempt["artifact_digest"]: attempt for contract in contracts if (attempt := blocked_attempts.get(contract)) is not None and attempt != observation
         }
@@ -8002,7 +8102,8 @@ def _prepare_journal_event(
 def append_journal_event(path: Path, document: dict[str, Any], request: JournalEventRequest) -> dict[str, Any]:
     """Append one graph-validated lifecycle event and return its canonical record."""
     path = path.resolve()
-    if request.status == "in-flight":
+    in_flight = request.status == "in-flight"
+    if in_flight:
         _require_running_review(document, path)
     raw_plan = document.get("plan")
     if not isinstance(raw_plan, dict):
@@ -8013,23 +8114,18 @@ def append_journal_event(path: Path, document: dict[str, Any], request: JournalE
     if not path.parent.is_dir():
         msg = f"execution journal parent directory does not exist: {path.parent}"
         raise ValueError(msg)
-    lock_path = journal_lock_path(path)
-    admission = run_control_lock(plan.review_lifecycle.run_control) if request.status == "in-flight" else nullcontext()
-    with admission, lock_path.open("a+b") as lock_stream:
-        fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+    lock = run_control_lock(plan.review_lifecycle.run_control, journal=path) if in_flight else exclusive_regular_lock(journal_lock_path(path))
+    with lock:
+        if in_flight:
+            _require_running_review(document, path)
         try:
-            if request.status == "in-flight":
-                _require_running_review(document, path)
-            try:
-                content = path.read_bytes()
-            except FileNotFoundError:
-                content = b""
-            event, existing_size = _prepare_journal_event(path, plan=plan, source_state=source_state, request=request, content=content)
-            with path.open("ab") as journal_stream:
-                _persist_journal_event(journal_stream, path, event, existing_size=existing_size)
-            return event
-        finally:
-            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+            content = path.read_bytes()
+        except FileNotFoundError:
+            content = b""
+        event, existing_size = _prepare_journal_event(path, plan=plan, source_state=source_state, request=request, content=content)
+        with path.open("ab") as journal_stream:
+            _persist_journal_event(journal_stream, path, event, existing_size=existing_size)
+        return event
 
 
 def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source_state: tuple[str, str, str]) -> dict[str, dict[str, Any]]:  # noqa: C901
@@ -8876,9 +8972,7 @@ def _partial_audit_plan(plan: GraphPlan, old: WorkerNode, context: dict[str, Any
     )
     if not plan.captured_path_inventory:
         return updated
-    audit_requirements = {requirement for node in updated.actual_worker_nodes if node.mode == "audit" for requirement in node.requirement_ids}
-    audit_requirements.update(item.requirement_id for item in updated.reused_review_identities if item.mode == "audit")
-    ownership = {item.catalog_id: item.review_surface for item in updated.routing_decisions if item.requirement_id in audit_requirements}
+    ownership = _audit_ownership(updated)
     inventory = captured_path_inventory(
         tuple(context["target"]["captured_scope_paths"]), ownership, set(ownership), [*plan.captured_path_inventory["dispositions"], *dispositions]
     )
@@ -10433,60 +10527,55 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
         parent.mkdir(parents=True, exist_ok=True)
 
     request = JournalEventRequest(args.node_id, journal_status, source=source, reason="; ".join(args.limitation or ()) or None)
-    lock_path = journal_lock_path(journal)
-    with lock_path.open("a+b") as lock_stream:
-        fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+    with exclusive_regular_lock(journal_lock_path(journal)):
         try:
-            try:
-                journal_content = journal.read_bytes()
-                journal_existed = True
-            except FileNotFoundError:
-                journal_content = b""
-                journal_existed = False
-            _events, lifecycle_state, _head = _read_execution_journal_content(journal_content, path=journal, plan=plan, source_state=source_state)
-            _apply_journal_transition(plan, lifecycle_state, node_id=request.node_id, status=request.status)
-            normalized = metadata.get("normalized_record")
-            journal_limitations = _review_limitation_reasons(normalized) if isinstance(normalized, dict) else ()
-            _new_journal_reason(request, journal_limitations)
-            existing_size = len(journal_content)
-            created_paths: list[Path] = []
-            journal_append_started = False
-            completed = False
-            try:
-                for path, output_bytes in ((sealed_payload_path, payload_bytes), (artifact_path, content), (metadata_path, metadata_bytes)):
-                    if _write_bytes_atomically_once(path, output_bytes, mode=0o444):
-                        created_paths.append(path)
-                event, existing_size = _prepare_journal_event(journal, plan=plan, source_state=source_state, request=request, content=journal_content)
-                result = {
-                    "artifact_path": str(artifact_path),
-                    "journal_event": event,
-                    "metadata_path": str(metadata_path),
-                    "node_id": args.node_id,
-                    "schema_version": 1,
-                    "worker_payload_path": str(sealed_payload_path),
-                    **({"reuse_eligibility": compact_eligibility(metadata["reuse_eligibility"])} if "reuse_eligibility" in metadata else {}),
-                }
-                result_bytes = (json.dumps(result, indent=2, sort_keys=True) + "\n").encode()
-                if _write_bytes_atomically_once(operation_output_path, result_bytes, mode=0o444):
-                    created_paths.append(operation_output_path)
-                with journal.open("ab") as journal_stream:
-                    journal_stream.seek(0, os.SEEK_END)
-                    if journal_stream.tell() != existing_size:
-                        msg = f"execution journal changed during append: {journal}"
-                        raise ValueError(msg)
-                    journal_append_started = True
-                    _persist_journal_event(journal_stream, journal, event, existing_size=existing_size)
-                completed = True
-                return result
-            finally:
-                if not completed:
-                    try:
-                        if journal_append_started:
-                            _rollback_compile_journal(journal, existing_size=existing_size, remove_after_truncate=not journal_existed)
-                    finally:
-                        _remove_attempt_created_files(created_paths)
+            journal_content = journal.read_bytes()
+            journal_existed = True
+        except FileNotFoundError:
+            journal_content = b""
+            journal_existed = False
+        _events, lifecycle_state, _head = _read_execution_journal_content(journal_content, path=journal, plan=plan, source_state=source_state)
+        _apply_journal_transition(plan, lifecycle_state, node_id=request.node_id, status=request.status)
+        normalized = metadata.get("normalized_record")
+        journal_limitations = _review_limitation_reasons(normalized) if isinstance(normalized, dict) else ()
+        _new_journal_reason(request, journal_limitations)
+        existing_size = len(journal_content)
+        created_paths: list[Path] = []
+        journal_append_started = False
+        completed = False
+        try:
+            for path, output_bytes in ((sealed_payload_path, payload_bytes), (artifact_path, content), (metadata_path, metadata_bytes)):
+                if _write_bytes_atomically_once(path, output_bytes, mode=0o444):
+                    created_paths.append(path)
+            event, existing_size = _prepare_journal_event(journal, plan=plan, source_state=source_state, request=request, content=journal_content)
+            result = {
+                "artifact_path": str(artifact_path),
+                "journal_event": event,
+                "metadata_path": str(metadata_path),
+                "node_id": args.node_id,
+                "schema_version": 1,
+                "worker_payload_path": str(sealed_payload_path),
+                **({"reuse_eligibility": compact_eligibility(metadata["reuse_eligibility"])} if "reuse_eligibility" in metadata else {}),
+            }
+            result_bytes = (json.dumps(result, indent=2, sort_keys=True) + "\n").encode()
+            if _write_bytes_atomically_once(operation_output_path, result_bytes, mode=0o444):
+                created_paths.append(operation_output_path)
+            with journal.open("ab") as journal_stream:
+                journal_stream.seek(0, os.SEEK_END)
+                if journal_stream.tell() != existing_size:
+                    msg = f"execution journal changed during append: {journal}"
+                    raise ValueError(msg)
+                journal_append_started = True
+                _persist_journal_event(journal_stream, journal, event, existing_size=existing_size)
+            completed = True
+            return result
         finally:
-            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+            if not completed:
+                try:
+                    if journal_append_started:
+                        _rollback_compile_journal(journal, existing_size=existing_size, remove_after_truncate=not journal_existed)
+                finally:
+                    _remove_attempt_created_files(created_paths)
 
 
 def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:  # noqa: C901, PLR0911, PLR0912
@@ -10576,8 +10665,7 @@ def _require_isolation_budget(document: dict[str, Any]) -> None:
 def _retain_isolation_rejection(document: dict[str, Any], payload_bytes: bytes, error: ValueError) -> dict[str, Any]:
     """Serialize rejection recording under the node lock and report whether one replacement remains."""
     target = Path(document["worker_payload_path"])
-    with target.with_name(f".{document['node_id']}.isolation.lock").open("ab") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with exclusive_regular_lock(target.with_name(f".{document['node_id']}.isolation.lock")):
         identity = digest_bytes(payload_bytes).removeprefix("sha256:")
         rejected = target.with_name(f"{document['node_id']}.isolation-rejected.{identity}.json")
         _write_bytes_atomically_once(rejected, payload_bytes, mode=0o400)
@@ -10866,6 +10954,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _argument_parser().parse_args(argv)
     document: object = None
     try:
+        require_coordinator_host()
         if binding := frozen_user_instruction():
             verified_user_instruction(binding["path"])
         document = read_json_object(args.input)

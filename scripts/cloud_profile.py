@@ -430,7 +430,10 @@ def cancel_lifecycle(signum: int, _frame: FrameType | None) -> NoReturn:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Write a private receipt for every attempt, including failures and interruptions."""
+    """Run the selected profile mode and attempt to write a private receipt even on failure or interruption.
+
+    Report receipt directory creation and write failures on stderr.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("provision", "startup", "doctor"))
     parser.add_argument("--inventory", type=Path, default=ROOT / "profiles/cloud.toml")

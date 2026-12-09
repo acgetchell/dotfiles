@@ -1379,6 +1379,16 @@ def software_metadata() -> dict[str, object]:
     return {**metadata(SOFTWARE_TITLE, family="Getchell", year=2026), "DOI": SOFTWARE_DOI}
 
 
+@pytest.mark.parametrize("field", ["DOI", "family"])
+def test_ambiguous_resolver_identity_fails_canonical_software_check(software_citation: SoftwareCitation, monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    payload = json.dumps(software_metadata()).replace(f'"{field}":', f'"{field}": "conflicting claim", "{field}":').encode()
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
+    (entry,) = MODULE.extract_entries(SOFTWARE_LINKS[0])
+    result = MODULE.validate_entry(entry, 1, 0.45, citation=software_citation)
+    assert result.status == MODULE.AuditStatus.FAIL
+    assert "duplicate JSON fields" in result.message
+
+
 def test_direct_software_reconciliation_uses_the_supplied_doi_claim(software_citation: SoftwareCitation) -> None:
     raw = software_metadata()
     metadata = MODULE.CslMetadata.parse(raw)
@@ -1510,6 +1520,29 @@ def test_invalid_canonical_input_is_a_cli_error(tmp_path: Path, capsys: pytest.C
     cff.write_text(content)
     assert MODULE.run([str(markdown), "--citation-cff", str(cff), "--json"]) == 2
     assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("content", "field"),
+    [
+        ('"doi": 10.1234/conflicting\n' + CFF, "doi"),
+        (CFF.replace("family-names: Getchell", "family-names: Unrelated\n    family-names: Getchell"), "family-names"),
+    ],
+)
+def test_duplicate_canonical_fields_are_rejected_before_audit(tmp_path: Path, capsys: pytest.CaptureFixture[str], content: str, field: str) -> None:
+    markdown, cff = tmp_path / "README.md", tmp_path / "CITATION.cff"
+    markdown.write_text(SOFTWARE_LINKS[0], encoding="utf-8")
+    cff.write_text(content, encoding="utf-8")
+    assert MODULE.run([str(markdown), "--citation-cff", str(cff), "--json"]) == 2
+    output = capsys.readouterr()
+    assert f"duplicate CITATION.cff field {field!r}" in output.err
+    assert not output.out
+
+
+def test_explicit_citation_field_can_override_a_yaml_merge(tmp_path: Path) -> None:
+    cff = tmp_path / "CITATION.cff"
+    cff.write_text("<<: {doi: 10.1234/default}\n" + CFF, encoding="utf-8")
+    assert SoftwareCitation.load(cff).doi.name == SOFTWARE_DOI
 
 
 def test_canonical_cli_keeps_scholarly_checks_and_input_provenance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

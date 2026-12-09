@@ -11,9 +11,10 @@ from capture_scope import _scope_data
 from review_graph_bootstrap import main as bootstrap_main
 from review_graph_integrity import digest_bytes
 from review_graph_path_inventory import captured_path_inventory
+from review_graph_plan import plan_from_document
 from review_graph_reuse import ExternalMetadataTransition, source_snapshot
 from review_graph_starter import prepare_release
-from test_support_review_graph import _run_test_git
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _run_test_git, _sparse_plan, _sparse_plan_document
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_reuse import _audit_request
 
@@ -125,7 +126,15 @@ def _assert_inventory_dispatches(bundle: dict[str, Any], repository: Path) -> No
     assert str(repository / "context-only/release-context.txt") not in tooling_dispatch["instruction_paths"]
     assert "context-only/AGENTS.md" not in tooling_dispatch["owned_paths"]
     assert str(repository / "context-only/AGENTS.md") in tooling_dispatch["instruction_paths"]
-    assert runtime._graph_plan(bundle["plan"]).captured_path_inventory == bundle["plan"]["captured_path_inventory"]
+    raw_plan = deepcopy(bundle["plan"])
+    restored = runtime._graph_plan(raw_plan)
+    digest = runtime.graph_plan_digest(restored)
+    inventory = raw_plan["captured_path_inventory"]
+    inventory["unassigned_captured_paths"].clear()
+    inventory["dispositions"][0]["paths"].clear()
+    inventory["dispositions"].clear()
+    assert restored.captured_path_inventory == bundle["plan"]["captured_path_inventory"]
+    assert runtime.graph_plan_digest(restored) == digest
     synthesis = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["skill_id"] == "repository-production-review")
     view = json.loads(Path(synthesis["worker_execution_path"]).read_bytes())
     reference = view["dispatch"]["captured_path_inventory_reference"]
@@ -135,6 +144,43 @@ def _assert_inventory_dispatches(bundle: dict[str, Any], repository: Path) -> No
     transition = ExternalMetadataTransition(source_snapshot(bundle["capture"]), source_snapshot(_scope_data("git", repository, "baseline", None, ())))
     transition.verify()
     runtime._verify_continuation_instructions(runtime._graph_plan(bundle["plan"]), {entry["node_id"]: entry for entry in dispatches["dispatches"]}, transition)
+
+
+@pytest.mark.parametrize(("allowed", "blockers"), [(True, ["unresolved routing"]), (False, [])])
+def test_contradictory_saved_plan_cannot_dispatch(tmp_path: Path, allowed: bool, blockers: list[str]) -> None:
+    store = tmp_path / "artifacts"
+    raw = {**_json_plan(_sparse_plan()), "dispatch_allowed": allowed, "blockers": blockers}
+    with pytest.raises(ValueError, match="dispatch_allowed must agree with its blockers"):
+        runtime.materialize_dispatches({"plan": raw, "artifact_store": str(store)})
+    assert not store.exists()
+
+
+def test_saved_blocked_plan_retains_inventory_when_routing_extends_outside_capture() -> None:
+    document = _sparse_plan_document()
+    document["routing_overrides"][0]["review_surface"].append("outside.rs")
+    plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
+    assert not plan.dispatch_allowed
+    assert plan.captured_path_inventory["assigned_captured_path_count"] == 1
+    assert runtime._graph_plan(_json_plan(plan)) == plan
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"dispositions": [{}]},
+        {"unassigned_captured_paths": ["../other"]},
+        {"unassessed_captured_paths": ["other"]},
+        {"captured_path_count": True},
+        {"captured_paths_digest": "sha256:" + "0" * 64},
+    ],
+)
+def test_saved_inventory_rejected_before_dispatch(tmp_path: Path, mutation: dict[str, Any]) -> None:
+    store = tmp_path / "artifacts"
+    plan = _sparse_plan()
+    raw = {**_json_plan(plan), "captured_path_inventory": {**plan.captured_path_inventory, **mutation}}
+    with pytest.raises(ValueError, match="captured_path_"):
+        runtime.materialize_dispatches({"plan": raw, "artifact_store": str(store)})
+    assert not store.exists()
 
 
 @pytest.mark.parametrize(

@@ -1,19 +1,22 @@
 """Shared control authority survives stale copies, racing publication, and extensions."""
 
-import fcntl
 import json
+import sys
 from argparse import Namespace
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, asdict, replace
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import review_graph_files as graph_files
 import review_graph_runtime as runtime
+import review_graph_usage as usage
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
-from review_graph_control import control_marker_paths, issue_run_control, run_control_lock, verify_run_control
+from review_graph_control import control_marker_paths, issue_run_control, verify_run_control
 from review_graph_integrity import digest_bytes
 from review_graph_lifecycle import ControlReference, lifecycle_from_document
 from review_graph_plan import graph_plan_digest, plan_from_document, plan_graph, validation_requirements_from_document
@@ -27,6 +30,43 @@ from test_support_review_graph_lifecycle import (
     _control_fixture,
     _two_repairs,
 )
+
+if sys.platform != "win32":
+    import fcntl
+
+
+def test_windows_rejects_locking_before_creating_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(graph_files, "sys", SimpleNamespace(platform="win32"))
+    with (
+        pytest.raises(graph_files.UnsupportedCoordinatorHostError, match="requires macOS or Linux"),
+        runtime.exclusive_regular_lock(tmp_path / "admission.lock"),
+    ):
+        pytest.fail("entered a protected section on an unsupported host")
+    ledger = tmp_path / "usage.jsonl"
+    assert usage.main(["start", "--ledger", str(ledger), "--stage", "audit", "--provider", "local", "--scope-digest", "test"]) == 2
+    assert "POSIX file locks" in capsys.readouterr().err
+    assert (
+        runtime.main(
+            ["journal-append", "--input", str(tmp_path / "plan.json"), "--journal", str(tmp_path / "journal"), "--node-id", "audit", "--status", "in-flight"]
+        )
+        == 2
+    )
+    assert "POSIX file locks" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_shared_file_lock_allows_readers_and_excludes_writers_until_close(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX flock")
+    path = tmp_path / "ledger"
+    path.touch()
+    with path.open("rb") as other:
+        with graph_files.locked_file(path.open, shared=True):
+            fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(other, fcntl.LOCK_UN)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_accounting_respects_bound_checkout_before_appending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -77,24 +117,26 @@ def test_restored_control_rejects_invalid_version_or_parent(tmp_path: Path, fiel
 
 @pytest.mark.parametrize("alias", [False, True], ids=["same-path", "hard-link"])
 def test_journal_lock_must_be_distinct_from_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: bool) -> None:
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    root = tmp_path / "control"
-    binding = issue_run_control({"review_lifecycle": {}}, repository=repository, root=root)
+    if sys.platform == "win32":
+        pytest.skip("run admission requires POSIX file locks")
+    document, args, _repository = _control_fixture(tmp_path)
+    root = Path(document["plan"]["review_lifecycle"]["run_control"]["identity"]["path"]).parent
+    launch = runtime.JournalEventRequest(json.loads(args.journal.read_bytes())["node_id"], "in-flight")
     journal = root / ("aliased" if alias else "admission")
     if alias:
         admission = root / "admission.lock"
-        admission.touch()
         journal.with_suffix(".lock").hardlink_to(admission)
     # Use nonblocking acquisition so a regression fails immediately.
     flock = fcntl.flock
     monkeypatch.setattr(fcntl, "flock", lambda fd, mode: flock(fd, mode | fcntl.LOCK_NB if mode == fcntl.LOCK_EX else mode))
-    with pytest.raises(ValueError, match="distinct from the run admission lock"), run_control_lock(binding, journal=journal):
-        pytest.fail("same-file locks entered the critical section")
+    with pytest.raises(ValueError, match="distinct from the run admission lock"):
+        runtime.append_journal_event(journal, document, launch)
+    assert not journal.exists()
     journal_alias = tmp_path / "journal-alias.jsonl"
     journal_alias.symlink_to(tmp_path / "separate.jsonl")
-    with run_control_lock(binding, journal=journal_alias):
-        assert (tmp_path / "separate.jsonl.lock").is_file()
+    assert runtime.append_journal_event(journal_alias, document, launch)["sequence"] == 1
+    assert (tmp_path / "separate.jsonl.lock").is_file()
+    assert not (tmp_path / "journal-alias.jsonl.lock").exists()
 
 
 def test_original_copy_stays_stopped_without_a_journal_path(tmp_path: Path) -> None:

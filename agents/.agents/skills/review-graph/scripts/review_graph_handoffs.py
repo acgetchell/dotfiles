@@ -19,7 +19,7 @@ def _literal_piece(piece: str) -> str:
     return piece
 
 
-def _literal_words(command: str) -> list[str]:
+def literal_command_words(command: str) -> list[str]:
     """Accept and decode literal shell pieces without evaluating the command."""
     # Single quotes preserve all bytes; double quotes must not expand variables
     # or commands. Escaped operators are literal, but line continuations are not.
@@ -35,7 +35,7 @@ def _literal_words(command: str) -> list[str]:
 def _capture_words(dispatch: dict[str, Any]) -> list[str] | None:
     """Rebind only the frozen capture interface; reject ambiguous shell outputs."""
     prefix = runtime_command(Path(__file__).with_name("capture_scope.py"))
-    words = _literal_words(dispatch["state_verification_command"])
+    words = literal_command_words(dispatch["state_verification_command"])
     if words[: len(prefix)] != prefix:
         if any(word == "--output" or word.startswith("--output=") for word in words):
             msg = (

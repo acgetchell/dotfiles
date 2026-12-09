@@ -11,10 +11,15 @@ from review_graph_doi import captured_software_inputs
 from review_graph_reuse import SNAPSHOT_FORMAT, regular_file_fingerprint, source_snapshot
 from test_support_review_graph import _sparse_plan_document
 
-CFF_CONTENT = b"title: 'Project: Scientific software'\n"
+CFF_CONTENT = b"""title: 'Project: Scientific software'
+doi: 10.5281/zenodo.123
+date-released: 2026-01-01
+authors:
+  - family-names: Getchell
+"""
 
 
-def _source_capture(root: Path) -> dict[str, Any]:
+def _source_capture(root: Path, cff: bytes = CFF_CONTENT) -> dict[str, Any]:
     """Build a source capture whose stored fingerprint matches its fixture contents."""
     capture = {
         "repository_state_format": SNAPSHOT_FORMAT,
@@ -30,7 +35,7 @@ def _source_capture(root: Path) -> dict[str, Any]:
         "captured_worktree_fingerprint": "b" * 64,
         "repository_state_fingerprint": "pending",
         "index_fingerprint": "c" * 64,
-        "repository_path_fingerprints": {"CITATION.cff": regular_file_fingerprint("CITATION.cff", CFF_CONTENT)},
+        "repository_path_fingerprints": {"CITATION.cff": regular_file_fingerprint("CITATION.cff", cff)},
         "repository_symlink_paths": [],
     }
     capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()

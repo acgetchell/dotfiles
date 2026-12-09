@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from review_graph_environment import ORIGIN_FILE, capture_python_origin, check_retained_origin, verify_helper_environment
 from review_graph_execution import CONTEXT_FILE, capture_execution_context, command_prefix, interpreter_identity, verify_execution_context
+from review_graph_files import require_coordinator_host
 from review_graph_results import parse_json_object, read_json_object
 
 if TYPE_CHECKING:
@@ -376,6 +377,7 @@ def _check_retained_instruction(destination: Path, proposed: Path | None) -> Non
 
 def bootstrap_frozen(args: argparse.Namespace, argv: list[str]) -> None:
     """Re-execute startup under the retained version; identical retries recover it."""
+    require_coordinator_host()
     if verify_current_snapshot() is not None:
         check_retained_origin(_SCRIPT_ROOT.parents[2], args.helper_version)
         _check_retained_instruction(_SCRIPT_ROOT.parents[2], args.user_instruction)

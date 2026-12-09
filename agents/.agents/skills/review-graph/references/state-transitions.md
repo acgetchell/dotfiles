@@ -611,8 +611,8 @@ make historical fingerprints appear current.
 ## Routine reports after staging
 
 After a verified continuation, run `report-delivery` with the returned
-lifecycle, journal, dispatches and capture. Its `source_history` gives the last
-observed findings and validator outcomes for each owner, the original source
+lifecycle, journal, dispatches and capture. Its `source_history` retains each
+distinct finding-bearing review and validation outcome with its original source
 fingerprints, evidence paths and digest, and the recheck or reuse reasons.
 An outstanding recheck appears as `awaiting-verification`. A new judgment is
 linked as `rechecked`. A blocked attempt retains the last substantive finding

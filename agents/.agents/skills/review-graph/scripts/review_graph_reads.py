@@ -4,7 +4,7 @@ import re
 import shlex
 from pathlib import Path
 
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 
 _RG_FLAGS = frozenset(
     {
@@ -76,7 +76,7 @@ def shell_words(command: str) -> list[str] | None:
     try:
         # shlex strips quoting, so check expansion syntax while the quotes are still available.
         if "$" in command or "`" in command:
-            return _literal_words(command)
+            return literal_command_words(command)
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
         lexer.whitespace_split = True
         lexer.commenters = ""  # An in-word hash is a filename character in the shell.

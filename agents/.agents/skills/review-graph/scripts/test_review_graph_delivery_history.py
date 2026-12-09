@@ -23,6 +23,22 @@ def _continuation(result: dict[str, Any], store: Path) -> dict[str, Any]:
     }
 
 
+def _stage_and_report(result: dict[str, Any], store: Path, git: str, path: str) -> dict[str, Any]:
+    request = _continuation(result, store)
+    repository = Path(request["previous_capture"]["repository_root"])
+    _run_test_git(git, "-C", str(repository), "add", path)
+    staged = runtime.resume_after_external_metadata({**request, "new_capture": _scope_data(git, repository, "baseline", None, ())})
+    return _delivery_report(staged, store / "report.json")
+
+
+def _assert_rechecked_audit(report: dict[str, Any], original: dict[str, Any], owner: dict[str, Any]) -> None:
+    (historical,) = report["source_history"]
+    for field in ("findings", "evidence_source", "observed_source_state"):
+        assert historical[field] == original[field]
+    assert historical["current_disposition"] == "rechecked"
+    assert historical["current_evidence_id"] == owner["dispatch"]["evidence_id"]
+
+
 @pytest.mark.parametrize("prior_status", ["failed", "blocked"])
 def test_first_repair_retains_prior_validation_without_accepting_it(tmp_path: Path, prior_status: str) -> None:
     git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
@@ -68,6 +84,14 @@ def test_first_repair_retains_prior_validation_without_accepting_it(tmp_path: Pa
     (rechecked,) = _delivery_report(repair, tmp_path / "rechecked.json")["source_history"]
     assert (rechecked["status"], rechecked["current_status"], rechecked["current_disposition"]) == (prior_status, "passed", "rechecked")
     assert rechecked["current_evidence_id"] == fresh["dispatch"]["evidence_id"]
+    report = _stage_and_report(repair, tmp_path / "staged", git, "state.rs")
+    observed = {item["status"]: item for item in report["source_history"]}
+    assert set(observed) == {prior_status, "passed"}
+    assert observed[prior_status]["evidence_source"] == source
+    assert observed[prior_status]["observed_source_state"] == lifecycle["source_state"]
+    assert observed["passed"]["observed_source_state"] == repair["new_source_state"]
+    assert all(item["current_disposition"] == "awaiting-verification" for item in observed.values())
+    assert report["summary"]["accepted_evidence"] == 0
 
 
 def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attribution(tmp_path: Path) -> None:
@@ -172,18 +196,49 @@ def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attributio
         Path(last["journal_path"]),
         _payload(["tool.py"], dispatch=owner["dispatch"]),
     )
-    (resolved,) = _delivery_report(last, tmp_path / "resolved.json")["source_history"]
-    assert resolved["current_disposition"] == "rechecked"
-    assert resolved["current_evidence_id"] == owner["dispatch"]["evidence_id"]
-    assert resolved["evidence_source"] == source
+    report = _delivery_report(last, tmp_path / "resolved.json")
+    _assert_rechecked_audit(report, item, owner)
+    staged_report = _stage_and_report(last, tmp_path / "final-stage", git, "tool.py")
+    _assert_rechecked_audit(staged_report, item, owner)
+    assert staged_report["post_handoff_verifications"] == report["post_handoff_verifications"]
+    assert staged_report["remaining_findings"] == []
 
 
-def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rechecked() -> None:
-    observation = {"artifact_digest": "original"}
-    complete = {"node_id": "epoch-a", "evidence_id": "a", "artifact_digest": "fresh-a", "status": "no-findings"}
-    blocked = {**complete, "node_id": "epoch-b", "evidence_id": "b", "artifact_digest": "fresh-b", "status": "blocked"}
-    assert runtime._history_resolution(observation, [complete, None])["current_disposition"] == "awaiting-verification"
-    assert runtime._history_resolution(observation, [complete, blocked])["current_disposition"] == "awaiting-verification"
-    result = runtime._history_resolution(observation, [complete, {**blocked, "status": "no-findings"}])
+def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rechecked(tmp_path: Path) -> None:
+    state = ("scope", "worktree", "repository")
+    original = {
+        "artifact_digest": "original",
+        "mode": "audit",
+        "skill_id": "specialist",
+        "node_id": "coalesced",
+        "requirement_ids": ["a", "b"],
+        "status": "completed",
+        "observed_source_state": state,
+        "findings": [{"summary": "Original finding"}],
+    }
+    first = {
+        **original,
+        "node_id": "epoch-a",
+        "requirement_ids": ["a"],
+        "evidence_id": "a",
+        "artifact_digest": "fresh-a",
+        "findings": [],
+        "status": "no-findings",
+    }
+    second = {**first, "node_id": "epoch-b", "requirement_ids": ["b"], "evidence_id": "b", "artifact_digest": "fresh-b"}
+    history = []
+    for record in (original, first):
+        reference, content = runtime._delivery_history_artifact(tmp_path, {"observations": [record]})
+        Path(reference.path).write_bytes(content)
+        history.append(reference)
+
+    def reported(owners: list[dict[str, Any]]) -> dict[str, Any]:
+        records, _ = runtime._historical_delivery(tuple(history), {owner["node_id"]: owner for owner in owners}, state)
+        (finding,) = records
+        return finding
+
+    assert reported([second])["current_disposition"] == "awaiting-verification"
+    assert reported([{**first, "status": "blocked"}, second])["current_disposition"] == "awaiting-verification"
+    result = reported([first, second])
     assert result["current_disposition"] == "rechecked"
     assert [owner["evidence_id"] for owner in result["current_owners"]] == ["a", "b"]

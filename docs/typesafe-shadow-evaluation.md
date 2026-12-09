@@ -276,6 +276,7 @@ Extract the original and repeat replay pairs into a new temporary directory:
 ```sh
 uv run python - <<'PY'
 import json
+import shlex
 import tempfile
 from pathlib import Path
 
@@ -287,7 +288,7 @@ for group in ("original_replays", "live_results"):
         case.mkdir(parents=True)
         for name in ("packet", "result"):
             (case / f"{name}.json").write_text(json.dumps(entry[name], indent=2) + "\n")
-        print(f"just review-routing-experiment --replay-case {case}")
+        print(shlex.join(["just", "review-routing-experiment", "--replay-case", str(case)]))
 PY
 ```
 

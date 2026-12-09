@@ -160,7 +160,7 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
     with monkeypatch.context() as patch:
         patch.setattr(runtime, "validation_command_field", legacy_field)
         assert runtime.main(arguments) == 2
-    assert "command must be one non-empty line" in capsys.readouterr().err
+    assert "command must be nonblank text without a line feed" in capsys.readouterr().err
     assert not journal.exists()
     assert not Path(entry["artifact_path"]).exists()
 

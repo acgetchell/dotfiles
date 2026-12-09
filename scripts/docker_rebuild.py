@@ -38,7 +38,10 @@ def snapshot(destination: Path) -> SourceIdentity:
 
 
 def main() -> int:
-    """Record exact source/image identities and both phase exit statuses."""
+    """Build the image and run the offline check after a successful build and image inspection.
+
+    The receipt records each completed phase's exit code and the image ID when inspection succeeds.
+    """
     docker = shutil.which("docker")
     if docker is None:
         msg = "Docker is required only for this disposable integration harness"

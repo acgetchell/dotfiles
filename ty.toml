@@ -1,3 +1,6 @@
-# The repository validator imports the YAML reader distributed with the review skill.
+# Repository consumers share the graph YAML reader and the citation identity parser.
 [environment]
-extra-paths = ["agents/.agents/skills/review-graph/scripts"]
+extra-paths = [
+  "agents/.agents/skills/review-graph/scripts",
+  "agents/.agents/skills/scientific-citation-audit/scripts",
+]

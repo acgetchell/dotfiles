@@ -1,9 +1,7 @@
 """Issue immutable run control identities and share terminal authority across journals."""
 
-import fcntl
 import json
 import os
-import stat
 import tempfile
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -11,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from review_graph_files import fsync_directory, open_regular_file, publish_bytes_once
+from review_graph_files import fsync_directory, locked_file, open_regular_file, publish_bytes_once, require_coordinator_host
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, RunControlBinding
 from review_graph_results import parse_json_object
@@ -86,6 +84,7 @@ def _reference_document(reference: ControlReference) -> dict[str, Any]:
 
 def issue_run_control(origin: dict[str, Any], *, repository: Path, root: Path | None = None) -> RunControlBinding:
     """Initialize authority before a new plan is copied; replay a supplied root identically."""
+    require_coordinator_host()
     root = root.absolute() if root is not None else Path(tempfile.mkdtemp(prefix="review-graph-control-")).resolve()
     if root.resolve() != root:
         msg = "run control root must not traverse symlinks"
@@ -219,27 +218,14 @@ def run_control_lock(binding: RunControlBinding | None, *, journal: Path | None 
     verify_run_control(binding)
     binding = require_run_control(binding)
     admission = Path(binding.identity.path).with_name("admission.lock")
-    with _exclusive_regular_lock(admission) as admission_stat:
-        journal_lock = _exclusive_regular_lock(journal_lock_path(journal), distinct_from=admission_stat) if journal is not None else nullcontext()
+    with exclusive_regular_lock(admission) as admission_stat:
+        journal_lock = exclusive_regular_lock(journal_lock_path(journal), distinct_from=admission_stat) if journal is not None else nullcontext()
         with journal_lock:
             yield
 
 
 @contextmanager
-def _exclusive_regular_lock(path: Path, *, distinct_from: os.stat_result | None = None) -> Generator[os.stat_result]:
+def exclusive_regular_lock(path: Path, *, distinct_from: os.stat_result | None = None) -> Generator[os.stat_result]:
     """Lock at a stable file identity without following symlinks or blocking on special files."""
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    lock_stat = os.fstat(descriptor)
-    if not stat.S_ISREG(lock_stat.st_mode):
-        os.close(descriptor)
-        msg = "run control admission lock must be a regular non-symlink file"
-        raise ValueError(msg)
-    with os.fdopen(descriptor, "a+b") as stream:
-        if distinct_from is not None and os.path.samestat(lock_stat, distinct_from):
-            msg = "journal lock must be distinct from the run admission lock"
-            raise ValueError(msg)
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        try:
-            yield lock_stat
-        finally:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    with locked_file(lambda: open_regular_file(path, requirement="lock must be a regular non-symlink file", mode="a+b"), distinct_from=distinct_from) as stream:
+        yield os.fstat(stream.fileno())

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from capture_scope import _run_git, _scope_data, _status, committed_tree_entries
 from review_graph_git import _source_discovery_command, fixed_branch_comparison, metadata_audit_blockers
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_reuse import CommitHandoffTransition, source_snapshot
 from review_graph_schema import require_schema_definition
@@ -241,7 +241,7 @@ def reconciliation_policy(
 def _unchanged_comparison(target: str, head: str) -> bool:
     """Prove a local worktree comparison against its captured immutable HEAD."""
     try:
-        words = _literal_words(target)
+        words = literal_command_words(target)
     except ValueError:
         return False
     options = words[: words.index("--")] if "--" in words else words
@@ -273,7 +273,7 @@ def pin_independent_rechecks(plan: GraphPlan, transition: CommitHandoffTransitio
             if not _handoff_comparison(target, transition):
                 msg = "commit handoff cannot pin the independent comparison target; replan required"
                 raise ValueError(msg)
-            words = _literal_words(target)
+            words = literal_command_words(target)
             boundary = words.index("--") if "--" in words else len(words)
             pinned = [comparison_commit(transition) if word == "HEAD" else word for word in words[:boundary]]
             node = replace(node, change_target=shlex.join([*pinned, *words[boundary:]]))

@@ -417,9 +417,7 @@ def compare(
         "rows": rows,
         "provisional_counts": counts,
         "quality_by_method": {
-            "jev": _quality(
-                packet["expected"], {r["catalog_id"]: True if r["jev"] == "applicable" else False if r["jev"] == "not-applicable" else None for r in rows}
-            ),
+            "jev": _quality(packet["expected"], {row["catalog_id"]: row["selected"] for row in rows}),
             "baseline": _quality(packet["expected"], packet["baseline"]["decisions"]),
             "deterministic_path_projection_only": _quality(
                 packet["expected"], {r["catalog_id"]: r["catalog_id"] in packet["projection_selected"] for r in rows}

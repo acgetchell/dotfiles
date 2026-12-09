@@ -46,16 +46,23 @@ def test_global_options_preserve_the_actual_benchmark_subcommand(context: str) -
     assert identity.harness_arguments == ("--test",)
 
 
-@pytest.mark.parametrize("attribute", ["[windows]", "[unix]", "[no-cd]", '[working-directory: "bench"]'])
+@pytest.mark.parametrize("attribute", ["[windows]", "[unix]", "[no-cd]", '[working-directory: "bench"]', "[script('sh', '-n')]"])
 def test_unproven_execution_attributes_do_not_require_recipes(tmp_path: Path, attribute: str) -> None:
     (tmp_path / "justfile").write_text(f"set quiet\n{attribute}\n# Recipe context must still be observed.\nbench-interval:\n    cargo bench --bench interval\n")
     assert benchmark_recipes(tmp_path) == {}
 
 
+def test_syntax_check_shebang_cannot_replace_a_benchmark(tmp_path: Path) -> None:
+    command = "cargo bench --bench interval"
+    (tmp_path / "justfile").write_text(f"bench-interval:\n    #!/bin/sh -n\n    {command}\n")
+    requirement = ValidationRequirement("fixtures", ("s", "w", "r"), (command,), (str(tmp_path),), "native", "stable", (), "native", "validator", "serial")
+    assert _late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only") == ()
+
+
 @pytest.mark.parametrize("setting", ["set quiet", "set quiet := true", "set quiet := false", "set quiet # Suppress command echoing."])
 def test_quiet_setting_preserves_recipe_validation(tmp_path: Path, setting: str) -> None:
     command = "cargo bench --bench interval"
-    (tmp_path / "justfile").write_text(f"{setting}\nbench-interval:\n    {command}\n")
+    (tmp_path / "justfile").write_text(f"{setting}\nbench-interval:\n    # Run the benchmark.\n    @{command}\n")
     requested = benchmark_identity(command)
     assert requested is not None
     recipes = benchmark_recipes(tmp_path)

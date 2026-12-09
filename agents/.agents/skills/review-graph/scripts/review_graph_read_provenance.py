@@ -7,7 +7,7 @@ from typing import Any
 
 from review_graph_artifact_read import ArtifactRead, bind_artifact_read
 from review_graph_discovery import SourceDiscovery, bind_discovery
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes
 from review_graph_reads import ledger_commands, shell_words, source_read_operands
 from review_graph_results import parse_json_object, read_json_object
@@ -86,7 +86,7 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
 
     suffix = shlex.quote(observation["capture_path"]) if observation is not None else command[len(prefix) + 3 :]
     try:
-        words = _literal_words(prefix)
+        words = literal_command_words(prefix)
         outputs = shlex.split(suffix)
     except ValueError:
         return None
@@ -196,7 +196,7 @@ def _packet_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | Non
     if not packet or not command.lstrip().startswith("jq"):
         return None
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
     except ValueError:
         return None
     if (
