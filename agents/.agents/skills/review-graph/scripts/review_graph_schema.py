@@ -153,6 +153,8 @@ def _valid_uri(value: str) -> bool:
     # urlsplit strips some leading controls and embedded newlines. Reject the raw input first.
     if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
         return False
+    if re.search(r"%(?![0-9A-Fa-f]{2})", value):
+        return False
     try:
         parts = urlsplit(value)
         # Accessing port checks both its syntax and its allowed range.

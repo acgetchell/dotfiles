@@ -938,6 +938,10 @@ def test_primary_excerpt_cannot_end_partway_through_the_retained_doi(tmp_path: P
     [
         ("https://publisher.example/article/15", True),
         ("https://publisher.example?article=15&edition=2", True),
+        ("https://publisher.example/article/a%2Fb?edition=%2f", True),
+        ("https://publisher.example/article/%ZZ", False),
+        ("https://publisher.example/article?edition=%2", False),
+        ("https://publisher.example/article#%", False),
         ("https://[2001:db8::1]:443/article", True),
         ("https://[:::]/article", False),
         ("https://publisher.example\n", False),

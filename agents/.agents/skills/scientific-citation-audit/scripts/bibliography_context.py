@@ -211,19 +211,8 @@ class ReferenceDefinition:
 
 
 @dataclass(frozen=True, slots=True)
-class ReferenceUse:
-    """A resolved reference use anchored to its opening source line."""
-
-    destination: str
-    line: int
-    text: str
-    start: int
-    end: int
-
-
-@dataclass(frozen=True, slots=True)
 class InlineLink:
-    """An inline link or image with its complete source span and destination."""
+    """A resolved Markdown link or inline image with its source span and destination."""
 
     destination: str
     text: str
@@ -497,7 +486,7 @@ class VisibleLabel:
     lines: tuple[int, ...]
 
 
-def visible_label(text: str) -> VisibleLabel:
+def visible_label(text: str, *, keep_autolink_delimiters: bool = False) -> VisibleLabel:
     """Render inline label text while retaining source lines for DOI diagnostics."""
     parts = []
     first_lines = []
@@ -523,7 +512,7 @@ def visible_label(text: str) -> VisibleLabel:
             _append_delimiters(run, parts, openers)
             cursor = run.end()
         elif autolink := _URI_AUTOLINK.match(text, cursor):
-            parts.append(autolink.group()[1:-1])
+            parts.append(autolink.group() if keep_autolink_delimiters else autolink.group()[1:-1])
             cursor = autolink.end()
         elif tag := _inline_html_at(text, cursor):
             parts.append(" " if _HTML_BREAK.match(text, cursor) else "")
@@ -668,21 +657,26 @@ def _mask_definition_lines(lines: Sequence[str], parsed: tuple[ReferenceDefiniti
 
 
 def inline_links(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tuple[InlineLink, ...]:
-    """Resolve inline destinations using the same boundaries as visible claims."""
+    """Resolve inline destinations and reference uses with their physical source lines."""
     if parsed:
         text = _mask_definition_lines(text.split("\n"), parsed)
     links = []
-    matches = _link_matches(text, _definition_destinations(parsed))
+    definitions = _definition_destinations(parsed)
+    matches = _link_matches(text, definitions)
     images = [match for match in matches if match.image]
     for match in matches:
+        visible_label = not match.image and not any(image.start < match.start < image.end for image in images)
         if match.label is not None:
-            continue
-        start = match.start + int(match.image) + len(match.text) + len("[](")
-        while start < len(text) and text[start].isspace():
-            start += 1
-        end = _destination_end(text, start, inline=True)
-        destination = text[start:end] if end is not None else ""
-        destination = _link_destination(destination)
+            if not visible_label:
+                continue
+            start = match.start
+            destination = definitions[match.label]
+        else:
+            start = match.start + int(match.image) + len(match.text) + len("[](")
+            while start < len(text) and text[start].isspace():
+                start += 1
+            end = _destination_end(text, start, inline=True)
+            destination = _link_destination(text[start:end]) if end is not None else ""
         links.append(
             InlineLink(
                 destination,
@@ -691,20 +685,10 @@ def inline_links(text: str, parsed: tuple[ReferenceDefinition, ...] = ()) -> tup
                 match.end,
                 text.count("\n", 0, start),
                 text.count("\n", 0, match.start + int(match.image) + 1),
-                not match.image and not any(image.start < match.start < image.end for image in images),
+                visible_label,
             )
         )
     return tuple(links)
-
-
-def _reference_matches(text: str, definitions: dict[str, str]) -> list[_LinkMatch]:
-    """Keep resolved references outside image descriptions in source order."""
-    matches = _link_matches(text, definitions)
-    images = [match for match in matches if match.image]
-    return sorted(
-        (match for match in matches if match.label is not None and not match.image and not any(image.start <= match.start < image.end for image in images)),
-        key=lambda match: match.start,
-    )
 
 
 def _definition_destinations(parsed: tuple[ReferenceDefinition, ...]) -> dict[str, str]:
@@ -725,19 +709,6 @@ def mask_images(text: str, parsed: tuple[ReferenceDefinition, ...] = (), *, incl
     for start, end in sorted(spans, reverse=True):
         text = text[:start] + re.sub(r"[^\n]", " ", text[start:end]) + text[end:]
     return text
-
-
-def reference_uses(lines: Sequence[str], parsed: tuple[ReferenceDefinition, ...]) -> tuple[ReferenceUse, ...]:
-    """Resolve uses across lines while retaining their original source locations."""
-    if not parsed:
-        return ()
-    definitions = _definition_destinations(parsed)
-    text = _mask_definition_lines(lines, parsed)
-    return tuple(
-        ReferenceUse(definitions[match.label], text.count("\n", 0, match.start), match.text, match.start, match.end)
-        for match in _reference_matches(text, definitions)
-        if match.label is not None
-    )
 
 
 def replace_html_breaks(text: str) -> str:
@@ -823,15 +794,6 @@ def _linked_dois(lines: list[str], parsed: tuple[ReferenceDefinition, ...]) -> t
             destination = match[1]
             key = (Doi(destination).identity, link.line)
             conflicts.setdefault(key, []).extend(_label_conflicts(destination, link.text, link.text_line, parsed))
-    for use in reference_uses(lines, parsed):
-        if match := DOI_URL.match(use.destination):
-            destination = match[1]
-            inline_content.setdefault(use.line, []).append(match.group())
-            key = (Doi(destination).identity, use.line)
-            conflicts.setdefault(key, []).extend(_label_conflicts(destination, use.text, use.line, parsed))
-            if (explicit := _explicit_doi_label(text, use.start, use.text, parsed, destination)) is not None:
-                inline_content[use.line].append(explicit)
-            remainder = remainder[: use.start] + re.sub(r"[^\n]", " ", remainder[use.start : use.end]) + remainder[use.end :]
     return inline_content, remainder.split("\n"), conflicts
 
 
@@ -850,22 +812,23 @@ def doi_candidates_from_line(line: str) -> list[str]:
     for match, _ in sorted(structured, key=lambda item: item[0].start(), reverse=True):
         line = line[: match.start()] + " " * (match.end() - match.start()) + line[match.end() :]
     if "doi.org/" in line.casefold():
-        candidates.extend(raw_doi_urls(line))
+        candidates.extend(url for _, url in raw_doi_urls(line))
     return candidates
 
 
-def _explicit_doi_label(text: str, start: int, label: str, parsed: tuple[ReferenceDefinition, ...], destination: str | None) -> str | None:
+def _explicit_doi_label(text: str, start: int, label: str, parsed: tuple[ReferenceDefinition, ...], destination: str | None) -> tuple[int, str] | None:
     """Retain explicitly declared DOI names when they identify a separate work."""
     if not re.search(r"\bDOI:[ \t]*$", text[text.rfind("\n", 0, start) + 1 : start], re.IGNORECASE):
         return None
-    visible = visible_label(mask_images(label, parsed)).text
+    visible = visible_label(mask_images(label, parsed))
     try:
-        claim = Doi.parse(visible)
+        claim = Doi.parse(visible.text)
     except ValueError:
         return None
     if destination is not None and claim.identity == Doi(destination).identity:
         return None
-    return visible
+    first = len(visible.text) - len(visible.text.lstrip())
+    return visible.lines[first], visible.text
 
 
 def extract_inline_dois(
@@ -879,28 +842,31 @@ def extract_inline_dois(
         match = DOI_URL.match(link.destination)
         if match:
             destinations.setdefault(link.line, []).append(match.group())
-        elif link.visible_label:
-            for offset, label_line in enumerate(mask_images(link.text, parsed).split("\n")):
-                destinations.setdefault(link.text_line + offset, []).extend(raw_doi_urls(label_line))
-        if link.visible_label:
-            destination = match[1] if match else None
-            if (explicit := _explicit_doi_label(text, link.start, link.text, parsed, destination)) is not None:
-                destinations.setdefault(link.text_line, []).append(explicit)
+        if not link.visible_label:
+            continue
+        destination = match[1] if match else None
+        if (explicit := _explicit_doi_label(text, link.start, link.text, parsed, destination)) is not None:
+            offset, claim = explicit
+            destinations.setdefault(link.text_line + offset, []).append(claim)
+        elif not match:
+            visible = visible_label(mask_images(link.text, parsed), keep_autolink_delimiters=True)
+            for start, url in raw_doi_urls(visible.text):
+                destinations.setdefault(link.text_line + visible.lines[start], []).append(url)
     for link in sorted(links, key=lambda link: link.start, reverse=True):
         text = text[: link.start] + re.sub(r"[^\n]", " ", text[link.start : link.end]) + text[link.end :]
     return destinations, text
 
 
-def raw_doi_urls(line: str) -> list[str]:
-    """Extract DOI labels from raw URLs outside structured Markdown links."""
-    values: list[str] = []
+def raw_doi_urls(line: str) -> Iterator[tuple[int, str]]:
+    """Yield starting offsets and DOI URLs, preserving delimited autolink paths."""
     cursor = 0
     for autolink in _DOI_AUTOLINK.finditer(line):
-        values.extend(trim_prose_doi(match.group()) for match in DOI_URL.finditer(line, cursor, autolink.start()))
-        values.append(autolink.group()[1:-1])
+        for match in DOI_URL.finditer(line, cursor, autolink.start()):
+            yield match.start(), trim_prose_doi(match.group())
+        yield autolink.start() + 1, autolink.group()[1:-1]
         cursor = autolink.end()
-    values.extend(trim_prose_doi(match.group()) for match in DOI_URL.finditer(line, cursor))
-    return values
+    for match in DOI_URL.finditer(line, cursor):
+        yield match.start(), trim_prose_doi(match.group())
 
 
 def doi_occurrences(lines: list[str], parsed: tuple[ReferenceDefinition, ...]) -> Iterator[tuple[int, dict[Doi, tuple[str, ...]]]]:

@@ -6240,15 +6240,14 @@ def _verify_stopped_handoff(document: dict[str, Any], retained: dict[str, Any], 
         expected = retained["handoff_source_digests"]
         matches = isinstance(expected, dict) and all(isinstance(digest, str) and observed.get(node) == digest for node, digest in expected.items())
     elif "handoff_journal_head" in retained:
-        # Mutation stops mark every node incomplete on the unverified new capture.
-        # The sealed head identifies the actual outcomes on the preceding capture.
         matches = journal_head == retained["handoff_journal_head"]
+        if "journal_path" in retained:
+            # Control stops record incomplete work on the reviewed capture. Mutation stops describe the unverified replacement.
+            incomplete = sorted(node.node_id for node in stopped_plan.actual_worker_nodes if statuses.get(node.node_id) != "accepted")
+            matches = matches and incomplete == retained["incomplete_node_ids"]
     else:
-        _, _, retained_head = read_execution_journal(
-            Path(_required_text(retained, "journal_path")), plan=stopped_plan, source_state=_state(stopped, "source_state"), missing_ok=False
-        )
-        incomplete = sorted(node.node_id for node in stopped_plan.actual_worker_nodes if statuses.get(node.node_id) != "accepted")
-        matches = journal_head == retained_head and incomplete == retained["incomplete_node_ids"]
+        msg = "historical budget stop lacks a sealed journal head; use a comprehensive restart"
+        raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
     if not matches:
         msg = "post-handoff verification requires the journal outcomes retained at the authoritative stopped handoff"
         raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
@@ -6590,8 +6589,29 @@ def _history_contracts(record: dict[str, Any]) -> list[tuple[str, str, str]]:
     return [(record["mode"], record["skill_id"], requirement) for requirement in record.get("requirement_ids", [])] or [("", "", record["node_id"])]
 
 
-def _history_resolution(observation: dict[str, Any], owners: list[dict[str, Any] | None]) -> dict[str, Any]:
+def _history_resolution(
+    observation: dict[str, Any],
+    contracts: list[tuple[str, str, str]],
+    current_records: dict[tuple[str, str, str], dict[str, Any]],
+    excluded: dict[tuple[str, str], str],
+) -> dict[str, Any]:
     """Describe all current owners if a formerly coalesced contract has split."""
+    owners = []
+    exclusions = {}
+    for contract in contracts:
+        _mode, skill, requirement = contract
+        if contract not in current_records and (reason := excluded.get((skill, requirement))) is not None:
+            exclusions[requirement] = reason
+        else:
+            owners.append(current_records.get(contract))
+    if not owners:
+        return {
+            "current_disposition": "user-excluded",
+            "current_status": "user-excluded",
+            "current_evidence_id": None,
+            "current_artifact_digest": None,
+            "user_excluded_requirements": exclusions,
+        }
     current = {record["node_id"]: record for record in owners if record is not None}
     single = next(iter(current.values()), None) if len(current) == 1 and None not in owners else None
     if any(record is None or record["status"] == "blocked" for record in owners):
@@ -6605,6 +6625,7 @@ def _history_resolution(observation: dict[str, Any], owners: list[dict[str, Any]
         "current_status": single["status"] if single is not None else "pending-or-unavailable" if None in owners else "multiple-owners",
         "current_evidence_id": single["evidence_id"] if single is not None else None,
         "current_artifact_digest": single["artifact_digest"] if single is not None else None,
+        **({"user_excluded_requirements": exclusions} if exclusions else {}),
         **(
             {"current_owners": [{key: record[key] for key in ("node_id", "evidence_id", "artifact_digest", "status")} for record in current.values()]}
             if current and single is None
@@ -6614,7 +6635,7 @@ def _history_resolution(observation: dict[str, Any], owners: list[dict[str, Any]
 
 
 def _historical_delivery(
-    history: tuple[ControlReference, ...], accepted: dict[str, Any], current_state: tuple[str, str, str]
+    history: tuple[ControlReference, ...], accepted: dict[str, Any], current_state: tuple[str, str, str], routing: Sequence[RoutingDecision] = ()
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Resolve each distinct historical finding or validation outcome against its current owners."""
     observations: dict[tuple[str, str], dict[str, Any]] = {}
@@ -6638,6 +6659,7 @@ def _historical_delivery(
                     blocked_attempts.pop(contract, None)
     current = {contract: record for record in accepted.values() for contract in _history_contracts(record)}
     current.update({("", "", node_id): record for node_id, record in accepted.items()})
+    excluded = {(item.skill_id, item.requirement_id): item.reason for item in routing if item.disposition == "user-excluded"}
     result = []
     for _, observation in sorted(observations.items()):
         contracts = _history_contracts(observation)
@@ -6647,7 +6669,7 @@ def _historical_delivery(
         result.append(
             {
                 **observation,
-                **_history_resolution(observation, [current.get(contract) for contract in contracts]),
+                **_history_resolution(observation, contracts, current, excluded),
                 **({"blocked_rechecks": list(attempts.values())} if attempts else {}),
                 "source_content": "unchanged" if tuple(observation["observed_source_state"][:2]) == current_state[:2] else "changed",
             }
@@ -7155,7 +7177,9 @@ def _publish_review_control(  # noqa: PLR0913
         event.pop("event_digest")
         event["event_digest"] = digest_json(event)
         migrated.append(event)
-    _fold_execution_journal(plan, _state(document, "source_state"), tuple(migrated))
+    _, migrated_head = _fold_execution_journal(plan, _state(document, "source_state"), tuple(migrated))
+    if document["action"] == "begin-repair":
+        result["handoff_journal_head"] = migrated_head
     dispatches = {"schema_version": 1, "plan_digest": graph_plan_digest(plan), "source_state": document["source_state"], "dispatches": list(entries.values())}
     dispatches["dispatch_set_digest"] = digest_json(dispatches)
     paths = {
@@ -9716,7 +9740,12 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, 
     incomplete = [node.node_id for node in plan.actual_worker_nodes if node.node_id not in accepted or accepted[node.node_id]["status"] == "blocked"]
     pending_semantic = [node.node_id for node in plan.actual_worker_nodes if node.mode != "synthesis" and node.node_id in incomplete]
     transitions = tuple(metadata_transition(item) for item in _records(document, "external_metadata_transitions"))
-    history, verifications = _historical_delivery(plan.delivery_history, accepted, _current_metadata_state(document))
+    history, verifications = _historical_delivery(plan.delivery_history, accepted, _current_metadata_state(document), plan.routing_decisions)
+    blockers.extend(
+        f"historical findings in {item['evidence_id']} are awaiting verification"
+        for item in history
+        if item["findings"] and item["current_disposition"] == "awaiting-verification"
+    )
     historical_gates = {item["node_id"] for item in history if item["current_disposition"] == "historical-scheduling-gate"}
     validations = [
         {

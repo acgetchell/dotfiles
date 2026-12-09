@@ -1173,6 +1173,48 @@ def test_url_as_inline_label_is_a_single_doi_occurrence(destination: str, label:
     assert [row.status for row in rows] == [MODULE.AuditStatus.OK]
 
 
+@pytest.mark.parametrize("style", ["full", "collapsed", "shortcut"])
+@pytest.mark.parametrize(("prefix", "label"), [("", "https://doi.org/10.1234/paper"), ("DOI: ", "10.1234/paper")])
+def test_visible_doi_in_reference_to_non_doi_destination(style: str, prefix: str, label: str) -> None:
+    identifier = "archive-2018" if style == "full" else label
+    suffix = f"[{identifier}]" if style == "full" else "[]" if style == "collapsed" else ""
+    markdown = f"Shewchuk. Robust predicates. 1997. {prefix}[{label}]{suffix}\n\n[{identifier}]: https://example.org"
+    (entry,) = MODULE.extract_entries(markdown)
+    assert (entry.line, entry.doi.value) == (1, "10.1234/paper")
+    row = MODULE.validate_entry(entry, 1, 0.45, lambda *_: metadata("Robust predicates"))
+    assert row.status == MODULE.AuditStatus.OK
+    assert row.local_years == ("1997",)
+
+
+def test_reference_to_non_doi_keeps_label_line_and_masks_hidden_doi_identifier() -> None:
+    identifier = "https://doi.org/10.1234/hidden"
+    markdown = f"[Paper at\nhttps://doi.org/10.1234/visible][{identifier}] https://doi.org/10.1234/other\n\n[{identifier}]: https://example.org"
+    entries = MODULE.extract_entries(markdown)
+    assert [(entry.line, entry.doi.value) for entry in entries] == [(2, "10.1234/visible"), (2, "10.1234/other")]
+
+
+@pytest.mark.parametrize("target", ["(https://example.org)", "[archive]\n\n[archive]: https://example.org"])
+@pytest.mark.parametrize(
+    ("label", "expected", "line"),
+    [
+        ("https://doi.org/10.1234/a&amp;b", "a&b", 1),
+        (r"**https://doi.org/10.1234/a\*b**", "a*b", 1),
+        ("<em\n title='source'>https://doi.org/10.1234/a&#95;b</em>", "a_b", 2),
+        ("See\n`https://doi.org/10.1234/a&amp;b`", "a&amp;b", 2),
+        ("See <https://doi.org/10.1234/a&amp;b;>.", "a&amp;b;", 1),
+    ],
+)
+def test_visible_resolver_urls_use_rendered_label_and_source_line(target: str, label: str, expected: str, line: int) -> None:
+    (entry,) = MODULE.extract_entries(f"[{label}]{target}")
+    assert (entry.line, entry.doi.name) == (line, f"10.1234/{expected}")
+
+
+def test_explicit_multiline_rendered_url_keeps_one_occurrence_at_its_source_line() -> None:
+    markdown = "DOI: [<em\n title='source'>https://doi.org/10.1234/a&amp;b;</em>][archive]\n\n[archive]: https://example.org"
+    (entry,) = MODULE.extract_entries(markdown)
+    assert (entry.line, entry.doi.name) == (2, "10.1234/a&b;")
+
+
 @pytest.mark.parametrize(
     "destination", [r"https://doi.org/10.1234/PaPer\(Part\)", "<https://doi.org/10.1234/PaPer(Part)>", r"<https://doi.org/10.1234/PaPer\(Part\)>"]
 )

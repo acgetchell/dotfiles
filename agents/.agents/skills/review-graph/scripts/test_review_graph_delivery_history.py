@@ -10,7 +10,7 @@ from capture_scope import _scope_data
 from test_support_review_graph import _materialize, _run_test_git
 from test_support_review_graph_evidence import _execution_payload, _payload, _save
 from test_support_review_graph_handoffs import _delivery_report
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry
 
 
 def _continuation(result: dict[str, Any], store: Path) -> dict[str, Any]:
@@ -37,6 +37,63 @@ def _assert_rechecked_audit(report: dict[str, Any], original: dict[str, Any], ow
         assert historical[field] == original[field]
     assert historical["current_disposition"] == "rechecked"
     assert historical["current_evidence_id"] == owner["dispatch"]["evidence_id"]
+
+
+@pytest.mark.parametrize("routing", ["not-applicable", "user-excluded"])
+def test_delivery_of_a_finding_without_a_current_specialist(tmp_path: Path, routing: str) -> None:
+    git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
+    audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["requirement_ids"] == ["rust.build"])
+    payload = _payload(["state.rs"], dispatch=audit["dispatch"])
+    payload.update(
+        status="completed",
+        findings=[
+            {
+                "severity": "P2",
+                "location": "state.rs:1",
+                "summary": "Build regression",
+                "evidence": "Build assumes one target.",
+                "remediation": "Check both targets.",
+            }
+        ],
+    )
+    journal = tmp_path / "original.jsonl"
+    _save(audit, {**lifecycle, "capture": capture}, journal, payload)
+    route = next(item for item in template["routing_overrides"] if item["catalog_id"] == "rust.build")
+    route.update(disposition=routing, reason="Maintainer explicitly excluded the build review." if routing == "user-excluded" else "No new build changes.")
+    (repository / "state.rs").write_bytes(b"pub fn repaired() {}\n")
+    repair = runtime.advance_after_mutation(
+        {
+            **lifecycle,
+            "previous_capture": capture,
+            "new_capture": _scope_data(git, repository, "baseline", None, ()),
+            "journal_path": str(journal),
+            "dispatches_path": str(dispatch_file),
+            "artifact_store": str(tmp_path / "repair"),
+            "changed_paths": ["state.rs"],
+            "repair_epoch": 1,
+            "authorization_before": "review-only",
+            "authorization_after": "review-and-fix",
+            "state_verification_command": audit["dispatch"]["state_verification_command"],
+            "planning_template": template,
+        }
+    )
+    for entry in repair["dispatch_set"]["dispatches"]:
+        if entry["dispatch"]["mode"] != "synthesis":
+            _compile_repair_fixture_entry(entry, repair["lifecycle_input"], Path(repair["journal_path"]))
+    report = _delivery_report(repair, tmp_path / "report.json")
+    assert not report["pending_semantic_node_ids"]
+    assert not report["remaining_findings"]
+    (history,) = report["source_history"]
+    assert history["findings"][0]["summary"] == "Build regression"
+    if routing == "user-excluded":
+        assert history["current_disposition"] == "user-excluded"
+        assert history["user_excluded_requirements"] == {"rust.build": route["reason"]}
+        assert report["repository_readiness"] == "verification-complete"
+    else:
+        assert history["current_disposition"] == "awaiting-verification"
+        assert report["repository_readiness"] == "blocked"
+        assert any(history["evidence_id"] in blocker for blocker in report["blockers"])
 
 
 @pytest.mark.parametrize("prior_status", ["failed", "blocked"])

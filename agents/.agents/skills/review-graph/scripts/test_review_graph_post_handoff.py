@@ -129,24 +129,58 @@ def test_stopped_handoff_requires_the_retained_staging_chain(tmp_path: Path) -> 
     assert runtime.verify_post_handoff(verification)["transition_kind"] == "post-handoff-verification"
 
 
+def _stop_at_budget(tmp_path: Path, request: dict[str, Any]) -> dict[str, Any]:
+    """Exhaust the repair budget and retain the migrated journal."""
+    capture_path = tmp_path / "handoff-capture.json"
+    capture_path.write_text(json.dumps(request["previous_capture"]))
+    stop = runtime.review_control(
+        {
+            "plan": request["plan"],
+            "source_state": request["source_state"],
+            "action": "begin-repair",
+            "authorization": "review-and-fix",
+            "artifact_store": str(tmp_path / "stopped"),
+        },
+        _control_args(tmp_path, {**request, "capture_path": str(capture_path)}),
+    )
+    assert stop["stop_reason"].startswith("repair-budget-exhausted")
+    return stop
+
+
+def test_budget_stop_rejects_truncated_retained_journal_and_accepts_an_exact_copy(tmp_path: Path) -> None:
+    git, repository, request, entries = _handoff(tmp_path)
+    synthesis = next(entry["node_id"] for entry in entries.values() if entry["dispatch"]["mode"] == "synthesis")
+    runtime.append_journal_event(Path(request["journal_path"]), request, runtime.JournalEventRequest(synthesis, "blocked", reason="Synthesis cancelled."))
+    stopped = _stop_at_budget(tmp_path, request)
+    migrated = Path(stopped["journal_path"])
+    copy = tmp_path / "complete.jsonl"
+    complete = migrated.read_bytes()
+    copy.write_bytes(complete)
+    migrated.write_bytes(b"".join(complete.splitlines(keepends=True)[:-1]))
+    (repository / "state.rs").write_bytes(b"pub fn corrected() {}\n")
+    request.update(
+        stopped["lifecycle_input"],
+        dispatches_path=stopped["dispatches_path"],
+        journal_path=str(migrated),
+        new_capture=_scope_data(git, repository, "baseline", None, ()),
+        verification_request="Verify the fix.",
+        post_handoff_changes="Corrected state.rs.",
+    )
+    with pytest.raises(ValueError, match="journal outcomes"):
+        runtime.verify_post_handoff(request)
+    request["journal_path"] = str(copy)
+    result = _verify_through_cli(tmp_path, repository, request)
+    assert result["transition_kind"] == "post-handoff-verification"
+    runtime.append_journal_event(copy, request, runtime.JournalEventRequest(synthesis, "invalidated", reason="Parent closed its blocked synthesis."))
+    assert runtime.verify_post_handoff(request) == result
+
+
 @pytest.mark.parametrize("stop_action", [None, "begin-repair", "advance-after-mutation", "source-only-mutation"])
 def test_explicit_post_handoff_check_after_four_staged_edits_reaches_fresh_synthesis(tmp_path: Path, stop_action: str | None) -> None:
     git, repository, request, entries = _handoff(tmp_path)
     prior = request["plan"]["review_lifecycle"]
     if stop_action == "begin-repair":
-        capture_path = tmp_path / "handoff-capture.json"
-        capture_path.write_text(json.dumps(request["previous_capture"]))
-        stop = runtime.review_control(
-            {
-                "plan": request["plan"],
-                "source_state": request["source_state"],
-                "action": "begin-repair",
-                "authorization": "review-and-fix",
-                "artifact_store": str(tmp_path / "stopped"),
-            },
-            _control_args(tmp_path, {**request, "capture_path": str(capture_path)}),
-        )
-        assert stop["stop_reason"].startswith("repair-budget-exhausted")
+        stop = _stop_at_budget(tmp_path, request)
         request.update(stop["lifecycle_input"], dispatches_path=stop["dispatches_path"], journal_path=stop["journal_path"])
     protected = Path(request["journal_path"]).read_bytes()
     for path in CHANGED_PATHS:
