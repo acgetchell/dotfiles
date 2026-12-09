@@ -15,12 +15,12 @@ from review_graph_schema import require_schema
 from review_graph_starter import RELEASE_EXAMPLE, STARTER_SCHEMA, main as prepare_main, starter_template
 from test_support_review_graph import _prepare_all_fixture_timing, _run_test_git
 from test_support_review_graph_evidence import _accept, _compact_audit_payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry
+from test_support_review_graph_lifecycle import _baseline_repository, _compile_repair_fixture_entry
 
 
 def _setup(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Materialize a review of the temporary repository and retain the sizes of its on-disk artifacts."""
-    git, repository, _template, _capture, _plan = _baseline_mutation_fixture(tmp_path, instructions=True)
+    git, repository = _baseline_repository(tmp_path, instructions=True)
     for path, content in {
         "state.rs": "pub fn square(value: f64) -> f64 { value * value }\n",
         "untouched.rs": "pub fn identity(value: f64) -> f64 { value }\n",
@@ -342,6 +342,21 @@ def _assert_verification_namespace(original: dict[str, Any], verification: dict[
     assert all(node["node_id"] not in node["replaces_node_ids"] for node in verification["replacement_lineage"])
 
 
+def test_verification_followup_rejects_substituted_repair_origin_types(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Reject values Python compares equal to their issued JSON counterparts."""
+    _request, result, _metrics = _repair(tmp_path, capsys)
+    document = {**result["lifecycle_input"], "previous_capture": result["capture"]}
+    substituted = tmp_path / "substituted-repair.json"
+    for epoch, diagnostic in (
+        ({**result["repair_epoch"], "ordinal": True}, "immediately prior ordinary repair"),
+        ({**result["repair_epoch"], "fix_nodes": [{**result["repair_epoch"]["fix_nodes"][0], "serialized": 1}]}, "runtime-issued repair origin"),
+    ):
+        substituted.write_text(json.dumps({**result, "repair_epoch": epoch}))
+        reference = {"path": str(substituted), "digest": digest_bytes(substituted.read_bytes())}
+        with pytest.raises(ValueError, match=diagnostic):
+            verify_followup_origin(document, {"reason": "Recheck the affected scientific expression.", "previous_repair": reference})
+
+
 def test_verification_followup_keeps_batch_and_rejects_repeated_or_expanded_work(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Corrupt and restore earlier evidence, then check that only one follow-up can cover the remaining paths."""
     request, result, _metrics = _repair(tmp_path, capsys)
@@ -380,7 +395,7 @@ def test_verification_followup_keeps_batch_and_rejects_repeated_or_expanded_work
     with pytest.raises(ValueError, match="cyclic audit evidence"):
         runtime._load_evidence_source(source, require_normalized=True)
     metadata_path.write_bytes(original_metadata)
-    assert runtime._load_evidence_source(source, require_normalized=True)[4] is not None
+    assert runtime._load_evidence_source(source, require_normalized=True).to_document() is not None
     followup = {
         "previous_repair": {"path": str(previous_path), "digest": digest_bytes(previous_path.read_bytes())},
         "finding_evidence_id": scientific["dispatch"]["evidence_id"],

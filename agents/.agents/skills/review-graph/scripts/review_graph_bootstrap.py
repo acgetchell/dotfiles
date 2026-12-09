@@ -12,11 +12,11 @@ from typing import Any
 
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
 from review_graph_git import compact_branch_target
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_json
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, plan_from_document
 from review_graph_receipts import artifact_reference, stage_receipt
-from review_graph_results import EvaluationRejection, parse_json_object
+from review_graph_results import EvaluationRejection, read_json_object
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
 from review_graph_scope import capture_summary
 from review_graph_selection import CaptureSelection
@@ -67,10 +67,11 @@ def _long_selection(capture: dict[str, Any], capture_path: Path, template: dict[
 
 def recapture_selection(command: str, capture: dict[str, Any]) -> CaptureSelection | None:
     """Rebind a compact recapture to its original selection before rebuilding a repair plan."""
-    if "--paths-from-capture" not in command:
+    words = literal_command_words(command)
+    if "--paths-from-capture" not in words and "--paths-digest" not in words:
         return None
-    selection = CaptureSelection.from_tail(_literal_words(command))
-    if selection is not None and (command != _capture_command(capture, selection) or selection.read() != capture["requested_paths"]):
+    selection = CaptureSelection.from_tail(words)
+    if selection is None or command != _capture_command(capture, selection) or selection.read() != capture["requested_paths"]:
         msg = "repair recapture differs from the original path selection"
         raise ValueError(msg)
     return selection
@@ -151,11 +152,6 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, sel
             normalized.append(item)
         merged["validation_requirements"] = normalized
     return _detach_containers(merged)
-
-
-def _read_object(path: Path) -> dict[str, Any]:
-    """Decode a strict JSON object from the named bootstrap input."""
-    return parse_json_object(path.read_bytes())
 
 
 def _write_once(path: Path, value: object) -> None:
@@ -241,14 +237,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.user_instruction is not None and verified_user_instruction(str(args.user_instruction)) is None:
             msg = "--user-instruction requires bootstrap from the matching frozen runtime"
             raise ValueError(msg)
-        capture = _read_object(args.capture)
-        choices = _read_object(args.starter_config) if args.starter_config else None
+        capture = read_json_object(args.capture)
+        choices = read_json_object(args.starter_config) if args.starter_config else None
         if args.resume_from:
             if choices is None:
                 msg = "--resume-from requires --starter-config"
                 raise ValueError(msg)
             return _resume_starter(capture, choices, args)
-        template = starter_template(capture, choices) if choices is not None else _read_object(args.input)
+        template = starter_template(capture, choices) if choices is not None else read_json_object(args.input)
         selection = _long_selection(capture, args.capture, template)
         document = bootstrap_document(capture, template, selection=selection)
         document["independent_review_after_audits"] = args.delivery_profile == "routine" and document["authorization"] == "review-and-fix"
@@ -351,7 +347,7 @@ def _retry_command(args: argparse.Namespace) -> list[str]:
 
 def _resume_starter(capture: dict[str, Any], choices: dict[str, Any], args: argparse.Namespace) -> int:
     """Keep saved routing and identities while refreshing executor observations."""
-    output = _read_object(args.resume_from)
+    output = read_json_object(args.resume_from)
     if "preflight_input" not in output or capture != output.get("capture"):
         msg = "preflight continuation requires the original starter capture and bundle"
         raise ValueError(msg)

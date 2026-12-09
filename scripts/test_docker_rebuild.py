@@ -1,15 +1,15 @@
 """Keep untracked private files out of disposable build contexts."""
 
-import shutil
 import subprocess
 from typing import TYPE_CHECKING
 
+import pytest
+
 import docker_rebuild
+from test_support_git import commit_fixture
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def test_snapshot_requires_staging_new_files_and_ignores_private_untracked_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17,14 +17,10 @@ def test_snapshot_requires_staging_new_files_and_ignores_private_untracked_conte
     repository.mkdir()
     public = repository / "public.txt"
     public.write_text("committed public source")
-    git = shutil.which("git")
-    assert git is not None
-    for arguments in (
-        ["init", "-q"],
-        ["add", "public.txt"],
-        ["-c", "commit.gpgSign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"],
-    ):
-        subprocess.run([git, *arguments], cwd=repository, check=True, capture_output=True, timeout=10)  # noqa: S603 - disposable fixture only.
+    caller_index = tmp_path / "caller-index"
+    caller_index.write_bytes(b"original caller index")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(caller_index))
+    git = commit_fixture(repository, public.name, monkeypatch)
     public.write_text("current public source")
     private = repository / ".env"
     private.write_text("TOKEN=dummy-private-fixture")
@@ -39,8 +35,25 @@ def test_snapshot_requires_staging_new_files_and_ignores_private_untracked_conte
     assert docker_rebuild.snapshot(tmp_path / "second-context") == before
     subprocess.run([git, "add", "new-source.txt"], cwd=repository, check=True, capture_output=True, timeout=10)  # noqa: S603 - explicit fixture opt-in.
     selected = tmp_path / "selected-context"
+    assert caller_index.read_bytes() == b"original caller index"
     after = docker_rebuild.snapshot(selected)
     assert {path.name for path in selected.iterdir()} == {"public.txt", "new-source.txt"}
     assert (selected / "new-source.txt").read_text() == additional.read_text()
     assert after["commit"] == before["commit"]
     assert after["content_digest"] != before["content_digest"]
+
+
+def test_snapshot_rejects_a_replaced_tracked_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = tmp_path / "checkout"
+    sources = checkout / "sources"
+    sources.mkdir(parents=True)
+    (sources / "tracked.txt").write_text("committed")
+    commit_fixture(checkout, sources.name, monkeypatch)
+    moved = tmp_path / "moved"
+    sources.rename(moved)
+    sources.symlink_to(moved, target_is_directory=True)
+    monkeypatch.setattr(docker_rebuild, "ROOT", checkout)
+    context = tmp_path / "context"
+    with pytest.raises(ValueError, match="crosses a linked directory"):
+        docker_rebuild.snapshot(context)
+    assert not context.exists()

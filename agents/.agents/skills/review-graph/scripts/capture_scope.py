@@ -5,6 +5,7 @@ __lazy_modules__ = (
     "argparse",
     "markdown_it",
     "subprocess",
+    "research_repo_tools.evidence",
     "research_repo_tools.git_inspect",
     "research_repo_tools.process",
     "review_graph_git_objects",
@@ -30,11 +31,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from markdown_it import MarkdownIt
+from research_repo_tools.evidence import sha256
 from research_repo_tools.git_inspect import git_diff_paths_bytes, git_status_bytes
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes
 from review_graph_capture_timing import collect_timings, phase, timed_phase
 from review_graph_environment import check_helper_compatibility
-from review_graph_git_objects import GitPathIdentity, git_object_id
+from review_graph_git_objects import CaptureMode, GitPathIdentity, git_object_id
 from review_graph_reuse import SNAPSHOT_FORMAT, source_snapshot
 from review_graph_selection import CaptureSelection
 
@@ -43,7 +45,6 @@ if TYPE_CHECKING:
     from typing import BinaryIO
 
 _CHUNK_SIZE = 1024 * 1024
-_CAPTURE_MODES = frozenset(("branch", "staged", "worktree", "baseline"))
 _TIMEOUT_SECONDS = 30
 _BLOB_BATCH_BYTES = 16 * 1024 * 1024
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
@@ -289,7 +290,7 @@ def _update_worktree_path(digest: _Digest, git: str, repo: Path, relative: str, 
         if _is_gitlink(index_entry):
             _update_part(digest, "mode", b"160000-unchecked-out")
             _update_part(digest, "gitlink-index", index_entry)
-            identity = "submodule:" + hashlib.sha256(index_entry).hexdigest()
+            identity = "submodule:" + sha256(index_entry)
         else:
             _update_part(digest, "mode", b"deleted")
             identity = "absent"
@@ -323,12 +324,12 @@ def _update_worktree_path(digest: _Digest, git: str, repo: Path, relative: str, 
                 raise RuntimeError(message)
             _update_part(digest, "mode", b"160000-unchecked-out")
             _update_part(digest, "gitlink-index", index_entry)
-            return "submodule:" + hashlib.sha256(index_entry).hexdigest()
+            return "submodule:" + sha256(index_entry)
         _update_part(digest, "mode", b"160000")
         _update_part(digest, "gitlink-index", index_entry)
         submodule = _submodule_fingerprint(git, path)
         _update_part(digest, "gitlink-worktree", submodule.encode())
-        return "submodule:" + hashlib.sha256(index_entry + submodule.encode()).hexdigest()
+        return "submodule:" + sha256(index_entry + submodule.encode())
     message = f"unsupported filesystem entry in review scope: {relative}"
     raise RuntimeError(message)
 
@@ -508,11 +509,15 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
     if not paths:
         return {}, []
     python_examples: set[str] = set()
-    index_bounds = _git_blob_line_bounds(git, repo, _blob_entries(staged_index, staged=True), paths, python_examples) if staged_index is not None else {}
-    revision_bounds = []
+    git_bounds = []
     for revision in dict.fromkeys(revisions):
         inventory = _run_git(git, repo, ("ls-tree", "-r", "-z", revision))
-        revision_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(inventory, staged=False), paths, None if mode == "baseline" else python_examples))
+        git_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(inventory, staged=False), paths, None if mode == "baseline" else python_examples))
+    # A baseline normally measures HEAD and the worktree. A staged addition
+    # missing from both can only be inspected in the captured index.
+    index_paths = [path for path in paths if scope_identities[path] == "absent" and path not in git_bounds[0]] if mode == "baseline" else paths
+    if staged_index is not None and index_paths:
+        git_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(staged_index, staged=True), index_paths, python_examples))
     bounds: dict[str, int] = {}
     for relative in paths:
         current = None
@@ -525,7 +530,7 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
                 raise RuntimeError(msg) from error
             if has_example:
                 python_examples.add(relative)
-        candidates = [side[relative] for side in (*revision_bounds, index_bounds) if relative in side]
+        candidates = [side[relative] for side in git_bounds if relative in side]
         if current is not None:
             candidates.append(current)
         if not candidates:
@@ -600,7 +605,7 @@ def _worktree_paths(git: str, repo: Path, head: str, pathspecs: Sequence[str]) -
 
 
 def _scope_members(  # noqa: PLR0913 - the committed sides, selection mode and literal path restriction are independent.
-    git: str, repo: Path, mode: str, head: str, merge_base: str | None, *, pathspecs: Sequence[str], untracked: Sequence[str]
+    git: str, repo: Path, mode: CaptureMode, head: str, merge_base: str | None, *, pathspecs: Sequence[str], untracked: Sequence[str]
 ) -> list[str]:
     """Enumerate the complete selection against fixed commits at either end of capture."""
     if merge_base is not None:
@@ -624,15 +629,22 @@ def _verify_snapshot_paths(scope: dict[str, str], worktree: dict[str, str], repo
         raise RuntimeError(message)
 
 
+def _capture_mode(value: str, base: str | None) -> CaptureMode:
+    try:
+        mode = CaptureMode(value)
+    except ValueError as error:
+        message = f"unsupported capture mode: {value}"
+        raise RuntimeError(message) from error
+    if base is not None and mode is not CaptureMode.BRANCH:
+        message = "--base is valid only with --mode branch"
+        raise RuntimeError(message)
+    return mode
+
+
 @timed_phase("scope_capture")
 def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Sequence[str]) -> dict[str, object]:
     """Build the manifest fields for the requested review mode and path boundary."""
-    if mode not in _CAPTURE_MODES:
-        message = f"unsupported capture mode: {mode}"
-        raise RuntimeError(message)
-    if base is not None and mode != "branch":
-        message = "--base is valid only with --mode branch"
-        raise RuntimeError(message)
+    mode = _capture_mode(mode, base)
 
     head = _decode(_run_git(git, repo, ("rev-parse", "HEAD")))
     branch = _decode(_run_git(git, repo, ("branch", "--show-current")))
@@ -641,7 +653,6 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     base_ref: str | None = None
     merge_base: str | None = None
     initial_index = _run_git(git, repo, ("ls-files", "--stage", "-z"))
-    staged_index = initial_index if mode in {"branch", "staged"} else None
 
     if mode == "branch":
         base_ref = _resolve_base(git, repo, base)
@@ -649,8 +660,8 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     captured_scope_paths = _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=selected_untracked)
     scope_identities: dict[str, str] = {}
     scope_identity = (("head", head.encode()), ("mode", mode.encode()), ("base-ref", (base_ref or "").encode()), ("merge-base", (merge_base or "").encode()))
-    if mode == "staged" and staged_index is not None:
-        scope_fingerprint = _staged_fingerprint(entries=staged_index, head=head, pathspecs=pathspecs, paths=captured_scope_paths)
+    if mode == "staged":
+        scope_fingerprint = _staged_fingerprint(entries=initial_index, head=head, pathspecs=pathspecs, paths=captured_scope_paths)
     else:
         scope_fingerprint = _worktree_fingerprint(
             git=git, identity=scope_identity, pathspecs=pathspecs, paths=captured_scope_paths, repo=repo, path_fingerprints=scope_identities
@@ -662,7 +673,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         mode=mode,
         revisions=(head, merge_base) if merge_base is not None else (head,),
         paths=captured_scope_paths,
-        staged_index=staged_index,
+        staged_index=None if mode == "worktree" else initial_index,
         scope_identities=scope_identities,
     )
     worktree_identities: dict[str, str] = {}
@@ -677,11 +688,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     )
     _verify_index(initial_index, index_entries)
     _verify_snapshot_paths(scope_identities, worktree_identities, repository_path_fingerprints)
-    final_worktree = _worktree_paths(git, repo, head, pathspecs)
-    if (mode != "staged" and selected_untracked != worktree_untracked) or final_worktree != (captured_worktree_paths, worktree_untracked):
-        message = "worktree path membership changed during scope capture"
-        raise RuntimeError(message)
-    if _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=final_worktree[1]) != captured_scope_paths:
+    if _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=worktree_untracked) != captured_scope_paths:
         message = "staged index changed during scope capture" if mode == "staged" else "scope path membership changed during capture"
         raise RuntimeError(message)
     identity, paths, fingerprint = (
@@ -690,9 +697,13 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         else (scope_identity, captured_scope_paths, scope_fingerprint)
     )
     confirmed = _worktree_fingerprint(git=git, identity=identity, pathspecs=pathspecs, paths=paths, repo=repo)
+    final_worktree = _worktree_paths(git, repo, head, pathspecs)
     _confirm_git_boundary(git, repo, head, branch, index_entries)
     if confirmed != fingerprint:
         message = "captured source changed during final scope reconciliation"
+        raise RuntimeError(message)
+    if (mode != "staged" and selected_untracked != worktree_untracked) or final_worktree != (captured_worktree_paths, worktree_untracked):
+        message = "worktree path membership changed during scope capture"
         raise RuntimeError(message)
 
     manifest = {
@@ -704,7 +715,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         "captured_scope_paths": captured_scope_paths,
         "captured_worktree_fingerprint": captured_worktree_fingerprint,
         "head": head,
-        "index_fingerprint": hashlib.sha256(index_entries).hexdigest(),
+        "index_fingerprint": sha256(index_entries),
         **({"staged_index_base64": base64.b64encode(index_entries).decode("ascii")} if mode == "staged" else {}),
         "merge_base": merge_base,
         "repository_root": os.fspath(repo),
@@ -730,16 +741,14 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     return manifest
 
 
-def _committed_tree(git: str, repo: Path, revision: str) -> dict[str, GitPathIdentity]:
-    """Read immutable tree entries using their repository's object format."""
+def committed_tree_entries(git: str, repo: Path, revision: str) -> Generator[tuple[bytes, bytes, GitPathIdentity]]:
+    """Yield each raw path, Git object kind, and mode-bound identity in tree order."""
     algorithm = _decode(_run_git(git, repo, ("rev-parse", "--show-object-format")))
-    entries = {}
     for record in _run_git(git, repo, ("ls-tree", "-r", "-z", revision)).split(b"\0"):
         if record:
             metadata, path = record.split(b"\t", 1)
-            mode, _kind, object_id = metadata.split()
-            entries[os.fsdecode(path)] = GitPathIdentity(algorithm, mode.decode(), object_id.decode())
-    return entries
+            mode, kind, object_id = metadata.split()
+            yield path, kind, GitPathIdentity(algorithm, mode.decode("ascii"), object_id.decode("ascii"))
 
 
 def _committed_gitlink(git: str, repo: Path, relative: str, identity: GitPathIdentity) -> tuple[str, str | None]:
@@ -747,11 +756,11 @@ def _committed_gitlink(git: str, repo: Path, relative: str, identity: GitPathIde
     index_entry = f"160000 {identity.object_id} 0\t".encode() + os.fsencode(relative) + b"\0"
     path = repo / relative
     if not path.exists() or (path.is_dir() and not any(path.iterdir())):
-        return "submodule:" + hashlib.sha256(index_entry).hexdigest(), None
+        return "submodule:" + sha256(index_entry), None
     # A different checkout can lack the target commit. It cannot prove clean.
     if not path.is_dir() or _try_git(git, path, ("cat-file", "-e", f"{identity.object_id}^{{commit}}")) is None:
         return identity.serialize(), None
-    entries = _committed_tree(git, path, identity.object_id)
+    entries = {os.fsdecode(raw): entry for raw, _kind, entry in committed_tree_entries(git, path, identity.object_id)}
     index_entries = b"".join(f"{entry.mode} {entry.object_id} 0\t".encode() + os.fsencode(name) + b"\0" for name, entry in entries.items())
     digest = hashlib.sha256()
     for label, value in (("head", identity.object_id.encode()), ("index-entries", index_entries), ("mode", b"submodule-worktree")):
@@ -772,18 +781,23 @@ def _committed_gitlink(git: str, repo: Path, relative: str, identity: GitPathIde
             _update_part(digest, "mode", entry.mode.encode())
             _update_part(digest, "git-object", entry.serialize().encode())
     clean = digest.hexdigest()
-    return "submodule:" + hashlib.sha256(index_entry + clean.encode()).hexdigest(), clean
+    return "submodule:" + sha256(index_entry + clean.encode()), clean
+
+
+def committed_path_identities(git: str, repo: Path, revision: str, paths: set[str] | None = None) -> dict[str, str]:
+    """Read committed path identities, reconstructing selected gitlinks from their trees."""
+    committed = {}
+    for raw, _kind, identity in committed_tree_entries(git, repo, revision):
+        path = os.fsdecode(raw)
+        if paths is None or path in paths:
+            committed[path] = _committed_gitlink(git, repo, path, identity)[0] if identity.mode == "160000" else identity.serialize()
+    return committed
 
 
 def captured_head_changes(git: str, repo: Path, manifest: Mapping[str, Any]) -> tuple[str, ...]:
     """Compare captured raw identities with immutable HEAD, bypassing clean filters."""
     snapshot = source_snapshot(dict(manifest))
-    captured_paths = set(snapshot.captured_scope_paths)
-    committed = {
-        path: _committed_gitlink(git, repo, path, identity)[0] if identity.mode == "160000" else identity.serialize()
-        for path, identity in _committed_tree(git, repo, manifest["head"]).items()
-        if path in captured_paths
-    }
+    committed = committed_path_identities(git, repo, manifest["head"], set(snapshot.captured_scope_paths))
     fingerprints = dict(snapshot.repository_path_fingerprints)
     return tuple(path for path in snapshot.captured_scope_paths if fingerprints[path] != committed.get(path, "absent"))
 
@@ -792,7 +806,7 @@ def _parser() -> argparse.ArgumentParser:
     """Create the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=".", help="Path inside the Git repository")
-    parser.add_argument("--mode", choices=("branch", "staged", "worktree", "baseline"), default="branch", help="Review scope to fingerprint")
+    parser.add_argument("--mode", choices=tuple(CaptureMode), default=CaptureMode.BRANCH, help="Review scope to fingerprint")
     parser.add_argument("--base", help="Explicit base ref for branch mode")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--path", action="append", default=[], help="Repository-relative or absolute path boundary; repeat for multiple paths")
@@ -823,7 +837,7 @@ def persist_capture(manifest: dict[str, Any], output: Path) -> dict[str, Any]:
     receipt = {
         "schema_version": 1,
         "capture_path": str(path),
-        "capture_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+        "capture_digest": "sha256:" + sha256(content),
         "scope_fingerprint": snapshot.scope_fingerprint,
         "captured_worktree_fingerprint": snapshot.captured_worktree_fingerprint,
         "repository_state_fingerprint": snapshot.repository_state_fingerprint,

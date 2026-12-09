@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 from review_graph_git_objects import GitPathIdentity
+from review_graph_results import parse_json_object
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint
 
 if TYPE_CHECKING:
@@ -69,7 +69,7 @@ def texts(raw: object, label: str) -> tuple[str, ...]:
 
 def repository_path(raw: str) -> str:
     """Require portable repository-relative path selection."""
-    if not raw or "\0" in raw or raw.startswith("/") or "\\" in raw or PurePosixPath(raw).as_posix() != raw or {".", ".."} & set(raw.split("/")):
+    if not raw or "\0" in raw or PureWindowsPath(raw).anchor or "\\" in raw or PurePosixPath(raw).as_posix() != raw or {".", ".."} & set(raw.split("/")):
         msg = f"contract path must be repository-relative: {raw!r}"
         raise ValueError(msg)
     return raw
@@ -194,7 +194,7 @@ class ContractBinding:
         ):
             msg = "contract registry bytes differ from its captured Git blob"
             raise ValueError(msg)
-        if self.contract not in parse_contracts(json.loads(self.registry_content)):
+        if self.contract not in parse_contracts(parse_json_object(self.registry_content)):
             msg = "check contract is not declared in its bound registry"
             raise ValueError(msg)
 
@@ -275,7 +275,7 @@ def load_contract_binding(snapshot: ReviewSourceSnapshot, commands: tuple[str, .
         msg = "check contract registry must be a captured regular file"
         raise ValueError(msg)
     content = path.read_bytes().decode("utf-8")
-    contracts = parse_contracts(json.loads(content))
+    contracts = parse_contracts(parse_json_object(content))
     match = next(
         (contract for contract in contracts if contract.matches_execution(repository_root=root, commands=commands, working_directories=working_directories)),
         None,

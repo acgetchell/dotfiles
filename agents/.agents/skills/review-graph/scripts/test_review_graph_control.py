@@ -1,23 +1,112 @@
 """Shared control authority survives stale copies, racing publication, and extensions."""
 
 import json
+import sys
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError, asdict, replace
 from functools import partial
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import review_graph_control as control
+import review_graph_files as graph_files
 import review_graph_runtime as runtime
+import review_graph_usage as usage
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
-from review_graph_control import control_marker_paths, verify_run_control
-from review_graph_lifecycle import lifecycle_from_document
+from review_graph_control import control_marker_paths, issue_run_control, verify_run_control
+from review_graph_integrity import digest_bytes
+from review_graph_lifecycle import ControlReference, lifecycle_from_document
 from review_graph_plan import graph_plan_digest, plan_from_document, plan_graph, validation_requirements_from_document
 from test_support_review_graph import _materialize
 from test_support_review_graph_handoffs import _commit_fixture
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _control_args, _control_cli, _control_fixture, _two_repairs
+from test_support_review_graph_lifecycle import (
+    _baseline_mutation_fixture,
+    _baseline_planning_inputs,
+    _control_args,
+    _control_cli,
+    _control_fixture,
+    _two_repairs,
+)
+
+if sys.platform != "win32":
+    import fcntl
+
+
+def test_windows_rejects_locking_before_creating_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(graph_files, "sys", SimpleNamespace(platform="win32"))
+    with (
+        pytest.raises(graph_files.UnsupportedCoordinatorHostError, match="requires macOS or Linux"),
+        runtime.exclusive_regular_lock(tmp_path / "admission.lock"),
+    ):
+        pytest.fail("entered a protected section on an unsupported host")
+    ledger = tmp_path / "usage.jsonl"
+    assert usage.main(["start", "--ledger", str(ledger), "--stage", "audit", "--provider", "local", "--scope-digest", "test"]) == 2
+    assert "POSIX file locks" in capsys.readouterr().err
+    assert (
+        runtime.main(
+            ["journal-append", "--input", str(tmp_path / "plan.json"), "--journal", str(tmp_path / "journal"), "--node-id", "audit", "--status", "in-flight"]
+        )
+        == 2
+    )
+    assert "POSIX file locks" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_shared_file_lock_allows_readers_and_excludes_writers_until_close(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX flock")
+    path = tmp_path / "ledger"
+    path.touch()
+    with path.open("rb") as other:
+        with graph_files.locked_file(path.open, shared=True):
+            fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(other, fcntl.LOCK_UN)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_control_replay_survives_first_publishers_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX flock")
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    issue = partial(issue_run_control, {"review_lifecycle": {}}, repository=repository, root=tmp_path / "control")
+    syncing, waiting = Event(), Event()
+    sync, flock = control.fsync_directory, fcntl.flock
+
+    def fail_first_sync(path: Path) -> None:
+        if not syncing.is_set():
+            syncing.set()
+            assert waiting.wait(5)
+            msg = "first sync failed"
+            raise OSError(msg)
+        sync(path)
+
+    def observe_contention(fd: int, operation: int) -> None:
+        if syncing.is_set() and not waiting.is_set():
+            with pytest.raises(BlockingIOError):
+                flock(fd, operation | fcntl.LOCK_NB)
+            waiting.set()
+        flock(fd, operation)
+
+    monkeypatch.setattr(control, "fsync_directory", fail_first_sync)
+    monkeypatch.setattr(fcntl, "flock", observe_contention)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(issue)
+        assert syncing.wait(5)
+        replay = pool.submit(issue)
+        with pytest.raises(OSError, match="first sync failed"):
+            first.result(timeout=10)
+        binding = replay.result(timeout=10)
+    assert verify_run_control(binding)["ordinal"] == 0
+    assert issue() == binding
 
 
 def test_accounting_respects_bound_checkout_before_appending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -50,6 +139,44 @@ def _ready(result: dict[str, Any]) -> dict[str, Any]:
         journal_events=events,
         dispatch_set=result["dispatch_set"],
     )
+
+
+@pytest.mark.parametrize(
+    ("fields", "diagnostic"), [({"schema_version": True}, "versioned object"), ({"ordinal": 2}, "requires a parent"), ({"parent": {}}, "requires a parent")]
+)
+def test_restored_control_rejects_invalid_version_or_parent(tmp_path: Path, fields: dict[str, Any], diagnostic: str) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    binding = issue_run_control({"review_lifecycle": {}}, repository=repository, root=tmp_path / "control")
+    path = Path(binding.generation.path).with_name("invalid.json")
+    content = json.dumps({**json.loads(Path(binding.generation.path).read_bytes()), **fields}).encode()
+    path.write_bytes(content)
+    with pytest.raises(ValueError, match=diagnostic):
+        verify_run_control(replace(binding, generation=ControlReference(str(path), digest_bytes(content))))
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["same-path", "hard-link"])
+def test_journal_lock_must_be_distinct_from_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: bool) -> None:
+    if sys.platform == "win32":
+        pytest.skip("run admission requires POSIX file locks")
+    document, args, _repository = _control_fixture(tmp_path)
+    root = Path(document["plan"]["review_lifecycle"]["run_control"]["identity"]["path"]).parent
+    launch = runtime.JournalEventRequest(json.loads(args.journal.read_bytes())["node_id"], "in-flight")
+    journal = root / ("aliased" if alias else "admission")
+    if alias:
+        admission = root / "admission.lock"
+        journal.with_suffix(".lock").hardlink_to(admission)
+    # Use nonblocking acquisition so a regression fails immediately.
+    flock = fcntl.flock
+    monkeypatch.setattr(fcntl, "flock", lambda fd, mode: flock(fd, mode | fcntl.LOCK_NB if mode == fcntl.LOCK_EX else mode))
+    with pytest.raises(ValueError, match="distinct from the run admission lock"):
+        runtime.append_journal_event(journal, document, launch)
+    assert not journal.exists()
+    journal_alias = tmp_path / "journal-alias.jsonl"
+    journal_alias.symlink_to(tmp_path / "separate.jsonl")
+    assert runtime.append_journal_event(journal_alias, document, launch)["sequence"] == 1
+    assert (tmp_path / "separate.jsonl.lock").is_file()
+    assert not (tmp_path / "journal-alias.jsonl.lock").exists()
 
 
 def test_original_copy_stays_stopped_without_a_journal_path(tmp_path: Path) -> None:
@@ -246,7 +373,7 @@ def test_control_references_are_immutable_and_bound_to_the_repository(tmp_path: 
 
 @pytest.mark.parametrize("constructor", ["document", "graph"])
 def test_initialization_does_not_infer_repository_from_validation_directory(tmp_path: Path, constructor: str) -> None:
-    _git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     document = bootstrap_document(capture, template)
     validation_directory = tmp_path / "validation-workspace"
     validation_directory.mkdir()
@@ -262,7 +389,7 @@ def test_initialization_does_not_infer_repository_from_validation_directory(tmp_
 
 @pytest.mark.parametrize("constructor", ["document", "graph"])
 def test_initialization_binds_explicit_repository_with_external_validation_directory(tmp_path: Path, constructor: str) -> None:
-    _git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     document = bootstrap_document(capture, template)
     validation_directory = tmp_path / "validation-workspace"
     validation_directory.mkdir()
@@ -281,7 +408,7 @@ def test_initialization_binds_explicit_repository_with_external_validation_direc
 
 @pytest.mark.parametrize("constructor", ["document", "graph"])
 def test_initialization_rejects_repository_control_store_before_writes(tmp_path: Path, constructor: str) -> None:
-    _git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     document = bootstrap_document(capture, template)
     inside = repository / "control-store"
     if constructor == "document":

@@ -1,6 +1,5 @@
 """Bind one operator-selected AGENTS.md and its installation symlinks."""
 
-import json
 import os
 from collections import deque
 from functools import cache
@@ -8,6 +7,7 @@ from pathlib import Path
 from typing import TypedDict
 
 from review_graph_integrity import digest_bytes, digest_json
+from review_graph_results import parse_json_object
 from review_graph_session import BINDING_FILE, verify_current_snapshot
 
 
@@ -19,6 +19,28 @@ class UserInstruction(TypedDict):
     symlinks: list[list[str]]
     digest: str
     text: str
+
+
+def parse_user_instruction(content: bytes) -> UserInstruction:
+    """Restore the installed path, link chain, and content identity from retained bytes."""
+    raw = parse_json_object(content)
+    path, resolved, links = raw.get("path"), raw.get("resolved_path"), raw.get("symlinks")
+    text = raw.get("text")
+    if not isinstance(path, str) or not Path(path).is_absolute() or Path(path).name != "AGENTS.md" or ".." in Path(path).parts:
+        msg = "saved user instruction requires an absolute AGENTS.md path"
+        raise ValueError(msg)
+    if (
+        not isinstance(resolved, str)
+        or not Path(resolved).is_absolute()
+        or not isinstance(links, list)
+        or any(not isinstance(link, list) or len(link) != 2 or any(not isinstance(word, str) or not word for word in link) for link in links)
+    ):
+        msg = "saved user instruction requires a resolved path and a chain of symlink pairs"
+        raise ValueError(msg)
+    if not isinstance(text, str) or raw.get("digest") != digest_bytes(text.encode("utf-8")):
+        msg = "saved user instruction digest differs from its text"
+        raise ValueError(msg)
+    return {"path": path, "resolved_path": resolved, "symlinks": links, "digest": raw["digest"], "text": text}
 
 
 def capture_user_instruction(path: Path, *, expected: UserInstruction | None = None) -> UserInstruction:
@@ -56,8 +78,8 @@ def capture_user_instruction(path: Path, *, expected: UserInstruction | None = N
 
 
 @cache
-def frozen_user_instruction() -> UserInstruction | None:
-    """Load the binding only from the executing frozen runtime's verified inventory."""
+def _frozen_instruction_bytes() -> bytes | None:
+    """Cache the immutable bytes from the executing frozen runtime's verified inventory."""
     reference = verify_current_snapshot()
     if reference is None:
         return None
@@ -66,14 +88,20 @@ def frozen_user_instruction() -> UserInstruction | None:
     if digest_bytes(content) != reference["digest"]:
         msg = "frozen runtime manifest digest changed"
         raise ValueError(msg)
-    expected = json.loads(content)["files"].get(BINDING_FILE)
+    expected = parse_json_object(content)["files"].get(BINDING_FILE)
     if expected is None:
         return None
     data = (manifest.parent / BINDING_FILE).read_bytes()
     if digest_bytes(data) != expected:
         msg = "frozen user instruction binding changed"
         raise ValueError(msg)
-    return UserInstruction(**json.loads(data))
+    return data
+
+
+def frozen_user_instruction() -> UserInstruction | None:
+    """Return a fresh binding, keeping its mutable link list private to the caller."""
+    content = _frozen_instruction_bytes()
+    return parse_user_instruction(content) if content is not None else None
 
 
 def verified_user_instruction(path: str) -> UserInstruction | None:

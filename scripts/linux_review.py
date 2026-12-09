@@ -1,6 +1,6 @@
 """Record a portable review environment and run explicit, credential-free checks."""
 
-__lazy_modules__ = ("argparse", "hashlib", "platform", "profile_rust", "re", "shutil", "skills_install", "subprocess", "tempfile", "time", "tomllib")
+__lazy_modules__ = ("argparse", "hashlib", "platform", "profile_rust", "re", "shutil", "skills_install", "subprocess", "tempfile", "time")
 
 import argparse
 import hashlib
@@ -13,12 +13,12 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
 from profile_rust import pinned_rust_version
-from skills_install import inspect_links, link_skills
+from skills_install import inspect_links, link_skills, locked_versions, uv_pin
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SKILLS = REPOSITORY / "agents/.agents/skills"
@@ -88,7 +88,10 @@ class ProbeResult(TypedDict, closed=True):
 
 
 def command_output(argv: list[str]) -> str:
-    """Read only fixed public tool identities; suppress arbitrary failure output."""
+    """Run argv in the repository and return stripped stdout, which may be empty.
+
+    Return "unavailable" on a launch error, a ten-second timeout, or a nonzero exit.
+    """
     try:
         result = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=10, cwd=REPOSITORY)  # noqa: S603
     except OSError, subprocess.SubprocessError:
@@ -141,6 +144,55 @@ def _source_content(path: Path, *, gitlink: bytes | None, include_untracked: boo
     return kind, content
 
 
+@dataclass(frozen=True, slots=True)
+class GitSourcePath:
+    """A raw index name and its corresponding relative path on this host."""
+
+    name: bytes
+
+    def __post_init__(self) -> None:
+        """Require canonical relative components and keep repository metadata outside the inventory."""
+        if (
+            not self.name
+            or b"\0" in self.name
+            or any(part.lower() in {b"", b".", b"..", b".git"} for part in self.name.split(b"/"))
+            or self.relative.anchor
+            or (os.name == "nt" and b"\\" in self.name)
+        ):
+            msg = "Source identity unavailable; Git returned a noncanonical source path."
+            raise ValueError(msg)
+
+    @property
+    def relative(self) -> Path:
+        """Decode native filenames losslessly, including non-UTF-8 bytes on POSIX."""
+        return Path(os.fsdecode(self.name))
+
+    def in_checkout(self, repository: Path) -> Path:
+        """Reject a tracked directory replaced by a link before opening the selected file."""
+        path = repository
+        for part in self.relative.parts[:-1]:
+            path /= part
+            if path.is_symlink() or path.is_junction():
+                msg = "Source identity unavailable; a selected path crosses a linked directory."
+                raise ValueError(msg)
+        return path / self.relative.name
+
+
+def git_source_paths(git: str, repository: Path, *, include_untracked: bool, timeout: int) -> list[GitSourcePath]:
+    """Parse unique Git filenames in byte order before path consumers can access them."""
+    listing = subprocess.run(  # noqa: S603 - fixed, read-only Git enumeration.
+        [git, "ls-files", "--cached", *(["--others", "--exclude-standard"] if include_untracked else []), "-z"],
+        check=True,
+        capture_output=True,
+        timeout=timeout,
+        cwd=repository,
+    ).stdout
+    if listing and not listing.endswith(b"\0"):
+        msg = "Source identity unavailable; Git file listing is incomplete."
+        raise ValueError(msg)
+    return [GitSourcePath(name) for name in sorted(set(listing.split(b"\0")[:-1]))]
+
+
 def source_identity(repository: Path | None = None, *, include_untracked: bool = True) -> SourceIdentity:
     """Bind evidence to HEAD and selected checkout bytes without Git writes."""
     repository = repository or REPOSITORY
@@ -149,13 +201,7 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
         msg = "Source identity unavailable; Git is required."
         raise ValueError(msg)
     try:
-        result = subprocess.run(  # noqa: S603 - fixed, read-only Git enumeration; preserve raw filename bytes.
-            [git, "ls-files", "--cached", *(["--others", "--exclude-standard"] if include_untracked else []), "-z"],
-            check=True,
-            capture_output=True,
-            timeout=10,
-            cwd=repository,
-        )
+        entries = git_source_paths(git, repository, include_untracked=include_untracked, timeout=10)
         head = subprocess.run(  # noqa: S603 - read HEAD from the same checkout as the file enumeration.
             [git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10, cwd=repository
         )
@@ -163,18 +209,15 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
     except OSError, subprocess.SubprocessError:
         msg = "Source identity unavailable; Git file enumeration or HEAD read failed."
         raise ValueError(msg) from None
-    if result.stdout and not result.stdout.endswith(b"\0"):
-        msg = "Source identity unavailable; Git file listing is incomplete."
-        raise ValueError(msg)
-    commit = head.stdout.strip()
-    if not commit or commit == "unavailable":
+    commit = head.stdout.removesuffix("\n")
+    if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) is None:
         msg = "Source identity unavailable; Git HEAD could not be read."
         raise ValueError(msg)
     digest = hashlib.sha256(b"dotfiles/linux-source/v2\0")
-    for name in sorted(set(result.stdout.split(b"\0")) - {b""}):
-        path = repository / os.fsdecode(name)
-        digest.update(name + b"\0")
-        kind, content = _source_content(path, gitlink=gitlinks.get(name), include_untracked=include_untracked)
+    for entry in entries:
+        path = entry.in_checkout(repository)
+        digest.update(entry.name + b"\0")
+        kind, content = _source_content(path, gitlink=gitlinks.get(entry.name), include_untracked=include_untracked)
         digest.update(kind + b"\0" + str(len(content)).encode() + b"\0" + content)
     return {"commit": commit, "content_digest": f"sha256:{digest.hexdigest()}"}
 
@@ -187,8 +230,7 @@ def scanner_inventory() -> ScannerIdentity:
     python = binaries / ("python.exe" if os.name == "nt" else "python")
     semgrep = binaries / ("semgrep.exe" if os.name == "nt" else "semgrep")
     selector = (project / ".python-version").read_text().strip()
-    packages = tomllib.loads((project / "uv.lock").read_text())["package"]
-    expected = next((package["version"] for package in packages if package["name"] == "semgrep"), None)
+    (expected,) = locked_versions(project, "semgrep")
     probe = (
         "import importlib.metadata as metadata, json, platform, sys\n"
         "try: version = metadata.version('semgrep')\n"
@@ -207,7 +249,8 @@ def scanner_inventory() -> ScannerIdentity:
     python_available = (
         python.is_file() and isinstance(python_version, str) and bool(python_version) and isinstance(python_executable, str) and bool(python_executable)
     )
-    semgrep_available = semgrep.is_file() and isinstance(semgrep_version, str) and bool(semgrep_version)
+    semgrep_executable = semgrep.is_file() and os.access(semgrep, os.X_OK)
+    semgrep_available = semgrep_executable and isinstance(semgrep_version, str) and bool(semgrep_version)
     version = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:(?:a|b|rc)[0-9]+)?", python_version) if isinstance(python_version, str) else None
     return {
         "environment": str(environment),
@@ -219,7 +262,7 @@ def scanner_inventory() -> ScannerIdentity:
             "pin_matches": bool(python_available and version and list(version.groups())[: len(selector.split("."))] == selector.split(".")),
         },
         "semgrep": {
-            "executable": str(semgrep) if semgrep.is_file() else None,
+            "executable": str(semgrep) if semgrep_executable else None,
             "identity": f"semgrep {semgrep_version}" if semgrep_available else "unavailable",
             "expected_version": expected,
             "available": semgrep_available,
@@ -230,8 +273,7 @@ def scanner_inventory() -> ScannerIdentity:
 
 def inventory() -> EnvironmentInventory:
     """Record allowlisted host/tool fields, never the environment or credentials."""
-    versions = tomllib.loads((REPOSITORY / "pyproject.toml").read_text())
-    expected = {"uv": versions["tool"]["uv"]["required-version"].removeprefix("==")}
+    expected = {"uv": uv_pin(REPOSITORY, "review environment")}
     rust_version = pinned_rust_version(REPOSITORY)
     bundled = command_output(["rustup", "run", rust_version, "cargo", "--version"])
     if bundled == "unavailable":
@@ -239,7 +281,11 @@ def inventory() -> EnvironmentInventory:
         if sysroot.is_absolute():
             bundled = command_output([str(sysroot / "bin/cargo"), "--version"])
     cargo = bundled.split()
-    expected.update(rustc=rust_version, cargo=cargo[1] if len(cargo) >= 2 and cargo[0] == "cargo" else "unavailable")
+    cargo_version = cargo[1] if len(cargo) >= 2 and cargo[0] == "cargo" else ""
+    expected.update(
+        rustc=rust_version,
+        cargo=cargo_version if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", cargo_version) else "unavailable",
+    )
     just = shutil.which("just")
     for name in ("just", "dprint", "rumdl"):
         expected[name] = command_output([just, "--evaluate", f"{name}_version"]) if just is not None else "unavailable"
@@ -248,12 +294,9 @@ def inventory() -> EnvironmentInventory:
         executable = shutil.which(name)
         lines = command_output([executable, "--version"]).splitlines() if executable is not None else []
         identity = next(iter(lines), "unavailable")
-        match = re.search(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", identity)
-        pin_matches = name not in expected or bool(match and match.group() == expected[name])
-        if name == "rustc":
-            pin_matches = identity.split()[:2] == [name, rust_version]
-        elif name == "cargo":
-            pin_matches = expected[name] != "unavailable" and match is not None and identity == bundled
+        pin_matches = name not in expected or (expected[name] != "unavailable" and identity.split()[:2] == [name, expected[name]])
+        if name == "cargo":
+            pin_matches = pin_matches and identity == bundled
         tools[name] = {
             "executable": executable,
             "identity": identity,

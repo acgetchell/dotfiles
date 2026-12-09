@@ -33,6 +33,11 @@ def test_benchmark_preserves_catalog_independence_findings_and_measures_reads(tm
     manifest = _trial(runtime, document, tmp_path / "trial")
     metrics = manifest["metrics"]
     assert len(manifest["findings"]) == 4
+    with pytest.raises(ValueError, match="four seeded findings"):
+        benchmark.ReplayTrial.parse({**manifest, "findings": []})
+    for duration in (True, float("nan")):
+        with pytest.raises(ValueError, match="materialize_seconds"):
+            benchmark.ReplayTrial.parse({**manifest, "metrics": {**metrics, "materialize_seconds": duration}})
     style = next(entry["dispatch"] for entry in manifest["dispatches"]["dispatches"] if entry["dispatch"].get("skill_id") == "python-style-hygiene")
     repository = tmp_path / "repository"
     assert style["mode"] == "audit"

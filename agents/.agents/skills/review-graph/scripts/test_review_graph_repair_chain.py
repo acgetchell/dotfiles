@@ -12,7 +12,7 @@ from capture_scope import _scope_data
 from review_graph_git import intervening_metadata_blockers
 from review_graph_reuse import ObservedSourceTransition, metadata_states, metadata_transition, source_snapshot
 from test_support_review_graph import _run_test_git
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _captured_baseline_repository
 from test_support_review_graph_repair_staging import _finish_repair, _interleaved
 
 
@@ -77,7 +77,7 @@ def test_ordinary_then_interleaved_repair_preserves_only_eligible_audits(tmp_pat
 @pytest.fixture(scope="module")
 def ordinary_captures(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Any], dict[str, Any]]:
     """Capture the same checkout before and after an ordinary source edit."""
-    git, repository, _template, before, _plan = _baseline_mutation_fixture(tmp_path_factory.mktemp("ordinary-repair-captures"))
+    git, repository, before = _captured_baseline_repository(tmp_path_factory.mktemp("ordinary-repair-captures"))
     (repository / "state.rs").write_text("pub fn state() { assert_eq!(1, 1); }\n")
     return before, _scope_data(git, repository, "baseline", None, ())
 
@@ -116,7 +116,7 @@ def test_source_bridge_rejects_mixed_or_invalid_attribution(ordinary_captures: t
 
 
 def test_repeated_source_identity_keeps_observed_git_history(tmp_path: Path) -> None:
-    git, repository, _template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, capture = _captured_baseline_repository(tmp_path)
     path = repository / "state.rs"
     original = path.read_bytes()
     path.write_text("pub fn state() { assert!(true); }\n")

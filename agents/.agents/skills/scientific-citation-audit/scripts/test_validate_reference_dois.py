@@ -366,13 +366,21 @@ def test_legacy_resolver_in_visible_label_reports_wrong_doi() -> None:
 
 
 @pytest.mark.parametrize("link", ["[10.1234/paper](https://doi.org/10.1234/paper{})", "[10.1234/paper][ref]\n\n[ref]: https://doi.org/10.1234/paper{}"])
-def test_doi_labels_respect_prose_and_encoded_punctuation(link: str) -> None:
-    prose = MODULE.extract_entries(link.format(";"))
-    assert {entry.doi.value for entry in prose} == {"10.1234/paper"}
-    assert not prose[0].label_conflicts
-    encoded = MODULE.extract_entries(link.format("%3B"))
-    assert {entry.doi.value for entry in encoded} == {"10.1234/paper%3B"}
-    assert encoded[0].label_conflicts == ("displayed DOI 10.1234/paper on line 1 differs from linked DOI 10.1234/paper%3B",)
+@pytest.mark.parametrize("suffix", [".", ",", ";", "%3B"])
+def test_doi_labels_report_conflicts_with_literal_destination_punctuation(link: str, suffix: str) -> None:
+    entries = MODULE.extract_entries(link.format(suffix))
+    assert {entry.doi.value for entry in entries} == {f"10.1234/paper{suffix}"}
+    assert entries[0].label_conflicts == (f"displayed DOI 10.1234/paper on line 1 differs from linked DOI 10.1234/paper{suffix}",)
+
+
+@pytest.mark.parametrize("suffix", [".", ",", ";"])
+def test_structured_and_raw_destinations_keep_distinct_identities(suffix: str) -> None:
+    doi = f"10.1234/paper{suffix}"
+    url = f"https://doi.org/{doi}"
+    doc = f"DOI: [{doi}](<{url}>)\n\n[{doi}][ref]\n\n[ref]: {url}\n\n<{url}>\n\nDOI: <{url}>\n\nSee {url}"
+    entries = MODULE.extract_entries(doc)
+    assert [(entry.line, entry.doi.value) for entry in entries] == [(1, doi), (3, doi), (5, doi), (7, doi), (9, doi), (11, "10.1234/paper")]
+    assert all(not entry.label_conflicts for entry in entries)
 
 
 @pytest.mark.parametrize("label", ["See (https://doi.org/10.1234/).", "See (10.1234/)."])
@@ -697,6 +705,22 @@ def test_validation_reports_malformed_fetcher_response() -> None:
 
     assert result.status == MODULE.AuditStatus.FAIL
     assert result.message == "TypeError: DOI resolver response must be a JSON object"
+
+
+def test_resolver_rejects_invalid_utf8_before_comparing_the_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = MODULE.extract_entries("Shewchuk. Robust predicates. (1997). DOI: https://doi.org/10.1234/test")[0]
+    payload = json.dumps(metadata("Robust predicates")).encode().replace(b"Robust", b"\xffRobust")
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
+    result = MODULE.validate_entry(entry, 1.0, 0.45)
+    assert result.status == MODULE.AuditStatus.FAIL
+    assert "UnicodeDecodeError" in result.message
+
+
+def test_bare_link_retains_a_contradictory_resolver_identity() -> None:
+    entry = MODULE.extract_entries("[DOI](https://doi.org/10.1234/one)")[0]
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: {**metadata("Project"), "DOI": "10.1234/two"})
+    assert result.status == MODULE.AuditStatus.MISMATCH
+    assert result.mismatched_fields == ("doi",)
 
 
 def test_truncated_response_fails_one_occurrence_and_allows_a_retry() -> None:
@@ -1149,6 +1173,48 @@ def test_url_as_inline_label_is_a_single_doi_occurrence(destination: str, label:
     assert [row.status for row in rows] == [MODULE.AuditStatus.OK]
 
 
+@pytest.mark.parametrize("style", ["full", "collapsed", "shortcut"])
+@pytest.mark.parametrize(("prefix", "label"), [("", "https://doi.org/10.1234/paper"), ("DOI: ", "10.1234/paper")])
+def test_visible_doi_in_reference_to_non_doi_destination(style: str, prefix: str, label: str) -> None:
+    identifier = "archive-2018" if style == "full" else label
+    suffix = f"[{identifier}]" if style == "full" else "[]" if style == "collapsed" else ""
+    markdown = f"Shewchuk. Robust predicates. 1997. {prefix}[{label}]{suffix}\n\n[{identifier}]: https://example.org"
+    (entry,) = MODULE.extract_entries(markdown)
+    assert (entry.line, entry.doi.value) == (1, "10.1234/paper")
+    row = MODULE.validate_entry(entry, 1, 0.45, lambda *_: metadata("Robust predicates"))
+    assert row.status == MODULE.AuditStatus.OK
+    assert row.local_years == ("1997",)
+
+
+def test_reference_to_non_doi_keeps_label_line_and_masks_hidden_doi_identifier() -> None:
+    identifier = "https://doi.org/10.1234/hidden"
+    markdown = f"[Paper at\nhttps://doi.org/10.1234/visible][{identifier}] https://doi.org/10.1234/other\n\n[{identifier}]: https://example.org"
+    entries = MODULE.extract_entries(markdown)
+    assert [(entry.line, entry.doi.value) for entry in entries] == [(2, "10.1234/visible"), (2, "10.1234/other")]
+
+
+@pytest.mark.parametrize("target", ["(https://example.org)", "[archive]\n\n[archive]: https://example.org"])
+@pytest.mark.parametrize(
+    ("label", "expected", "line"),
+    [
+        ("https://doi.org/10.1234/a&amp;b", "a&b", 1),
+        (r"**https://doi.org/10.1234/a\*b**", "a*b", 1),
+        ("<em\n title='source'>https://doi.org/10.1234/a&#95;b</em>", "a_b", 2),
+        ("See\n`https://doi.org/10.1234/a&amp;b`", "a&amp;b", 2),
+        ("See <https://doi.org/10.1234/a&amp;b;>.", "a&amp;b;", 1),
+    ],
+)
+def test_visible_resolver_urls_use_rendered_label_and_source_line(target: str, label: str, expected: str, line: int) -> None:
+    (entry,) = MODULE.extract_entries(f"[{label}]{target}")
+    assert (entry.line, entry.doi.name) == (line, f"10.1234/{expected}")
+
+
+def test_explicit_multiline_rendered_url_keeps_one_occurrence_at_its_source_line() -> None:
+    markdown = "DOI: [<em\n title='source'>https://doi.org/10.1234/a&amp;b;</em>][archive]\n\n[archive]: https://example.org"
+    (entry,) = MODULE.extract_entries(markdown)
+    assert (entry.line, entry.doi.name) == (2, "10.1234/a&b;")
+
+
 @pytest.mark.parametrize(
     "destination", [r"https://doi.org/10.1234/PaPer\(Part\)", "<https://doi.org/10.1234/PaPer(Part)>", r"<https://doi.org/10.1234/PaPer\(Part\)>"]
 )
@@ -1363,6 +1429,28 @@ def software_metadata() -> dict[str, object]:
     return {**metadata(SOFTWARE_TITLE, family="Getchell", year=2026), "DOI": SOFTWARE_DOI}
 
 
+@pytest.mark.parametrize("field", ["DOI", "family"])
+def test_ambiguous_resolver_identity_fails_canonical_software_check(software_citation: SoftwareCitation, monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    payload = json.dumps(software_metadata()).replace(f'"{field}":', f'"{field}": "conflicting claim", "{field}":').encode()
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
+    (entry,) = MODULE.extract_entries(SOFTWARE_LINKS[0])
+    result = MODULE.validate_entry(entry, 1, 0.45, citation=software_citation)
+    assert result.status == MODULE.AuditStatus.FAIL
+    assert "duplicate JSON fields" in result.message
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_resolver_accepts_nonstandard_constants_only_as_strings(software_citation: SoftwareCitation, monkeypatch: pytest.MonkeyPatch, token: str) -> None:
+    payload = json.dumps({**software_metadata(), "extra": token}).encode()
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
+    (entry,) = MODULE.extract_entries(SOFTWARE_LINKS[0])
+    assert MODULE.validate_entry(entry, 1, 0.45, citation=software_citation).status == MODULE.AuditStatus.OK
+    payload = payload.replace(json.dumps(token).encode(), token.encode())
+    result = MODULE.validate_entry(entry, 1, 0.45, citation=software_citation)
+    assert result.status == MODULE.AuditStatus.FAIL
+    assert token in result.message
+
+
 def test_direct_software_reconciliation_uses_the_supplied_doi_claim(software_citation: SoftwareCitation) -> None:
     raw = software_metadata()
     metadata = MODULE.CslMetadata.parse(raw)
@@ -1383,6 +1471,39 @@ def test_cff_doi_is_a_literal_name_and_resolver_paths_decode_once(tmp_path: Path
     result = MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw, citation=citation)
     assert result.status.value == expected
     assert citation.to_json_object()["doi"] == "10.1234/a%62"
+
+
+@pytest.mark.parametrize("root_doi", ["10.not-a-doi", "10.123/work", "10.1234567890/work", "10.1234/", "https://doi.org/10.1234/?download=true"])
+def test_cff_requires_a_complete_root_doi(tmp_path: Path, root_doi: str) -> None:
+    with pytest.raises(ValueError, match="root DOI"):
+        SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_DOI, root_doi).encode())
+
+
+@pytest.mark.parametrize("prefix", ["10.123456789", "10.1234.1.22"])
+@pytest.mark.parametrize("spelling", ["{}/a%62;", "https://doi.org/{}/a%2562;"])
+def test_cff_accepts_complete_doi_names_and_resolver_urls(tmp_path: Path, prefix: str, spelling: str) -> None:
+    root_doi = spelling.format(prefix)
+    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_DOI, root_doi).encode())
+    assert citation.doi.name == f"{prefix}/a%62;"
+
+
+def test_cff_alias_changes_after_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = tmp_path / "original.cff"
+    replacement = tmp_path / "replacement.cff"
+    alias = tmp_path / "CITATION.cff"
+    original.write_bytes(CFF.encode())
+    replacement.write_bytes(CFF.replace(SOFTWARE_DOI, "10.1234/other").encode())
+    alias.symlink_to(original)
+    read_bytes = Path.read_bytes
+
+    def retarget_before_read(path: Path) -> bytes:
+        alias.unlink()
+        alias.symlink_to(replacement)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", retarget_before_read)
+    citation = SoftwareCitation.load(alias)
+    assert citation == SoftwareCitation.from_bytes(original.resolve(), CFF.encode())
 
 
 def test_bare_displayed_doi_keeps_literal_percent_sequences() -> None:
@@ -1476,6 +1597,16 @@ def test_one_incomplete_resolver_author_prevents_canonical_software_success(soft
     assert result.resolved_authors == ("Getchell",)
 
 
+@pytest.mark.parametrize("families", [("Getchell", "Team"), ("Team", "GETCHELL", "Getchell")])
+def test_canonical_software_counts_authors_with_the_same_family_name(tmp_path: Path, families: tuple[str, ...]) -> None:
+    content = CFF.replace("date-released:", "  - family-names: Getchell\n    given-names: Sam\n  - name: Team\ndate-released:")
+    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", content.encode())
+    raw = {**software_metadata(), "author": [{"family": name} for name in families]}
+    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1, 0.45, lambda *_: raw, citation=citation)
+    expected = MODULE.AuditStatus.OK if len(families) == 3 else MODULE.AuditStatus.MISMATCH
+    assert result.status == expected
+
+
 @pytest.mark.parametrize(
     "content",
     [
@@ -1494,6 +1625,30 @@ def test_invalid_canonical_input_is_a_cli_error(tmp_path: Path, capsys: pytest.C
     cff.write_text(content)
     assert MODULE.run([str(markdown), "--citation-cff", str(cff), "--json"]) == 2
     assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("content", "field"),
+    [
+        ('"doi": 10.1234/conflicting\n' + CFF, "doi"),
+        (CFF + "!!value doi: 10.1234/conflicting\n", "doi"),
+        (CFF.replace("family-names: Getchell", "family-names: Unrelated\n    family-names: Getchell"), "family-names"),
+    ],
+)
+def test_duplicate_canonical_fields_are_rejected_before_audit(tmp_path: Path, capsys: pytest.CaptureFixture[str], content: str, field: str) -> None:
+    markdown, cff = tmp_path / "README.md", tmp_path / "CITATION.cff"
+    markdown.write_text(SOFTWARE_LINKS[0], encoding="utf-8")
+    cff.write_text(content, encoding="utf-8")
+    assert MODULE.run([str(markdown), "--citation-cff", str(cff), "--json"]) == 2
+    output = capsys.readouterr()
+    assert f"duplicate CITATION.cff field {field!r}" in output.err
+    assert not output.out
+
+
+def test_explicit_citation_field_can_override_a_yaml_merge(tmp_path: Path) -> None:
+    cff = tmp_path / "CITATION.cff"
+    cff.write_text("<<: {doi: 10.1234/default}\n" + CFF, encoding="utf-8")
+    assert SoftwareCitation.load(cff).doi.name == SOFTWARE_DOI
 
 
 def test_canonical_cli_keeps_scholarly_checks_and_input_provenance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

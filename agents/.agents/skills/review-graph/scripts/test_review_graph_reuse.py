@@ -1,6 +1,5 @@
 """Large partial-recheck proofs and typed audit context across repair epochs."""
 
-import hashlib
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -11,6 +10,7 @@ import review_graph_runtime as runtime
 from review_graph_plan import MAX_NATIVE_SECTION_BYTES
 from test_support_review_graph import _worker_input_fixture
 from test_support_review_graph_evidence import _payload, _publish_worker_bytes, _synthesis_payload
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
 from test_support_review_graph_reuse import _audit_request, _compile_args
 
@@ -57,7 +57,7 @@ def test_large_recheck_publishes_retries_and_finalizes_without_expanding_markdow
     assert metadata["normalized_record"]["coverage_reuse"] == context
     assert Path(metadata["worker_payload_path"]).read_bytes() == payload_bytes
     source = {key: entry[key] for key in ("artifact_path", "metadata_path")}
-    assert runtime._load_evidence_source(source, require_normalized=True)[4] == metadata["normalized_record"]
+    assert runtime._load_evidence_source(source, require_normalized=True).to_document() == metadata["normalized_record"]
     sources = [source]
     lifecycle = json.loads(Path(result["lifecycle_input_path"]).read_bytes())
     journal = Path(result["journal_path"])
@@ -160,7 +160,10 @@ def test_saved_payload_compiles_unchanged_and_legacy_native_proof_still_verifies
     assert Path(entry["worker_payload_path"]).read_bytes() == payload_bytes
     assert Path(result["dispatches_path"]).read_bytes() == saved_dispatch
     source = {key: entry[key] for key in ("artifact_path", "metadata_path")}
-    _kind, _expectation, _evidence, content, record = runtime._load_evidence_source(source, require_normalized=True)
+    bound = runtime._load_evidence_source(source, require_normalized=True)
+    assert isinstance(bound, runtime.LoadedReviewSource)
+    content = bound.artifact_bytes
+    record = bound.to_document()
     assert isinstance(record, dict)
     assert record is not None
     context = entry["dispatch"]["coverage_reuse"]
@@ -170,7 +173,7 @@ def test_saved_payload_compiles_unchanged_and_legacy_native_proof_still_verifies
     metadata = json.loads(Path(entry["metadata_path"]).read_bytes())
     for replacement, valid in ((legacy, True), (reference.replace('"reused_units":1', '"reused_units":2'), False)):
         rewritten = native.replace(reference, replacement).encode()
-        digest = "sha256:" + hashlib.sha256(rewritten).hexdigest()
+        digest = fixture_digest(rewritten)
         changed = deepcopy(metadata)
         changed["artifact_digest"] = digest
         changed["evidence"]["raw_result_digest"] = digest
@@ -179,7 +182,7 @@ def test_saved_payload_compiles_unchanged_and_legacy_native_proof_still_verifies
             Path(path).chmod(0o644)
             Path(path).write_bytes(data)
         if valid:
-            assert runtime._load_evidence_source(source, require_normalized=True)[4] == {**record, "artifact_digest": digest}
+            assert runtime._load_evidence_source(source, require_normalized=True).to_document() == {**record, "artifact_digest": digest}
         else:
             with pytest.raises(ValueError, match="Coverage reuse"):
                 runtime._load_evidence_source(source, require_normalized=True)
@@ -293,10 +296,10 @@ def test_multiline_audit_reason_is_rejected_at_every_boundary(tmp_path: Path, mo
         content, metadata = runtime.compile_review({"dispatch": dispatch, "payload": payload})
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata))
-    with pytest.raises(ValueError, match="reason must be one non-empty line"):
+    with pytest.raises(ValueError, match="reason must be nonblank text without a line feed"):
         runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
-    with pytest.raises(ValueError, match="reason must be one non-empty line"):
+    with pytest.raises(ValueError, match="reason must be nonblank text without a line feed"):
         runtime.compile_review({"dispatch": dispatch, "payload": payload})
-    with pytest.raises(ValueError, match="reason must be one non-empty line"):
+    with pytest.raises(ValueError, match="reason must be nonblank text without a line feed"):
         runtime._load_evidence_source({key: entry[key] for key in ("artifact_path", "metadata_path")}, require_normalized=True)
     assert not Path(entry["worker_payload_path"]).exists()

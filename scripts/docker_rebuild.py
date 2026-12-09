@@ -1,13 +1,12 @@
 """Exercise the current public working files in a credential-free disposable Linux image."""
 
 import json
-import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from linux_review import SourceIdentity, source_identity
+from linux_review import SourceIdentity, git_source_paths, source_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,14 +18,11 @@ def snapshot(destination: Path) -> SourceIdentity:
     if git is None:
         msg = "Git is required for read-only source selection"
         raise ValueError(msg)
-    listing = subprocess.run(  # noqa: S603 - read-only enumeration; no archive, index, or branch mutation.
-        [git, "ls-files", "--cached", "-z"], cwd=ROOT, capture_output=True, check=True, timeout=30
-    ).stdout
-    for name in sorted(set(listing.split(b"\0")) - {b""}):
-        path = Path(os.fsdecode(name))
-        if path.is_absolute() or ".." in path.parts or ".git" in path.parts or path.name.endswith(".local"):
+    for entry in git_source_paths(git, ROOT, include_untracked=False, timeout=30):
+        path = entry.relative
+        if path.name.endswith(".local"):
             raise ValueError(f"Nonportable Docker source selection: {path}")
-        source, target = ROOT / path, destination / path
+        source, target = entry.in_checkout(ROOT), destination / path
         if not source.exists() and not source.is_symlink():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -41,7 +37,10 @@ def snapshot(destination: Path) -> SourceIdentity:
 
 
 def main() -> int:
-    """Record exact source/image identities and both phase exit statuses."""
+    """Build the image and run the offline check after a successful build and image inspection.
+
+    The receipt records each completed phase's exit code and the image ID when inspection succeeds.
+    """
     docker = shutil.which("docker")
     if docker is None:
         msg = "Docker is required only for this disposable integration harness"

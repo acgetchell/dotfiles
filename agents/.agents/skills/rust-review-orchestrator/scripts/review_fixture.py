@@ -193,11 +193,18 @@ def library_artifact(cargo_output: str) -> Path:
     for line in cargo_output.splitlines():
         if not line.startswith("{"):
             continue
-        message = json.loads(line)
-        if message.get("reason") == "build-finished":
-            break
-        if message.get("reason") == "compiler-artifact" and message["target"]["name"] == "warmup_fixture":
-            libraries.extend(Path(name) for name in message["filenames"] if name.endswith(".rlib"))
+        match json.loads(line):
+            case {"reason": "build-finished"}:
+                break
+            case {"reason": "compiler-artifact", "target": {"name": str(name)}} if name != "warmup_fixture":
+                continue
+            case {"reason": "compiler-artifact", "target": {"name": "warmup_fixture"}, "filenames": list(names)} if all(
+                isinstance(path, str) for path in names
+            ):
+                libraries.extend(Path(path) for path in names if path.endswith(".rlib"))
+            case {"reason": "compiler-artifact"}:
+                msg = "Malformed Cargo compiler-artifact target or filenames"
+                raise ValueError(msg)
     if len(libraries) != 1:
         raise ValueError("Expected one warmup_fixture rlib artifact from Cargo")  # noqa: EM101
     return libraries[0]
@@ -205,8 +212,13 @@ def library_artifact(cargo_output: str) -> Path:
 
 def validate_source(output: Path, source: Path = SCRIPT / "fixtures/warmup") -> dict[str, Any]:
     """Run shared source validation and the independent downstream callback probe."""
-    fingerprints = {path.relative_to(source).as_posix(): digest(path.read_bytes()) for path in sorted(source.rglob("*")) if path.is_file()}
-    source_bytes = sum(path.stat().st_size for path in source.rglob("*") if path.is_file())
+    fingerprints = {}
+    source_bytes = 0
+    for path in sorted(source.rglob("*")):
+        if path.is_file():
+            content = path.read_bytes()
+            fingerprints[path.relative_to(source).as_posix()] = digest(content)
+            source_bytes += len(content)
     target = output / "target"
     toolchain = run(["rustc", "-vV"], source)
     (host,) = (line.removeprefix("host: ") for line in toolchain.splitlines() if line.startswith("host: "))

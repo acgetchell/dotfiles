@@ -9,13 +9,13 @@ import capture_scope
 import pytest
 import review_graph_runtime as runtime
 from review_graph_bootstrap import bootstrap_document
-from review_graph_handoffs import _literal_words, audit_observations, validation_observations
+from review_graph_handoffs import audit_observations, literal_command_words, validation_observations
 from review_graph_plan import plan_from_document
 from review_graph_read_provenance import bind_runtime_reads
 from review_graph_session import runtime_command
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _sparse_plan, _worker_input_document
 from test_support_review_graph_capture import _commit_all, _init_repo
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 
 def test_large_audit_captures_persist_before_compact_receipts(tmp_path: Path) -> None:
@@ -60,7 +60,7 @@ def test_large_audit_captures_persist_before_compact_receipts(tmp_path: Path) ->
 @pytest.mark.parametrize("option", ["separate", "equals"])
 def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_path: Path, option: str) -> None:
 
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     old = tmp_path / "old.capture.json"
     base = runtime_command(Path(capture_scope.__file__), "--repo", str(repository), "--mode", "baseline")
     subprocess.run([*base, "--output", str(old)], check=True, capture_output=True)  # noqa: S603 - framework capture in a fixture.
@@ -96,6 +96,20 @@ def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_
     bound = bind_runtime_reads(audit, {"commands_executed": [observation["capture_command"]]})
     assert bound.commands == (observation["capture_command"],)
     assert dict(bound.inputs)[observation["capture_path"]] == runtime.digest_bytes(Path(observation["capture_path"]).read_bytes())
+    receipt_path = Path(observation["receipt_path"])
+    original_receipt = receipt_path.read_bytes()
+    receipt_path.unlink()
+    receipt_path.write_bytes(original_receipt.replace(b"{", b'{"capture_digest":"conflicting",', 1))
+    with pytest.raises(ValueError, match="duplicate field 'capture_digest'"):
+        bind_runtime_reads(audit, {"commands_executed": [observation["capture_command"]]})
+
+
+def test_protocol_payload_binding_distinguishes_booleans_from_counts(tmp_path: Path) -> None:
+    path = tmp_path / "worker-payload.json"
+    payload = {"nearby_contract_owners": [str(path)], "attempt": 1}
+    path.write_text(json.dumps({**payload, "attempt": True}), encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from the submitted worker payload"):
+        bind_runtime_reads({"repository_root": str(tmp_path / "repository"), "worker_payload_path": str(path)}, payload)
 
 
 def test_invalid_custom_observation_can_be_corrected_before_materialization(tmp_path: Path) -> None:
@@ -145,7 +159,7 @@ def test_literal_argument_decoding_matches_native_shell(argument: str) -> None:
     """Compare literal parsing with actual shell quote removal, not shlex itself."""
     command = "printf '%s' " + argument
     result = subprocess.run(["/bin/bash", "-c", command], check=True, capture_output=True, timeout=30)  # noqa: S603 - fixed literal-only fixture parameters.
-    assert _literal_words(command)[-1].encode() == result.stdout
+    assert literal_command_words(command)[-1].encode() == result.stdout
 
 
 @pytest.mark.parametrize("argument", ["~", "~/source", "name=~/source", "name=one:~/source"])

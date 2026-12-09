@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import review_graph_runtime as runtime
+from review_graph_plan import graph_plan_digest
 from test_support_review_graph import _late_handoff_replan, _prepare_all_fixture_timing, _publish
 from test_support_review_graph_evidence import _compact_audit_payload
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _continuation_fixture
@@ -174,7 +175,7 @@ def test_replacement_rejects_symlinked_history_before_writing(tmp_path: Path) ->
         "requirement_ids": old["dispatch"]["requirement_ids"],
         "reason": request["reason"],
         "source_state": request["source_state"],
-        "previous_plan_digest": runtime._plan_digest(plan),
+        "previous_plan_digest": graph_plan_digest(plan),
         "previous_journal_head": head,
         "invalidated_evidence_id": accepted["evidence"]["evidence_id"],
     }
@@ -220,7 +221,7 @@ def test_saved_replacement_records_reject_malformed_history_and_copy_containers(
     for field, value in malformed_values.items():
         malformed = deepcopy(raw)
         malformed["audit_replacements"][0][field] = value
-        with pytest.raises(ValueError, match=field if field != "replacement_node_ids" else "must be one non-empty line"):
+        with pytest.raises(ValueError, match=field if field != "replacement_node_ids" else "must be nonblank text without a line feed"):
             runtime._graph_plan(malformed)
     for field in ("replacement_node_ids", "preserved_files", "forbidden_artifacts"):
         malformed = deepcopy(raw)

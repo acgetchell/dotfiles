@@ -3,7 +3,6 @@
 import argparse
 import io
 import json
-import shutil
 import statistics
 import subprocess
 import sys
@@ -11,12 +10,14 @@ import tarfile
 import tempfile
 import time
 from contextlib import redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import review_graph_runtime as runtime
-from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes
+from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes, run_git_bytes
+from review_graph_benchmark_evidence import SEED_SUMMARIES, seeded_findings_identity
 from review_graph_independent import CHECK_LABELS, render_independent_payload
 from review_graph_integrity import digest_bytes
 from review_graph_metrics import projected_waves, source_demand
@@ -35,14 +36,17 @@ from review_graph_plan import (
 
 if TYPE_CHECKING:
     import types
+    from collections.abc import Callable
+
+    from review_graph_plan import GraphPlan
 
 RUNTIME_PATH = Path(runtime.__file__).resolve()
 RUNTIME_INPUT_SCHEMA = RUNTIME_PATH.parents[1] / "references/schemas/runtime-operation-inputs-v1.schema.json"
 BASELINE_REF = "da0e045d420a890d53a1e0993a0ecdfee5057c72"
 
 
-def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
-    """Write a mixed Python, tooling, and documentation fixture and return its dispatch plan."""
+def prepare_benchmark_fixture(root: Path, *, scale: int = 1) -> tuple[dict[str, Any], Callable[[], GraphPlan]]:
+    """Prepare the replay document and bind the same planner inputs for repeated measurements."""
     if scale < 1:
         msg = "fixture scale must be positive"
         raise ValueError(msg)
@@ -139,7 +143,8 @@ def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
         overrides=document["routing_overrides"],
         change_target=document["change_target"],
     )
-    plan = plan_graph(
+    build_plan = partial(
+        plan_graph,
         review_requirements_from_routing(catalog, decisions),
         validation_requirements_from_document(document, root),
         synthesis_nodes_from_routing(catalog, decisions),
@@ -149,14 +154,21 @@ def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
         captured_path_line_bounds=tuple(document["captured_path_line_bounds"].items()),
         repository_root=root,
     )
-    return {
-        "plan": json.loads(json.dumps(asdict(plan))),
+    dispatch = {
+        "plan": json.loads(json.dumps(asdict(build_plan()))),
         "source_state": state,
         "repository_root": str(root),
         "authorization": "review-only",
         "state_verification_command": "synthetic-fixture-identity",
         "concurrent_worker_limit": 4,
     }
+    return dispatch, build_plan
+
+
+def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
+    """Write a mixed Python, tooling, and documentation fixture and return its dispatch plan."""
+    dispatch, _build_plan = prepare_benchmark_fixture(root, scale=scale)
+    return dispatch
 
 
 def _snapshot_baseline(skill: Path, ref: str, destination: Path) -> str:
@@ -164,15 +176,14 @@ def _snapshot_baseline(skill: Path, ref: str, destination: Path) -> str:
     if not ref or ref.startswith("-"):
         msg = "baseline-ref must be a nonempty Git revision, not an option"
         raise ValueError(msg)
-    git = shutil.which("git")
-    if git is None:
-        msg = "benchmark comparison requires Git to read the baseline runtime"
-        raise ValueError(msg)
-
+    directory = ("-C", str(skill.resolve()))
     try:
-        commit = run_command_bytes(git, ("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"), cwd=skill).stdout.decode("ascii").strip()
-        archive = run_command_bytes(git, ("archive", "--format=tar", commit, "scripts", "references", ":(exclude)scripts/test_*.py"), cwd=skill).stdout
-    except (ExecutableNotFoundError, OSError, subprocess.SubprocessError) as error:
+        commit = run_git_bytes((*directory, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")).stdout.decode("ascii").strip()
+        archive = run_git_bytes((*directory, "archive", "--format=tar", commit, "scripts", "references", ":(exclude)scripts/test_*.py")).stdout
+    except ExecutableNotFoundError as error:
+        msg = "benchmark comparison requires Git to read the baseline runtime"
+        raise ValueError(msg) from error
+    except (OSError, subprocess.SubprocessError) as error:
         msg = f"cannot read benchmark baseline {ref} from local Git history: {format_exception_diagnostics(error)}"
         raise ValueError(msg) from error
     destination.mkdir()
@@ -466,15 +477,43 @@ def _trial(module: types.ModuleType, document: dict[str, Any], store: Path) -> d
     return manifest
 
 
-def _replay_trial(scripts: Path, fixture: Path, store: Path) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class ReplayTrial:
+    """Retain report metrics alongside the checked values used to compare trials."""
+
+    finding_identity: str
+    materialize_seconds: float
+    total_seconds: float
+    metrics: dict[str, Any]
+
+    @classmethod
+    def parse(cls, raw: object) -> ReplayTrial:
+        """Admit only comparable timings and the four complete fixture findings."""
+        if not isinstance(raw, dict) or not isinstance(metrics := raw.get("metrics"), dict):
+            msg = "benchmark manifest requires a metrics object"
+            raise ValueError(msg)  # noqa: TRY004 - invalid serialized trial data.
+
+        def seconds(key: str) -> float:
+            """Read a finite, positive duration from this trial."""
+            value = metrics.get(key)
+            if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+                raise ValueError(f"benchmark metric {key} must be finite and positive")
+            return float(value)
+
+        return cls(seeded_findings_identity(raw.get("findings")), seconds("materialize_seconds"), seconds("total_seconds"), metrics)
+
+
+def _replay_trial(scripts: Path, fixture: Path, store: Path) -> ReplayTrial:
     """Run the shared trial driver with the selected runtime in its own interpreter."""
+    from review_graph_results import read_json_object  # noqa: PLC0415 - only the coordinator parses current reports, including from older workers.
+
     worker = RUNTIME_PATH.with_name("review_graph_benchmark_worker.py")
     try:
         run_command_bytes(sys.executable, ("-I", "-B", str(worker), str(scripts), str(fixture), str(store)), timeout=None)
     except (ExecutableNotFoundError, OSError, subprocess.SubprocessError) as error:
         msg = f"benchmark trial {store.name} failed: {format_exception_diagnostics(error)}"
         raise ValueError(msg) from error
-    return json.loads((store / "benchmark-manifest.json").read_bytes())
+    return ReplayTrial.parse(read_json_object(store / "benchmark-manifest.json"))
 
 
 def run_benchmark(output: Path, *, baseline_ref: str = BASELINE_REF, repeats: int = 5, scale: int = 20) -> dict[str, Any]:
@@ -489,13 +528,13 @@ def run_benchmark(output: Path, *, baseline_ref: str = BASELINE_REF, repeats: in
     commit = _snapshot_baseline(RUNTIME_PATH.parents[1], baseline_ref, baseline)
     fixture_path = output / "fixture.json"
     fixture_path.write_text(json.dumps(document), encoding="utf-8")
-    trials: dict[str, list[dict[str, Any]]] = {"before": [], "after_": []}
+    trials: dict[str, list[ReplayTrial]] = {"before": [], "after_": []}
     for index in range(repeats):
         # Alternate first execution to reduce warm-cache ordering bias.
         order = [("before", baseline / "scripts"), ("after_", RUNTIME_PATH.parent)]
         for name, scripts in order if index % 2 == 0 else reversed(order):
             trials[name].append(_replay_trial(scripts, fixture_path, output / f"{name}-{index:03d}"))
-        if trials["before"][-1]["findings"] != trials["after_"][-1]["findings"]:
+        if any(samples[-1].finding_identity != trials["before"][0].finding_identity for samples in trials.values()):
             msg = "baseline/current compiled findings differ"
             raise ValueError(msg)
     nodes = document["plan"]["actual_worker_nodes"]
@@ -512,13 +551,13 @@ def run_benchmark(output: Path, *, baseline_ref: str = BASELINE_REF, repeats: in
         "concurrent_worker_limit": 4,
         "projected_waves": projected_waves(nodes, 4),
         "source_demand": source_demand(nodes, Path(document["repository_root"])),
-        "seeded_findings_preserved": len(trials["after_"][0]["findings"]),
+        "seeded_findings_preserved": len(SEED_SUMMARIES),
         "repeats": repeats,
         "results": {
             name.rstrip("_"): {
-                "samples": [trial["metrics"] for trial in samples],
-                "median_materialize_seconds": statistics.median(trial["metrics"]["materialize_seconds"] for trial in samples),
-                "median_total_seconds": statistics.median(trial["metrics"]["total_seconds"] for trial in samples),
+                "samples": [trial.metrics for trial in samples],
+                "median_materialize_seconds": statistics.median(trial.materialize_seconds for trial in samples),
+                "median_total_seconds": statistics.median(trial.total_seconds for trial in samples),
             }
             for name, samples in trials.items()
         },

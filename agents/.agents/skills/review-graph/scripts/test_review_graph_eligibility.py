@@ -18,7 +18,7 @@ from review_graph_read_provenance import bind_runtime_reads
 from review_graph_session import freeze_runtime
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git
 from test_support_review_graph_evidence import _payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 
 def _execute_reads(repository: Path, commands: list[str]) -> None:
@@ -83,7 +83,7 @@ def test_baseline_reports_blockers_before_accepting_and_preserves_only_proved_au
     tmp_path: Path, capsys: pytest.CaptureFixture[str], context: str
 ) -> None:
     """Track evidence and index bytes while exercising the difference between a reported blocker and a reusable audit."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     locks = ("Cargo.lock", "uv.lock")
     for path in locks:
         (repository / path).write_text('version = "1"\n', encoding="utf-8")

@@ -25,14 +25,37 @@ from test_support_review_graph_evidence import (
     _save,
     _validation_payload,
 )
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
+
+
+def _delivery_report(result: dict[str, Any], path: Path) -> dict[str, Any]:
+    """Read the routine report through its ordinary journal-bound entry point."""
+    assert (
+        runtime.main(
+            [
+                "report-delivery",
+                "--input",
+                result["lifecycle_input_path"],
+                "--current-capture",
+                result["capture_path"],
+                "--dispatches",
+                result["dispatches_path"],
+                "--journal",
+                result["journal_path"],
+                "--output",
+                str(path),
+            ]
+        )
+        == 0
+    )
+    return json.loads(path.read_bytes())
 
 
 def _staging_fixture(
     tmp_path: Path, *, independent: bool = False, staging: str = "subset", mode: str = "baseline"
 ) -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Create a real staging transition and return its resume request and earlier audit."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     if staging == "deletion":
         (repository / "LICENSE").unlink()
     if staging == "mixed":
@@ -79,7 +102,7 @@ def _commit_fixture(  # noqa: PLR0915 - complete real-Git execution and handoff 
     tmp_path: Path, *, mode: str = "baseline", git_sensitive_review: bool = False
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
     """Build a commit handoff from a real Git change and its earlier review evidence."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "justfile").write_text("ci:\n    test -f tool.py\n")
     (repository / "review-validation-contracts.json").write_text(
         json.dumps(
@@ -204,7 +227,7 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
     repairs_completed: int = 0,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, Path, dict[str, Any]]:
     """Compile a validator in a real checkout and return its capture and evidence for reuse checks."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path, instructions=instructions)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path, instructions=instructions)
     if readme:
         (repository / "README.md").write_text("# Fixture\n\n\nDescription.\n")
         template["consulted_routers"].append("docs-review-orchestrator")

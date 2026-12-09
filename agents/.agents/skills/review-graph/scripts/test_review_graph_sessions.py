@@ -7,7 +7,7 @@ import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import review_graph_runtime as runtime
@@ -30,14 +30,30 @@ from test_support_review_graph import (
     _worker_input_fixture,
 )
 from test_support_review_graph_evidence import _accept, _compact_independent_payload, _discovery_payload, _payload, _publish_worker_bytes
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _compile_repair_fixture_entry
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry
 from test_support_review_graph_reuse import _audit_request
 from test_support_review_graph_sessions import _cli, _fixture as _starter_fixture, _use_historical_views
 
 
+def test_runtime_reference_rejects_ambiguous_manifest_path(tmp_path: Path) -> None:
+    path = tmp_path / "runtime-reference.json"
+    path.write_text('{"path":"/first","path":"/second","digest":"sha256:' + "a" * 64 + '"}')
+    with pytest.raises(ValueError, match="duplicate field 'path'"):
+        session._read_reference(path)
+
+
+def test_runtime_manifest_requires_parsed_interpreter_and_usable_paths() -> None:
+    digest = "sha256:" + "a" * 64
+    raw: Any = {"path": "/python", "digest": digest, "version": "3.15"}
+    with pytest.raises(TypeError, match="interpreter identity"):
+        session.RuntimeManifest(raw, (("worker.py", digest),))
+    with pytest.raises(ValueError, match="canonical relative path"):
+        session.RuntimeManifest.parse({"format": "review-graph-runtime-v1", "interpreter": raw, "files": {"bad\0name": digest}})
+
+
 def test_bootstrap_freezes_resources_and_recovers_signed_dispatch_publication(tmp_path: Path) -> None:  # noqa: PLR0915 - frozen recovery through capture, publication and final proof.
     """Replace the live schema and catalog after bootstrap to exercise dispatch recovery from frozen resources."""
-    _git, _repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, _repository, template, capture = _baseline_planning_inputs(tmp_path)
     live = tmp_path / "live-skills"
     shutil.copytree(SKILL_ROOT, live, ignore=shutil.ignore_patterns("__pycache__", "test_*.py", "*.pyc"))
     capture_path, input_path, output = tmp_path / "capture.json", tmp_path / "template.json", tmp_path / "bootstrap.json"
@@ -191,7 +207,7 @@ def test_concurrent_freeze_checks_the_winning_runner_context(tmp_path: Path, mon
 
 @pytest.mark.parametrize("portable", ["relative", "token"])
 def test_absolute_reference_failure_leaves_bootstrap_retryable(tmp_path: Path, portable: str) -> None:
-    _git, _repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, _repository, template, capture = _baseline_planning_inputs(tmp_path)
     relative = "rust-invariant-state-transitions/references/standalone-workflow.md"
     source = SKILL_ROOT / relative
     template["routing_overrides"][0]["static_references"] = [str(source)]
@@ -257,7 +273,7 @@ def test_blocked_starter_resume_retains_original_runtime_and_plan(tmp_path: Path
 
 @pytest.mark.parametrize("transition", ["branch", "stage"])
 def test_branch_scope_preserves_source_audits_and_completed_independent_review(tmp_path: Path, transition: str) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "tool.py").write_text("value = 2\n")
     (repository / "state.rs").write_text("pub fn state() { assert!(true); }\n")
     capture = _scope_data(git, repository, "branch", "HEAD", ())
@@ -464,7 +480,7 @@ def test_compact_view_publishes_semantics_and_tampering_blocks_scheduling(tmp_pa
 
 
 def test_routine_independent_waits_for_finished_source_without_semantic_edges(tmp_path: Path) -> None:
-    git, repository, template, capture, _draft = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=True)
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
     lifecycle, entries, dispatches = _materialize(tmp_path, capture, plan)
@@ -525,7 +541,7 @@ def test_unavailable_validation_preserves_source_partition_and_delivery_stays_un
 
 @pytest.mark.parametrize("repair", ["tool-only", "dependencies", "python-selector"])
 def test_preplanned_direct_runner_captures_manifest_repairs_without_changing_runtime(tmp_path: Path, repair: str) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     manifest = repository / "pyproject.toml"
     manifest.write_text('[project]\nname = "consumer"\nversion = "0.1.0"\nrequires-python = ">=3.15"\n[tool.ruff]\nsrc = ["src"]\n')
     (repository / "uv.lock").write_text("version = 1\n")

@@ -1,6 +1,5 @@
 """Bind external instruction and own-protocol reads independently of source paths."""
 
-import json
 import shlex
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -8,9 +7,10 @@ from typing import Any
 
 from review_graph_artifact_read import ArtifactRead, bind_artifact_read
 from review_graph_discovery import SourceDiscovery, bind_discovery
-from review_graph_handoffs import _literal_words
-from review_graph_integrity import digest_bytes
-from review_graph_reads import shell_words, source_read_operands
+from review_graph_handoffs import literal_command_words
+from review_graph_integrity import canonical_json, digest_bytes
+from review_graph_reads import ledger_commands, shell_words, source_read_operands
+from review_graph_results import parse_json_object, read_json_object
 from review_graph_selection import CaptureSelection
 from review_graph_user_instruction import user_read_identity
 
@@ -86,7 +86,7 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
 
     suffix = shlex.quote(observation["capture_path"]) if observation is not None else command[len(prefix) + 3 :]
     try:
-        words = _literal_words(prefix)
+        words = literal_command_words(prefix)
         outputs = shlex.split(suffix)
     except ValueError:
         return None
@@ -96,7 +96,7 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
     if reference := dispatch.get("runtime_snapshot"):
         root = Path(reference["path"]).parent
         executable = command_prefix(dispatch.get("execution_context"))
-        if (origin_path := root / ORIGIN_FILE).is_file() and json.loads(origin_path.read_bytes())["helper_version"] is not None:
+        if (origin_path := root / ORIGIN_FILE).is_file() and read_json_object(origin_path)["helper_version"] is not None:
             executable.extend(("-E", "-s"))
         executable.append(str(root / "skills/review-graph/scripts/capture_scope.py"))
     if words[: len(executable)] != executable:
@@ -108,7 +108,7 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
 
     try:
         file_identity(path)
-        snapshot = source_snapshot(json.loads(Path(path).read_bytes()))
+        snapshot = source_snapshot(read_json_object(Path(path)))
         snapshot.verify()
         if not _capture_arguments_match(words[len(executable) :], snapshot.requested_paths):
             return None
@@ -168,7 +168,7 @@ def _payload_input(path: str, dispatch: dict[str, Any], payload: dict[str, Any])
         raise ValueError(msg)
     digest = file_identity(path)
     content = Path(path).read_bytes()
-    if digest_bytes(content) != digest or json.loads(content) != payload:
+    if digest_bytes(content) != digest or canonical_json(parse_json_object(content)) != canonical_json(payload):
         msg = "protocol payload input differs from the submitted worker payload"
         raise ValueError(msg)
     return {path: digest}
@@ -196,7 +196,7 @@ def _packet_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | Non
     if not packet or not command.lstrip().startswith("jq"):
         return None
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
     except ValueError:
         return None
     if (
@@ -229,7 +229,7 @@ def _operation_inputs(command: str, dispatch: dict[str, Any], payload: dict[str,
                 msg = "protocol capture receipt_path must be a string"
                 raise TypeError(msg)
             inputs[receipt] = file_identity(receipt)
-            if json.loads(Path(receipt).read_bytes()).get("capture_digest") != inputs[output]:
+            if read_json_object(Path(receipt)).get("capture_digest") != inputs[output]:
                 msg = "protocol capture receipt differs from its captured bytes"
                 raise ValueError(msg)
         return inputs, None
@@ -246,7 +246,7 @@ def _protocol_input_bindings(dispatch: dict[str, Any]) -> dict[str, str]:
     contract_path = dispatch.get("worker_payload_persistence", {}).get("input_path")
     if contract_path not in bindings:
         return bindings
-    contract = json.loads(Path(contract_path).read_bytes())
+    contract = read_json_object(Path(contract_path))
     if not (reference := contract.get("compiler_preflight")):
         return bindings  # Historical contracts retain their original narrower policy.
     input_path = reference["worker_input_path"]
@@ -254,7 +254,7 @@ def _protocol_input_bindings(dispatch: dict[str, Any]) -> dict[str, str]:
         msg = "protocol input differs from its bound publication contract"
         raise ValueError(msg)
     content = Path(input_path).read_bytes()
-    entry = json.loads(content)
+    entry = parse_json_object(content)
     canonical_dispatch = entry["dispatch"]
     # The compiler separately verifies metadata transitions and reconciles
     # inherited coverage. Neither rewrites the original publication contract.
@@ -299,7 +299,7 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     artifacts: list[ArtifactRead] = []
     protocol_used = False
     for command in payload.get("commands_executed", []):
-        lines = [line for line in command.split("\n") if line.strip()]
+        lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
         for line in lines:
             if (operation := _operation_inputs(line, dispatch, payload)) is not None:

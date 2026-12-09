@@ -11,12 +11,12 @@ from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git, _set_fixture_routing
 from test_support_review_graph_evidence import _payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 
 def _audit_request(tmp_path: Path, *, large: bool = False, caveat: str = "facts") -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:  # noqa: C901, PLR0915 - complete partitioned audit with explicit policy variants.
     """Capture an actual repository and preserve a fresh, partitioned audit."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     owned = ["LICENSE", "tool.py"]
     if large:
         owned = [f"scientific_model_{index:03d}_numerical_invariants_and_reproducibility.py" for index in range(23)]
@@ -157,11 +157,21 @@ def _compile_args(result: dict[str, Any], entry: dict[str, Any], output: Path) -
     ]
 
 
+def _compile_audit_record(result: dict[str, Any], entry: dict[str, Any], output: Path) -> dict[str, Any]:
+    """Compile the published worker payload through the CLI and reload the verified audit."""
+    assert runtime.main(_compile_args(result, entry, output)) == 0
+    source = runtime._load_evidence_source(entry, require_normalized=True)
+    assert isinstance(source, runtime.LoadedReviewSource)
+    record = source.to_document()
+    assert isinstance(record, dict)
+    return record
+
+
 def _proof_fixture(  # noqa: PLR0915 - complete partitioned audit and repair fixture.
     tmp_path: Path, *, validation_change: str | None = None, stage_after_repair: bool = False, unrelated_paths: int = 1
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Use fresh real proof files; expand the inventory only for the size contract."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     owned = ["pyproject.toml", "tests/tooling/test_adoption.py"]
     (repository / "tests/tooling").mkdir(parents=True)
     (repository / owned[0]).write_text('[project]\nname = "fixture"\nversion = "0.1.0"\n')

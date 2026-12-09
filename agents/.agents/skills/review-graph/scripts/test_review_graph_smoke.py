@@ -57,8 +57,9 @@ def test_main_rejects_empty_timing_receipts(tmp_path: Path, monkeypatch: pytest.
     assert not (output / "smoke.json").exists()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Linux/macOS smoke uses POSIX process groups")
 def test_validation_timeout_stops_the_child_and_retains_interruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name != "posix":
+        pytest.skip("Linux/macOS smoke uses POSIX process groups")
     monkeypatch.setattr(review_graph_smoke, "VALIDATION_TIMEOUT_SECONDS", 2)
     pid_file = tmp_path / "child.pid"
     marker = tmp_path / "child-completed.txt"

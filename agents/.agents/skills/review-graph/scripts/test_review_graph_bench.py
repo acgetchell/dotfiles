@@ -2,13 +2,12 @@
 
 import json
 import shlex
-import shutil
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from review_graph_bench import benchmark_identity, benchmark_recipes, equivalent_recipe
+from research_repo_tools.just_inspect import dry_run
+from review_graph_bench import BenchmarkRecipe, benchmark_identity, benchmark_recipes, equivalent_recipe
 from review_graph_plan import ValidationRequirement
 from review_graph_runtime import _expanded_validation_plan, _late_validation_quality_blockers
 from test_support_review_graph_evidence import _compile_materialized_evidence
@@ -24,6 +23,8 @@ from test_support_review_graph_lifecycle import _late_validation_plan, _late_val
         "cargo --color bench",
         "cargo --help bench",
         "cargo --unknown bench",
+        "cargo bench --bench --features",
+        "cargo bench --features --all-features",
     ],
 )
 def test_non_benchmark_subcommands_and_option_values_are_not_benchmarks(command: str) -> None:
@@ -47,20 +48,27 @@ def test_global_options_preserve_the_actual_benchmark_subcommand(context: str) -
     assert identity.harness_arguments == ("--test",)
 
 
-@pytest.mark.parametrize("attribute", ["[windows]", "[unix]", "[no-cd]", '[working-directory: "bench"]'])
+@pytest.mark.parametrize("attribute", ["[windows]", "[unix]", "[no-cd]", '[working-directory: "bench"]', "[script('sh', '-n')]"])
 def test_unproven_execution_attributes_do_not_require_recipes(tmp_path: Path, attribute: str) -> None:
     (tmp_path / "justfile").write_text(f"set quiet\n{attribute}\n# Recipe context must still be observed.\nbench-interval:\n    cargo bench --bench interval\n")
     assert benchmark_recipes(tmp_path) == {}
 
 
+def test_syntax_check_shebang_cannot_replace_a_benchmark(tmp_path: Path) -> None:
+    command = "cargo bench --bench interval"
+    (tmp_path / "justfile").write_text(f"bench-interval:\n    #!/bin/sh -n\n    {command}\n")
+    requirement = ValidationRequirement("fixtures", ("s", "w", "r"), (command,), (str(tmp_path),), "native", "stable", (), "native", "validator", "serial")
+    assert _late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only") == ()
+
+
 @pytest.mark.parametrize("setting", ["set quiet", "set quiet := true", "set quiet := false", "set quiet # Suppress command echoing."])
 def test_quiet_setting_preserves_recipe_validation(tmp_path: Path, setting: str) -> None:
     command = "cargo bench --bench interval"
-    (tmp_path / "justfile").write_text(f"{setting}\nbench-interval:\n    {command}\n")
+    (tmp_path / "justfile").write_text(f"{setting}\nbench-interval:\n    # Run the benchmark.\n    @{command}\n")
     requested = benchmark_identity(command)
     assert requested is not None
     recipes = benchmark_recipes(tmp_path)
-    assert recipes == {"bench-interval": (command, "")}
+    assert recipes == {"bench-interval": BenchmarkRecipe(command)}
     assert equivalent_recipe(requested, recipes["bench-interval"], "bench-interval") == "just bench-interval"
 
 
@@ -81,17 +89,14 @@ def test_raw_just_forwarding_rejects_arguments_that_need_shell_quoting(tmp_path:
 
 
 def test_forwarding_equivalence_matches_real_just_expansion(tmp_path: Path) -> None:
-    just = shutil.which("just")
-    assert just is not None
     path = tmp_path / "justfile"
     path.write_text("bench-interval *args:\n    cargo bench --bench interval -- {{args}}\n")
     requested = benchmark_identity("cargo bench --bench interval -- --test --sample-size 10")
     assert requested is not None
     equivalent = equivalent_recipe(requested, benchmark_recipes(tmp_path)["bench-interval"], "bench-interval")
     assert equivalent is not None
-    result = subprocess.run(  # noqa: S603 - installed Just only prints the fixed fixture's expansion.
-        [just, "--justfile", str(path), "--dry-run", *shlex.split(equivalent)[1:]], capture_output=True, text=True, check=True
-    )
+    _, recipe, *arguments = shlex.split(equivalent)
+    result = dry_run(tmp_path, recipe, arguments)
     assert benchmark_identity(result.stderr.strip()) == requested
 
 

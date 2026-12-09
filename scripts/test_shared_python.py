@@ -60,24 +60,38 @@ def test_shared_baseline_checks_dotfiles_mirrors_without_repair(tmp_path: Path, 
 
 
 @pytest.mark.parametrize(("recipe", "mode"), [("shared-python-plan", "--dry-run"), ("shared-python-update", "--apply")])
-def test_migration_bootstraps_target_release_outside_old_environment(tmp_path: Path, recipe: str, mode: str) -> None:
+@pytest.mark.parametrize(("target", "adopt_exit"), [(None, 0), ("0.1.7", 0), (None, 23), ("0.1.7", 23), ("0.3.*", 0)])
+def test_migration_bootstraps_target_release_outside_old_environment(tmp_path: Path, recipe: str, mode: str, target: str | None, adopt_exit: int) -> None:
     checkout = tmp_path / "consumer"
     checkout.mkdir()
     shutil.copy2(REPOSITORY / "justfile", checkout)
     shutil.copy2(REPOSITORY / "pyproject.toml", checkout)
+    shutil.copy2(REPOSITORY / "dependency-sources.toml", checkout)
+    (checkout / "scripts").mkdir()
+    shutil.copy2(REPOSITORY / "scripts" / "rrt_release.py", checkout / "scripts")
+    canonical = tomllib.loads((checkout / "dependency-sources.toml").read_text(encoding="utf-8"))["sources"]["tooling"]["version"]
     # A future migration must start even with an obsolete selector and no lock/venv.
     (checkout / ".python-version").write_text("3.13\n", encoding="utf-8")
-    log = tmp_path / "invocation.json"
-    launcher = tmp_path / "uvx"
-    launcher.write_text(
-        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\nPath({str(log)!r}).write_text(json.dumps(sys.argv[1:]))\nraise SystemExit(23)\n",
-        encoding="utf-8",
-    )
-    launcher.chmod(0o755)
+    log = tmp_path / "calls.jsonl"
+    body = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+name, args = Path(sys.argv[0]).name, sys.argv[1:]
+with Path({str(log)!r}).open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps([name, *args]) + "\\n")
+if name == "uvx":
+    sys.exit({adopt_exit})
+if args[:5] == ["run", "--no-project", "python", "scripts/rrt_release.py", "version"]:
+    os.execv(sys.executable, [sys.executable, *args[3:]])
+"""
+    for name in ("uv", "uvx"):
+        launcher = tmp_path / name
+        launcher.write_text(body, encoding="utf-8")
+        launcher.chmod(0o755)
     just = shutil.which("just")
     assert just is not None
     result = subprocess.run(  # noqa: S603 - real recipe with an isolated noninstalling bootstrap stand-in.
-        [just, recipe, "0.1.7"],
+        [just, recipe, *([target] if target is not None else [])],
         cwd=checkout,
         env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
         capture_output=True,
@@ -85,16 +99,31 @@ def test_migration_bootstraps_target_release_outside_old_environment(tmp_path: P
         check=False,
         timeout=30,
     )
-    assert "exit code 23" in result.stderr
-    assert json.loads(log.read_text()) == [
+    lookup = ["uv", "run", "--no-project", "python", "scripts/rrt_release.py", "version", target or ""]
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    if target == "0.3.*":
+        assert result.returncode != 0
+        assert "Invalid RRT release version" in result.stderr
+        assert calls == [lookup]
+        return
+    assert (result.returncode == 0) == (adopt_exit == 0), result.stderr
+    if adopt_exit:
+        assert "exit code 23" in result.stderr
+    adoption = [
+        "uvx",
         "--no-config",
         "--isolated",
         "--managed-python",
         "--from",
-        "research-repo-tools==0.1.7",
+        f"research-repo-tools=={target or canonical}",
         "research-repo-tools",
         "toolchain",
         "adopt",
         mode,
     ]
+    expected = [lookup, adoption]
+    if mode == "--apply" and adopt_exit == 0:
+        sync = ["uv", "run", "--locked", "--only-group", "tooling", "--inexact", "python", "scripts/rrt_release.py", "sync"]
+        expected.append([*sync, *(["--version", target] if target is not None else [])])
+    assert calls == expected
     assert not (checkout / ".venv").exists()

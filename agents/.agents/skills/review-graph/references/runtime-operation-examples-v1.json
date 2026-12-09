@@ -406,6 +406,19 @@
     "node_id": "audit-001",
     "reason": "The accepted audit applied a different specialist checklist; journal invalidation retained."
   },
+  "verify-post-handoff": {
+    "artifact_store": "/tmp/review-verification",
+    "dispatches_path": "/tmp/review/dispatches.json",
+    "journal_path": "/tmp/review/execution.jsonl",
+    "plan": {},
+    "source_state": ["scope", "worktree", "repository"],
+    "previous_capture": {},
+    "new_capture": {},
+    "post_handoff_changes": "After the handoff the maintainer requested two fixes, which were applied before the new capture.",
+    "staging_attribution": "The maintainer staged the fixes.",
+    "verification_request": "The maintainer then asked for verification and a final repository synthesis.",
+    "maintainer_reported_ci": "The maintainer reported that just ci passed after staging."
+  },
   "resume-after-external-source": {
     "artifact_store": "/tmp/review-resume",
     "dispatches_path": "/tmp/review/dispatches.json",

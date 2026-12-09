@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from review_graph_environment import ORIGIN_FILE, REQUIRED_APIS, STANDALONE_HELPER_VERSION, capture_python_origin
 from review_graph_session import freeze_runtime
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 SCRIPTS = Path(__file__).resolve().parent
 VERSION = "0.2.3"
@@ -91,7 +91,14 @@ def _skills(directory: Path) -> Path:
     """Write a probe skill that reports its import origin and the runtime command it resolved."""
     scripts = directory / "review-graph/scripts"
     scripts.mkdir(parents=True)
-    for name in ("review_graph_session.py", "review_graph_environment.py", "review_graph_execution.py"):
+    for name in (
+        "review_graph_session.py",
+        "review_graph_environment.py",
+        "review_graph_execution.py",
+        "review_graph_files.py",
+        "review_graph_results.py",
+        "review_graph_schema.py",
+    ):
         shutil.copyfile(SCRIPTS / name, scripts / name)
     (scripts / "capture_scope.py").write_text(
         "import json\nfrom pathlib import Path\nimport research_repo_tools\n"
@@ -111,6 +118,7 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
     repository.mkdir()
     environment = {key: value for key, value in os.environ.items() if not key.startswith(("UV_", "PYTHON")) and key not in SELECTORS}
     python = _editable(repository, environment)
+    (repository / "dependency-sources.toml").write_text(f'[sources.tooling]\npackage = "research-repo-tools"\nversion = "{VERSION}"\n')
     wheel = _wheel(tmp_path / "wheelhouse")
     skills = _skills(tmp_path / "skills")
     destination = tmp_path / "runtime"
@@ -184,6 +192,10 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
     assert Path(origin["package"]).is_relative_to(Path(origin["prefix"]))
     assert origin["version"] == origin["helper_version"] == VERSION
     frozen_script = destination / "skills/review-graph/scripts/capture_scope.py"
+    for scripts in (skills / "review-graph/scripts", frozen_script.parent):
+        pin = _run([str(python), "-I", "-S", str(scripts / "review_graph_environment.py"), "--print-helper-version"], repository, environment)
+        assert pin.returncode == 0, pin.stderr
+        assert pin.stdout.splitlines() == [STANDALONE_HELPER_VERSION]
     retained = _run([str(helper), "-E", "-s", str(frozen_script)], repository, environment)
     assert retained.returncode == 0, retained.stderr
     output = json.loads(retained.stdout)
@@ -217,6 +229,15 @@ def test_editable_origin_fails_before_freezing(tmp_path: Path) -> None:
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("metadata", [[], {"dir_info": []}, {"dir_info": {"editable": 0}}])
+def test_invalid_installation_metadata_rejected_before_origin_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata: object) -> None:
+    from importlib.metadata import PathDistribution  # noqa: PLC0415 - simulate malformed installed distribution metadata.
+
+    monkeypatch.setattr(PathDistribution, "read_text", lambda _self, _name: json.dumps(metadata))
+    with pytest.raises(TypeError, match=r"direct_url\.json"):
+        capture_python_origin(tmp_path)
+
+
 def test_existing_runtime_cannot_be_relabelled_as_an_isolated_helper(tmp_path: Path) -> None:
     repository, skills, destination = tmp_path / "consumer", _skills(tmp_path / "skills"), tmp_path / "runtime"
     repository.mkdir()
@@ -239,7 +260,7 @@ def test_package_origin_shadowing_is_rejected(tmp_path: Path, monkeypatch: pytes
 
 @pytest.mark.parametrize("wrong_version", [False, True])
 def test_bootstrap_checks_origin_before_fanout_and_preserves_flags(tmp_path: Path, wrong_version: bool) -> None:
-    _git, repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     capture_path, input_path, output = (tmp_path / name for name in ("capture.json", "input.json", "bootstrap.json"))
     capture_path.write_text(json.dumps(capture))
     input_path.write_text(json.dumps(template))
@@ -289,10 +310,11 @@ def test_documented_helper_matches_dependency_policy_and_all_runtime_imports() -
         item for group in ("dev", "tooling") for item in policy["dependency-groups"][group] if isinstance(item, str) and item.startswith("research-repo-tools")
     ]
     assert pins
-    assert all(pin.endswith("==" + version("research-repo-tools")) for pin in pins)
+    assert version("research-repo-tools") == STANDALONE_HELPER_VERSION
+    assert all(pin.endswith("==" + STANDALONE_HELPER_VERSION) for pin in pins)
     guide = (SCRIPTS.parent / "references/python-environment.md").read_text()
-    assert set(re.findall(r"research-repo-tools==([\d.]+)", guide)) == {STANDALONE_HELPER_VERSION}
-    assert set(re.findall(r"--helper-version ([\d.]+)", guide)) == {STANDALONE_HELPER_VERSION}
+    assert set(re.findall(r"research-repo-tools==([^\s`'\"\\]+)", guide)) == {"$RRT_VERSION"}
+    assert set(re.findall(r"--helper-version ([^\s\\]+)", guide)) == {'"$RRT_VERSION"'}
     for path in SCRIPTS.glob("*.py"):
         if path.name.startswith("test"):
             continue
@@ -311,7 +333,7 @@ def _assert_markdown_pin(python: Path, repository: Path, environment: dict[str, 
         "--repository",
         str(repository),
         "--helper-version",
-        version("research-repo-tools"),
+        STANDALONE_HELPER_VERSION,
         "--markdown-version",
     ]
     wrong = _run([*probe, "0.0.0"], repository, environment)
@@ -326,7 +348,7 @@ def _assert_markdown_pin(python: Path, repository: Path, environment: dict[str, 
 @pytest.mark.parametrize("supported", [True, False])
 def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path: Path, supported: bool) -> None:
     """Install the documented registry package from the cache populated by locked setup."""
-    _git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     uv = shutil.which("uv")
     assert uv is not None
     cache = os.environ.get("UV_CACHE_DIR")
@@ -379,7 +401,7 @@ def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path:
             "-s",
             str(SCRIPTS / "review_graph_bootstrap.py"),
             "--helper-version",
-            version("research-repo-tools"),
+            STANDALONE_HELPER_VERSION,
             "--capture",
             str(capture),
             "--input",
@@ -393,7 +415,7 @@ def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path:
     assert result.returncode == 0, result.stderr
     bundle = json.loads(output.read_bytes())
     origin = json.loads((Path(bundle["runtime_snapshot"]["path"]).parent / ORIGIN_FILE).read_bytes())
-    assert origin["version"] == version("research-repo-tools")
+    assert origin["version"] == STANDALONE_HELPER_VERSION
     assert origin["executable"] == str(python)
     dispatched = _run(json.loads(result.stdout)["next_command"], repository, environment)
     assert dispatched.returncode == 0, dispatched.stderr

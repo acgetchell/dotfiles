@@ -19,6 +19,7 @@ from capture_scope import _scope_data
 from research_repo_tools.archives import ArchiveLimits
 from research_repo_tools.process import run_command_bytes
 from review_graph_artifact_read import (
+    REMOVED_DISPLAY_BYTES,
     ArtifactRead,
     _archive_members,
     _cargo_manifest,
@@ -44,7 +45,7 @@ from review_graph_views import execution_view_bytes
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _json_plan, _run_test_git
 from test_support_review_graph_evidence import _accept, _payload
 from test_support_review_graph_handoffs import _staging_fixture
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _baseline_repository
 
 
 def _archive(path: Path, member: str, content: bytes) -> None:
@@ -67,7 +68,7 @@ def _dispatch(tmp_path: Path, capture: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_archive_and_removed_blob_bind_distinct_source_inputs(tmp_path: Path) -> None:
-    git, root, _template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     (root / "tool.py").unlink()
     _archive(root / "run.tar.gz", "study.csv", b"1,2\n")
     capture = _scope_data(git, root, "branch", "HEAD", ())
@@ -96,11 +97,30 @@ def test_archive_and_removed_blob_bind_distinct_source_inputs(tmp_path: Path) ->
         assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join([*prefix, *tail])]}).commands
 
 
+@pytest.mark.parametrize(("shape", "message"), [("pairs", "root must be a JSON object"), ("duplicate", "duplicate field 'head'")])
+def test_artifact_cli_and_compiler_require_canonical_capture_objects(tmp_path: Path, shape: str, message: str) -> None:
+    git, root = _baseline_repository(tmp_path)
+    (root / "tool.py").unlink()
+    capture = _scope_data(git, root, "branch", "HEAD", ())
+    dispatch = _dispatch(tmp_path, capture)
+    prefix = artifact_command(dispatch)
+    command = [*prefix, "removed-blob", "tool.py"]
+    assert run_command_bytes(command[0], command[1:]).returncode == 0
+    assert bind_artifact_read(shlex.join(command), dispatch) is not None
+    malformed = json.dumps(list(capture.items())) if shape == "pairs" else '{"head": "duplicate",' + json.dumps(capture)[1:]
+    Path(prefix[-3]).write_text(malformed)
+    result = run_command_bytes(command[0], command[1:], check=False)
+    assert result.returncode == 2
+    assert not result.stdout
+    assert message in result.stderr.decode()
+    assert bind_artifact_read(shlex.join(command), dispatch) is None
+
+
 @pytest.mark.parametrize("mode", ["staged", "branch"])
 def test_listing_budget_is_inclusive_and_shared_by_cli_and_compiler(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
 ) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     path = root / "study.tgz"
     with tarfile.open(path, "w:gz") as archive:
         for name in ("report.csv", "notes.txt"):
@@ -130,7 +150,7 @@ def test_listing_budget_is_inclusive_and_shared_by_cli_and_compiler(
 
 
 def test_staged_archive_capture_and_read_use_the_selected_git_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     path = root / "study.tgz"
     _archive(path, "report", b"results")
     _run_test_git(git, "-C", str(root), "add", path.name)
@@ -183,7 +203,9 @@ def test_materialized_readers_use_the_verified_post_staging_capture(tmp_path: Pa
             "artifact_store": str(tmp_path / "after-staging"),
         }
     )
-    dispatch = next(entry["dispatch"] for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "audit")
+    entry = next(entry for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "audit")
+    dispatch = entry["dispatch"]
+    assert "truncated:true" in json.loads(Path(entry["worker_execution_path"]).read_bytes())["instructions"]
     Path(dispatch["audit_observations"]["before"]["capture_path"]).write_text(json.dumps(current))
     assert dispatch["source_state"] == list(source_snapshot(origin).source_state)
     discovery = dispatch["source_discovery"]["command"]
@@ -226,7 +248,7 @@ def test_cargo_manifest_requires_a_semantic_version(tmp_path: Path, version: int
 
 
 def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> None:
-    git, root, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, root, template, _capture = _baseline_planning_inputs(tmp_path)
     manifest = tmp_path / "registry/src/fixture/getrandom-0.4.4/Cargo.toml"
     manifest.parent.mkdir(parents=True)
     manifest.write_bytes(b'[package]\nname = "getrandom"\nversion = "0.4.4"\nrust-version = "1.85"\n')
@@ -306,7 +328,7 @@ def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> No
 
 
 def test_branch_deletion_preserves_mixed_content_and_scope_counts(tmp_path: Path) -> None:
-    git, root, _template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     implementation = root / "src/lib.rs"
     implementation.parent.mkdir()
     implementation.write_text("pub fn state() {}\n")
@@ -353,7 +375,7 @@ def test_packet_queries_require_the_original_dispatch_owned_input(tmp_path: Path
 
 
 def test_staged_archive_cli_and_replay_read_only_the_captured_index(tmp_path: Path) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     archive = root / "-run.tar"
     _archive(archive, "staged.csv", b"staged")
     _run_test_git(git, "-C", str(root), "add", "--", archive.name)
@@ -368,13 +390,33 @@ def test_staged_archive_cli_and_replay_read_only_the_captured_index(tmp_path: Pa
         assert len(receipts) == 1
         assert receipts[0].identity == result["proof"]["identity"]
     _run_test_git(git, "-C", str(root), "add", "--", archive.name)
-    assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
+    assert run_command_bytes(command[0], command[1:], check=False).returncode == 2
+    assert bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts == receipts
+    with pytest.raises(ValueError, match="artifact read differs"):
+        receipts[0].verify_source(source_snapshot(_scope_data(git, root, "staged", None, ())))
 
 
-def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_file(tmp_path: Path) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+def test_removed_blob_cli_preserves_git_diagnostic(tmp_path: Path) -> None:
+    git, root = _baseline_repository(tmp_path)
+    oid = run_command_bytes(git, ("rev-parse", "HEAD:tool.py"), cwd=root).stdout.decode().strip()
+    _run_test_git(git, "-C", str(root), "rm", "--", "tool.py")
+    dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, ()))
+    command = [*artifact_command(dispatch), "removed-blob", "--", "tool.py"]
+    (root / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+    failed_git = run_command_bytes(git, ("cat-file", "blob", oid), cwd=root, check=False)
+    result = run_command_bytes(command[0], command[1:], check=False)
+    assert failed_git.returncode != 0
+    assert failed_git.stderr.strip()
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert failed_git.stderr.strip() in result.stderr
+
+
+@pytest.mark.parametrize("size", [8, REMOVED_DISPLAY_BYTES, REMOVED_DISPLAY_BYTES + 1])
+def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+    git, root = _baseline_repository(tmp_path)
     image = root / "-image.bin"
-    original = b"\x89PNG\r\n\xff\x00"
+    original = (b"\x89PNG\r\n\xff\x00" * ((size + 7) // 8))[:size]
     image.write_bytes(original)
     _run_test_git(git, "-C", str(root), "add", "--", image.name)
     _run_test_git(git, "-C", str(root), "commit", "-m", "binary input")
@@ -384,21 +426,37 @@ def test_staged_removed_binary_retains_original_bytes_with_a_recreated_working_f
     command = [*artifact_command(dispatch), "removed-blob", "--", image.name]
     result = json.loads(run_command_bytes(command[0], command[1:]).stdout)
     assert result["result"]["encoding"] == "base64"
-    assert base64.b64decode(result["result"]["data"], validate=True) == original
+    assert base64.b64decode(result["result"]["data"], validate=True) == original[:REMOVED_DISPLAY_BYTES]
+    if size > REMOVED_DISPLAY_BYTES:
+        assert result["result"]["total_bytes"] == size
+        assert result["result"]["truncated"] is True
+    else:
+        assert "truncated" not in result["result"]
+    monkeypatch.setattr("review_graph_artifact_read.base64.b64encode", lambda *_args: pytest.fail("compiler replay encoded blob contents for display"))
     receipts = bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(command)]}).artifacts
     assert [proof.identity for proof in receipts] == [regular_file_fingerprint(image.name, original)]
-    capture = source_snapshot(_scope_data(git, root, "staged", None, ()))
+    capture = source_snapshot(json.loads(Path(command[command.index("--capture") + 1]).read_bytes()))
     (proof,) = receipts
+    assert proof.comparison == capture.head
     proof.verify_source(capture)
     changed_identity = regular_file_fingerprint(image.name, b"unrelated Git blob")
     altered = ArtifactRead.parse({**asdict(proof), "identity": changed_identity})
     with pytest.raises(ValueError, match="removed file or its comparison changed"):
         altered.verify_source(capture)
+    if size > REMOVED_DISPLAY_BYTES:
+
+        def corrupt_suffix(_root: Path, _entry: object, spool: Any) -> None:
+            spool.write(original[:-1] + bytes([original[-1] ^ 1]))
+
+        monkeypatch.setattr("review_graph_artifact_read._write_git_blob", corrupt_suffix)
+        with pytest.raises(ValueError, match="artifact bytes differ"):
+            inspect_artifact(str(dispatch["audit_observations"]["before"]["capture_path"]), ",".join(capture.source_state), "removed-blob", image.name)
+        assert bind_artifact_read(shlex.join(command), dispatch) is None
 
 
 @pytest.mark.parametrize("base_kind", ["absent", "directory", "symlink", "regular"])
 def test_removed_blob_selects_first_regular_comparison(tmp_path: Path, base_kind: str) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     added = root / "added.py"
     if base_kind == "directory":
         added.mkdir()
@@ -428,7 +486,7 @@ def test_removed_blob_selects_first_regular_comparison(tmp_path: Path, base_kind
 
 
 def test_staged_archive_reuse_verifies_the_entry_in_each_original_capture(tmp_path: Path) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     archive = root / "evidence.tgz"
     _archive(archive, "original", b"first")
     (root / "other").write_text("pending")
@@ -443,7 +501,8 @@ def test_staged_archive_reuse_verifies_the_entry_in_each_original_capture(tmp_pa
     origin = source_snapshot(before)
     target = source_snapshot(_scope_data(git, root, "staged", None, (archive.name,)))
     assert origin.index_fingerprint != target.index_fingerprint
-    assert bind_artifact_read(shlex.join(command), dispatch) is None
+    assert bind_artifact_read(shlex.join(command), dispatch) == bound
+    assert run_command_bytes(command[0], command[1:], check=False).returncode == 2
     assert origin.scope_fingerprint == target.scope_fingerprint
     ExternalMetadataTransition(origin, target).verify()
     _archive(archive, "changed", b"second")
@@ -473,7 +532,7 @@ def test_scope_counts_deleted_and_specialist_reviewed_cpp_sources() -> None:
 
 @pytest.mark.parametrize("codec", ["xz", "zst"])
 def test_damaged_compressed_member_fails_through_cli_and_binding(tmp_path: Path, codec: str) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     archive = root / f"evidence.tar.{codec}"
     if codec == "xz":
         lzma = pytest.importorskip("lzma")
@@ -511,7 +570,7 @@ def test_damaged_compressed_member_fails_through_cli_and_binding(tmp_path: Path,
 
 @pytest.mark.parametrize("codec", ["bz2", "lzma"])
 def test_listing_verifies_all_compressed_streams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], codec: str) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     library = pytest.importorskip(codec)
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w") as archive:
@@ -550,7 +609,7 @@ def test_listing_verifies_all_compressed_streams(tmp_path: Path, monkeypatch: py
 
 
 def test_archive_cli_and_replay_agree_on_negative_numeric_names(tmp_path: Path) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     _archive(root / "-1", "data", b"x")
     dispatch = _dispatch(tmp_path, _scope_data(git, root, "branch", "HEAD", ()))
     prefix = artifact_command(dispatch)
@@ -562,7 +621,7 @@ def test_archive_cli_and_replay_agree_on_negative_numeric_names(tmp_path: Path) 
 
 
 def test_listing_checks_the_gzip_trailer_after_tar_padding(tmp_path: Path) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     path = root / "padded.tgz"
     tar = io.BytesIO()
     with tarfile.open(fileobj=tar, mode="w") as archive:
@@ -580,7 +639,7 @@ def test_listing_checks_the_gzip_trailer_after_tar_padding(tmp_path: Path) -> No
 
 @pytest.mark.parametrize("damage", ["checksum", "zeroed-header"])
 def test_listing_rejects_a_corrupt_second_header(tmp_path: Path, damage: str) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     path = root / "two.tar"
     with tarfile.open(path, "w") as archive:
         archive.addfile(tarfile.TarInfo("first"))
@@ -602,7 +661,7 @@ def test_listing_rejects_a_corrupt_second_header(tmp_path: Path, damage: str) ->
 
 
 def test_git_timeout_is_an_unbound_read_and_a_cli_diagnostic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     _archive(root / "input.tar.gz", "data", b"x")
     _run_test_git(git, "-C", str(root), "add", "input.tar.gz")
     dispatch = _dispatch(tmp_path, _scope_data(git, root, "staged", None, ()))
@@ -638,11 +697,27 @@ def test_saved_artifact_proofs_require_their_operation_fields(invalid: dict[str,
         ArtifactRead.parse({**asdict(proof), **invalid})
 
 
-@pytest.mark.parametrize("error", [TimeoutExpired("git", 30), RuntimeError("git comparison failed")])
-def test_failed_comparison_rechecks_only_the_dependent_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
-    (root / "tool.py").unlink()
-    capture = _scope_data(git, root, "branch", "HEAD", ())
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        ("branch", TimeoutExpired("git", 30)),
+        ("branch", RuntimeError("git comparison failed")),
+        ("staged", TimeoutExpired("git", 30)),
+        ("staged", RuntimeError("git index failed")),
+        ("staged", None),
+    ],
+)
+def test_failed_comparison_rechecks_only_the_dependent_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, error: Exception | None) -> None:
+    git, root = _baseline_repository(tmp_path)
+    if mode == "branch":
+        (root / "tool.py").unlink()
+    else:
+        _run_test_git(git, "-C", str(root), "rm", "tool.py")
+    capture = _scope_data(git, root, mode, "HEAD" if mode == "branch" else None, ())
+    if mode == "staged":
+        # Historical producers hashed the snapshot before retained index records were introduced.
+        del capture["staged_index_base64"]
+        capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
     command = artifact_command(_dispatch(tmp_path, capture))
     proof, _, _ = inspect_artifact(command[-3], command[-1], "removed-blob", "tool.py")
     owned = ("state.rs", "LICENSE")
@@ -661,16 +736,18 @@ def test_failed_comparison_rechecks_only_the_dependent_unit(tmp_path: Path, monk
     transition = AuditReuseTransition("audit", snapshot.source_state, snapshot.source_state, "", "", "", ())
 
     def fail_lookup(*_args: object) -> bytes:
+        if error is None:
+            return b"mismatched index records"
         raise error
 
     monkeypatch.setattr("review_graph_artifact_read._git_bytes", fail_lookup)
     decisions = coverage_decisions({"findings": [], "coverage_units": units}, snapshot, snapshot, inputs, transition)
     assert [unit["disposition"] for unit in decisions] == ["recheck", "reused"]
-    assert str(error) in decisions[0]["reason"]
+    assert (str(error) if error is not None else "index no longer matches") in decisions[0]["reason"]
 
 
 def test_external_manifest_unit_keeps_the_lock_proof(tmp_path: Path) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     lock = root / "Cargo.lock"
     lock.write_text('[[package]]\nname = "fixture"\nversion = "1.0.0"\n')
     manifest = tmp_path / "registry/fixture-1.0.0/Cargo.toml"
@@ -703,7 +780,7 @@ def test_external_manifest_unit_keeps_the_lock_proof(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("assigned", [True, False])
 def test_archive_dependency_rechecks_only_its_coverage_units(tmp_path: Path, *, assigned: bool) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     archive = root / "data.tar.gz"
     _archive(archive, "first", b"first")
     capture = _scope_data(git, root, "baseline", None, ())
@@ -753,7 +830,7 @@ def test_archive_dependency_rechecks_only_its_coverage_units(tmp_path: Path, *, 
 
 
 def test_continued_audit_preserves_an_unassigned_archive_dependency(tmp_path: Path) -> None:
-    git, root, *_ = _baseline_mutation_fixture(tmp_path)
+    git, root = _baseline_repository(tmp_path)
     archive = root / "data.tar.gz"
     _archive(archive, "first", b"first")
     capture = _scope_data(git, root, "baseline", None, ())

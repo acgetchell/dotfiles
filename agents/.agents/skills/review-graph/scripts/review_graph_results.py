@@ -5,9 +5,12 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from review_graph_schema import SchemaValidationError, require_schema_definition
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 OUTCOME_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "review-outcome-v1.schema.json"
 
@@ -132,8 +135,8 @@ def _reject_nonfinite(value: object) -> None:
             pending.extend((child, f"{path}.{key}" if key.isidentifier() else f"{path}[{json.dumps(key)}]") for key, child in item.items())
 
 
-def parse_json_object(content: str | bytes) -> dict[str, Any]:
-    """Decode transport strictly; callers then apply their schema and domain parser."""
+def parse_json_value(content: str | bytes) -> object:
+    """Decode transport strictly, including legacy reports that have an array root."""
     nonfinite = False
 
     def number(raw: str) -> float:
@@ -149,8 +152,28 @@ def parse_json_object(content: str | bytes) -> dict[str, Any]:
         raise
     except (ValueError, RecursionError, UnicodeError) as error:
         raise EvaluationBoundaryError(RejectionKind.MALFORMED_INPUT, str(error)) from error
-    if not isinstance(value, dict):
-        raise EvaluationBoundaryError(RejectionKind.MALFORMED_INPUT, "input root must be a JSON object")
     if nonfinite:
         _reject_nonfinite(value)
     return value
+
+
+def object_records(item: Mapping[str, Any], name: str) -> tuple[dict[str, Any], ...]:
+    """Read an ordered list of objects, defaulting an absent collection to an empty tuple."""
+    value = item.get(name, [])
+    if not isinstance(value, list) or any(not isinstance(entry, dict) for entry in value):
+        msg = f"{name} must be a list of objects"
+        raise ValueError(msg)
+    return tuple(value)
+
+
+def parse_json_object(content: str | bytes) -> dict[str, Any]:
+    """Require an object at the root of a strictly decoded JSON document."""
+    value = parse_json_value(content)
+    if not isinstance(value, dict):
+        raise EvaluationBoundaryError(RejectionKind.MALFORMED_INPUT, "input root must be a JSON object")
+    return value
+
+
+def read_json_object(path: Path) -> dict[str, Any]:
+    """Read a strict JSON object from the original file bytes."""
+    return parse_json_object(path.read_bytes())

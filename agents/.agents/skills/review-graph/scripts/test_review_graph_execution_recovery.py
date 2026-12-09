@@ -395,3 +395,18 @@ def test_permissions_are_explicit_and_preflight_cannot_drop_them(tmp_path: Path)
 def test_invalid_permission_declarations_are_rejected(features: list[str]) -> None:
     with pytest.raises(ValueError, match="executor-permissions"):
         executor_permissions(features)
+
+
+def test_restored_recovery_requires_a_bound_attempt_of_the_recorded_kind(tmp_path: Path) -> None:
+    request, args, _failed, _successful = _fixture(tmp_path)
+    lifecycle, _retry_args = _continuation(recover_validation_execution(request, args))
+    saved = lifecycle["plan"]["validation_recoveries"][0]
+    for changed, expected in (
+        ({"checks_started": "false"}, "checks_started"),
+        ({"failure_kind": "unsupported"}, "failure_kind"),
+        ({"failure_evidence": {}}, "failure_evidence"),
+        ({"attempt_id": "validation-recovery:other"}, "attempt_id"),
+        ({"preserved_files": []}, "retained lifecycle"),
+    ):
+        with pytest.raises((ValueError, TypeError), match=expected):
+            _graph_plan({**lifecycle["plan"], "validation_recoveries": [{**saved, **changed}]})

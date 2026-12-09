@@ -203,6 +203,12 @@ def test_tampered_write_review_cannot_be_replaced_by_publication(dispatch_set: d
     assert Path(entry["worker_payload_path"]).read_bytes() == content
 
 
+@pytest.mark.parametrize("mode", ["fix", "revalidation"])
+def test_non_audit_schema_omits_coverage_submissions(mode: str) -> None:
+    schema = runtime._schema_reference(runtime._REVIEW_PAYLOAD_SCHEMA)
+    assert not runtime._review_schema_for_coverage(schema, mode, None)["optional_shapes"]
+
+
 def test_optional_coverage_shape_publishes_and_compiles_first_attempt(dispatch_set: dict[str, Any]) -> None:
     materialized = dispatch_set
     entry = next(item for item in materialized["dispatches"] if item["dispatch"].get("mode") == "audit")
@@ -396,6 +402,46 @@ def _synthesis_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], 
     merged.update(owner="; ".join(need["owner"] for need in needs), reason="; ".join(need["reason"] for need in needs))
     payload["validation_requirements"] = [merged]
     return entry, bundle, payload
+
+
+def test_synthesis_publication_reports_the_single_line_rationale_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entry, bundle, payload = _synthesis_fixture(tmp_path)
+    capsys.readouterr()
+    shapes = entry["dispatch"]["payload_schema"]["required_shape"]["validation_requirements"][0]["oneOf"]
+    assert all(shape["reason"] == shape["expected_evidence"] == "one nonblank line" for shape in shapes)
+    inherited = [need for record in bundle["records"] for need in record.get("validation_requirements", [])]
+    requirement = payload["validation_requirements"][0]
+    full = {key: value for key, value in requirement.items() if key != "planned_validation_digest"}
+    full.update(commands=["printf 'first\nsecond'"], working_directory=".", environment="native", dependency_policy="stop-on-failure")
+    runtime.require_schema({**payload, "validation_requirements": [full]}, runtime._SYNTHESIS_PAYLOAD_SCHEMA)
+    assert runtime._validation_records({"validation_requirements": [full]}) == ((full["requirement_id"], full),)
+    for variant in (requirement, full):
+        invalid = {**variant, **{field: "\n".join(need[field] for need in inherited) for field in ("reason", "expected_evidence")}}
+        assert _publish_cli(entry, json.dumps({**payload, "validation_requirements": [invalid]}).encode(), monkeypatch) == 2
+        error = json.loads(capsys.readouterr().err)
+        assert error["rejection"]["kind"] == "malformed-input"
+        assert {item["path"] for item in error["diagnostics"]} == {"$.validation_requirements[0].reason", "$.validation_requirements[0].expected_evidence"}
+        assert not Path(entry["worker_payload_path"]).exists()
+    _publish(entry, payload)
+
+
+@pytest.mark.parametrize("separator", ["\r", "\n", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_rationale_rejects_embedded_and_trailing_line_separators(separator: str) -> None:
+    requirement = {
+        "requirement_id": "checks",
+        "planned_validation_digest": "sha256:" + "0" * 64,
+        "owner": "reviewer",
+        "reason": "Run checks",
+        "expected_evidence": "Passing checks",
+    }
+    for value in (f"first{separator}second", f"first{separator}"):
+        with pytest.raises(ValueError, match="one nonblank line"):
+            runtime.require_schema_definition(value, runtime._SYNTHESIS_PAYLOAD_SCHEMA, "rationaleLine")
+        for field in ("reason", "expected_evidence"):
+            with pytest.raises(ValueError, match=f"{field} must be one non-empty line"):
+                runtime._validation_records({"validation_requirements": [{**requirement, field: value}]})
 
 
 def test_shared_validator_and_inherited_needs_publish_once(tmp_path: Path) -> None:

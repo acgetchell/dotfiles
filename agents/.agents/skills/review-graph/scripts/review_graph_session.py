@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from review_graph_environment import ORIGIN_FILE, capture_python_origin, check_retained_origin, verify_helper_environment
-from review_graph_execution import CONTEXT_FILE, capture_execution_context, command_prefix, verify_execution_context
+from review_graph_execution import CONTEXT_FILE, capture_execution_context, command_prefix, interpreter_identity, verify_execution_context
+from review_graph_files import require_coordinator_host
+from review_graph_results import parse_json_object, read_json_object
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -112,13 +114,23 @@ class RuntimeManifest:
 
     def __post_init__(self) -> None:
         """Reject invalid identities and traversal before resource reads/writes."""
+        if not isinstance(self.interpreter, InterpreterIdentity):
+            msg = "runtime manifest requires a parsed interpreter identity"
+            raise TypeError(msg)
         _require_inventory(self.files)
         if not self.files or len({path for path, _digest in self.files}) != len(self.files):
             msg = "runtime manifest requires a nonempty unique inventory"
             raise ValueError(msg)
         for relative, digest in self.files:
             path = Path(relative)
-            if path.is_absolute() or path.as_posix() != relative or not path.parts or set(path.parts) & {"..", "."} or relative in {_MANIFEST, _REFERENCE}:
+            if (
+                "\0" in relative
+                or path.is_absolute()
+                or path.as_posix() != relative
+                or not path.parts
+                or ".." in path.parts
+                or relative in {_MANIFEST, _REFERENCE}
+            ):
                 msg = f"runtime manifest resource must be a canonical relative path: {relative}"
                 raise ValueError(msg)
             _digest_value(digest)
@@ -167,15 +179,9 @@ def _files(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in _resource_paths(root)}
 
 
-def _interpreter() -> InterpreterIdentity:
-    """Identify the running interpreter by its resolved executable, file digest, and Python version."""
-    executable = Path(sys.executable).resolve()
-    return InterpreterIdentity(str(executable), _digest(executable.read_bytes()), sys.version)
-
-
 def _read_reference(path: Path) -> RuntimeReference:
     """Read the saved JSON reference and parse it before using the snapshot path."""
-    return RuntimeReference.parse(json.loads(path.read_bytes()))
+    return RuntimeReference.parse(read_json_object(path))
 
 
 def verify_snapshot(reference: object) -> RuntimeManifest:
@@ -186,8 +192,8 @@ def verify_snapshot(reference: object) -> RuntimeManifest:
     if _digest(content) != parsed.digest:
         msg = "frozen runtime manifest digest changed"
         raise ValueError(msg)
-    manifest = RuntimeManifest.parse(json.loads(content))
-    if manifest.interpreter != _interpreter():
+    manifest = RuntimeManifest.parse(parse_json_object(content))
+    if manifest.interpreter != InterpreterIdentity.parse(interpreter_identity()):
         msg = "frozen runtime requires its original Python interpreter and version"
         raise ValueError(msg)
     root = path.parent
@@ -201,16 +207,16 @@ def verify_snapshot(reference: object) -> RuntimeManifest:
         msg = "frozen runtime resource inventory changed"
         raise ValueError(msg)
     if (root / CONTEXT_FILE).is_file():
-        verify_execution_context(json.loads((root / CONTEXT_FILE).read_bytes()))
+        verify_execution_context(read_json_object(root / CONTEXT_FILE))
     if (root / ORIGIN_FILE).is_file():
-        verify_helper_environment(json.loads((root / ORIGIN_FILE).read_bytes()))
+        verify_helper_environment(read_json_object(root / ORIGIN_FILE))
     return manifest
 
 
 def _check_retained_context(destination: Path, execution_context: dict[str, object] | None) -> None:
     """Reject a retry whose supplied execution context differs from the retained runner configuration."""
     retained = destination / CONTEXT_FILE
-    if execution_context is not None and (not retained.is_file() or json.loads(retained.read_bytes()) != execution_context):
+    if execution_context is not None and (not retained.is_file() or read_json_object(retained) != execution_context):
         msg = "frozen runtime Python runner cannot change on retry"
         raise ValueError(msg)
 
@@ -256,7 +262,7 @@ def freeze_runtime(  # noqa: PLR0913 - optional operator bindings are independen
     if skills != _files(root) or support != _files(dependency) or origin != capture_python_origin(repository, helper_version):
         msg = "runtime resources changed during capture; retry startup"
         raise ValueError(msg)
-    manifest = RuntimeManifest(_interpreter(), tuple(sorted((path, _digest(data)) for path, data in content.items())))
+    manifest = RuntimeManifest(InterpreterIdentity.parse(interpreter_identity()), tuple(sorted((path, _digest(data)) for path, data in content.items())))
     manifest_bytes = (json.dumps(manifest.as_raw(), sort_keys=True, indent=2) + "\n").encode()
     reference = RuntimeReference(destination / _MANIFEST, _digest(manifest_bytes))
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -291,7 +297,7 @@ def verify_current_snapshot() -> dict[str, str] | None:
         verify_snapshot(reference)
         _VERIFIED.add(root)
     context_path = root / CONTEXT_FILE
-    if context_path.is_file() and Path.cwd().resolve() != Path(json.loads(context_path.read_bytes())["working_directory"]):
+    if context_path.is_file() and Path.cwd().resolve() != Path(read_json_object(context_path)["working_directory"]):
         msg = "run frozen helpers from the retained Python runner working_directory"
         raise ValueError(msg)
     sys.dont_write_bytecode = True
@@ -309,12 +315,12 @@ def current_execution_context() -> dict[str, Any] | None:
     if _digest(manifest_bytes) != reference.digest:
         msg = "frozen runtime manifest digest changed"
         raise ValueError(msg)
-    manifest = RuntimeManifest.parse(json.loads(manifest_bytes))
+    manifest = RuntimeManifest.parse(parse_json_object(manifest_bytes))
     content = path.read_bytes()
     if _digest(content) != dict(manifest.files)[CONTEXT_FILE]:
         msg = "frozen Python runner context changed during acquisition"
         raise ValueError(msg)
-    context = json.loads(content)
+    context = parse_json_object(content)
     verify_execution_context(context)
     return context
 
@@ -323,7 +329,7 @@ def runtime_command(script: Path, *arguments: str) -> list[str]:
     """Use the retained repository runner for exact graph helper arguments."""
     prefix = command_prefix(current_execution_context())
     origin_path = _SCRIPT_ROOT.parents[2] / ORIGIN_FILE
-    if origin_path.is_file() and json.loads(origin_path.read_bytes())["helper_version"] is not None:
+    if origin_path.is_file() and read_json_object(origin_path)["helper_version"] is not None:
         prefix.extend(("-E", "-s"))
     reference_path = _SCRIPT_ROOT.parents[2] / _REFERENCE
     if script.name == "run_timed.py" and reference_path.is_file():
@@ -335,8 +341,8 @@ def _check_resumed_runner(reference: RuntimeReference, runner_path: Path | None)
     """Compare an explicitly proposed runner with the context retained by the frozen runtime."""
     if runner_path is None:
         return
-    retained = json.loads((reference.path.parent / CONTEXT_FILE).read_bytes())
-    proposed = capture_execution_context(json.loads(runner_path.read_bytes()), Path(retained["working_directory"]))
+    retained = read_json_object(reference.path.parent / CONTEXT_FILE)
+    proposed = capture_execution_context(read_json_object(runner_path), Path(retained["working_directory"]))
     if proposed != retained:
         msg = "frozen runtime Python runner cannot change on resume"
         raise ValueError(msg)
@@ -349,12 +355,9 @@ def _bootstrap_runtime(args: argparse.Namespace, skill_root: Path) -> RuntimeRef
     destination = args.output.resolve().with_suffix(".runtime")
     if not (destination / _REFERENCE).exists():
         check_helper_compatibility()
-    capture = json.loads(args.capture.read_bytes())
-    if not isinstance(capture, dict):
-        msg = "bootstrap capture must be an object"
-        raise TypeError(msg)
+    capture = read_json_object(args.capture)
     repository = Path(_text(capture.get("repository_root"), "captured repository root"))
-    context = capture_execution_context(json.loads(args.python_runner.read_bytes()), repository) if args.python_runner else None
+    context = capture_execution_context(read_json_object(args.python_runner), repository) if args.python_runner else None
     return RuntimeReference.parse(
         freeze_runtime(
             skill_root,
@@ -371,9 +374,9 @@ def _check_retained_instruction(destination: Path, proposed: Path | None) -> Non
     """Allow recovery of the original binding, rejecting changed bytes, links or selection."""
     path = destination / BINDING_FILE
     if path.is_file():
-        from review_graph_user_instruction import capture_user_instruction  # noqa: PLC0415 - only this optional binding uses the graph's content helpers.
+        from review_graph_user_instruction import capture_user_instruction, parse_user_instruction  # noqa: PLC0415 - optional binding uses the graph's content helpers.
 
-        saved = json.loads(path.read_bytes())
+        saved = parse_user_instruction(path.read_bytes())
         if capture_user_instruction(proposed or Path(saved["path"]), expected=saved) == saved:
             return
     elif proposed is None:
@@ -384,6 +387,7 @@ def _check_retained_instruction(destination: Path, proposed: Path | None) -> Non
 
 def bootstrap_frozen(args: argparse.Namespace, argv: list[str]) -> None:
     """Re-execute startup under the retained version; identical retries recover it."""
+    require_coordinator_host()
     if verify_current_snapshot() is not None:
         check_retained_origin(_SCRIPT_ROOT.parents[2], args.helper_version)
         _check_retained_instruction(_SCRIPT_ROOT.parents[2], args.user_instruction)
@@ -393,10 +397,7 @@ def bootstrap_frozen(args: argparse.Namespace, argv: list[str]) -> None:
         msg = "frozen bootstrap requires one skill root containing its routing catalog"
         raise ValueError(msg)
     _check_portable_references(args.starter_config or args.input, roots[0])
-    saved = json.loads(args.resume_from.read_bytes()) if args.resume_from is not None else {}
-    if not isinstance(saved, dict):
-        msg = "saved bootstrap must be an object"
-        raise TypeError(msg)
+    saved = read_json_object(args.resume_from) if args.resume_from is not None else {}
     if saved.get("runtime_snapshot") is not None:
         reference = RuntimeReference.parse(saved["runtime_snapshot"])
         verify_snapshot(reference)
@@ -456,7 +457,7 @@ def _check_portable_references(input_path: Path, skill_root: Path) -> None:
                             _check_absolute_reference(raw, skill_root)
                 inspect(item)
 
-    inspect(json.loads(input_path.read_bytes()))
+    inspect(read_json_object(input_path))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -472,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         reference = _read_reference(args.reference)
         verify_snapshot(reference)
         context_path = reference.path.parent / CONTEXT_FILE
-        if context_path.is_file() and Path.cwd().resolve() != Path(json.loads(context_path.read_bytes())["working_directory"]):
+        if context_path.is_file() and Path.cwd().resolve() != Path(read_json_object(context_path)["working_directory"]):
             msg = "run frozen helpers from the retained Python runner working_directory"
             raise ValueError(msg)
         scripts = reference.path.parent / "skills/review-graph/scripts"

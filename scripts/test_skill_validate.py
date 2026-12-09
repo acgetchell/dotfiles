@@ -343,50 +343,30 @@ def test_validate_skill_uses_first_merged_interface_prompt(tmp_path: Path) -> No
     assert skill_validate.validate_skill(skill_dir) == (True, "Skill is valid!")
 
 
-def test_validate_skill_rejects_short_ui_description(tmp_path: Path) -> None:
-    """UI descriptions must remain useful when shown in skill lists."""
+@pytest.mark.parametrize(
+    ("description", "prompt", "diagnostic"),
+    [
+        pytest.param(
+            "Too short", "Use $example-skill to validate this example.", "interface.short_description must be 25-64 characters", id="short-description"
+        ),
+        pytest.param("Validate an example skill", "Validate this example.", "interface.default_prompt must mention $example-skill", id="missing-invocation"),
+        pytest.param(
+            "Validate an example skill",
+            "Use $example-skill-extra to validate this example.",
+            "interface.default_prompt must mention $example-skill",
+            id="partial-invocation",
+        ),
+    ],
+)
+def test_validate_skill_rejects_invalid_ui_metadata(tmp_path: Path, description: str, prompt: str, diagnostic: str) -> None:
+    """Invalid UI fields retain their specific diagnostics through file validation."""
     skill_dir = tmp_path / "example-skill"
-    write_skill(skill_dir, 'name: example-skill\ndescription: "Use for tests."')
-    (skill_dir / "agents" / "openai.yaml").write_text(
-        'interface:\n  display_name: "Example Skill"\n  short_description: "Too short"\n  default_prompt: "Use $example-skill to validate this example."\n',
-        encoding="utf-8",
-    )
+    write_skill(skill_dir, 'name: example-skill\ndescription: "Use for tests."', include_openai_metadata=False)
+    metadata = skill_dir / "agents" / "openai.yaml"
+    metadata.parent.mkdir()
+    metadata.write_text(f'interface:\n  display_name: "Example Skill"\n  short_description: "{description}"\n  default_prompt: "{prompt}"\n', encoding="utf-8")
 
-    valid, message = skill_validate.validate_skill(skill_dir)
-
-    assert not valid
-    assert message == "interface.short_description must be 25-64 characters"
-
-
-def test_validate_skill_rejects_prompt_without_invocation(tmp_path: Path) -> None:
-    """Default prompts must explicitly invoke their owning skill."""
-    skill_dir = tmp_path / "example-skill"
-    write_skill(skill_dir, 'name: example-skill\ndescription: "Use for tests."')
-    (skill_dir / "agents" / "openai.yaml").write_text(
-        'interface:\n  display_name: "Example Skill"\n  short_description: "Validate an example skill"\n  default_prompt: "Validate this example."\n',
-        encoding="utf-8",
-    )
-
-    valid, message = skill_validate.validate_skill(skill_dir)
-
-    assert not valid
-    assert message == "interface.default_prompt must mention $example-skill"
-
-
-def test_validate_skill_rejects_prompt_with_partial_invocation(tmp_path: Path) -> None:
-    """A longer skill name must not satisfy the invocation requirement."""
-    skill_dir = tmp_path / "example-skill"
-    write_skill(skill_dir, 'name: example-skill\ndescription: "Use for tests."')
-    (skill_dir / "agents" / "openai.yaml").write_text(
-        'interface:\n  display_name: "Example Skill"\n  short_description: "Validate an example skill"\n'
-        '  default_prompt: "Use $example-skill-extra to validate this example."\n',
-        encoding="utf-8",
-    )
-
-    valid, message = skill_validate.validate_skill(skill_dir)
-
-    assert not valid
-    assert message == "interface.default_prompt must mention $example-skill"
+    assert skill_validate.validate_skill(skill_dir) == (False, diagnostic)
 
 
 def test_main_reports_invalid_skill_on_stderr(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

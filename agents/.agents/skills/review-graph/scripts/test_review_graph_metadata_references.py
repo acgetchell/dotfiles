@@ -18,12 +18,12 @@ from test_support_review_graph_evidence import _compact_independent_payload, _pa
 
 def _handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, large: bool = True) -> tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, str]]]:
     """Commit the fixture change and return the evidence sources preserved across the handoff."""
-    baseline = handoff_fixtures._baseline_mutation_fixture
+    baseline = handoff_fixtures._baseline_planning_inputs
 
-    def with_complete_inventory(root: Path) -> Any:
+    def with_complete_inventory(root: Path) -> tuple[str, Path, dict[str, Any], dict[str, Any]]:
         """Seed and commit the remaining inventory before the handoff captures its baseline."""
         fixture = baseline(root)
-        git, repository, _template, _capture, _plan = fixture
+        git, repository, _template, _capture = fixture
         inventory = repository / "inventory"
         inventory.mkdir()
         for ordinal in range(450):
@@ -33,7 +33,7 @@ def _handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, large: bool = T
         return fixture
 
     if large:
-        monkeypatch.setattr(handoff_fixtures, "_baseline_mutation_fixture", with_complete_inventory)
+        monkeypatch.setattr(handoff_fixtures, "_baseline_planning_inputs", with_complete_inventory)
     request, _entries, sources = handoff_fixtures._commit_fixture(tmp_path, mode="branch")
     result = runtime.resume_after_authorized_commit(request)
     return request, result, {node: source for node, source in sources.items() if node in result["preserved_node_ids"]}

@@ -57,9 +57,9 @@ def test_report_rejects_mistyped_restored_identity(tmp_path: Path, capsys: pytes
     assert "invalid" in captured.err
 
 
-def _finish_args(ledger: Path, usage_path: Path) -> list[str]:
+def _finish_args(ledger: Path, usage_path: Path, request_id: str = "fixture-attempt") -> list[str]:
     """Construct the command that records a successful fixture attempt with usage from a file."""
-    return ["finish", "--ledger", str(ledger), "--id", "fixture-attempt", "--status", "succeeded", "--usage", str(usage_path)]
+    return ["finish", "--ledger", str(ledger), "--id", request_id, "--status", "succeeded", "--usage", str(usage_path)]
 
 
 def test_help_example_can_be_used_without_reading_the_implementation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -74,9 +74,7 @@ def test_help_example_can_be_used_without_reading_the_implementation(tmp_path: P
     request_id = usage.start_request(ledger, stage="specialist:fixture", provider="fixture", model=None, scope_digest="fixture")
     usage_path = tmp_path / "usage.json"
     usage_path.write_text(json.dumps(example))
-    args = _finish_args(ledger, usage_path)
-    args[args.index("--id") + 1] = request_id
-    assert usage.main(args) == 0
+    assert usage.main(_finish_args(ledger, usage_path, request_id)) == 0
     event = json.loads(ledger.read_text().splitlines()[-1])
     assert all(event[field] is None for field in ("input_tokens", "output_tokens", "cached_input_tokens", "elapsed_seconds", "cost_usd"))
     group = usage.summarize([ledger])["groups"][0]
@@ -176,12 +174,70 @@ def test_supplied_cost_does_not_infer_missing_tokens(tmp_path: Path, basis: str)
     path = tmp_path / "usage.json"
     path.write_text(json.dumps({"cost_usd": 0.2, "cost_basis": basis, "measurement_source": "fixture rate source"}))
     ledger = tmp_path / "usage.jsonl"
-    assert usage.main(_finish_args(ledger, path)) == 0
-    event = json.loads(ledger.read_text())
+    request_id = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    assert usage.main(_finish_args(ledger, path, request_id)) == 0
+    event = json.loads(ledger.read_bytes().splitlines()[-1])
     assert event["cost_usd"] == 0.2
     assert event["cost_basis"] == basis
     assert event["input_tokens"] is None
     assert event["output_tokens"] is None
+
+
+def test_unknown_finish_keeps_the_ledger_usable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    measurements = tmp_path / "measurements.json"
+    measurements.write_text('{"measurement_source": "fixture"}', encoding="utf-8")
+    unknown = _finish_args(ledger, measurements)
+    assert usage.main(unknown) == 2
+    assert "no matching start" in capsys.readouterr().err
+    assert not ledger.exists()
+
+    request_id = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    before = ledger.read_bytes()
+    assert usage.main(unknown) == 2
+    assert "no matching start" in capsys.readouterr().err
+    assert ledger.read_bytes() == before
+    assert usage.main(_finish_args(ledger, measurements, request_id)) == 0
+    assert usage.summarize([ledger])["groups"][0]["succeeded"] == 1
+
+
+def test_invalid_ledger_event_is_rejected_before_append_and_on_restore(tmp_path: Path) -> None:
+    path = tmp_path / "usage.jsonl"
+    invalid = {"event": "started", "id": "r", "stage": [], "provider": "local", "model": None}
+    with pytest.raises(usage.AccountingInputError, match="group identity"):
+        usage.append_event(path, invalid)
+    assert not path.exists()
+    path.write_text('{"event":"started"}\n', encoding="utf-8")
+    with pytest.raises(usage.AccountingInputError, match="request id"):
+        usage.summarize([path])
+    path.write_text('{"event":"started","id":"r","stage":"review","provider":"local","model":null,"started_at":NaN}\n', encoding="utf-8")
+    with pytest.raises(usage.AccountingInputError, match="non-finite numbers"):
+        usage.summarize([path])
+
+
+def test_finish_rejects_duplicate_starts_before_appending(tmp_path: Path) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    request_id = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    duplicated = ledger.read_bytes() * 2
+    ledger.write_bytes(duplicated)
+    with pytest.raises(usage.AccountingInputError, match="duplicate starts"):
+        usage.finish_request(ledger, request_id, status="succeeded", usage={"measurement_source": "fixture"})
+    assert ledger.read_bytes() == duplicated
+
+
+@pytest.mark.parametrize("missing", ["stage", "provider", "model"])
+def test_incomplete_start_is_rejected_by_finish_and_report(tmp_path: Path, missing: str) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    request_id = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    start = json.loads(ledger.read_bytes())
+    del start[missing]
+    original = (json.dumps(start) + "\n").encode()
+    ledger.write_bytes(original)
+    with pytest.raises(usage.AccountingInputError, match="invalid accounting group identity"):
+        usage.finish_request(ledger, request_id, status="succeeded", usage={"measurement_source": "fixture"})
+    assert ledger.read_bytes() == original
+    with pytest.raises(usage.AccountingInputError, match="invalid accounting group identity"):
+        usage.summarize([ledger])
 
 
 def test_finish_retry_preserves_the_first_completion(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -189,8 +245,7 @@ def test_finish_retry_preserves_the_first_completion(tmp_path: Path, capsys: pyt
     request_id = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
     measurements = tmp_path / "measurements.json"
     measurements.write_text('{"measurement_source": "fixture", "input_tokens": 4}', encoding="utf-8")
-    argv = _finish_args(ledger, measurements)
-    argv[argv.index("--id") + 1] = request_id
+    argv = _finish_args(ledger, measurements, request_id)
     assert usage.main(argv) == 0
     original = ledger.read_bytes()
 
@@ -204,6 +259,29 @@ def test_finish_retry_preserves_the_first_completion(tmp_path: Path, capsys: pyt
     group = usage.summarize([ledger])["groups"][0]
     assert group["succeeded"] == 1
     assert group["input_tokens_known"] == 4
+
+
+def test_retry_preserves_legacy_fields_and_distinguishes_absence_from_null(tmp_path: Path) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    request = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    legacy = {"event": "finished", "id": request, "status": "succeeded", "measurement_source": "fixture", "provider_metadata": {"version": 2}}
+    usage.append_event(ledger, legacy)
+    original = ledger.read_bytes()
+    usage.append_event(ledger, {**legacy, "finished_at": 10})
+    for change in ({"cost_usd": None}, {"provider_metadata": {"version": 3}}):
+        with pytest.raises(usage.AccountingInputError, match="conflicts"):
+            usage.append_event(ledger, {**legacy, **change})
+    assert ledger.read_bytes() == original
+    assert usage.summarize([ledger])["groups"][0]["unknown_cost_attempts"] == 1
+
+
+def test_malformed_completion_is_rejected_before_append(tmp_path: Path) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    request = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    original = ledger.read_bytes()
+    with pytest.raises(usage.AccountingInputError, match="requires a supplied cost_usd"):
+        usage.append_event(ledger, {"event": "finished", "id": request, "status": "succeeded", "cost_basis": "estimated", "measurement_source": "fixture"})
+    assert ledger.read_bytes() == original
 
 
 def test_finish_retry_resynchronizes_the_first_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

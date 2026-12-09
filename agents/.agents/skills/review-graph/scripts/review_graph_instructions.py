@@ -1,7 +1,6 @@
 """Required guidance inventory and bounded delivery, never a read attestation."""
 
 import argparse
-import json
 import sys
 from collections import Counter
 from pathlib import Path
@@ -9,6 +8,7 @@ from typing import Any
 
 from review_graph_integrity import canonical_json, digest_bytes
 from review_graph_read_provenance import file_identity
+from review_graph_results import parse_json_object
 from review_graph_session import runtime_command
 from review_graph_user_instruction import verified_user_instruction
 
@@ -82,11 +82,12 @@ def instruction_context(paths: tuple[str, ...], store: Path) -> tuple[dict[str, 
     return {
         "manifest": {"path": str(path), "digest": digest},
         "file_count": len(files),
+        "chunk_counts": [{"path": item["path"], "chunk_count": len(item["chunks"])} for item in files],
         "bytes": sum(item["bytes"] for item in files),
         "lines": sum(item["lines"] for item in files),
         "model_availability": "unknown",
         "read_command": runtime_command(Path(__file__), "--manifest", str(path), "--digest", digest),
-        "read_arguments": "Append --path <original instruction path> --chunk <zero-based index> for every chunk of every file.",
+        "read_arguments": "For each entry in chunk_counts, append --path <path> --chunk <index> to read_command for indices 0 through chunk_count - 1.",
         "reload_policy": RELOAD_POLICY,
     }, writes
 
@@ -97,7 +98,7 @@ def load_manifest(manifest_path: Path, digest: str) -> dict[str, Any]:
     if digest_bytes(content) != digest:
         msg = "instruction manifest digest mismatch"
         raise ValueError(msg)
-    return json.loads(content)
+    return parse_json_object(content)
 
 
 def read_chunk(manifest_path: Path, digest: str, path: str, chunk: int) -> bytes:

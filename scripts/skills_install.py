@@ -12,6 +12,7 @@ import sys
 import tempfile
 import tomllib
 from pathlib import Path
+from typing import cast
 
 from skill_validate import validate_skill
 
@@ -54,7 +55,8 @@ def inspect_links(source: Path, destination: Path, *, installed: bool) -> tuple[
     have a directory link and a regular SKILL.md. Conflicts raise ValueError.
     """
     sources = skill_sources(source)
-    if destination.resolve() == source.resolve() or destination.resolve().is_relative_to(source.resolve()):
+    source_root = source.resolve()
+    if destination.resolve().is_relative_to(source_root):
         raise ValueError(f"Skill destination must be separate from its source: {destination}")
     if destination.is_symlink():
         raise ValueError(f"Skill destination is a directory link: {destination}")
@@ -63,7 +65,7 @@ def inspect_links(source: Path, destination: Path, *, installed: bool) -> tuple[
     expected = {path.name for path in sources}
     if destination.is_dir():
         for entry in destination.iterdir():
-            if entry.name not in expected and entry.is_symlink() and entry.resolve().is_relative_to(source.resolve()):
+            if entry.name not in expected and entry.is_symlink() and entry.resolve().is_relative_to(source_root):
                 raise ValueError(f"Stale managed skill link: {entry}; inspect and remove this obsolete link explicitly")
     for path in sources:
         target = destination / path.name
@@ -104,12 +106,23 @@ def link_skills(source: Path, destination: Path) -> None:
         raise
 
 
-def locked_helper_versions() -> tuple[str, str]:
-    """Read the locked research-repo-tools and markdown-it-py versions."""
-    packages = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8")).get("package")
+def uv_pin(path: Path, name: str) -> str:
+    """Parse the owning repository's exact uv requirement before using the tool."""
+    metadata = tomllib.loads((path / "pyproject.toml").read_text(encoding="utf-8"))
+    tool = metadata.get("tool")
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    pin = uv.get("required-version") if isinstance(uv, dict) else None
+    if not isinstance(pin, str) or not re.fullmatch(r"==\d+\.\d+\.\d+", pin):
+        raise ValueError(f"{name}: provide its exact [tool.uv] required-version before running this lifecycle")
+    return pin[2:]
+
+
+def locked_versions(project: Path, *names: str) -> tuple[str, ...]:
+    """Read one unambiguous version per requested dependency from the repository lock."""
+    packages = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8")).get("package")
     if not isinstance(packages, list):
         msg = "uv.lock must contain a package list"
-        raise TypeError(msg)
+        raise ValueError(msg)  # noqa: TRY004 - malformed lockfile data
 
     def pinned_version(name: str) -> str:
         """Require one unambiguous, path-safe version for each helper dependency."""
@@ -124,14 +137,28 @@ def locked_helper_versions() -> tuple[str, str]:
             raise ValueError(f"uv.lock must pin exactly one version of {name}")
         return versions.pop()
 
-    return pinned_version("research-repo-tools"), pinned_version("markdown-it-py")
+    return tuple(pinned_version(name) for name in names)
+
+
+def locked_helper_versions() -> tuple[str, str]:
+    """Read the locked research-repo-tools and markdown-it-py versions."""
+    helper, markdown = locked_versions(ROOT, "research-repo-tools", "markdown-it-py")
+    return helper, markdown
+
+
+def review_prefix() -> Path:
+    """Locate the persistent tools and private environment shared by the review profile."""
+    prefix = Path(os.environ.get("DOTFILES_REVIEW_PREFIX", Path.home() / ".local/share/dotfiles-review"))
+    if not prefix.is_absolute():
+        msg = "DOTFILES_REVIEW_PREFIX must be absolute"
+        raise ValueError(msg)
+    return prefix
 
 
 def default_helper_directory() -> Path:
     """Select a directory for the pinned helper while preserving older runtimes."""
-    prefix = Path(os.environ.get("DOTFILES_REVIEW_PREFIX", Path.home() / ".local/share/dotfiles-review"))
     helper_version, parser_version = locked_helper_versions()
-    return prefix / f"helper-{helper_version}-markdown-it-{parser_version}"
+    return review_prefix() / f"helper-{helper_version}-markdown-it-{parser_version}"
 
 
 def check_helper(helper: Path) -> dict[str, object]:
@@ -149,16 +176,10 @@ def check_helper(helper: Path) -> dict[str, object]:
     )
     if result.returncode:
         raise ValueError(f"Isolated helper check failed: {result.stderr.strip()}")
-    origin: object = json.loads(result.stdout)
-    if not isinstance(origin, dict):
+    report: object = json.loads(result.stdout)
+    if not isinstance(report, dict):
         msg = "Invalid isolated helper origin report"
         raise TypeError(msg)
-    report: dict[str, object] = {}
-    for key, value in origin.items():
-        if not isinstance(key, str):
-            msg = "Isolated helper origin report keys must be strings"
-            raise TypeError(msg)
-        report[key] = value
     required = {"helper_version", "executable", "prefix", "package", "distribution_root", "version", "record_digest"}
     if set(report) != required or any(not isinstance(value, str) or not value for value in report.values()):
         msg = "Incomplete isolated helper origin report"
@@ -166,7 +187,7 @@ def check_helper(helper: Path) -> dict[str, object]:
     if report["version"] != helper_version or report["helper_version"] != helper_version:
         msg = "Isolated helper origin report has an incompatible version"
         raise ValueError(msg)
-    return report
+    return cast("dict[str, object]", report)  # Exact key-set equality above establishes string keys.
 
 
 def prepare_helper(directory: Path) -> None:

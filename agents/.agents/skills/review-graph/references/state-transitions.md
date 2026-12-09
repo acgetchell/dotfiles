@@ -608,6 +608,59 @@ preceding real capture and retain its chain when composing the two operations.
 Never synthesize a bridging capture, edit sealed artifacts, or undo a commit to
 make historical fingerprints appear current.
 
+## Routine reports after staging
+
+After a verified continuation, run `report-delivery` with the returned
+lifecycle, journal, dispatches and capture. Its `source_history` retains each
+distinct finding-bearing review and validation outcome with its original source
+fingerprints, evidence paths and digest, and the recheck or reuse reasons.
+An outstanding recheck appears as `awaiting-verification`. A new judgment is
+linked as `rechecked`. A blocked attempt retains the last substantive finding
+or validation outcome, including after a repair changes the node ID.
+The report distinguishes changed content from a change
+only to the index. Current accepted results and readiness still come from the
+current journal. Reading the report runs no validation.
+
+## Verification requested after handoff
+
+Journals and dispatches bind to the digest of the complete serialized plan.
+Restart the review from a fresh capture when a saved plan uses an older format.
+
+When the maintainer requests verification of fixes already made after handoff,
+run `verify-post-handoff --input request.json --output "$proof_dir/result.json"`,
+where `proof_dir` is an absolute directory outside the checkout and run control store. Start
+with the operation's schema and example. Supply the saved lifecycle and its
+journal and dispatches, the last reviewed capture, the actual final capture,
+and a new external artifact store. Record the fix history in
+`post_handoff_changes` and the subsequent explicit request in
+`verification_request`. Describe observed staging in `staging_attribution`
+when the index changed. Optional `maintainer_reported_ci` retains the
+maintainer's account of CI alongside validator-owned execution evidence.
+
+Wait for a quiescent handoff journal. The operation compares both captures and
+rechecks the live checkout immediately before atomically linking the receipt.
+Editors and Git can still change the checkout after that observation.
+Supply a fresh current capture for scheduling and delivery so later changes
+are detected. The report lists the observed `changed_paths` for
+each post-handoff verification. Limited verification requires stable Git identity,
+scope, path membership, applicable instructions, and ordinary files with
+unchanged modes. A rejected boundary identifies inputs that require replanning.
+New work uses review-only dispatches. Proven unaffected audits retain their
+original observations. Changed contracts and repository synthesis receive fresh
+judgments. Follow the returned lifecycle, capture, dispatches and journal for
+scheduling and routine reporting. Repair counters and earlier stage history
+remain available. The new verification generation retains the prior repair counters and shares
+run-wide cancellation with every earlier generation. Write the CLI result outside
+the reviewed checkout and the run control store. Retrying the identical request
+recovers the committed verification even if the checkout changed or the parent
+journal has since recorded a blocked worker.
+After an exhausted mutation, use the lifecycle and journal for the last
+reviewed capture. When the stop received individual evidence sources without
+a journal, verification checks that the supplied journal and plan reproduce
+each retained record. When the stop received a journal, its head must match.
+If a historical stop receipt predates the retained handoff
+plan, use a comprehensive restart.
+
 ## External source edits
 
 For a maintainer edit inside the existing captured scope, use

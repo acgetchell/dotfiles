@@ -1,6 +1,7 @@
 """Regression evidence for semantic Git dependencies across external staging."""
 
 import json
+import os
 import shlex
 from pathlib import Path
 
@@ -14,6 +15,49 @@ from test_support_review_graph import _run_test_git
 from test_support_review_graph_capture import _commit_all, _git, _init_repo
 from test_support_review_graph_evidence import _accept, _discovery_payload, _publish_worker_bytes
 from test_support_review_graph_handoffs import _staging_fixture
+
+
+def test_documented_branch_discovery_preserves_index_and_exposes_staged_reversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repository"
+    _init_repo(repo)
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    _git(repo, "config", "diff.autoRefreshIndex", "true")
+    source, stable = repo / "source.txt", repo / "stable.txt"
+    unstaged = repo / "unstaged.txt"
+    source.write_text("base\n")
+    stable.write_text("stable\n")
+    unstaged.write_text("original\n")
+    _commit_all(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    source.write_text("committed\n")
+    _commit_all(repo)
+    source.write_text("base\n")
+    _git(repo, "add", source.name)
+    unstaged.write_text("edited\n")
+    (repo / "new.txt").touch()
+    stat = stable.stat()
+    os.utime(stable, ns=(stat.st_atime_ns, stat.st_mtime_ns - 2_000_000_000))
+    index = repo / ".git/index"
+    original = index.read_bytes()
+    guide = Path(__file__).resolve().parents[2] / "repo-review/references/check-routing.md"
+    examples = guide.read_text()
+
+    def inspect(command: str) -> str:
+        assert f"`{command}`" in examples
+        args = shlex.split(command.replace("<merge-base>", base))
+        result = _git(repo, *args[1:])
+        assert index.read_bytes() == original, command
+        return result
+
+    assert inspect("git --no-pager diff --cached <merge-base>") == ""
+    assert inspect("git --no-pager diff --cached --name-status HEAD") == "M\tsource.txt\n"
+    assert "-committed\n+base\n" in inspect("git --no-pager diff --cached HEAD")
+    assert inspect("git --no-pager -c diff.autoRefreshIndex=false diff --numstat <merge-base>") == "1\t1\tunstaged.txt\n"
+    assert fixed_branch_comparison(f"git --no-pager -c diff.autoRefreshIndex=false diff {base}", base)
+    assert "-original\n+edited\n" in inspect("git --no-pager -c diff.autoRefreshIndex=false diff <merge-base>")
+    assert "-original\n+edited\n" in inspect("git --no-pager -c diff.autoRefreshIndex=false diff")
+    assert inspect("git --no-pager --no-optional-locks status --short").splitlines() == ["M  source.txt", " M unstaged.txt", "?? new.txt"]
+    assert inspect("git ls-files --others --exclude-standard") == "new.txt\n"
 
 
 @pytest.mark.parametrize("scope", ["restricted", "root", "legacy-explicit"])
@@ -65,6 +109,12 @@ def test_fixed_branch_base_does_not_hide_index_moving_ref_or_compound_dependenci
     assert fixed_branch_comparison(f"git --no-pager diff {base} -- tool.py", base)
 
 
+@pytest.mark.parametrize(("width", "fixed"), [(40, True), (41, False), (63, False), (64, True)])
+def test_fixed_branch_base_requires_a_complete_git_object_id(width: int, fixed: bool) -> None:
+    base = "a" * width
+    assert fixed_branch_comparison(f"git diff {base} -- tool.py", base) is fixed
+
+
 @pytest.mark.parametrize("comparison", ["HEAD -- .", "HEAD", "HEAD -- tool.py state.rs"])
 def test_whole_worktree_comparison_recognizes_bound_source(comparison: str) -> None:
     capture = {"head": "a" * 40, "requested_paths": [], "captured_scope_paths": ["tool.py", "state.rs"]}
@@ -101,7 +151,7 @@ def test_source_discovery_preserves_accepted_bytes_and_explains_each_node(tmp_pa
             assert decisions[entry["node_id"]]["reasons"][0]["reason_code"] == expected_reason
     for key, path in source.items():
         assert Path(path).read_bytes() == originals[key]
-    _kind, _expectation, _evidence, _content, record = _load_evidence_source(source, require_normalized=True)
+    record = _load_evidence_source(source, require_normalized=True).to_document()
     assert record is not None
     assert not _metadata_evidence_blockers(result["lifecycle_input"], [record])
     capture = request["new_capture"]
@@ -184,7 +234,7 @@ def test_semantic_dependencies_recheck_with_exact_reasons_and_current_state_acce
     assert audit["node_id"] in result["recheck_node_ids"]
     decision = next(item for item in result["node_decisions"] if item["node_id"] == audit["node_id"])
     assert decision["reasons"][0].get("command", command) == command
-    _kind, _expectation, _evidence, _content, record = _load_evidence_source(source, require_normalized=True)
+    record = _load_evidence_source(source, require_normalized=True).to_document()
     assert record is not None
     assert _metadata_evidence_blockers(result["lifecycle_input"], [record])
     dispatch = {

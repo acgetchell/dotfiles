@@ -13,13 +13,13 @@ from review_graph_plan import plan_from_document
 from review_graph_scheduling import select_execution_lanes
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git, _set_fixture_routing
 from test_support_review_graph_evidence import _payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
-from test_support_review_graph_reuse import _compile_args
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
+from test_support_review_graph_reuse import _compile_audit_record
 
 
 def _fixture(tmp_path: Path, *, material: bool = False, recipe: bool = False, partition: bool = True) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Advance a Rust review across an instruction edit and return its portability dispatch."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     files = {
         "Cargo.toml": '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2024"\n',
         "Cargo.lock": "version = 4\n",
@@ -162,9 +162,7 @@ def test_unrelated_delta_keeps_rust_source_evidence_after_fresh_reconciliation(t
     payload = _assessment(entry)
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     assert runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())["status"] == "published"
-    assert runtime.main(_compile_args(result, entry, tmp_path / "compiled.json")) == 0
-    record = runtime._load_evidence_source(entry, require_normalized=True)[4]
-    assert isinstance(record, dict)
+    record = _compile_audit_record(result, entry, tmp_path / "compiled.json")
     assert record["files_inspected"] == []
     assert set(runtime.reused_paths(record["coverage_reuse"])) == set(entry["dispatch"]["owned_paths"])
     assert all(Path(original[key]).read_bytes() == value for key, value in before.items())
@@ -185,9 +183,7 @@ def test_material_instruction_or_recipe_change_requires_all_owned_source(tmp_pat
     with pytest.raises(ValueError, match="require source reinspection"):
         runtime.publish_worker_payload_bytes(contract, json.dumps(false_reuse).encode())
     assert runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())["status"] == "published"
-    assert runtime.main(_compile_args(result, entry, tmp_path / "compiled.json")) == 0
-    record = runtime._load_evidence_source(entry, require_normalized=True)[4]
-    assert isinstance(record, dict)
+    record = _compile_audit_record(result, entry, tmp_path / "compiled.json")
     assert runtime.reused_paths(record["coverage_reuse"]) == ()
     assert set(record["files_inspected"]) == set(entry["dispatch"]["owned_paths"])
 

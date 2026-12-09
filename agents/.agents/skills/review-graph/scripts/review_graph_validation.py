@@ -10,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from review_graph_integrity import digest_bytes
+from review_graph_integrity import digest_bytes, parse_sha256_digest
 from review_graph_plan import (
     VALIDATION_ARTIFACT_DIGEST_MODES,
     ValidationEvidence,
@@ -22,6 +22,7 @@ from review_graph_plan import (
     validation_environment_digest,
     validation_execution_result_blockers,
 )
+from review_graph_results import parse_json_object
 from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM, ReviewSourceSnapshot, source_snapshot
 from review_graph_validation_contracts import CONTRACT_PATH, ContractBinding, ContractGitInput, object_fields
 
@@ -79,15 +80,6 @@ def _text(raw: object, label: str) -> str:
         msg = f"{label} must be a nonempty string"
         raise ValueError(msg)
     return raw
-
-
-def _digest(raw: object, label: str) -> str:
-    """Require a lowercase SHA-256 identity with its algorithm prefix."""
-    value = _text(raw, label)
-    if re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None:
-        msg = f"{label} must be a SHA-256 digest"
-        raise ValueError(msg)
-    return value
 
 
 def _array(raw: object, label: str) -> tuple[object, ...]:
@@ -173,7 +165,7 @@ class ArtifactIdentity:
     def __post_init__(self) -> None:
         """Retain the same identity categories as the standard payload."""
         _text(self.path, "artifact path")
-        _digest(self.digest, "artifact digest")
+        parse_sha256_digest(self.digest, "artifact digest")
         if (
             self.digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES | {"absent-v1"}
             or self.kind not in {"build", "cache", "coverage", "coverage-product", "log", "report", "test-result", "other"}
@@ -196,7 +188,7 @@ class ArtifactIdentity:
         data = _object(raw, "artifact")
         return cls(
             _text(data.get("path"), "artifact path"),
-            _digest(data.get("artifact_digest"), "artifact digest"),
+            parse_sha256_digest(data.get("artifact_digest"), "artifact digest"),
             _text(data.get("artifact_digest_mode"), "artifact digest_mode"),
             _text(data.get("kind"), "artifact kind"),
             _text(data.get("repository_status"), "artifact repository_status"),
@@ -322,7 +314,7 @@ class ValidationRecord:
         _text(self.node_id, "validation node_id")
         _text(self.evidence_id, "validation evidence_id")
         for value in (self.command_digest, self.environment_digest, self.artifact_digest):
-            _digest(value, "validation identity")
+            parse_sha256_digest(value, "validation identity")
         _require_tuple(self.source_state, str, "validation source_state")
         if not isinstance(self.status, ValidationStatus) or len(self.source_state) != 3 or any(not value for value in self.source_state):
             msg = "validation requires a typed status and three source fingerprints"
@@ -385,9 +377,9 @@ class ValidationRecord:
             _text(data.get("evidence_id"), "validation evidence_id"),
             payload.status,
             (state[0], state[1], state[2]),
-            _digest(data.get("command_identity_digest"), "validation command_digest"),
-            _digest(data.get("environment_digest"), "validation environment_digest"),
-            _digest(data.get("artifact_digest"), "validation artifact_digest"),
+            parse_sha256_digest(data.get("command_identity_digest"), "validation command_digest"),
+            parse_sha256_digest(data.get("environment_digest"), "validation environment_digest"),
+            parse_sha256_digest(data.get("artifact_digest"), "validation artifact_digest"),
             payload.executions,
             tuple(ArtifactIdentity.from_raw(item) for item in _array(data.get("artifacts"), "validation artifacts")),
             payload.limitations,
@@ -420,7 +412,7 @@ class VerifiedValidationRecord:
         if not isinstance(self.expectation, ValidationEvidenceExpectation) or not isinstance(self.evidence, ValidationEvidence):
             msg = "verified validation requires typed record, expectation and evidence"
             raise TypeError(msg)
-        record = ValidationRecord.from_raw(json.loads(self.report_json))
+        record = ValidationRecord.from_raw(parse_json_object(self.report_json))
         if not isinstance(self.artifact_bytes, bytes) or digest_bytes(self.artifact_bytes) != record.artifact_digest:
             msg = "verified validation artifact bytes differ from the recorded digest"
             raise ValueError(msg)
@@ -625,16 +617,52 @@ def _require_disposition(status: ValidationStatus, executions: tuple[ValidationE
         raise ValueError(msg)
 
 
+def _shell_command_string(shell: str, arguments: tuple[str, ...]) -> str | None:
+    """Find the inline command among invocation options, before script arguments."""
+    command_mode = False
+    index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        index += 1
+        if option in {"-", "--"}:
+            break
+        if not option.startswith(("-", "+")):
+            return option if command_mode else None
+        if option.startswith("--"):
+            index += option in {"--rcfile", "--init-file", "--emulate"}
+            continue
+        flags = option[1:]
+        if shell in {"ksh", "zsh"} and "o" in flags:
+            # These shells allow the option name to follow 'o' in the same word.
+            flags, _, attached = flags.partition("o")
+            if not attached and not (shell == "ksh" and index < len(arguments) and arguments[index].startswith(("-", "+"))):
+                index += 1
+        else:
+            # Bash processes the complete option group, consuming a separate
+            # operand for each o/O even when c also occurs in that group.
+            index += flags.count("o") + (flags.count("O") if shell in {"bash", "sh"} else 0)
+        command_mode |= "c" in flags
+    return arguments[index] if command_mode and index < len(arguments) else None
+
+
 def _command_requires_git_declaration(command: str) -> bool:
-    """Classify complete shell words, retaining uncertainty for invalid quoting."""
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    """Classify shell words, including the command supplied to a POSIX shell's -c."""
+    scripts = [command]
+    while scripts:
+        lexer = shlex.shlex(scripts.pop(), posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         lexer.commenters = ""
-        words = tuple(lexer)
-    except ValueError:
-        return True
-    return any(word == "HEAD" or word.replace("\\", "/").rsplit("/", 1)[-1] in {"git", "git.exe"} or re.match(r"GIT_[A-Za-z0-9_]*=", word) for word in words)
+        try:
+            words = tuple(lexer)
+        except ValueError:
+            return True
+        for index, word in enumerate(words):
+            executable = word.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+            if word == "HEAD" or executable == "git" or re.match(r"GIT_[A-Za-z0-9_]*=", word):
+                return True
+            if executable in {"sh", "bash", "dash", "ksh", "zsh"} and (script := _shell_command_string(executable, words[index + 1 :])) is not None:
+                scripts.append(script)
+    return False
 
 
 def _require_git_dependencies(executions: tuple[ValidationExecution, ...], dependencies: tuple[GitDependency, ...] | None) -> None:

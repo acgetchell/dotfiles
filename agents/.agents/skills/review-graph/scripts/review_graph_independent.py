@@ -2,11 +2,11 @@
 
 __lazy_modules__ = ("review_graph_git", "review_graph_schema")
 
-import json
 from pathlib import Path
 from typing import Any
 
 from review_graph_git import validate_git_dependencies
+from review_graph_integrity import canonical_json
 from review_graph_schema import require_schema, require_schema_definition
 
 SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/independent-payload-v1.schema.json"
@@ -95,7 +95,7 @@ def render_independent_payload(payload: dict[str, Any], dispatch: dict[str, Any]
     for check in payload["adversarial_checks"]:
         key = check["check_id"]
         evidence.extend((f"- Inspected: {CHECK_LABELS[key]}", f"  - Evidence: {check['evidence']}", f"  - Files: {', '.join(check['inspected_paths'])}"))
-    evidence.append("- Canonical worker payload: " + json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+    evidence.append("- Canonical worker payload: " + canonical_json(payload))
     handoffs = (
         "\n".join(
             "\n".join(

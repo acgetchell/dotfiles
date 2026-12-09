@@ -136,6 +136,12 @@ def test_helper_rejects_malformed_or_incomplete_origin_reports(tmp_path: Path, m
         skills_install.check_helper(helper)
 
 
+def test_relative_review_prefix_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", "relative/helpers")
+    with pytest.raises(ValueError, match="DOTFILES_REVIEW_PREFIX must be absolute"):
+        skills_install.default_helper_directory()
+
+
 def test_supplier_upgrade_selects_new_locked_helper_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(skills_install, "ROOT", tmp_path)
     monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", str(tmp_path / "helpers"))

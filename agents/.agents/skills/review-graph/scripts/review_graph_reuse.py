@@ -3,14 +3,14 @@
 import base64
 import re
 from dataclasses import asdict, dataclass, field as dataclass_field
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath
 from typing import Any, Literal, override
 
 from research_repo_tools.evidence import sha256
 from review_graph_artifact_read import ArtifactRead  # noqa: TC002 - serialized dataclass annotations remain available at runtime.
 from review_graph_discovery import SourceDiscovery  # noqa: TC002 - keep saved dataclass annotations available for runtime consumers.
-from review_graph_git_objects import GitPathIdentity, git_object_id, source_tree_id
-from review_graph_integrity import canonical_json
+from review_graph_git_objects import CaptureMode, GitPathIdentity, git_object_id, source_tree_id
+from review_graph_integrity import canonical_json, changed_identity_keys
 from review_graph_read_provenance import verify_runtime_inputs
 from review_graph_results import EvaluationBoundaryError, RejectionKind
 
@@ -48,13 +48,21 @@ def _repository_path(path: str) -> bool:
     )
 
 
+def repository_relative_read_path(path: str, root: PurePath | None) -> str:
+    """Use the capture's spelling for absolute reads inside its repository."""
+    candidate = PurePosixPath(path)
+    if root is not None and candidate.is_absolute() and candidate.is_relative_to(root):
+        return candidate.relative_to(root).as_posix()
+    return path
+
+
 @dataclass(frozen=True)
 class ReviewSourceSnapshot:
     """A capture whose repository fingerprint commits to its path identities."""
 
     repository_state_format: str
     repository_root: str
-    capture_mode: str
+    capture_mode: CaptureMode
     head: str
     branch: str | None
     base_ref: str | None
@@ -67,6 +75,10 @@ class ReviewSourceSnapshot:
     index_fingerprint: str
     repository_path_fingerprints: tuple[tuple[str, str], ...]
     repository_symlink_paths: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        """Restore the closed capture mode from its existing JSON spelling."""
+        object.__setattr__(self, "capture_mode", CaptureMode(self.capture_mode))
 
     @property
     def repository_selection_paths(self) -> tuple[str, ...] | None:
@@ -108,16 +120,9 @@ class ReviewSourceSnapshot:
             msg = "audit reuse requires a content-bound v4 source snapshot; recapture required"
             raise ValueError(msg)
         paths = tuple(path for path, _ in self.repository_path_fingerprints)
-        if paths != tuple(sorted(set(paths))) or any(not _repository_path(path) for path in paths):
+        path_set = set(paths)
+        if paths != tuple(sorted(path_set)) or any(not _repository_path(path) for path in paths):
             msg = "source snapshot requires unique sorted canonical repository paths"
-            raise ValueError(msg)
-        selected = self.repository_selection_paths
-        if selected is not None and (selected != tuple(sorted(set(selected))) or not set(selected) <= set(paths)):
-            msg = "source snapshot selection requires unique sorted captured repository paths"
-            raise ValueError(msg)
-        symlinks = self.repository_symlink_paths
-        if symlinks != tuple(sorted(set(symlinks))) or not set(symlinks) <= set(paths):
-            msg = "source snapshot requires unique sorted captured symlink paths"
             raise ValueError(msg)
         hashes = (*self.source_state, self.index_fingerprint)
         if any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for digest in hashes):
@@ -126,6 +131,7 @@ class ReviewSourceSnapshot:
         if self.repository_state_fingerprint != self.computed_fingerprint():
             msg = "source snapshot path identities do not match its repository fingerprint"
             raise ValueError(msg)
+        self._verify_inventories(path_set)
         for _path, identity in self.repository_path_fingerprints:
             if identity == "absent" or re.fullmatch(r"submodule:[0-9a-f]{64}", identity):
                 continue
@@ -134,6 +140,20 @@ class ReviewSourceSnapshot:
             except ValueError as error:
                 msg = "source snapshot contains an unsupported Git path identity"
                 raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg) from error
+
+    def _verify_inventories(self, path_set: set[str]) -> None:
+        """Distinguish missing scope evidence from invalid inventory declarations."""
+        inventories = (("scope", self.captured_scope_paths), ("selection", self.repository_selection_paths), ("symlinks", self.repository_symlink_paths))
+        for label, inventory in inventories:
+            if inventory is None:
+                continue
+            msg = f"source snapshot {label} requires unique sorted captured repository paths"
+            if inventory != tuple(sorted(set(inventory))) or any(not _repository_path(path) for path in inventory):
+                raise ValueError(msg)
+            if not path_set.issuperset(inventory):
+                if label == "scope":
+                    raise EvaluationBoundaryError(RejectionKind.MISSING_EVIDENCE, msg)
+                raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -148,6 +168,14 @@ class StagedIndexSnapshot(WorktreeSelectionSnapshot):
     """Retain the exact stage records already bound by the capture's index digest."""
 
     staged_index_base64: str = ""
+
+    @override
+    def __post_init__(self) -> None:
+        """Keep retained index records bound to a staged selection across replacements."""
+        super().__post_init__()
+        if self.capture_mode is not CaptureMode.STAGED or not isinstance(self.staged_index_base64, str):
+            msg = "retained index requires a staged selection and base64-encoded stage records"
+            raise ValueError(msg)
 
     @override
     def retained_index(self) -> bytes:
@@ -201,7 +229,7 @@ def _snapshot_with_selection(fields: dict[str, Any]) -> ReviewSourceSnapshot:
     if selected is not None:
         fields["repository_selection_paths"] = tuple(selected)
     if "staged_index_base64" in fields:
-        if fields["capture_mode"] != "staged" or selected is None or not isinstance(fields["staged_index_base64"], str):
+        if selected is None:
             msg = "retained index requires a staged selection and base64-encoded stage records"
             raise ValueError(msg)
         constructor = StagedIndexSnapshot
@@ -269,9 +297,6 @@ class ExternalMetadataTransition(_TransitionEndpoints):
         """Permit branch/index metadata changes with identical source and comparison."""
         self.before.verify()
         self.after.verify()
-        if self.before.capture_mode not in {"baseline", "worktree", "branch", "staged"}:
-            msg = "external metadata resume requires a supported captured scope"
-            raise ValueError(msg)
         before, after = asdict(self.before), asdict(self.after)
         for field in ("branch", "index_fingerprint", "repository_state_fingerprint"):
             before.pop(field)
@@ -295,7 +320,59 @@ class ExternalMetadataTransition(_TransitionEndpoints):
 
 
 @dataclass(frozen=True)
-class ExternalSourceTransition(_TransitionEndpoints):
+class ScopedSourceChange(_TransitionEndpoints):
+    """Two observed content states within a stable review scope."""
+
+    def _verify_source_change(self, *, preserve_index: bool) -> tuple[str, ...]:
+        """Verify both snapshots and return sorted captured changes, optionally requiring the index to match."""
+        self.before.verify()
+        self.after.verify()
+        stable = ("repository_root", "capture_mode", "head", "branch", "base_ref", "merge_base", "requested_paths", "captured_scope_paths")
+        changed_fields = [field for field in (*stable, "repository_selection_paths") if getattr(self.before, field) != getattr(self.after, field)]
+        if preserve_index and self.before.index_fingerprint != self.after.index_fingerprint:
+            changed_fields.append("index_fingerprint")
+        if changed_fields:
+            msg = "external source continuation requires unchanged Git and review selection; replan changed inputs: " + ", ".join(changed_fields)
+            raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+        before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
+        changed = changed_identity_keys(before, after)
+        if not changed or not changed <= set(self.before.captured_scope_paths):
+            msg = "external source continuation requires changed content entirely inside the captured scope"
+            raise ValueError(msg)
+        return tuple(sorted(changed))
+
+    def _verify_regular_changes(self, changed: tuple[str, ...]) -> None:
+        """Require proven ordinary file identities on each side of a limited verification."""
+        before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
+        if (
+            self.before.capture_mode not in {"baseline", "worktree", "branch"}
+            or self.before.repository_selection_paths is None
+            or before.keys() != after.keys()
+            or self.before.repository_symlink_paths != self.after.repository_symlink_paths
+        ):
+            msg = "staged external source continuation requires unchanged path inventory and proven non-staged selection"
+            raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+        symlinks = set(self.before.repository_symlink_paths)
+        for path in changed:
+            candidate = PurePosixPath(path)
+            if any(part.as_posix() in symlinks for part in (candidate, *candidate.parents)):
+                msg = f"source verification cannot reconcile changes through symlinks: {path}"
+                raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+            if candidate.name == "AGENTS.md":
+                msg = f"staged external source continuation cannot reconcile changed repository instructions: {path}"
+                raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+            identities = (before[path], after[path])
+            if any(not identity.startswith("git:") for identity in identities):
+                msg = "staged external source continuation requires native Git blob identities at both endpoints"
+                raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+            old, new = (GitPathIdentity.parse(identity) for identity in identities)
+            if old.mode not in {"100644", "100755"} or old.mode != new.mode:
+                msg = f"staged external source continuation cannot reconcile file type or mode changes: {path}"
+                raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+
+
+@dataclass(frozen=True)
+class ExternalSourceTransition(ScopedSourceChange):
     """Attributed content edits within an existing review boundary, without agent repairs."""
 
     external_source_actor: str
@@ -303,28 +380,9 @@ class ExternalSourceTransition(_TransitionEndpoints):
 
     def verify(self) -> None:
         """Preserve Git, selection and scope while exposing actual content deltas."""
-        self._verify_source_change(preserve_index=True)
-
-    def _verify_source_change(self, *, preserve_index: bool) -> tuple[str, ...]:
-        """Verify both snapshots and return sorted captured changes, optionally requiring the index to match."""
-        self.before.verify()
-        self.after.verify()
         _external_source_text(self.external_source_actor)
         _external_source_text(self.external_source_attribution)
-        stable = ("repository_root", "capture_mode", "head", "branch", "base_ref", "merge_base", "requested_paths", "captured_scope_paths")
-        if (
-            any(getattr(self.before, field) != getattr(self.after, field) for field in stable)
-            or self.before.repository_selection_paths != self.after.repository_selection_paths
-            or (preserve_index and self.before.index_fingerprint != self.after.index_fingerprint)
-        ):
-            msg = "external source continuation requires unchanged Git and review selection; report partial evidence when new scope requires replanning"
-            raise ValueError(msg)
-        before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
-        changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
-        if not changed or not changed <= set(self.before.captured_scope_paths):
-            msg = "external source continuation requires changed content entirely inside the captured scope"
-            raise ValueError(msg)
-        return tuple(sorted(changed))
+        self._verify_source_change(preserve_index=True)
 
 
 @dataclass(frozen=True)
@@ -336,32 +394,38 @@ class StagedExternalSourceTransition(ExternalSourceTransition):
     @override
     def verify(self) -> None:
         """Derive source and index deltas without inventing an intermediate state."""
+        _external_source_text(self.external_source_actor)
+        _external_source_text(self.external_source_attribution)
         changed = self._verify_source_change(preserve_index=False)
         _external_source_text(self.external_staging_attribution)
         if self.before.index_fingerprint == self.after.index_fingerprint:
             msg = "external staging attribution requires an observed index change; use the source-only continuation"
             raise ValueError(msg)
-        before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
-        if (
-            self.before.capture_mode not in {"baseline", "worktree", "branch"}
-            or self.before.repository_selection_paths is None
-            or before.keys() != after.keys()
-            or self.before.repository_symlink_paths != self.after.repository_symlink_paths
-        ):
-            msg = "staged external source continuation requires unchanged path inventory and proven non-staged selection"
-            raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
-        for path in changed:
-            if PurePosixPath(path).name == "AGENTS.md":
-                msg = "staged external source continuation cannot reconcile changed repository instructions"
-                raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
-            identities = (before[path], after[path])
-            if any(not identity.startswith("git:") for identity in identities):
-                msg = "staged external source continuation requires native Git blob identities at both endpoints"
-                raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
-            old, new = (GitPathIdentity.parse(identity) for identity in identities)
-            if old.mode not in {"100644", "100755"} or old.mode != new.mode:
-                msg = "staged external source continuation cannot reconcile file type or mode changes"
-                raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
+        self._verify_regular_changes(changed)
+
+
+@dataclass(frozen=True)
+class PostHandoffVerification(ScopedSourceChange):
+    """An explicit request to verify edits already made after a routine review."""
+
+    verification_request: str
+    post_handoff_changes: str
+    staging_attribution: str | None = None
+    maintainer_reported_ci: str | None = None
+
+    def verify(self) -> None:
+        """Prove the scope and preserve the sequence without granting a repair epoch."""
+        for value in (self.verification_request, self.post_handoff_changes, self.staging_attribution, self.maintainer_reported_ci):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                msg = "post-handoff verification requires substantive descriptions"
+                raise ValueError(msg)
+        if not self.verification_request or not self.post_handoff_changes:
+            msg = "post-handoff verification requires the explicit request and the earlier change description"
+            raise ValueError(msg)
+        if (self.before.index_fingerprint != self.after.index_fingerprint) != (self.staging_attribution is not None):
+            msg = "post-handoff staging attribution must match the observed index change"
+            raise ValueError(msg)
+        self._verify_regular_changes(self._verify_source_change(preserve_index=False))
 
 
 @dataclass(frozen=True)
@@ -384,7 +448,7 @@ class ObservedSourceTransition(_TransitionEndpoints):
             msg = "observed source bridge requires unchanged Git, scope and proven selection"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
         before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
-        changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+        changed = changed_identity_keys(before, after)
         if not changed or not changed <= set(self.before.captured_scope_paths):
             msg = "observed source bridge requires changed content entirely inside the saved scope"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
@@ -421,7 +485,7 @@ class InterleavedRepairTransition(_TransitionEndpoints):
             msg = "interleaved repair requires an observed index change; use the ordinary repair continuation"
             raise ValueError(msg)
         before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
-        changed = tuple(sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path)))
+        changed = tuple(sorted(changed_identity_keys(before, after)))
         if not changed or changed != self.repair_paths or not set(changed) <= set(self.before.captured_scope_paths):
             msg = "interleaved repair requires exact attributed repair_paths entirely inside the unchanged scope"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
@@ -497,6 +561,7 @@ type MetadataTransition = (
     ExternalMetadataTransition
     | ExternalSourceTransition
     | StagedExternalSourceTransition
+    | PostHandoffVerification
     | ObservedSourceTransition
     | InterleavedRepairTransition
     | AuthorizedGitContextTransition
@@ -582,7 +647,11 @@ def metadata_transition(raw: dict[str, Any]) -> MetadataTransition:
         raise ValueError(msg)
     before, after = source_snapshot(raw["before"]), source_snapshot(raw["after"])
     result: MetadataTransition
-    if "observed_source_only" in raw:
+    if "verification_request" in raw:
+        result = PostHandoffVerification(
+            before, after, raw["verification_request"], raw.get("post_handoff_changes", ""), raw.get("staging_attribution"), raw.get("maintainer_reported_ci")
+        )
+    elif "observed_source_only" in raw:
         result = _observed_source_transition(raw, before, after)
     elif "repair_epoch" in raw:
         result = _interleaved_transition(raw, before, after)
@@ -660,7 +729,7 @@ def verify_reuse_inputs(  # noqa: C901 - fail-closed source, metadata, instructi
     if instruction_delta_paths.intersection(inputs.owned_paths):
         msg = "instruction reconciliation cannot waive changed owned source"
         raise ValueError(msg)
-    changed_instructions = {path for path in old_instructions.keys() | new_instructions.keys() if old_instructions.get(path) != new_instructions.get(path)}
+    changed_instructions = changed_identity_keys(old_instructions, new_instructions)
     allowed_instructions = {str(root / path) for path in instruction_delta_paths}
     paths = {*inputs.owned_paths, *inputs.inspected_paths, *inputs.nearby_contract_owners, *inputs.command_read_paths, *inputs.inherited_dependency_paths}
     for binding in inputs.runtime_inputs:
@@ -669,7 +738,7 @@ def verify_reuse_inputs(  # noqa: C901 - fail-closed source, metadata, instructi
         except (OSError, ValueError) as error:
             raise ReuseInputError([{"path": binding[0], "classification": "invalid-frozen-runtime-binding"}]) from error
     paths.difference_update(path for path, _digest in inputs.runtime_inputs)
-    paths = {str(PurePosixPath(path).relative_to(root)) if PurePosixPath(path).is_relative_to(root) else path for path in paths}
+    paths = {repository_relative_read_path(path, root) for path in paths}
     for path, _digest_value in inputs.instruction_digests:
         instruction = PurePosixPath(path)
         if instruction.is_relative_to(root):

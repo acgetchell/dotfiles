@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
+from urllib.parse import quote, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -70,7 +71,7 @@ class SchemaValidationError(ValueError):
         }
 
 
-def _resolve_ref(root: dict[str, Any], reference: str) -> dict[str, Any]:
+def resolve_schema_ref(root: dict[str, Any], reference: str) -> dict[str, Any]:
     """Resolve a local JSON pointer against the root schema and require an object at its destination."""
     if not reference.startswith("#/"):
         msg = f"only local schema references are supported: {reference}"
@@ -147,13 +148,35 @@ def _json_value_key(value: object) -> Hashable:
     return ("unknown", id(value))
 
 
+def _valid_uri(value: str) -> bool:
+    """Check URI syntax used in retained evidence without resolving the source."""
+    # urlsplit strips some leading controls and embedded newlines. Reject the raw input first.
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        return False
+    if re.search(r"%(?![0-9A-Fa-f]{2})", value):
+        return False
+    try:
+        parts = urlsplit(value)
+        userinfo, _, hostport = parts.netloc.rpartition("@")
+        # RFC 3986 permits different delimiters in each component. Percent escapes were checked above.
+        components = ((userinfo, ":"), (hostport, ":[]"), (parts.path, ":@/"), (parts.query, ":@/?"), (parts.fragment, ":@/?"))
+        # Accessing port checks both its syntax and its allowed range.
+        return (
+            bool(parts.scheme)
+            and (parts.port is None or bool(parts.hostname))
+            and all(quote(part, safe="!$&'()*+,;=%" + delimiters) == part for part, delimiters in components)
+        )
+    except ValueError:
+        return False
+
+
 def _diagnose(  # noqa: C901, PLR0912, PLR0915
     value: object, schema: dict[str, Any], root: dict[str, Any], path: str, output: list[SchemaDiagnostic]
 ) -> None:
     """Append path-specific diagnostics for the value and its nested schema constraints."""
     reference = schema.get("$ref")
     if isinstance(reference, str):
-        _diagnose(value, _resolve_ref(root, reference), root, path, output)
+        _diagnose(value, resolve_schema_ref(root, reference), root, path, output)
         return
     if isinstance(condition := schema.get("if"), dict) and isinstance(consequence := schema.get("then"), dict):
         condition_errors: list[SchemaDiagnostic] = []
@@ -185,7 +208,9 @@ def _diagnose(  # noqa: C901, PLR0912, PLR0915
         output.append(SchemaDiagnostic(path, "enum", f"unknown value {value!r}", _shape(schema), tuple(enum)))
     pattern = schema.get("pattern")
     if isinstance(value, str) and isinstance(pattern, str) and re.fullmatch(pattern, value) is None:
-        output.append(SchemaDiagnostic(path, "pattern", f"does not match {pattern}", f"string matching {pattern}"))
+        output.append(SchemaDiagnostic(path, "pattern", f"does not match {pattern}", schema.get("description") or f"string matching {pattern}"))
+    elif isinstance(value, str) and schema.get("format") == "uri" and not _valid_uri(value):
+        output.append(SchemaDiagnostic(path, "format", "invalid URI", schema.get("description") or "absolute URI"))
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         minimum, maximum = schema.get("minimum"), schema.get("maximum")
         if isinstance(minimum, (int, float)) and value < minimum:
@@ -267,13 +292,23 @@ def require_schema(value: object, schema_path: Path, *, allow_legacy_duplicates:
         raise SchemaValidationError(str(schema.get("$id", schema_path)), diagnostics)
 
 
-def require_schema_definition(value: object, schema_path: Path, definition_name: str) -> None:
-    """Validate against one named definition in a published schema bundle."""
+def require_schema_definition(value: object, schema_path: Path, definition_name: str, *, omit_context: frozenset[str] = frozenset()) -> None:
+    """Validate a named wire shape, optionally omitting transient request context on restore."""
     root = load_schema(schema_path)
     definitions = root.get("$defs")
     if not isinstance(definitions, dict) or not isinstance(definitions.get(definition_name), dict):
         msg = f"schema definition does not exist: {schema_path}#/$defs/{definition_name}"
         raise TypeError(msg)
+    if omit_context:
+        definition = definitions[definition_name]
+        definitions = {
+            **definitions,
+            definition_name: {
+                **definition,
+                "properties": {key: spec for key, spec in definition["properties"].items() if key not in omit_context},
+                "required": [key for key in definition["required"] if key not in omit_context],
+            },
+        }
     schema = {"$defs": definitions, "$id": f"{root.get('$id', schema_path)}#/$defs/{definition_name}", "$ref": f"#/$defs/{definition_name}"}
     diagnostics = schema_diagnostics(value, schema)
     if diagnostics:

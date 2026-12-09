@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from research_repo_tools.tool_pins import update_text
 
 
 def write_executable(binaries: Path, name: str, body: str) -> None:
@@ -38,20 +39,11 @@ def prepare_omz(tmp_path: Path, omz_state: str) -> Path:
 
 def write_bootstrap_justfile(repository: Path, checkout: Path, just: str) -> None:
     """Copy the repository recipes with tool versions pinned to the fixture environment."""
-    just_version = (
-        subprocess.run(  # noqa: S603 - resolved Just executable and fixed version query.
-            [just, "--version"], check=True, capture_output=True, text=True
-        )
-        .stdout.strip()
-        .removeprefix("just ")
-    )
-    fixture_pins = {"cargo_update_version": "22.1.1", "just_version": just_version}
+    version = subprocess.run([just, "--version"], check=True, capture_output=True, text=True).stdout  # noqa: S603 - resolved fixture executable.
+    tools = {"cargo-update": "22.1.1", "just": version.strip().removeprefix("just ")}
     source = (repository / "justfile").read_text(encoding="utf-8")
-    fixture_lines = []
-    for line in source.splitlines():
-        name = line.partition(" :=")[0]
-        fixture_lines.append(f'{name} := "{fixture_pins[name]}"' if name in fixture_pins else line)
-    (checkout / "justfile").write_text("\n".join(fixture_lines) + "\n", encoding="utf-8")
+    pinned, _changes = update_text(source, tools, {"cargo_update_version": "cargo-update", "just_version": "just"})
+    (checkout / "justfile").write_text(pinned, encoding="utf-8")
 
 
 @pytest.mark.parametrize("system", ["Linux", "FreeBSD"])

@@ -5,12 +5,59 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import review_graph_coverage
 import review_graph_runtime as runtime
 from review_graph_coverage import coverage_execution_view
-from review_graph_integrity import canonical_json, digest_bytes
+from review_graph_integrity import canonical_json, digest_bytes, digest_json
+from review_graph_plan import graph_plan_digest
 from review_graph_views import execution_view_bytes
 from test_support_review_graph_evidence import _payload
-from test_support_review_graph_reuse import _compile, _proof_fixture
+from test_support_review_graph_reuse import _audit_request, _compile, _proof_fixture
+
+
+def test_empty_failure_diagnostic_cannot_promote_a_unit_to_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    request, original, _payload = _audit_request(tmp_path)
+
+    def reject(*_args: object) -> None:
+        raise ValueError
+
+    monkeypatch.setattr(review_graph_coverage, "verify_reuse_inputs", reject)
+    result = runtime.advance_after_mutation(request)
+    evidence_id = json.loads(Path(original["metadata_path"]).read_bytes())["normalized_record"]["evidence_id"]
+    decision = next(item for item in result["coverage_reuse_decisions"] if item["evidence_id"] == evidence_id)
+    assert decision["units"]
+    assert all((unit["disposition"], unit["reason"]) == ("recheck", "Coverage inputs could not be verified.") for unit in decision["units"])
+
+
+def test_failed_validation_removes_instruction_review_inputs_from_rechecks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    request, original, _payload = _audit_request(tmp_path, caveat="failed")
+    monkeypatch.setattr(review_graph_coverage, "instruction_delta_candidate", lambda *_args, **_kwargs: [{"path": "AGENTS.md"}])
+    result = runtime.advance_after_mutation(request)
+    evidence_id = json.loads(Path(original["metadata_path"]).read_bytes())["normalized_record"]["evidence_id"]
+    decision = next(item for item in result["coverage_reuse_decisions"] if item["evidence_id"] == evidence_id)
+    assert decision["units"]
+    assert all(unit["disposition"] == "recheck" and unit["reason_code"] == "validation-evidence-failed" for unit in decision["units"])
+    assert all("input_deltas" not in unit for unit in decision["units"])
+
+
+def test_restored_delta_coverage_detaches_original_evidence_and_rejects_incomplete_history(tmp_path: Path) -> None:
+    _fresh, _replacement, result, _payload = _proof_fixture(tmp_path)
+    saved = json.loads(json.dumps(result["new_plan"]))
+    restored = runtime._graph_plan(saved)
+    assert graph_plan_digest(restored) == digest_json(saved)
+    context = saved["audit_delta_reviews"][0]
+    context["original_findings"][0]["summary"] = "Changed after restore"
+    context["units"][0]["owned_paths"].clear()
+    assert graph_plan_digest(restored) == digest_json(result["new_plan"])
+    with pytest.raises(ValueError, match="owned_paths"):
+        runtime._graph_plan(saved)
+    context["units"][0]["owned_paths"] = ["pyproject.toml"]
+    context["units"][0]["finding_indices"] = [len(context["original_findings"]) + 1]
+    with pytest.raises(ValueError, match="assign every finding exactly once"):
+        runtime._graph_plan(saved)
+    saved["audit_delta_reviews"] = [{}]
+    with pytest.raises(ValueError, match="coverage proof node_id"):
+        runtime._graph_plan(saved)
 
 
 def test_repair_then_staging_reports_discarded_partial_coverage(tmp_path: Path) -> None:
@@ -57,6 +104,8 @@ def test_changed_validation_contract_requires_fresh_partitioned_audit(tmp_path: 
 
 def test_fixed_partial_recheck_dispatch_bytes_and_seeded_findings(tmp_path: Path) -> None:
     fresh, partial, result, payload = _proof_fixture(tmp_path, unrelated_paths=92)
+    assert set(fresh["dispatch"]["payload_schema"]["optional_shapes"]) == {"coverage_units"}
+    assert partial["dispatch"]["payload_schema"]["optional_shapes"] == {}
     view = partial["dispatch"]["coverage_reuse"]
     proof_path = Path(view["proof_reference"]["path"])
     proof = runtime._coverage_proof(view)
@@ -98,7 +147,7 @@ def test_fixed_partial_recheck_dispatch_bytes_and_seeded_findings(tmp_path: Path
     assert record["coverage_reuse"]["original_findings"][1] == view["original_findings"][1]
     Path(partial["artifact_path"]).write_bytes(content)
     Path(partial["metadata_path"]).write_text(json.dumps(metadata))
-    assert runtime._load_evidence_source(partial, require_normalized=True)[4] == record
+    assert runtime._load_evidence_source(partial, require_normalized=True).to_document() == record
     print(json.dumps({**sizes, "seeded_findings_retained": 2, "model_tokens": None, "model_cost": None, "model_review_seconds": None}, sort_keys=True))
 
 
@@ -218,7 +267,7 @@ def test_external_proof_requires_preflight_and_legacy_inline_evidence_remains_re
     Path(legacy["artifact_path"]).write_bytes(content)
     Path(legacy["metadata_path"]).write_text(json.dumps(metadata))
     Path(partial["dispatch"]["coverage_reuse"]["proof_reference"]["path"]).unlink()
-    assert runtime._load_evidence_source(legacy, require_normalized=True)[4] == metadata["normalized_record"]
+    assert runtime._load_evidence_source(legacy, require_normalized=True).to_document() == metadata["normalized_record"]
 
 
 @pytest.mark.parametrize("field", ["origin", "target", "artifact_digest", "instruction_digests", "metadata_transitions"])

@@ -34,7 +34,7 @@ def test_registry_rejects_missing_weak_or_unsupported_versions(version: object) 
         parse_contracts(registry)
 
 
-@pytest.mark.parametrize("path", ["../escape", "/absolute", "path/../escape", "bad\0path", "path\\file"])
+@pytest.mark.parametrize("path", ["../escape", "/absolute", "C:/absolute", "D:drive-relative", "path/../escape", "bad\0path", "path\\file"])
 def test_contract_rejects_nonportable_input_paths(path: str) -> None:
     with pytest.raises(ValueError, match="repository-relative"):
         CheckContract.from_raw({**_contract(), "implementation_paths": [path]})
@@ -74,6 +74,13 @@ def test_repository_registry_matches_the_published_schema() -> None:
     require_schema(registry, Path(__file__).resolve().parents[1] / "references" / "schemas" / "check-contracts-v1.schema.json")
     assert len(parse_contracts(registry)) == 3
     assert all((root / path).is_file() for contract in parse_contracts(registry) for path in contract.implementation_paths)
+
+
+def test_retained_registry_rejects_ambiguous_execution_policy() -> None:
+    content = json.dumps({"schema_version": 1, "contracts": [_contract()]}).replace('"deterministic": true', '"deterministic": false, "deterministic": true')
+    identity = regular_file_fingerprint(CONTRACT_PATH, content.encode(), executable=False)
+    with pytest.raises(ValueError, match="duplicate field 'deterministic'"):
+        ContractBinding(content, identity, CheckContract.from_raw(_contract()))
 
 
 def test_isolated_directory_is_unmatched_and_historical_matching_does_not_follow_live_symlinks(tmp_path: Path) -> None:

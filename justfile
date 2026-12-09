@@ -17,9 +17,9 @@ actions_inputs := quote(".github/workflows")
 supplier_update := "tooling"
 cargo_update_version := "22.1.7"
 cargo_version_pattern := '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
-dprint_version := "0.66.2"
+dprint_version := "0.66.3"
 just_version := "1.59.0"
-rumdl_version := "0.3.11"
+rumdl_version := "0.4.0"
 # Bootstrap without Python; pyproject.toml is the single uv pin authority.
 uv_version := `sed -nE 's/^required-version = "==([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' pyproject.toml`
 
@@ -176,6 +176,7 @@ macos-defaults-rectangle-pro:
     bin/macos-defaults.sh --rectangle-pro-takeover
 
 python-check: _ensure-uv
+    uv run --locked --offline --no-sync --no-python-downloads python scripts/rrt_release.py check
     uv run --locked --group dev research-repo-tools python check
 
 python-baseline-check: _ensure-uv
@@ -250,12 +251,17 @@ semgrep-test: _ensure-uv _ensure-semgrep
     if [[ -f /etc/ssl/cert.pem ]]; then export SSL_CERT_FILE=/etc/ssl/cert.pem; fi
     uv run --locked --group dev research-repo-tools semgrep check-fixtures
 
-# Preview/apply migrations outside the old project environment, even across Python minors.
-shared-python-plan version:
-    uvx --no-config --isolated --managed-python --from {{ quote("research-repo-tools==" + version) }} research-repo-tools toolchain adopt --dry-run
+# Preview the canonical or requested release outside the old project environment.
+shared-python-plan version="": (_shared-python-adopt "--dry-run" version)
 
-shared-python-update version:
-    uvx --no-config --isolated --managed-python --from {{ quote("research-repo-tools==" + version) }} research-repo-tools toolchain adopt --apply
+# Apply the migration before projecting the adopted release to its consumers.
+shared-python-update version="": (_shared-python-adopt "--apply" version)
+    uv run --locked --only-group tooling --inexact python scripts/rrt_release.py sync {{ if version == "" { "" } else { "--version " + quote(version) } }}
+
+[positional-arguments]
+_shared-python-adopt mode version:
+    target="$(uv run --no-project python scripts/rrt_release.py version "$2")" && \
+        uvx --no-config --isolated --managed-python --from "research-repo-tools==$target" research-repo-tools toolchain adopt "$1"
 
 # Repository-owned managed tools; no user-wide shell or Just installation.
 tools-sync: _ensure-uv
@@ -404,7 +410,8 @@ _shared-deps action: _ensure-brew
     export PATH="$(dirname "$uv_executable"):$PATH"
     if [[ {{ quote(action) }} == update-python ]]; then
         "$uv_executable" run --locked --no-config --only-group tooling --inexact research-repo-tools toolchain sync
-        exec "$uv_executable" run --locked --no-config --isolated --only-group tooling research-repo-tools deps update-python --all-projects --adopt-supplier {{ quote(supplier_update) }}
+        "$uv_executable" run --locked --no-config --isolated --only-group tooling research-repo-tools deps update-python --all-projects --adopt-supplier {{ quote(supplier_update) }}
+        exec "$uv_executable" run --locked --only-group tooling --inexact python scripts/rrt_release.py sync
     fi
     exec "$uv_executable" run --locked --no-config --only-group tooling --inexact research-repo-tools deps {{ quote(action) }}
 

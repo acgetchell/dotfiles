@@ -30,8 +30,9 @@ Use read-only discovery commands:
 - Find the merge base: `git --no-pager merge-base HEAD <base>`.
 - Inspect committed branch changes: `git --no-pager diff --name-status <merge-base>...HEAD` and `git --no-pager diff <merge-base>...HEAD`.
 - Compare the index with the merge base using `git --no-pager diff --cached --name-status <merge-base>` and `git --no-pager diff --cached <merge-base>`.
-- Compare the worktree with the same merge base using `git --no-pager diff --name-status <merge-base>` and `git --no-pager diff <merge-base>`. Use `git --no-pager diff` to see unstaged edits relative to the index.
-- Include untracked files with `git --no-pager status --short` and `git ls-files --others --exclude-standard`.
+- Inspect staged edits since HEAD with `git --no-pager diff --cached --name-status HEAD` and `git --no-pager diff --cached HEAD`. This shows a staged reversal even when the index matches the merge base.
+- Compare the worktree with the merge base using `git --no-pager -c diff.autoRefreshIndex=false diff --numstat <merge-base>` and `git --no-pager -c diff.autoRefreshIndex=false diff <merge-base>`. The line counts exclude files whose timestamps alone changed. Use `git --no-pager -c diff.autoRefreshIndex=false diff` for unstaged edits relative to the index.
+- Include untracked files with `git --no-pager --no-optional-locks status --short` and `git ls-files --others --exclude-standard`. The worktree diff and status commands disable optional index refreshes.
 
 Use staged-only, changed-worktree-only, or whole-repo baseline scope only when the user explicitly asks for that scope. If the branch base cannot be inferred, report the ambiguity and fall back to the current changed files only after making that limitation visible.
 

@@ -1,6 +1,7 @@
 """Bind explicit shell launches and fresh timing receipts before validator dispatch."""
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,9 @@ def timing_documents(dispatch: dict[str, Any], policy: object) -> tuple[dict[Pat
     if not isinstance(shell, list) or not shell or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in shell):
         msg = "shell_argv requires nonempty literal strings"
         raise ValueError(msg)
-    if not Path(shell[0]).is_absolute() or not Path(shell[0]).is_file():
-        msg = "shell_argv must start with the explicitly chosen absolute execution-tool shell"
+    executable = Path(shell[0])
+    if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
+        msg = "shell_argv must start with the absolute path of an executable shell"
         raise ValueError(msg)
     manifest_path = Path(dispatch["timing_prerequisite"]["manifest_path"])
     unit = dispatch["validation_unit"]

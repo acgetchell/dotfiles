@@ -8,13 +8,13 @@ import pytest
 from capture_scope import _scope_data
 from review_graph_integrity import digest_bytes
 from test_support_review_graph import SKILL_ROOT, _run_test_git
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_sessions import _cli
 
 
 def _large_bootstrap(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
     """Capture a mixed repository and route every matched leaf through the real CLI."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path, instructions=True)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path, instructions=True)
     for name, content in {
         "kernel.cpp": "double square(double value) { return value * value; }\n",
         "include/kernel.hpp": "double square(double value);\n",

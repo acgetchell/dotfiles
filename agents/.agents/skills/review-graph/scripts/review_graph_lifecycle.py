@@ -5,6 +5,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from review_graph_integrity import SHA256_DIGEST_RE
+
 _EXTENSION_ERROR = "repair budget extensions require a positive increment and explicit user authorization"
 _RESTART_ERROR = "comprehensive restart requires a concrete trigger, its evidence, and why targeted verification is insufficient"
 
@@ -32,7 +34,7 @@ class ControlReference:
             not _substantive_text(self.path)
             or not Path(self.path).is_absolute()
             or not isinstance(self.digest, str)
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", self.digest) is None
+            or SHA256_DIGEST_RE.fullmatch(self.digest) is None
         ):
             msg = "run control references require an absolute path and SHA-256 digest"
             raise ValueError(msg)

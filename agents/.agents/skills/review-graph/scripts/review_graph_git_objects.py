@@ -1,4 +1,4 @@
-"""Git object identities for captured source, without changing the object store."""
+"""Git capture modes and object identities, independent of installed helper packages."""
 
 from __future__ import annotations
 
@@ -6,6 +6,16 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass
+from enum import StrEnum
+
+
+class CaptureMode(StrEnum):
+    """Scope whose Git state and selection a capture binds."""
+
+    BRANCH = "branch"
+    STAGED = "staged"
+    WORKTREE = "worktree"
+    BASELINE = "baseline"
 
 
 def git_object_id(kind: str, content: bytes, algorithm: str) -> str:

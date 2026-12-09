@@ -17,8 +17,8 @@ from review_graph_integrity import digest_bytes, digest_json
 from review_graph_plan import plan_from_document
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git, _set_fixture_routing
 from test_support_review_graph_evidence import _payload
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
-from test_support_review_graph_reuse import _compile_args
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
+from test_support_review_graph_reuse import _compile_audit_record
 
 CAPABILITIES = {
     "notebook": ("notebook.py", "docs/contracts/notebook.md"),
@@ -32,7 +32,7 @@ def _contract_request(
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Capture one audit with two independent capabilities and operational output."""
     tmp_path.mkdir(exist_ok=True)
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     files = {
         "notebook.py": "def execute(cell):\n    return cell()\n",
         "scientific.py": "def mean(values):\n    return sum(values) / len(values)\n",
@@ -153,7 +153,7 @@ def _replay_contract_repair(
     """Publish and verify the new audit, retaining original immutable judgments."""
     original_bytes = {key: Path(original[key]).read_bytes() for key in ("artifact_path", "metadata_path")}
     result = runtime.advance_after_mutation(request)
-    audits = [item for item in result["dispatch_set"]["dispatches"] if item["dispatch"]["skill_id"] == "python-cli-review"]
+    audits = [item for item in result["dispatch_set"]["dispatches"] if item["dispatch"]["skill_id"] == original["dispatch"]["skill_id"]]
     assert len(audits) == 1
     entry = audits[0]
     decision = next(item for item in result["coverage_reuse_decisions"] if item["node_id"] == entry["node_id"])
@@ -184,10 +184,7 @@ def _replay_contract_repair(
         updated["nearby_contract_owners"].append(changed)
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     runtime.publish_worker_payload_bytes(contract, json.dumps(updated).encode())
-    assert runtime.main(_compile_args(result, entry, tmp_path / "compiled.json")) == 0
-    record = runtime._load_evidence_source(entry, require_normalized=True)[4]
-    assert isinstance(record, dict)
-    assert record is not None
+    record = _compile_audit_record(result, entry, tmp_path / "compiled.json")
     assert record["files_inspected"] == sorted(rechecked)
     expected_findings = [finding for finding in payload["findings"] if finding["location"].split(":")[0] not in rechecked] + updated["findings"]
     assert len(record["findings"]) == len(expected_findings)
@@ -197,7 +194,7 @@ def _replay_contract_repair(
     reused_indices = {index for unit in decision["units"] if unit["disposition"] == "reused" for index in unit["finding_indices"]}
     view = entry["dispatch"].get("coverage_reuse")
     if view:
-        assert len(view["original_findings"]) == 3
+        assert len(view["original_findings"]) == len(payload["findings"])
         for index in reused_indices:
             finding = payload["findings"][index - 1]
             retained = next(item for item in record["findings"] if item["summary"] == finding["summary"])
@@ -317,6 +314,95 @@ def test_contract_identity_change_reports_recheck_without_changing_read_bytes(tm
         assert contract.samefile(target)
     else:
         assert contract.stat().st_mode & stat.S_IXUSR
+
+
+@pytest.mark.parametrize("changed", ["tests/solve.rs", "docs/naming.md"])
+def test_rust_style_partition_candidates_require_worker_confirmation(tmp_path: Path, changed: str) -> None:
+    git, repository, template, _ = _baseline_planning_inputs(tmp_path)
+    policy = "docs/naming.md"
+    benchmark = "benches/public_api.rs"
+    paths = ["state.rs", benchmark, "tests/solve.rs", "tests/roundtrip.rs", "tests/fixtures/input.rs"]
+    for path in paths[1:]:
+        target = repository / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("pub fn value() {}\n", encoding="utf-8")
+    (repository / policy).parent.mkdir()
+    (repository / policy).write_text("Use snake_case for Rust functions.\n", encoding="utf-8")
+    _run_test_git(git, "-C", str(repository), "add", ".")
+    _run_test_git(git, "-C", str(repository), "commit", "-m", "Rust style targets")
+    template["consulted_routers"].append("docs-review-orchestrator")
+    _set_fixture_routing(
+        template,
+        {
+            "catalog_id": "rust.style",
+            "disposition": "selected",
+            "reason": "Review naming across Cargo targets",
+            "applicability_evidence": paths,
+            "owners": ["rust"],
+            "review_surface": paths,
+        },
+    )
+    capture = _scope_data(git, repository, "baseline", None, ())
+    _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
+    assert plan.dispatch_allowed, plan.blockers
+    lifecycle, entries, _ = _materialize(tmp_path, capture, plan)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["skill_id"] == "rust-style-hygiene")
+    view = json.loads(Path(entry["worker_execution_path"]).read_bytes())
+    candidates = view["dispatch"]["coverage_unit_candidates"]["groups"]
+    assert {item["unit_id"] for item in candidates} == {
+        "module:state",
+        "integration-test:tests/solve",
+        "integration-test:tests/roundtrip",
+        "benchmark:benches/public_api",
+        "fixture:tests/fixtures/input",
+    }
+    payload = _payload(sorted(paths), dispatch=entry["dispatch"])
+    payload["nearby_contract_owners"].append(policy)
+    finding = {
+        "severity": "P3",
+        "location": benchmark + ":1",
+        "summary": "Name the benchmark for its public API case.",
+        "evidence": "The function is named value.",
+        "remediation": "Name the operation measured.",
+    }
+    payload.update(
+        status="completed",
+        findings=[finding],
+        coverage_units=[
+            {
+                **group,
+                "dependency_paths": payload["nearby_contract_owners"],
+                "dependency_uncertainty": "",
+                "finding_indices": [1] if benchmark in group["owned_paths"] else [],
+            }
+            for group in candidates
+        ],
+    )
+    content, metadata = runtime.compile_review(
+        {"dispatch": {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]}, "payload": payload}
+    )
+    Path(entry["artifact_path"]).write_bytes(content)
+    Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")
+    (repository / changed).write_text("pub fn solve() {}\n" if changed.endswith(".rs") else "Prefix benchmark names with bench_.\n", encoding="utf-8")
+    request = {
+        **lifecycle,
+        "previous_capture": capture,
+        "new_capture": _scope_data(git, repository, "baseline", None, ()),
+        "planning_template": template,
+        "authorization_before": "review-only",
+        "authorization_after": "review-and-fix",
+        "repair_epoch": 1,
+        "changed_paths": [changed],
+        "artifact_store": str(tmp_path / "repair"),
+        "state_verification_command": "capture_scope.py --mode baseline",
+        "sources": [{key: entry[key] for key in ("artifact_path", "metadata_path")}],
+    }
+    decision, record, _measurement = _replay_contract_repair(tmp_path, request, entry, payload)
+    recheck = len(paths) if changed == policy else 1
+    assert decision["owned_path_counts"] == {"reused": len(paths) - recheck, "recheck": recheck, "instruction-review": 0}
+    assert record["files_inspected"] == (sorted(paths) if changed == policy else [changed])
+    assert any(unit["disposition"] == ("recheck" if changed == policy else "reused") and benchmark in unit["owned_paths"] for unit in decision["units"])
 
 
 def _measurement_provenance(snapshots: tuple[Any, Any], dispatch: dict[str, Any]) -> dict[str, Any]:

@@ -40,14 +40,14 @@ from test_support_review_graph import (
 )
 from test_support_review_graph_evidence import _compact_independent_payload, _payload, _publish_worker_bytes, _synthesis_payload
 from test_support_review_graph_handoffs import _staging_fixture
-from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _baseline_planning_inputs
 
 
 @pytest.mark.parametrize("dependency", ["independent", "manifest", "uncertain", "undeclared"])
 @pytest.mark.parametrize("absolute", [False, True])
 def test_manifest_delta_reuses_implementation_and_preserves_findings(tmp_path: Path, dependency: str, absolute: bool) -> None:
     """Change the manifest and trace each retained finding back to the original evidence while checking which units need reinspection."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "pyproject.toml").write_text('[project]\nname = "example"\nversion = "0.1.0"\ndependencies = []\n')
     _run_test_git(git, "-C", str(repository), "add", "pyproject.toml")
     _run_test_git(git, "-C", str(repository), "commit", "-m", "manifest")
@@ -484,7 +484,7 @@ def test_malformed_metadata_transition_is_a_cli_error_without_publication(
 @pytest.mark.parametrize("staged_before_repairs", [False, True])
 def test_partitioned_audit_retains_original_capture_across_multiple_repairs(tmp_path: Path, staged_before_repairs: bool) -> None:
     """Repair separate coverage units and check that reused evidence still resolves against its original capture."""
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     (repository / "pyproject.toml").write_text('[project]\nname="example"\nversion="0.1.0"\n')
     _run_test_git(git, "-C", str(repository), "add", "pyproject.toml")
     _run_test_git(git, "-C", str(repository), "commit", "-m", "manifest")
@@ -570,7 +570,7 @@ def test_partitioned_audit_retains_original_capture_across_multiple_repairs(tmp_
 
 
 def test_synthesis_uses_bound_validator_platform_and_exposes_execution_configuration(tmp_path: Path) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     template["validation_requirements"][0].update(
         {"platform": "macos-arm64", "environment": "Linux boundary emulation on macOS", "features": ["mode=emulated"]}
     )

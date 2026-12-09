@@ -1,6 +1,5 @@
 """Tests for compact review-graph runtime compilation."""
 
-import hashlib
 import io
 import json
 import os
@@ -11,16 +10,19 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from threading import Barrier
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
+import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document, main as bootstrap_main
-from review_graph_lifecycle import ReviewLifecycle
+from review_graph_integrity import digest_json
+from review_graph_lifecycle import ControlReference, ReviewLifecycle
 from review_graph_plan import (
     GraphPlan,
     ValidationArtifact,
@@ -28,7 +30,6 @@ from review_graph_plan import (
     ValidationRequirementBinding,
     ValidationUnit,
     graph_plan_digest,
-    graph_plan_digest_matches,
     load_routing_catalog,
     main as plan_main,
     plan_from_document,
@@ -45,6 +46,7 @@ from review_graph_runtime import (
     _late_validation_quality_blockers,
     _planned_validation_digest,
     _reconciled_handoffs,
+    _review_expectation,
     _schema_reference,
     _validation_reconciliation,
     _validation_workspace_audit,
@@ -87,6 +89,7 @@ from test_support_review_graph import (
     _run_test_git,
     _sparse_plan,
     _sparse_plan_document,
+    _worker_input_document,
     _worker_input_fixture,
 )
 from test_support_review_graph_evidence import (
@@ -99,8 +102,9 @@ from test_support_review_graph_evidence import (
     _source_by_node,
     _typed_synthesis_payload,
 )
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import (
-    _baseline_mutation_fixture,
+    _baseline_planning_inputs,
     _compile_repair_fixture_entry,
     _continuation_fixture,
     _late_validation_fixture,
@@ -223,6 +227,34 @@ def test_compile_review_builds_verified_artifact_from_compact_payload() -> None:
     assert metadata["evidence"]["fresh_context"] is True
     assert metadata["evidence"]["finding_ids"] == ("audit-errors-finding-1",)
     assert metadata["artifact_digest"].startswith("sha256:")
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid", "error"),
+    [
+        ("expected_after_state", "abc", ValueError),
+        ("expected_after_state", ["scope", "worktree"], ValueError),
+        ("source_mutation_allowed", "false", TypeError),
+        ("coverage_reuse", [], TypeError),
+    ],
+)
+def test_restored_review_expectation_rejects_malformed_fields(field: str, invalid: object, error: type[Exception]) -> None:
+    dispatch = _dispatch()
+    _, metadata = compile_review({"dispatch": dispatch, "payload": _compact_audit_payload({"dispatch": dispatch})})
+    saved = json.loads(json.dumps(metadata["expectation"]))
+    with pytest.raises(error, match=field):
+        _review_expectation({**saved, field: invalid})
+
+
+@pytest.mark.parametrize("digest", ["+" + "a" * 63, "a_" + "1" * 62, "\N{FULLWIDTH DIGIT NINE}" * 64, "F" * 64])
+def test_compiled_validation_reference_requires_canonical_digest(digest: str) -> None:
+    dispatch = _dispatch()
+    payload = _compact_audit_payload({"dispatch": dispatch})
+    payload["validation_requirements"] = [
+        {"requirement_id": "build", "owner": "validator", "reason": "Rebuild.", "expected_evidence": "Pass.", "planned_validation_digest": "sha256:" + digest}
+    ]
+    with pytest.raises(ValueError, match="planned validation digest must be a SHA-256 digest"):
+        compile_review({"dispatch": dispatch, "payload": payload})
 
 
 def test_compile_fix_binds_changed_paths_and_transition_state() -> None:
@@ -534,7 +566,7 @@ def test_bootstrap_plan_edits_are_local_to_each_field() -> None:
 
 
 def test_bootstrap_binds_capture_and_validation_fingerprints_without_field_renaming(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    _git, _repository, template, capture, _plan = _baseline_mutation_fixture(tmp_path)
+    _git, _repository, template, capture = _baseline_planning_inputs(tmp_path)
 
     document = bootstrap_document(capture, template)
     require_schema(document, SCHEMA_ROOT / "planning-input-v1.schema.json")
@@ -570,6 +602,27 @@ def test_bootstrap_binds_capture_and_validation_fingerprints_without_field_renam
     materialized_receipt = json.loads(capsys.readouterr().out)
     assert json.loads(Path(materialized_receipt["launch_manifest_reference"]["path"]).read_bytes())["nodes"]
     assert Path(materialized_receipt["output"]["path"]).is_file()
+
+
+@pytest.mark.parametrize(
+    ("plan", "stage_plan", "diagnostic"),
+    [
+        ({"dispatch_allowed": True}, {"dispatch_allowed": True}, "missing current fields"),
+        ({"dispatch_allowed": True}, {"dispatch_allowed": 1}, "identical terminal plan"),
+    ],
+)
+def test_planner_rejects_malformed_bundle_plans(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], plan: dict[str, object], stage_plan: dict[str, object], diagnostic: str
+) -> None:
+    bundle = {"schema_version": 1, "plan": plan, "planning_input": {}, "materialization_input": {"plan": stage_plan}, "lifecycle_input": {"plan": plan}}
+    bundle_path = tmp_path / "bootstrap.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    assert plan_main(["--input", str(bundle_path)]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    error = json.loads(captured.err)
+    assert error["status"] == "rejected"
+    assert diagnostic in error["message"]
 
 
 def test_advance_after_mutation_invalidates_only_baseline_owners_and_dependents(tmp_path: Path) -> None:
@@ -737,6 +790,33 @@ def test_legacy_unbound_capture_falls_back_to_executable_audit(tmp_path: Path) -
     assert any(node["skill_id"] == entry["dispatch"]["skill_id"] and node["coverage"] == ("tool.py",) for node in result["new_plan"]["actual_worker_nodes"])
 
 
+def test_scheduler_verifies_each_reused_audit_once_per_call(tmp_path: Path) -> None:
+    request, _entry, source = _mutation_with_audit_source(tmp_path)
+    result = advance_after_mutation(request)
+    lifecycle = result["lifecycle_input"]
+    document = {**lifecycle, "current_source_state": lifecycle["source_state"]}
+
+    dispatch_set = materialize_dispatches(
+        {
+            **document,
+            "artifact_store": str(tmp_path / "explicit-reuse"),
+            "authorization": "review-only",
+            "repository_root": request["new_capture"]["repository_root"],
+            "sources": [source],
+            "state_verification_command": request["state_verification_command"],
+        }
+    )
+    with patch.object(runtime, "_load_evidence_source", wraps=runtime._load_evidence_source) as load:
+        ready = next_ready_nodes(document, journal_events=(), dispatch_set=dispatch_set)
+        assert ready["reused_sources"] == [source]
+        assert [call.args[0] for call in load.call_args_list].count(source) == 1
+
+        Path(source["artifact_path"]).write_bytes(b"altered after the first scheduling decision")
+        with pytest.raises(ValueError, match="digest"):
+            next_ready_nodes(document, journal_events=(), dispatch_set=dispatch_set)
+        assert [call.args[0] for call in load.call_args_list].count(source) == 2
+
+
 def test_repair_skips_unchanged_audit_through_scheduling_synthesis_and_final_proof(tmp_path: Path) -> None:
     request, old_entry, old_source = _mutation_with_audit_source(tmp_path)
     original_artifact = Path(old_source["artifact_path"]).read_bytes()
@@ -851,7 +931,7 @@ def test_mutation_does_not_carry_stale_exact_reuse_assertions_into_new_plan(tmp_
 
 
 def test_mutation_accepts_removal_from_the_previous_untracked_scope(tmp_path: Path) -> None:
-    git, repository, template, _capture, _plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     scratch = repository / "scratch.py"
     scratch.write_text("value = 2\n", encoding="utf-8")
     previous_capture = _scope_data(git, repository, "baseline", None, ())
@@ -1739,7 +1819,7 @@ def _assert_planned_validation_policy(audit_dispatch: dict[str, Any], validation
     assert planned_validation[0]["validation_unit_id"] == validation_dispatch["validation_unit"]["node_id"]
     identity_ref = planned_validation[0]["execution_identity_reference"]
     identity_bytes = Path(identity_ref["path"]).read_bytes()
-    assert identity_ref["digest"] == "sha256:" + hashlib.sha256(identity_bytes).hexdigest()
+    assert identity_ref["digest"] == fixture_digest(identity_bytes)
     identity = json.loads(identity_bytes)
     assert identity["working_directories"] == validation_dispatch["validation_unit"]["working_directories"]
     assert planned_validation[0]["execution_summary"]["working_directories"] == identity["working_directories"]
@@ -1955,9 +2035,13 @@ def test_compile_node_partial_journal_failure_rolls_back_outputs_and_retries(
     assert not Path(entry["metadata_path"]).exists()
     assert not tuple(Path(entry["worker_payload_path"]).parent.glob("*.sealed.json"))
 
+    journal_alias = tmp_path / "journal-alias.jsonl"
+    journal_alias.symlink_to(journal)
+    arguments[arguments.index("--journal") + 1] = str(journal_alias)
     assert main(arguments) == 0
     assert output_path.is_file()
     assert len(journal.read_text(encoding="utf-8").splitlines()) == 1
+    assert not (tmp_path / "journal-alias.jsonl.lock").exists()
 
 
 def test_fresh_context_publication_rejects_reads_of_sibling_worker_evidence(tmp_path: Path) -> None:
@@ -2403,11 +2487,11 @@ def test_exact_overlap_leaves_share_only_trusted_read_only_observations(tmp_path
     assert producer["observation_digest"].startswith("sha256:")
     observations = json.loads(Path(producer["artifact_path"]).read_bytes())["observations"]
     assert "observations" not in producer
-    assert producer["artifact_digest"] == "sha256:" + hashlib.sha256(Path(producer["artifact_path"]).read_bytes()).hexdigest()
+    assert producer["artifact_digest"] == fixture_digest(Path(producer["artifact_path"]).read_bytes())
     assert observations == [
         {
             "byte_count": (SKILL_ROOT.parents[2] / STATE_FIXTURE).stat().st_size,
-            "content_digest": "sha256:" + hashlib.sha256((SKILL_ROOT.parents[2] / STATE_FIXTURE).read_bytes()).hexdigest(),
+            "content_digest": fixture_digest((SKILL_ROOT.parents[2] / STATE_FIXTURE).read_bytes()),
             "line_count": 3,
             "path": STATE_FIXTURE,
         }
@@ -2433,7 +2517,7 @@ def _completed_independent_example(entry: dict[str, Any]) -> dict[str, Any]:
     """Load the completed payload example associated with the worker and validate it against the independent schema."""
     example = entry["dispatch"]["payload_schema"]["completed_example"]
     content = Path(example["path"]).read_bytes()
-    assert example["digest"] == "sha256:" + hashlib.sha256(content).hexdigest()
+    assert example["digest"] == fixture_digest(content)
     payload = json.loads(content)
     require_schema(payload, SCHEMA_ROOT / "independent-payload-v1.schema.json")
     return payload
@@ -2483,7 +2567,7 @@ def test_completed_independent_caveats_publish_compile_and_journal_on_first_atte
     published = subprocess.run(  # noqa: S603 - runtime-bound public publish command and fixture bytes.
         entry["dispatch"]["worker_payload_persistence"]["publish_command"], input=native, capture_output=True, check=True, timeout=30
     )
-    assert json.loads(published.stdout)["worker_payload_digest"] == "sha256:" + hashlib.sha256(native).hexdigest()
+    assert json.loads(published.stdout)["worker_payload_digest"] == fixture_digest(native)
     lifecycle_path = tmp_path / "lifecycle.json"
     dispatches_path = tmp_path / "dispatches.json"
     capture_path = tmp_path / "capture.json"
@@ -2520,7 +2604,7 @@ def test_completed_independent_caveats_publish_compile_and_journal_on_first_atte
     metadata = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))
     events, state, _head = read_execution_journal(journal_path, plan=plan, source_state=source_state)
 
-    assert metadata["worker_payload_digest"] == "sha256:" + hashlib.sha256(native).hexdigest()
+    assert metadata["worker_payload_digest"] == fixture_digest(native)
     sealed = Path(metadata["worker_payload_path"])
     assert sealed.read_bytes() == native
     assert sealed.stat().st_mode & 0o777 == 0o444
@@ -2824,7 +2908,7 @@ def test_stdin_review_binds_canonical_contract_and_rejects_legacy_candidate(tmp_
     receipt = persist_worker_payload_bytes(reordered, payload_bytes, approval_identity=review["approval_identity"])
     assert receipt["artifact_write_review"] == review
     canonical_contract = json.dumps(contract, sort_keys=True, separators=(",", ":"))
-    assert review["contract_digest"] == "sha256:" + hashlib.sha256(canonical_contract.encode()).hexdigest()
+    assert review["contract_digest"] == fixture_digest(canonical_contract.encode())
     legacy_contract = {**contract, "candidate_path": str(tmp_path / "unused.candidate.json")}
     with pytest.raises(SchemaValidationError):
         review_worker_payload_write(legacy_contract, payload_bytes)
@@ -2850,7 +2934,7 @@ def test_nearby_audit_context_persists_compiles_and_journals_with_stable_approva
 
     write_review = json.loads(capsys.readouterr().out)
     assert (write_review["decision"], write_review["payload_input"]) == ("valid-bound-artifact-write", "stdin")
-    assert write_review["payload_digest"] == "sha256:" + hashlib.sha256(payload_bytes).hexdigest()
+    assert write_review["payload_digest"] == fixture_digest(payload_bytes)
     assert write_review["artifact_write_targets"] == [entry["worker_payload_path"]]
     assert write_review["audit_path_roles"] == {
         "dispatch_owned_paths": entry["dispatch"]["owned_paths"],
@@ -3966,85 +4050,90 @@ def test_synthesis_bundle_binds_compact_routing_and_validation_closure(tmp_path:
     assert changed_bundle["bundle_digest"] != bundle["bundle_digest"]
 
 
+def test_schedule_rejects_incomplete_bootstrap_before_creating_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bundle = tmp_path / "bootstrap.json"
+    bundle.write_text('{"lifecycle_input":{}}')
+    args = [word for flag in ("journal", "dispatches", "current-capture", "output") for word in (f"--{flag}", str(tmp_path / flag))]
+    assert main(["schedule-ready", "--input", str(bundle), *args]) == 2
+    assert "materialization_input" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == [bundle]
+
+
 def test_plan_digest_survives_current_format_round_trip() -> None:
     plan = _sparse_plan()
-    assert graph_plan_digest(_graph_plan(_json_plan(plan))) == graph_plan_digest(plan)
+    assert graph_plan_digest(_graph_plan(_json_plan(plan))) == graph_plan_digest(plan) == digest_json(asdict(plan))
 
 
-def test_validation_requirement_bindings_preserve_legacy_plan_digests() -> None:
+@pytest.mark.parametrize(("damage", "diagnostic"), [("duplicate", "IDs must be unique"), ("dangling", "missing predecessors"), ("cycle", "dependency cycle")])
+def test_materialization_requires_a_closed_worker_dag_before_writing(tmp_path: Path, damage: str, diagnostic: str) -> None:
+    store = tmp_path / "proof"
     plan = _sparse_plan()
-    legacy = _json_plan(plan)
-    legacy.pop("software_doi_rechecks")
-    legacy.pop("validation_requirement_bindings")
-    restored = _graph_plan(legacy)
-    assert restored.validation_requirement_bindings == ()
-    assert graph_plan_digest(restored) == graph_plan_digest(plan)
-    for field in (
-        "independent_review_after_audits",
-        "commit_handoffs",
-        "pre_review_validation_nodes",
-        "validation_recoveries",
-        "audit_replacements",
-        "audit_continuations",
-        "review_scope_exclusions",
-        "validation_exclusions",
-    ):
-        legacy.pop(field)
-    if plan.review_lifecycle == ReviewLifecycle():
-        legacy.pop("review_lifecycle")
-    legacy_digest = "sha256:" + hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert graph_plan_digest_matches(restored, legacy_digest)
+    request = _worker_input_document(store, plan)
+    workers = request["plan"]["actual_worker_nodes"]
+    synthesis = next(node for node in workers if node["mode"] == "synthesis")
+    if damage == "duplicate":
+        workers.append(synthesis)
+    elif damage == "dangling":
+        synthesis["predecessors"].append("absent-worker")
+    else:
+        predecessor = next(node for node in workers if node["node_id"] == synthesis["predecessors"][0])
+        predecessor["predecessors"].append(synthesis["node_id"])
+    with pytest.raises(ValueError, match=diagnostic):
+        materialize_dispatches(request)
+    assert not store.exists()
+    restored = materialize_dispatches(_worker_input_document(store, plan))
+    assert [entry["node_id"] for entry in restored["dispatches"]] == [node.node_id for node in plan.actual_worker_nodes]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("requirement_to_node", ["ab"]),
+        ("requirement_to_node", [{"a": 1, "b": 2}]),
+        ("captured_path_line_bounds", [["src.py", True]]),
+        ("captured_path_line_bounds", [["src.py", -1]]),
+    ],
+)
+def test_restored_plan_rejects_malformed_pairs(field: str, value: object) -> None:
+    saved = {**_json_plan(_sparse_plan()), field: value}
+    with pytest.raises(ValueError, match=field):
+        _graph_plan(saved)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("required", "false"), ("baseline", 1), ("requires_isolation", 0), ("requirement_plans", [["id", {}, "reason", "mutation", "proof", "1s", None]])],
+)
+def test_restored_validation_unit_rejects_malformed_policy(field: str, value: object) -> None:
+    saved = _json_plan(_sparse_plan())
+    units = cast("list[dict[str, Any]]", saved["coalesced_validation_units"])
+    units[0][field] = value
+    with pytest.raises(ValueError, match=field):
+        _graph_plan(saved)
+
+
+def test_saved_plan_without_python_example_inventory_requires_restart() -> None:
+    saved = _json_plan(_sparse_plan())
+    del saved["captured_python_example_paths"]
+    with pytest.raises(ValueError, match="restart"):
+        _graph_plan(saved)
+
+
+def test_validation_requirement_binding_is_preserved_and_digest_bound() -> None:
+    plan = _sparse_plan()
     binding = ValidationRequirementBinding("review:audit-001", "logical-check", "sha256:" + "1" * 64, plan.coalesced_validation_units[0].requirement_ids[0])
     bound_plan = replace(plan, validation_requirement_bindings=(binding,))
     assert graph_plan_digest(bound_plan) != graph_plan_digest(plan)
-    assert not graph_plan_digest_matches(bound_plan, legacy_digest)
     assert _graph_plan(_json_plan(bound_plan)).validation_requirement_bindings == (binding,)
 
 
-def test_graph_plan_preserves_legacy_positional_constructor_tail() -> None:
-    """New recovery and origin fields must not shift optional positional arguments."""
-    plan = replace(_sparse_plan(), captured_path_inventory={})
-    additions = {
-        "validation_requirement_bindings",
-        "audit_replacements",
-        "captured_path_inventory",
-        "audit_continuations",
-        "review_scope_exclusions",
-        "software_doi_rechecks",
-    }
-    legacy_fields = [item.name for item in fields(GraphPlan) if item.name not in additions]
-    assert GraphPlan(*(getattr(plan, name) for name in legacy_fields)) == plan
-    assert all(item.kw_only for item in fields(GraphPlan) if item.name in additions)
-    inventory = _sparse_plan().captured_path_inventory
-    assert GraphPlan(*(getattr(plan, name) for name in legacy_fields), captured_path_inventory=inventory) == replace(plan, captured_path_inventory=inventory)
-
-
-def test_path_inventory_preserves_legacy_plan_digests() -> None:
-    plan = replace(_sparse_plan(), captured_path_inventory={})
-    legacy = _json_plan(plan)
-    legacy.pop("software_doi_rechecks")
-    for name in (
-        "captured_path_inventory",
-        "independent_review_after_audits",
-        "commit_handoffs",
-        "pre_review_validation_nodes",
-        "validation_recoveries",
-        "audit_replacements",
-        "audit_continuations",
-        "review_scope_exclusions",
-        "validation_exclusions",
-        "validation_requirement_bindings",
-    ):
-        legacy.pop(name)
-    if plan.review_lifecycle == ReviewLifecycle():
-        legacy.pop("review_lifecycle")
-    restored = _graph_plan(legacy)
-    assert restored.captured_path_inventory == {}
-    legacy_digest = "sha256:" + hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert graph_plan_digest_matches(restored, legacy_digest)
-    populated = replace(restored, captured_path_inventory=_sparse_plan().captured_path_inventory)
-    assert not graph_plan_digest_matches(populated, legacy_digest)
-    assert graph_plan_digest(_graph_plan(_json_plan(populated))) == graph_plan_digest(populated)
+def test_plan_digest_binds_path_inventory_and_python_examples() -> None:
+    plan = _sparse_plan()
+    assert plan.captured_path_inventory
+    assert graph_plan_digest(replace(plan, captured_path_inventory={})) != graph_plan_digest(plan)
+    with_example = replace(plan, captured_python_example_paths=("README.md",))
+    assert graph_plan_digest(with_example) != graph_plan_digest(plan)
+    assert _graph_plan(_json_plan(with_example)) == with_example
 
 
 def test_validation_requirement_bindings_reject_ambiguous_persisted_origins() -> None:
@@ -4063,34 +4152,16 @@ def test_plan_digest_retains_nonempty_reuse_fields(tmp_path: Path) -> None:
     request, _entry, _source = _mutation_with_audit_source(tmp_path)
     result = advance_after_mutation(request)
     plan = _graph_plan(json.loads(json.dumps(result["new_plan"])))
-    document = _json_plan(plan)
-    document.pop("software_doi_rechecks")
-    document.pop("commit_handoffs")
-    document.pop("pre_review_validation_nodes")
-    document.pop("validation_recoveries")
-    document.pop("audit_replacements")
-    document.pop("audit_continuations")
-    document.pop("review_scope_exclusions")
-    document.pop("audit_delta_reviews")
-    document.pop("validation_exclusions")
-    document.pop("validation_requirement_bindings")
-    assert plan.review_lifecycle.repairs_completed == 1
-    # Empty optional history was absent from saved plans before this field existed.
-    lifecycle = document["review_lifecycle"]
-    assert isinstance(lifecycle, dict)
-    assert lifecycle.pop("interleaved_repair_epochs") == []
-    assert not plan.independent_review_after_audits
-    document.pop("independent_review_after_audits")
-    expected = "sha256:" + hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
+    expected = digest_json(asdict(plan))
     assert plan.audit_reuse_transitions
     assert plan.reuse_source_snapshots
     assert graph_plan_digest(plan) == expected
+    history = ControlReference(str(tmp_path / "delivery-history.json"), "sha256:" + "a" * 64)
+    assert graph_plan_digest(replace(plan, delivery_history=(history,))) != expected
     assert graph_plan_digest(replace(plan, audit_reuse_transitions=())) != expected
     assert graph_plan_digest(replace(plan, reuse_source_snapshots=())) != expected
     with_history = replace(plan, review_lifecycle=replace(plan.review_lifecycle, interleaved_repair_epochs=(1,)))
     assert graph_plan_digest(with_history) != expected
-    assert not graph_plan_digest_matches(with_history, expected)
 
 
 def test_repair_explains_conservative_nonreuse_and_emits_continuation_files(tmp_path: Path) -> None:
@@ -4127,15 +4198,17 @@ def test_repair_explains_conservative_nonreuse_and_emits_continuation_files(tmp_
     assert json.loads(ready_path.read_text())["ready_node_ids"]
 
 
-def test_plan_digest_rejects_changed_routing_and_reuse(tmp_path: Path) -> None:
-    plan = _sparse_plan()
-    current_digest = graph_plan_digest(plan)
-    assert graph_plan_digest_matches(plan, current_digest)
-    assert not graph_plan_digest_matches(replace(plan, routing_completion_blockers=("new blocker",)), current_digest)
-    request, _entry, _source = _mutation_with_audit_source(tmp_path)
-    reused = _graph_plan(json.loads(json.dumps(advance_after_mutation(request)["new_plan"])))
-    assert not graph_plan_digest_matches(reused, current_digest)
-    assert not graph_plan_digest_matches(replace(reused, audit_reuse_transitions=()), graph_plan_digest(reused))
+def test_journal_and_dispatches_reject_a_stale_routing_digest(tmp_path: Path) -> None:
+    lifecycle, dispatches, paths = _continuation_fixture(tmp_path)
+    plan = _graph_plan(lifecycle["plan"])
+    node = next(node for node in plan.actual_worker_nodes if not node.predecessors)
+    append_journal_event(paths["journal"], lifecycle, JournalEventRequest(node.node_id, "in-flight"))
+    changed = replace(plan, routing_completion_blockers=("new blocker",))
+    with pytest.raises(ValueError, match="journal event 1 belongs to a different plan"):
+        read_execution_journal(paths["journal"], plan=changed, source_state=tuple(lifecycle["source_state"]))
+    current = {**lifecycle, "plan": _json_plan(changed), "current_source_state": lifecycle["source_state"]}
+    with pytest.raises(ValueError, match="dispatch set belongs to a different plan"):
+        next_ready_nodes(current, journal_events=(), dispatch_set=dispatches)
 
 
 @pytest.mark.parametrize("lifecycle", [ReviewLifecycle(repairs_completed=1), ReviewLifecycle(stop_reason="user-stop: enough")])
@@ -4143,7 +4216,6 @@ def test_plan_digest_cannot_discard_repair_or_stop_state(lifecycle: ReviewLifecy
     plan = _sparse_plan()
     changed = replace(plan, review_lifecycle=lifecycle)
     assert graph_plan_digest(changed) != graph_plan_digest(plan)
-    assert not graph_plan_digest_matches(changed, graph_plan_digest(plan))
 
 
 @pytest.mark.parametrize("accepted_ci", [False, True])
@@ -4216,7 +4288,7 @@ def test_fallback_preserves_accepted_bindings_and_finishes_without_replaying_ci(
             contract = json.loads(Path(new["worker_payload_contract_path"]).read_bytes())
             assert contract["compiler_preflight"] == {
                 "worker_input_path": new["worker_input_path"],
-                "digest": "sha256:" + hashlib.sha256(Path(new["worker_input_path"]).read_bytes()).hexdigest(),
+                "digest": fixture_digest(Path(new["worker_input_path"]).read_bytes()),
             }
     plan = _graph_plan(lifecycle["plan"])
     events, _state, _head = read_execution_journal(paths["journal"], plan=plan, source_state=("scope", "worktree", "repository"))

@@ -3,9 +3,11 @@
 import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
+lazy import subprocess
+
+from research_repo_tools.process import run_command
 
 POLICY = Path(__file__).resolve().parents[1] / "agents/.agents/skills/jupyter-notebook-review/assets/pyproject.toml"
 
@@ -32,11 +34,7 @@ def consumer(root: Path, cells: list[dict[str, Any]], *, minor: int = 5) -> tupl
 
 def run_shared(root: Path, action: str, *options: str) -> subprocess.CompletedProcess[str]:
     """Use only the installed public command with explicit consumer selection."""
-    executable = shutil.which("research-repo-tools")
-    assert executable is not None
-    return subprocess.run(  # noqa: S603
-        [executable, "--root", str(root), "notebooks", action, "review.ipynb", *options], cwd=root, capture_output=True, text=True, check=False, timeout=30
-    )
+    return run_command("research-repo-tools", ("--root", str(root), "notebooks", action, "review.ipynb", *options), cwd=root, check=False, timeout=30)
 
 
 def test_skill_inspection_supports_repair_without_changing_identity(tmp_path: Path) -> None:

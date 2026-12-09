@@ -33,6 +33,7 @@ _EXECUTION_FIELDS = (
     "command_policy",
     "worker_payload_path",
     "coverage_reuse",
+    "coverage_unit_candidates",
     "shared_inspection_evidence",
     "executor_requirements",
     "workspace_policy",
@@ -54,6 +55,29 @@ _EXECUTION_FIELDS = (
     "source_discovery",
     "artifact_read_command",
 )
+
+
+def audit_coverage_guidance(context: dict[str, Any] | None) -> str:
+    """Describe the coverage decisions this worker can actually submit."""
+    if context is None:
+        return (
+            " For a broad fresh audit, optional coverage_units partition every owned path and every finding exactly once. "
+            "Give each unit a unique unit_id, one-based finding_indices and all whole-file dependency_paths, including relevant nearby_contract_owners. "
+            'Use dependency_uncertainty="" for known boundaries and [] for empty findings or dependencies. '
+            "Omit coverage_units to retain one conservative whole-audit unit."
+        )
+    guidance = (
+        " Follow coverage_reuse.units. Inspect pending units, retain findings from reused units with their original evidence IDs, "
+        "and reconcile inherited validations and handoffs. Never claim fresh reads of reused paths. The full proof is at proof_reference."
+    )
+    if any(unit["disposition"] == "instruction-review" for unit in context["units"]):
+        guidance += (
+            " For instruction-review, assess each delta's rules, commands, applicability and obligations. "
+            "A fresh worker may submit instruction_reconciliations with reasons for all four dimensions and actual changed-document reads. "
+            "Only unchanged judgments preserve evidence. Material changes require full affected-unit inspection, and uncertainty blocks acceptance. "
+            "Without reconciliation, inspect all pending units. Read full before/after documents from the bound proof."
+        )
+    return guidance
 
 
 def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> bytes:
@@ -96,7 +120,9 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
         view["instructions"] += (
             " After the before capture, use source_discovery for path selection. Append an operation and literal path to artifact_read_command: "
             "archive-list for a captured tar, removed-blob for a deleted comparison file, or cargo-manifest for an absolute registry Cargo.toml. "
-            "Place -- before a path beginning with a hyphen. Non-UTF-8 removed blobs report encoding and base64 data."
+            "Place -- before a path beginning with a hyphen. Non-UTF-8 removed blobs report encoding and base64 data. "
+            "For removed blobs over 64 KiB, truncated:true marks a base64 prefix and total_bytes gives the full size. "
+            "Record any inspection gap for bytes beyond that prefix."
         )
     if "provenance_examples" in dispatch:
         view["instructions"] += (
@@ -109,15 +135,9 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
     if mode == "audit":
         if dispatch.get("fresh_context"):
             view["instructions"] += " " + ISOLATION_INSTRUCTIONS
+        view["instructions"] += audit_coverage_guidance(dispatch.get("coverage_reuse"))
         view["instructions"] += (
-            " Inspect recheck units only when coverage_reuse is present; retain inherited findings/validation/handoffs. "
-            "For instruction-review units, inspect every supplied input delta against this contract, its rules, commands, applicability and obligations. "
-            "A fresh worker may submit instruction_reconciliations with reasons for all four dimensions and actual changed-document reads. "
-            "Only unchanged judgments preserve source evidence; material changes require full affected-unit inspection, and uncertainty blocks acceptance. "
-            "Without reconciliation, inspect all pending units. Full before/after documents remain in the bound coverage proof when context is needed. "
-            "Never claim reused paths as fresh reads. "
-            "Optional coverage_units partitions all owned paths, findings and dependencies; record dependency uncertainty. "
-            "Put source gaps in scope_limitations, uncertainty in unresolved_uncertainties, platform caveats in requirement-bound validation_limits. "
+            " Put source gaps in scope_limitations, uncertainty in unresolved_uncertainties, platform caveats in requirement-bound validation_limits. "
             "Unavailable checks block readiness independently of source judgments; failed checks reopen their owning contract. "
             "Record exact Git commands with semantic git_dependencies; unknown dependencies remain conservative."
         )
@@ -144,7 +164,8 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "When supplied, read captured_path_inventory_reference and retain dependency, historical/archive and user-excluded dispositions "
             "in the coverage assessment. "
             "These assessments do not establish owned audit coverage. "
-            " Use the hashed synthesis bundle and accepted predecessor IDs. Report readiness separately from proof and local validation. "
+            " Write validation_requirements[].reason and expected_evidence as one nonblank line each. Join predecessor rationales with spaces. "
+            "Use the hashed synthesis bundle and accepted predecessor IDs. Report readiness separately from proof and local validation. "
             "One diagnostic-guided schema retry and one consolidated semantic correction are permitted; another failure blocks the node."
         )
     if "audit_observations" in dispatch:

@@ -19,6 +19,15 @@ matches suggest candidates; a filename, directory, repository identity, or
 project profile does not prove semantic independence. Keep every applicable
 review, owned path, finding, and unresolved coverage item accounted for.
 
+Whole-repository Rust style audits receive `coverage_unit_candidates` for
+modules, integration tests, benchmarks, fixtures, and other owned paths.
+Inspect the files before accepting a group. Split independent judgments or
+merge groups whose naming or import conventions span targets. Include a shared
+naming policy in each affected group's dependencies and assign each finding to
+its owner. Omit `coverage_units` to keep the whole-audit fallback when the
+boundaries are uncertain. Repair receipts with partition decisions report
+`owned_path_counts` for reused, recheck, and instruction-review dispositions.
+
 For each unit:
 
 - Assign its `owned_paths` and one-based `finding_indices` exactly once across

@@ -9,10 +9,15 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 if TYPE_CHECKING:
     from typing import TextIO
+
+
+def _valid_arguments(argv: object) -> bool:
+    """Accept immutable subprocess arguments with a nonempty executable."""
+    return isinstance(argv, tuple) and bool(argv) and all(isinstance(arg, str) and "\0" not in arg for arg in argv) and bool(argv[0])
 
 
 @dataclass(frozen=True)
@@ -21,6 +26,16 @@ class Launch:
 
     argv: tuple[str, ...]
     working_directory: str
+
+    def __post_init__(self) -> None:
+        """Require a complete native argument vector and a usable directory before recording an attempt."""
+        if not _valid_arguments(self.argv):
+            msg = "argv must be a nonempty string array with an executable"
+            raise ValueError(msg)
+        directory = self.working_directory
+        if not isinstance(directory, str) or "\0" in directory or not Path(directory).is_absolute() or not Path(directory).is_dir():
+            msg = "working_directory must name an existing absolute directory"
+            raise ValueError(msg)
 
 
 def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -44,14 +59,10 @@ def read_launch(path: Path) -> Launch:
         msg = "unsupported launch schema"
         raise ValueError(msg)
     argv = value["argv"]
-    if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) or "\0" in arg for arg in argv) or not argv[0]:
+    if not isinstance(argv, list):
         msg = "argv must be a nonempty string array with an executable"
-        raise ValueError(msg)
-    directory = value["working_directory"]
-    if not isinstance(directory, str) or "\0" in directory or not Path(directory).is_absolute() or not Path(directory).is_dir():
-        msg = "working_directory must name an existing absolute directory"
-        raise ValueError(msg)
-    return Launch(tuple(argv), directory)
+        raise ValueError(msg)  # noqa: TRY004 - a malformed JSON field is a launch specification error.
+    return Launch(tuple(argv), value["working_directory"])
 
 
 def _record(stream: TextIO, event: dict[str, object]) -> None:
@@ -73,53 +84,69 @@ def _stop(process: subprocess.Popen[bytes]) -> int:
         return process.wait()
 
 
-def execute(launch: Launch, stream: TextIO) -> int:
-    """Run the command with inherited streams and sync timing events to the receipt.
+@dataclass(frozen=True, slots=True)
+class _LaunchFailed:
+    """The OS did not start a child, so no process exit code exists."""
 
-    Keep the raw child return code in the finished event. Return the shell-style
-    status for a POSIX signal, 2 for a launch failure, or 130 when interrupted
-    while waiting. A receipt write can raise OSError after the child has run.
-    """
-    _record(
-        stream, {"schema_version": 1, "event": "attempt-started", "argv": launch.argv, "working_directory": launch.working_directory, "platform": sys.platform}
-    )
-    started = time.monotonic_ns()
+    error_type: str
+    errno: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Completed:
+    """The child exited or was terminated by a signal."""
+
+    exit_code: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Interrupted:
+    """The wrapper was interrupted and reaped the child's final status."""
+
+    exit_code: int
+
+
+def _run(launch: Launch) -> _LaunchFailed | _Completed | _Interrupted:
+    """Return one terminal outcome with only the evidence this path can produce."""
     try:
         # Inherit all three streams and the environment; never use shell=True.
         process = subprocess.Popen(launch.argv, cwd=launch.working_directory)  # noqa: S603 -- exact authorized dispatch arguments
     except (OSError, UnicodeEncodeError) as error:
-        _record(
-            stream,
-            {
-                "event": "finished",
-                "status": "launch-failed",
-                "command_started": False,
-                "exit_code": None,
-                "elapsed_seconds": (time.monotonic_ns() - started) / 1_000_000_000,
-                "error_type": type(error).__name__,
-                "errno": error.errno if isinstance(error, OSError) else None,
-            },
-        )
-        return 2
+        return _LaunchFailed(type(error).__name__, error.errno if isinstance(error, OSError) else None)
 
-    status = "completed"
     try:
-        code = process.wait()
+        return _Completed(process.wait())
     except KeyboardInterrupt:
         try:
             code = _stop(process)
         except KeyboardInterrupt:
             process.kill()
             code = process.wait()
-        status = "interrupted"
+        return _Interrupted(code)
+
+
+def execute(launch: Launch, stream: TextIO) -> int:
+    """Keep the child's raw exit code in the receipt and return the corresponding shell status."""
     _record(
-        stream,
-        {"event": "finished", "status": status, "command_started": True, "exit_code": code, "elapsed_seconds": (time.monotonic_ns() - started) / 1_000_000_000},
+        stream, {"schema_version": 1, "event": "attempt-started", "argv": launch.argv, "working_directory": launch.working_directory, "platform": sys.platform}
     )
-    if status == "interrupted":
-        return 130
-    # Keep the actual negative subprocess return code in evidence on POSIX.
-    return 128 - code if os.name == "posix" and code < 0 else code
+    started = time.monotonic_ns()
+    outcome = _run(launch)
+    event: dict[str, object] = {"event": "finished", "elapsed_seconds": (time.monotonic_ns() - started) / 1_000_000_000}
+    match outcome:
+        case _LaunchFailed(error_type, errno):
+            event.update(status="launch-failed", command_started=False, exit_code=None, error_type=error_type, errno=errno)
+            status = 2
+        case _Completed(code):
+            event.update(status="completed", command_started=True, exit_code=code)
+            status = 128 - code if os.name == "posix" and code < 0 else code
+        case _Interrupted(code):
+            event.update(status="interrupted", command_started=True, exit_code=code)
+            status = 130
+        case _ as unreachable:
+            assert_never(unreachable)
+    _record(stream, event)
+    return status
 
 
 def main(argv: list[str] | None = None) -> int:

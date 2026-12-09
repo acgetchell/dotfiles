@@ -1,6 +1,5 @@
 """Lifecycle regressions for adaptive coordinator and worker lanes."""
 
-import hashlib
 import json
 import subprocess
 from copy import deepcopy
@@ -12,8 +11,33 @@ from review_graph_runtime import JournalEventRequest, _graph_plan, advance_after
 from review_graph_scheduling import select_execution_lanes
 from test_support_review_graph import SKILL_ROOT
 from test_support_review_graph_evidence import _compact_audit_payload, _publish_worker_bytes, _typed_synthesis_payload
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _mutation_request
 from test_support_review_graph_scheduling import _audits, _capacity, _fixture, _run_schedule
+
+
+def test_schedule_rejects_duplicate_model_in_worker_requirements_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lifecycle, dispatches, paths = _fixture(tmp_path)
+    paths["input"].write_text(json.dumps({**lifecycle, "worker_capacity": _capacity(0)}), encoding="utf-8")
+    requirement = {"node_id": _audits(dispatches)[0]["node_id"], "model": "first", "reason": "Explicit selection."}
+    requirements = tmp_path / "requirements.json"
+    requirements.write_text("[" + json.dumps(requirement)[:-1] + ', "model": "second"}]', encoding="utf-8")
+    output = tmp_path / "schedule.json"
+    assert (
+        main(
+            [
+                "schedule-ready",
+                *(arg for key, path in paths.items() for arg in (f"--{key}", str(path))),
+                "--worker-requirements",
+                str(requirements),
+                "--output",
+                str(output),
+            ]
+        )
+        == 2
+    )
+    assert "duplicate field 'model'" in capsys.readouterr().err
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("active", [0, 3])
@@ -144,7 +168,7 @@ def test_known_full_capacity_schedules_coordinator_without_creation_and_preserve
     assert "ready_dispatches" not in receipt
     assert "launch_manifest" not in receipt
     launch = json.loads(Path(receipt["launch_manifest_reference"]["path"]).read_bytes())["nodes"][0]
-    assert launch["execution_view"]["digest"] == "sha256:" + hashlib.sha256(Path(entry["worker_execution_path"]).read_bytes()).hexdigest()
+    assert launch["execution_view"]["digest"] == fixture_digest(Path(entry["worker_execution_path"]).read_bytes())
     assert "dispatch" not in launch
     # Publication preflight must use the new coordinator input rather than the
     # ancestral worker input. Compile through the ordinary lifecycle gate.

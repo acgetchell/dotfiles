@@ -15,7 +15,7 @@ from test_support_review_graph_sessions import _cli, _compile, _frozen_run
 
 
 def test_updated_runtime_advances_large_frozen_baseline_without_reauditing_unchanged_source(tmp_path: Path) -> None:
-    git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(tmp_path, early=False, large_scope=True)
+    git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(tmp_path, early=False, checkout="large")
     audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"].get("skill_id") == "python-cli-review")
     _cli(frozen, "publish-worker-payload", "--input", audit["worker_payload_contract_path"], stdin=json.dumps(_compact_audit_payload(audit)).encode())
     _compile(

@@ -8,8 +8,10 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from review_graph_handoffs import _literal_words
+from review_graph_handoffs import literal_command_words
 from review_graph_integrity import digest_bytes
+from review_graph_reads import ledger_commands
+from review_graph_results import parse_json_object
 from review_graph_session import runtime_command, verify_current_snapshot
 
 if TYPE_CHECKING:
@@ -106,7 +108,7 @@ def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...]
     if digest_bytes(content) != digest:
         msg = "source discovery capture changed while reading"
         raise ValueError(msg)
-    snapshot = source_snapshot(json.loads(content))
+    snapshot = source_snapshot(parse_json_object(content))
     snapshot.verify()
     if snapshot.source_state != state:
         msg = "source discovery capture differs from the dispatched source state"
@@ -157,11 +159,11 @@ def _selectors(args: list[str]) -> SourceDiscovery | None:
 
 def changed_discovery(command: str, before: ReviewSourceSnapshot, after: ReviewSourceSnapshot) -> bool:
     """Re-evaluate a compiler-bound native ledger entry when Git membership changes."""
-    for line in command.split("\n"):
+    for line in ledger_commands(command):
         if "review_graph_discovery.py" not in line:
             continue
         try:
-            words = _literal_words(line)
+            words = literal_command_words(line)
         except ValueError:
             # The compiler only binds native discovery when this literal parse succeeds.
             continue
@@ -183,7 +185,7 @@ def bind_discovery(command: str, dispatch: dict[str, Any]) -> tuple[SourceDiscov
     if context is None:
         return None
     try:
-        words = _literal_words(command)
+        words = literal_command_words(command)
     except ValueError:
         return None
     if words[: len(context["command"])] != context["command"]:

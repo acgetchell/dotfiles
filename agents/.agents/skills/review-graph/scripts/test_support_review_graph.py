@@ -2,7 +2,6 @@
 
 import json
 import shutil
-import subprocess
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -190,7 +189,7 @@ def _assessed_fixture_candidates(paths: list[str], routers: list[str], selected:
 
 def _run_test_git(git: str, *arguments: str) -> None:
     """Run a fixture Git command and raise on a failed setup step."""
-    subprocess.run([git, *arguments], check=True, capture_output=True)  # noqa: S603 - resolved Git test fixture.
+    run_command_bytes(git, arguments)
 
 
 def _baseline_capture() -> dict[str, Any]:
@@ -311,7 +310,7 @@ def _worker_input_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any
     return document, materialize_dispatches(document)
 
 
-def _materialize(tmp_path: Path, capture: dict[str, Any], plan: Any) -> tuple[dict[str, Any], dict[str, Any], Path]:
+def _materialize(tmp_path: Path, capture: dict[str, Any], plan: Any, *, authorization: str = "review-only") -> tuple[dict[str, Any], dict[str, Any], Path]:
     """Persist dispatches bound to the scope, worktree, and repository fingerprints in the capture."""
     state = [capture[key] for key in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")]
     lifecycle = {"plan": _json_plan(plan), "source_state": state}
@@ -320,7 +319,7 @@ def _materialize(tmp_path: Path, capture: dict[str, Any], plan: Any) -> tuple[di
             **lifecycle,
             "artifact_store": str(tmp_path / "old"),
             "repository_root": capture["repository_root"],
-            "authorization": "review-only",
+            "authorization": authorization,
             "state_verification_command": "capture_scope.py --mode baseline",
         }
     )

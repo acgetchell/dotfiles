@@ -4,7 +4,6 @@ import base64
 import json
 import runpy
 from copy import deepcopy
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +12,7 @@ from review_graph_doi import (
     _issuer_anchor,
     _primary_publication_year,
     _scholarly_discrepancy,
+    _source_row,
     _verify_primary,
     _verify_primary_author,
     captured_doi_inputs,
@@ -30,22 +30,24 @@ from review_graph_runtime import (
     main,
     materialize_dispatches,
 )
-from review_graph_schema import schema_diagnostics
+from review_graph_schema import load_schema, schema_diagnostics
 from review_graph_synthesis import validate_synthesis
 from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, _json_plan, _sparse_plan_document
-from test_support_review_graph_doi import _fixture, _requirement, _save_report, _source_capture
+from test_support_review_graph_doi import CFF_CONTENT, _fixture, _requirement, _save_report, _source_capture
 from test_support_review_graph_evidence import _synthesis_payload
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
 
 
 def _scholarly_fixture(
-    tmp_path: Path, *, mixed: bool = False, first_doi: str = "10.24033/rhm.30", adjacent: bool = False
+    tmp_path: Path, *, mixed: bool = False, first_doi: str = "10.24033/rhm.30", first_resolver_url: str | None = None, adjacent: bool = False
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Bind original and verified DOI records to a scholarly citation and its captured source."""
     original, verified, _software = _fixture(tmp_path)
     prefix, separator = ("- ", "\n") if adjacent else ("", "\n\n")
+    first_link = first_resolver_url or f"https://doi.org/{first_doi}"
     references = (
-        f"{prefix}Brezinski. La méthode de Cholesky. (2005). DOI: https://doi.org/{first_doi}{separator}"
+        f"{prefix}Brezinski. La méthode de Cholesky. (2005). DOI: {first_link}{separator}"
         f"{prefix}Golub, Van Loan. Matrix Computations. (2013). DOI: https://doi.org/10.56021/9781421407944\n"
     ).encode()
     if mixed:
@@ -54,11 +56,7 @@ def _scholarly_fixture(
     capture["repository_path_fingerprints"]["README.md"] = regular_file_fingerprint("README.md", references)
     capture["repository_path_fingerprints"] = dict(sorted(capture["repository_path_fingerprints"].items()))
     capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
-    source = {
-        "path": str(tmp_path / "README.md"),
-        "digest": "sha256:" + sha256(references).hexdigest(),
-        "content_base64": base64.b64encode(references).decode(),
-    }
+    source = {"path": str(tmp_path / "README.md"), "digest": fixture_digest(references), "content_base64": base64.b64encode(references).decode()}
     rows: list[dict[str, Any]] = []
     occurrences = []
     for doi, line, title, authors, local, resolved, url, authority in (
@@ -91,7 +89,8 @@ def _scholarly_fixture(
                 "date_provenance": {"issued": resolved},
             }
         )
-        excerpt = f"{', '.join(authors)}. {title}. Publication year {local}. DOI {doi}."
+        printed_doi = first_resolver_url if doi == first_doi and first_resolver_url is not None else doi
+        excerpt = f"{', '.join(authors)}. {title}. Publication year {local}. DOI {printed_doi}."
         primary_path = tmp_path / f"primary-{line}.txt"
         primary_path.write_text(excerpt)
         occurrences.append(
@@ -105,7 +104,7 @@ def _scholarly_fixture(
                 "reason": "Primary publication record agrees with local year.",
                 "primary_record": {
                     "path": str(primary_path),
-                    "digest": "sha256:" + sha256(primary_path.read_bytes()).hexdigest(),
+                    "digest": fixture_digest(primary_path.read_bytes()),
                     "url": url,
                     "authority": authority,
                     "retrieved_on": "2026-10-07",
@@ -165,6 +164,27 @@ def test_compact_and_retained_reports_reconcile_the_same_source(tmp_path: Path, 
     validate_scholarly_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
 
 
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("cff", [b"title: 'Project: Scientific software'\n", CFF_CONTENT.replace(b"Getchell", b"Other")])
+def test_report_cannot_supply_identity_missing_from_captured_cff(tmp_path: Path, compact: bool, cff: bytes) -> None:
+    original, verified, resolution, capture = _scholarly_fixture(tmp_path, mixed=True)
+    capture["repository_path_fingerprints"]["CITATION.cff"] = regular_file_fingerprint("CITATION.cff", cff)
+    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    original["observed_source_state"] = verified["observed_source_state"] = list(source_snapshot(capture).source_state)
+    report = Path(verified["artifacts"][0]["path"])
+    rows = json.loads(report.read_bytes())
+    citation = rows[-1]["canonical_software"]
+    citation.update(digest=fixture_digest(cff), content_base64=base64.b64encode(cff).decode())
+    verified["artifacts"] = [_save_report(report, rows)]
+    if compact:
+        verified["artifacts"] = [_save_report(report, _compact_report(report))]
+    assert captured_software_inputs(verified, capture) == {}
+    # Previously accepted digest bindings also require corroboration at synthesis.
+    verified["captured_software_inputs"] = {citation["path"]: citation["digest"]}
+    with pytest.raises(ValueError, match="captured CFF bytes"):
+        validate_scholarly_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
 @pytest.mark.parametrize("field", ["source", "canonical_software"])
 @pytest.mark.parametrize("defect", ["missing", "wrong-bytes", "invalid-base64", "unknown-digest"])
 def test_compact_report_rejects_invalid_referenced_capture(tmp_path: Path, field: str, defect: str) -> None:
@@ -195,6 +215,16 @@ def test_compact_followup_requires_the_recorded_markdown_binding(tmp_path: Path)
         validate_scholarly_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
 
 
+def test_scholarly_source_uses_complete_checker_occurrences(tmp_path: Path) -> None:
+    content = "DOI: [10.1234/straße%62](https://example.org/work).\n".encode()
+    markdown = tmp_path / "README.md"
+    row = {"line": 1, "doi": "10.1234/stra%C3%9Fe%2562"}
+    assert _source_row(row, markdown, {}, content)["local_years"] == []
+    for other in ("10.1234/strasse%2562", "10.1234/stra%C3%9Feb", "10.1234/stra"):
+        with pytest.raises(ValueError, match="DOI occurrence is absent"):
+            _source_row({**row, "doi": other}, markdown, {}, content)
+
+
 def _checker_report(markdown: str, rows: list[dict[str, Any]], source: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """Run the citation checker against fixture lookup results and attach the source to every row."""
     checker_path = SKILL_ROOT / "scientific-citation-audit" / "scripts" / "validate_reference_dois.py"
@@ -210,6 +240,15 @@ def _checker_report(markdown: str, rows: list[dict[str, Any]], source: dict[str,
     }
     results = checker["validate_entries"](checker["extract_entries"](markdown), 1.0, 0.45, lambda doi, _timeout: resolved[doi.value])
     return [{**result.to_json_object(), "source": source} for result in results]
+
+
+def _save_captured_report(record: dict[str, Any], capture: dict[str, Any], rows: list[dict[str, Any]], references: bytes) -> None:
+    """Bind the checker report to the fixture's exact README bytes and refreshed source state."""
+    record["artifacts"] = [_save_report(Path(record["artifacts"][0]["path"]), rows)]
+    capture["repository_path_fingerprints"]["README.md"] = regular_file_fingerprint("README.md", references)
+    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    record["observed_source_state"] = list(source_snapshot(capture).source_state)
+    record["captured_doi_inputs"] = captured_doi_inputs(record, capture)
 
 
 @pytest.mark.parametrize("first_doi", ["10.1007/example", "10.12345/paper.2018"])
@@ -231,7 +270,11 @@ def test_checker_output_reconciles_doi_digits_and_adjacent_items(tmp_path: Path,
 def test_escaped_inline_doi_reconciles_only_its_retained_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, style: str, punctuation: str, defect: str | None
 ) -> None:
-    original, _verified, resolution, capture = _scholarly_fixture(tmp_path, first_doi="10.1234/PaPer(Part)")
+    doi = "10.1234/PaPer(Part)"
+    encoded_punctuation = "".join(f"%{ord(char):02X}" for char in punctuation)
+    original, _verified, resolution, capture = _scholarly_fixture(
+        tmp_path, first_doi=doi + punctuation, first_resolver_url=f"https://doi.org/{doi}{encoded_punctuation}"
+    )
     rows = json.loads(Path(original["artifacts"][0]["path"]).read_bytes())
     prior = base64.b64decode(rows[0]["source"]["content_base64"]).decode()
     destination = r"https://doi.org/10.1234/PaPer\(Part\)" + punctuation
@@ -242,7 +285,7 @@ def test_escaped_inline_doi_reconciles_only_its_retained_destination(
         claim = claim.replace("méthode ", "méthode\n")
     markdown = f"[{claim}]({destination})\n\n" + prior.split("\n\n", 1)[1]
     references = markdown.encode()
-    source = {**rows[0]["source"], "digest": "sha256:" + sha256(references).hexdigest(), "content_base64": base64.b64encode(references).decode()}
+    source = {**rows[0]["source"], "digest": fixture_digest(references), "content_base64": base64.b64encode(references).decode()}
     reported = _checker_report(markdown, rows, source, monkeypatch)
     assert [row["status"] for row in reported] == ["MISMATCH", "MISMATCH"]
     assert [row["mismatched_fields"] for row in reported] == [["year"], ["year"]]
@@ -251,14 +294,10 @@ def test_escaped_inline_doi_reconciles_only_its_retained_destination(
         reported[0]["line"] = 1 if style == "wrapped-escaped" else 2
     elif defect == "different-target":
         references = markdown.replace("PaPer", "Other").encode()
-        source.update(digest="sha256:" + sha256(references).hexdigest(), content_base64=base64.b64encode(references).decode())
+        source.update(digest=fixture_digest(references), content_base64=base64.b64encode(references).decode())
     for occurrence, row in zip(resolution["checks"][0]["occurrences"], reported, strict=True):
         occurrence["line"] = row["line"]
-    original["artifacts"] = [_save_report(Path(original["artifacts"][0]["path"]), reported)]
-    capture["repository_path_fingerprints"]["README.md"] = regular_file_fingerprint("README.md", references)
-    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
-    original["observed_source_state"] = list(source_snapshot(capture).source_state)
-    original["captured_doi_inputs"] = captured_doi_inputs(original, capture)
+    _save_captured_report(original, capture, reported, references)
     if defect is None:
         validate_scholarly_doi_resolution(resolution, original, {original["evidence_id"]: original})
     else:
@@ -286,7 +325,7 @@ def test_reference_use_reconciles_only_its_retained_destination_and_claims(
         definitions.append(f'[{definition_label}]:\n  <https://doi.org/{row["doi"]}> "{title}"')
     markdown = "\n\n".join([*lines, *definitions])
     references = markdown.encode()
-    source = {**rows[0]["source"], "digest": "sha256:" + sha256(references).hexdigest(), "content_base64": base64.b64encode(references).decode()}
+    source = {**rows[0]["source"], "digest": fixture_digest(references), "content_base64": base64.b64encode(references).decode()}
     reported = _checker_report(markdown, rows, source, monkeypatch)
     assert [row["status"] for row in reported] == ["MISMATCH", "MISMATCH", "OK", "OK"]
     assert [row["local_years"] for row in reported] == [["2005"], ["2013"], ["2018"], ["2012"]]
@@ -297,16 +336,12 @@ def test_reference_use_reconciles_only_its_retained_destination_and_claims(
             else markdown[: markdown.index("\n\n[", len(lines[0]) + 2)]
         )
         references = changed.encode()
-        source.update(digest="sha256:" + sha256(references).hexdigest(), content_base64=base64.b64encode(references).decode())
+        source.update(digest=fixture_digest(references), content_base64=base64.b64encode(references).decode())
     elif defect == "different-line":
         reported[0]["line"] = resolution["checks"][0]["occurrences"][0]["line"] = 2
     elif defect == "different-year":
         reported[0]["local_years"] = ["2006"]
-    original["artifacts"] = [_save_report(Path(original["artifacts"][0]["path"]), reported)]
-    capture["repository_path_fingerprints"]["README.md"] = regular_file_fingerprint("README.md", references)
-    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
-    original["observed_source_state"] = list(source_snapshot(capture).source_state)
-    original["captured_doi_inputs"] = captured_doi_inputs(original, capture)
+    _save_captured_report(original, capture, reported, references)
     if defect is None:
         validate_scholarly_doi_resolution(resolution, original, {original["evidence_id"]: original})
     else:
@@ -331,7 +366,7 @@ def test_primary_excerpt_requires_complete_facts_and_year_outside_doi(tmp_path: 
     primary["excerpt"] = excerpt.replace(old, new)
     path = Path(primary["path"])
     path.write_text(primary["excerpt"])
-    primary["digest"] = "sha256:" + sha256(path.read_bytes()).hexdigest()
+    primary["digest"] = fixture_digest(path.read_bytes())
     with pytest.raises(ValueError, match="primary excerpt does not support"):
         validate_scholarly_doi_resolution(resolution, original, {})
 
@@ -363,7 +398,8 @@ def test_primary_year_resolution_retains_failed_history_and_mixed_software(tmp_p
             "platform": "native",
             "scholarly_doi_resolution": bound,
         }
-        schema = json.loads((SCHEMA_ROOT / "synthesis-payload-v1.schema.json").read_text())["properties"]["validation_reconciliation"]["items"]
+        root = load_schema(SCHEMA_ROOT / "synthesis-payload-v1.schema.json")
+        schema = {"$defs": root["$defs"], **root["properties"]["validation_reconciliation"]["items"]}
         assert not schema_diagnostics(row, schema)
         payload["validation_reconciliation"].append(row)
     predecessors = tuple(record["evidence_id"] for record in records)
@@ -502,9 +538,9 @@ def test_historical_year_reports_use_retained_source_evidence(tmp_path: Path, de
     bibliography_path.write_bytes(bibliography)
     resolution["checks"][0]["source_evidence"] = {
         "capture_path": str(capture_path),
-        "capture_digest": "sha256:" + sha256(capture_path.read_bytes()).hexdigest(),
+        "capture_digest": fixture_digest(capture_path.read_bytes()),
         "bibliography_path": str(bibliography_path),
-        "bibliography_digest": "sha256:" + sha256(bibliography).hexdigest(),
+        "bibliography_digest": fixture_digest(bibliography),
     }
     if defect == "bytes":
         bibliography_path.write_text("changed source")
@@ -641,15 +677,15 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
     crossref["authority"] = "publisher"
     unrelated_record = f"IEEE 999-{year}. {excerpt} Related edition."
     Path(primary["path"]).write_bytes(unrelated_record.encode())
-    primary.update(excerpt=unrelated_record, digest="sha256:" + sha256(unrelated_record.encode()).hexdigest())
+    primary.update(excerpt=unrelated_record, digest=fixture_digest(unrelated_record.encode()))
     with pytest.raises(ValueError, match="primary excerpt does not support"):
         validate_scholarly_doi_resolution(resolution, original, {})
     Path(primary["path"]).write_bytes(excerpt.encode())
-    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    primary.update(excerpt=excerpt, digest=fixture_digest(excerpt.encode()))
     # Same title and primary listing, but an older edition's DOI has no independent link here.
     for false_excerpt in (citation_text.replace(f"-{year}", "-2000"), citation_text.replace(doi, doi + ".2")):
         crossref_path.write_bytes(false_excerpt.encode())
-        crossref.update(excerpt=false_excerpt, digest="sha256:" + sha256(false_excerpt.encode()).hexdigest())
+        crossref.update(excerpt=false_excerpt, digest=fixture_digest(false_excerpt.encode()))
         with pytest.raises(ValueError, match="primary excerpt does not support"):
             validate_scholarly_doi_resolution(resolution, original, {})
     del primary["edition_record"]
@@ -658,7 +694,7 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
     # The standards body's own record can also pair the DOI directly with the edition.
     excerpt = f"{excerpt.replace(f'Published: {year}-06-30', f'Publication Date: June 30, {year}')} DOI {doi}."
     Path(primary["path"]).write_bytes(excerpt.encode())
-    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    primary.update(excerpt=excerpt, digest=fixture_digest(excerpt.encode()))
     validate_scholarly_doi_resolution(resolution, original, {})
     return excerpt
 
@@ -673,6 +709,7 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
             "*Discrete & Computational Geometry* 18.3 (1997): 305-363.",
             "Also: Technical Report, May 1996.",
             ["1996", "1997"],
+            "https://www.cs.cmu.edu/~quake/robust.html",
         ),
         (
             "10.1109/IEEESTD.2019.8766229",
@@ -681,13 +718,30 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
             "*IEEE Std 754-2019* (Revision of IEEE 754-2008), 2019.",
             "Parameters include bias 1023.",
             ["1023", "2008", "2019"],
+            "https://standards.ieee.org/ieee/754/6210/",
         ),
-        ("10.1109/IEEESTD.2015.7140721", "IEEE Standard for Interval Arithmetic", "2015", "*IEEE Std 1788-2015*, 2015: 1-97.", "", ["1788", "2015"]),
-        ("10.1109/fixture.1788.1", "IEEE Standard for Interval Arithmetic", "2017", "*IEEE Std 1788.1-2017*, 2017: 1-97.", "", ["1788", "2017"]),
+        (
+            "10.1109/IEEESTD.2015.7140721",
+            "IEEE Standard for Interval Arithmetic",
+            "2015",
+            "*IEEE Std 1788-2015*, 2015: 1-97.",
+            "",
+            ["1788", "2015"],
+            "https://standards.ieee.org/ieee/1788/4431/",
+        ),
+        (
+            "10.1109/IEEESTD.2018.8277144",
+            "IEEE Standard for Interval Arithmetic (Simplified)",
+            "2017",
+            "*IEEE Std 1788.1-2017*, 2017: 1-97.",
+            "",
+            ["1788", "2017"],
+            "https://standards.ieee.org/ieee/400/6074/",
+        ),
     ],
 )
-def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path, citation: tuple[str, str, str, str, str, list[str]]) -> None:
-    doi, title, year, publication, annotation, years = citation
+def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path, citation: tuple[str, str, str, str, str, list[str], str]) -> None:
+    doi, title, year, publication, annotation, years, primary_url = citation
     original, _verified, resolution, capture = _scholarly_fixture(tmp_path)
     corporate = doi.startswith("10.1109/")
     kind = "issuer-year" if corporate else "family-name"
@@ -704,7 +758,7 @@ def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path
         "resolved_title": title,
         "resolved_authors": [] if corporate else ["Richard Shewchuk"],
         "resolved_year": None if corporate else year,
-        "source": {"path": str(markdown), "digest": "sha256:" + sha256(content).hexdigest(), "content_base64": base64.b64encode(content).decode()},
+        "source": {"path": str(markdown), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode()},
         "mismatched_fields": [] if corporate else ["authors"],
         "local_years": years,
         "resolved_container": None if corporate else "Discrete &amp; Computational Geometry",
@@ -717,7 +771,7 @@ def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path
     original["captured_doi_inputs"] = captured_doi_inputs(original, capture)
     occurrence = resolution["checks"][0]["occurrences"][0]
     primary = occurrence["primary_record"]
-    primary.update(doi=doi, title=title, authors=[author], publication_year=year, authority="standards-body" if corporate else "author")
+    primary.update(url=primary_url, doi=doi, title=title, authors=[author], publication_year=year, authority="standards-body" if corporate else "author")
     edition = {"2019": "754", "2015": "1788", "2017": "1788.1"}.get(year, "")
     excerpt = (
         f"IEEE {edition}-{year}. {title}. Published: {year}-06-30. Society: {author}."
@@ -725,7 +779,7 @@ def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path
         else f"{author}. {title}. Discrete & Computational Geometry, {year}."
     )
     Path(primary["path"]).write_bytes(excerpt.encode())
-    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    primary.update(excerpt=excerpt, digest=fixture_digest(excerpt.encode()))
     if corporate:
         crossref_path = tmp_path / "publisher-citation.txt"
         citation_text = f"{title}. IEEE Std {edition}-{year}. DOI {doi}."
@@ -734,7 +788,7 @@ def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path
             "url": "https://ieeexplore.ieee.org/document/" + doi.rsplit(".", 1)[1],
             "authority": "publisher",
             "path": str(crossref_path),
-            "digest": "sha256:" + sha256(citation_text.encode()).hexdigest(),
+            "digest": fixture_digest(citation_text.encode()),
             "excerpt": citation_text,
         }
     occurrence.update(doi=doi, line=2, field=kind, disposition="retain-local-" + kind, resolver_value=None if corporate else "Richard Shewchuk")
@@ -754,7 +808,7 @@ def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path
     # A different journal or standards edition cannot supply the missing DOI link.
     unrelated = excerpt.replace(f"IEEE {edition}-", "IEEE 999-") if corporate else excerpt.replace("Discrete & Computational Geometry", "Other Journal")
     Path(primary["path"]).write_bytes(unrelated.encode())
-    primary.update(excerpt=unrelated, digest="sha256:" + sha256(unrelated.encode()).hexdigest())
+    primary.update(excerpt=unrelated, digest=fixture_digest(unrelated.encode()))
     with pytest.raises(ValueError, match="DOI reconciliation"):
         validate_scholarly_doi_resolution(resolution, original, {})
 
@@ -765,9 +819,25 @@ def test_primary_doi_must_match_complete_retained_identifier(tmp_path: Path, rep
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
     altered = primary["excerpt"].replace(primary["doi"], replacement)
     Path(primary["path"]).write_bytes(altered.encode())
-    primary.update(excerpt=altered, digest="sha256:" + sha256(altered.encode()).hexdigest())
+    primary.update(excerpt=altered, digest=fixture_digest(altered.encode()))
     with pytest.raises(ValueError, match="primary excerpt does not support"):
         validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize(
+    ("report_doi", "primary_doi"), [("10.1234/%2562", "10.1234/%62"), ("10.1234/%2562", "10.1234/%2562"), ("10%2E1234/%2562", "10%2E1234/%2562")]
+)
+def test_primary_record_accepts_report_spelling_only_with_matching_evidence(tmp_path: Path, report_doi: str, primary_doi: str) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path, first_doi=report_doi)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    primary["doi"] = primary_doi
+    # Printing the encoded resolver path as a bare DOI fails to confirm the cited identifier.
+    with pytest.raises(ValueError, match="primary excerpt does not support"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+    excerpt = primary["excerpt"].replace(report_doi, "10.1234/%62")
+    Path(primary["path"]).write_bytes(excerpt.encode())
+    primary.update(excerpt=excerpt, digest=fixture_digest(excerpt.encode()))
+    validate_scholarly_doi_resolution(resolution, original, {})
 
 
 def test_primary_passage_can_link_to_a_doi_foundation_page(tmp_path: Path) -> None:
@@ -775,7 +845,7 @@ def test_primary_passage_can_link_to_a_doi_foundation_page(tmp_path: Path) -> No
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
     excerpt = primary["excerpt"] + " See https://doi.org/the-identifier."
     Path(primary["path"]).write_bytes(excerpt.encode())
-    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    primary.update(excerpt=excerpt, digest=fixture_digest(excerpt.encode()))
     validate_scholarly_doi_resolution(resolution, original, {})
 
 
@@ -798,7 +868,7 @@ def test_primary_evidence_cannot_join_two_listings(tmp_path: Path, listings: str
     primary["excerpt"] = f"{identity} {date}"
     contents = listings.format(identity=identity, date=date)
     Path(primary["path"]).write_bytes(contents.encode())
-    primary["digest"] = "sha256:" + sha256(contents.encode()).hexdigest()
+    primary["digest"] = fixture_digest(contents.encode())
     with pytest.raises(ValueError, match="primary excerpt is absent"):
         validate_scholarly_doi_resolution(resolution, original, {})
 
@@ -809,7 +879,7 @@ def test_primary_fields_can_span_paragraphs_within_one_article(tmp_path: Path, p
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
     contents = prefix + "<p>" + primary["excerpt"].replace(" Publication year", "</p>\n\n<p>Publication year") + "</p></article>"
     Path(primary["path"]).write_bytes(contents.encode())
-    primary["digest"] = "sha256:" + sha256(contents.encode()).hexdigest()
+    primary["digest"] = fixture_digest(contents.encode())
     validate_scholarly_doi_resolution(resolution, original, {})
 
 
@@ -855,16 +925,55 @@ def test_primary_excerpt_cannot_end_partway_through_the_retained_doi(tmp_path: P
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
     altered = primary["excerpt"] + "2"
     Path(primary["path"]).write_bytes(altered.encode())
-    primary["digest"] = "sha256:" + sha256(altered.encode()).hexdigest()
+    primary["digest"] = fixture_digest(altered.encode())
     with pytest.raises(ValueError, match="primary excerpt is absent"):
         validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize(
+    ("url", "accepted"),
+    [
+        ("https://publisher.example/article/15", True),
+        ("https://publisher.example?article=15&edition=2", True),
+        ("https://publisher.example/article/a%2Fb?edition=%2f", True),
+        ("https://alice:reader@publisher.example/article/%7Bdraft%7D?next=/a?b#part:2", True),
+        ("https://publisher.example/article/{draft}", False),
+        ("https://publisher.example/article?revision=[2]", False),
+        ("https://publisher.example/article#part#two", False),
+        ("https://bad|name@publisher.example/article", False),
+        ("https://publisher.example/étude", False),
+        ("https://publisher.example/article/%ZZ", False),
+        ("https://publisher.example/article?edition=%2", False),
+        ("https://publisher.example/article#%", False),
+        ("https://[2001:db8::1]:443/article", True),
+        ("https://[:::]/article", False),
+        ("https://publisher.example\n", False),
+        ("https://publisher.example/article\x00", False),
+        ("https:///article", False),
+        ("https://?article=15", False),
+        ("https://:443/article", False),
+        ("https://.../", False),
+    ],
+)
+def test_primary_and_edition_records_require_https_hostname(tmp_path: Path, url: str, accepted: bool) -> None:
+    _original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    primary["url"] = url
+    primary["edition_record"] = {**{key: primary[key] for key in ("path", "digest", "url", "excerpt")}, "authority": "publisher"}
+    root = load_schema(SCHEMA_ROOT / "synthesis-payload-v1.schema.json")
+    row = root["properties"]["validation_reconciliation"]["items"]
+    schema = {"$defs": root["$defs"], **row["properties"]["scholarly_doi_resolution"]}
+    paths = [item.path for item in schema_diagnostics(resolution, schema)]
+    prefix = "$.checks[0].occurrences[0].primary_record."
+    assert paths == ([] if accepted else [prefix + "edition_record.url", prefix + "url"])
 
 
 def test_missing_resolver_field_cannot_clear_publication_disagreement(tmp_path: Path) -> None:
     original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
     occurrence = resolution["checks"][0]["occurrences"][0]
-    row = json.loads((SCHEMA_ROOT / "synthesis-payload-v1.schema.json").read_text())["properties"]["validation_reconciliation"]["items"]
-    schema = row["properties"]["scholarly_doi_resolution"]
+    root = load_schema(SCHEMA_ROOT / "synthesis-payload-v1.schema.json")
+    row = root["properties"]["validation_reconciliation"]["items"]
+    schema = {"$defs": root["$defs"], **row["properties"]["scholarly_doi_resolution"]}
     assert not schema_diagnostics(resolution, schema)
     occurrence["resolver_field"] = "created"
     assert any(item.path.endswith(".resolver_field") and item.code == "enum" for item in schema_diagnostics(resolution, schema))

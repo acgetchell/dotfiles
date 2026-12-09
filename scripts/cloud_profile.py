@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Literal
 
 from linux_review import source_identity
 from profile_rust import RustToolchain, checkout_toolchain
-from skills_install import SELECTORS
+from skills_install import SELECTORS, review_prefix, uv_pin
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -34,12 +34,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def names(value: object, label: str) -> tuple[str, ...]:
     """Parse unique command-free identifiers from an inventory boundary."""
-    if not isinstance(value, list) or any(not isinstance(item, str) or not NAME.fullmatch(item) for item in value):
-        raise ValueError(f"{label} must be an array of simple names")
-    result = tuple(str(item) for item in value)
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be an array of simple names")  # noqa: TRY004
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not NAME.fullmatch(item):
+            raise ValueError(f"{label} must be an array of simple names")
+        result.append(item)
     if len(set(result)) != len(result):
         raise ValueError(f"{label} must not contain duplicates")
-    return result
+    return tuple(result)
 
 
 def immutable_tool_pairs(value: object) -> tuple[tuple[str, str], ...]:
@@ -55,15 +59,6 @@ def immutable_tool_pairs(value: object) -> tuple[tuple[str, str], ...]:
         parsed = names(list(pair), "tool recipes")
         result.append((parsed[0], parsed[1]))
     return tuple(result)
-
-
-def review_prefix() -> Path:
-    """Locate persistent tools and the isolated dotfiles review environment."""
-    prefix = Path(os.environ.get("DOTFILES_REVIEW_PREFIX", Path.home() / ".local/share/dotfiles-review"))
-    if not prefix.is_absolute():
-        msg = "DOTFILES_REVIEW_PREFIX must be absolute"
-        raise ValueError(msg)
-    return prefix
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,17 +258,6 @@ def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: li
     return stdout
 
 
-def uv_pin(path: Path, name: str) -> str:
-    """Parse the owning repository's exact tool requirement before synchronization."""
-    metadata = tomllib.loads((path / "pyproject.toml").read_text(encoding="utf-8"))
-    tool = metadata.get("tool")
-    uv = tool.get("uv") if isinstance(tool, dict) else None
-    pin = uv.get("required-version") if isinstance(uv, dict) else None
-    if not isinstance(pin, str) or not re.fullmatch(r"==\d+\.\d+\.\d+", pin):
-        raise ValueError(f"{name}: provide its exact [tool.uv] required-version before running this lifecycle")
-    return pin[2:]
-
-
 def profile_uv() -> Path:
     """Locate the uv executable supplied by platform setup."""
     executable = shutil.which("uv")
@@ -441,7 +425,10 @@ def cancel_lifecycle(signum: int, _frame: FrameType | None) -> NoReturn:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Write a private receipt for every attempt, including failures and interruptions."""
+    """Run the selected profile mode and attempt to write a private receipt even on failure or interruption.
+
+    Report receipt directory creation and write failures on stderr.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("provision", "startup", "doctor"))
     parser.add_argument("--inventory", type=Path, default=ROOT / "profiles/cloud.toml")

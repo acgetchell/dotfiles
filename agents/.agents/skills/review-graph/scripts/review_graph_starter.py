@@ -18,6 +18,7 @@ from review_graph_plan import (
     validate_isolation_root,
 )
 from review_graph_receipts import artifact_reference
+from review_graph_results import read_json_object
 from review_graph_schema import require_schema, require_schema_definition
 
 REFERENCE_ROOT = Path(__file__).resolve().parents[1] / "references"
@@ -198,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True, help="new operator choices JSON")
     args = parser.parse_args(argv)
     try:
-        capture = json.loads(args.capture.read_bytes())
+        capture = read_json_object(args.capture)
         choices, discovery = prepare_release(capture, args.artifact_root)
         repository = Path(capture["repository_root"]).resolve()
         if args.output.resolve().is_relative_to(repository):

@@ -6,12 +6,11 @@ import shlex
 from argparse import Namespace
 from copy import deepcopy
 from dataclasses import asdict, replace
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
-from review_graph_doi import captured_software_inputs, validate_software_doi_resolution
+from review_graph_doi import captured_software_inputs, inspect_manual_doi_check, validate_software_doi_resolution
 from review_graph_doi_gate import SoftwareDoiRecheck
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_phases import pending_validation_barrier
@@ -41,6 +40,7 @@ from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, 
 from test_support_review_graph_capture import _capture, _commit_all, _init_repo
 from test_support_review_graph_doi import CFF_CONTENT, _fixture, _requirement, _save_report, _source_capture
 from test_support_review_graph_evidence import _synthesis_payload
+from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
 from test_support_review_graph_recovery import _block_validator
 
@@ -100,6 +100,58 @@ def test_resolution_requires_one_captured_cff_digest_across_rows(tmp_path: Path,
             validate_software_doi_resolution(resolution, original, records)
     else:
         validate_software_doi_resolution(resolution, original, records)
+
+
+def test_resolution_rejects_ambiguous_status_in_retained_report(tmp_path: Path) -> None:
+    original, verified, resolution = _fixture(tmp_path)
+    artifact = verified["artifacts"][0]
+    path = Path(artifact["path"])
+    content = path.read_bytes().replace(b'"status": "OK"', b'"status": "MISMATCH", "status": "OK"')
+    path.write_bytes(content)
+    artifact["artifact_digest"] = fixture_digest(content)
+    with pytest.raises(ValueError, match="duplicate field 'status'"):
+        validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
+def test_resolution_rejects_extra_resolver_author_with_the_same_family_name(tmp_path: Path) -> None:
+    original, verified, resolution = _fixture(tmp_path)
+    for record in (original, verified):
+        path = Path(record["artifacts"][0]["path"])
+        rows = json.loads(path.read_bytes())
+        rows[0]["resolved_authors"].append("Getchell")
+        record["artifacts"] = [_save_report(path, rows)]
+    with pytest.raises(ValueError, match="canonical authors do not match"):
+        validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
+def test_report_compares_resolver_spelling_with_literal_cff_name(tmp_path: Path) -> None:
+    original, verified, resolution = _fixture(tmp_path)
+    literal = "10.1234/a%62"
+    cff = CFF_CONTENT.replace(b"10.5281/zenodo.123", literal.encode())
+    capture = _source_capture(tmp_path, cff)
+    for record, spelling in ((original, "10.1234/A%2562"), (verified, "10.1234/a%2562")):
+        path = Path(record["artifacts"][0]["path"])
+        rows = json.loads(path.read_bytes())
+        rows[0]["doi"] = spelling
+        if record is verified:
+            rows[0]["canonical_software"].update(doi=literal, digest=digest_bytes(cff), content_base64=base64.b64encode(cff).decode())
+        record["artifacts"] = [_save_report(path, rows)]
+        record["observed_source_state"] = list(source_snapshot(capture).source_state)
+    verified["captured_software_inputs"] = captured_software_inputs(verified, capture)
+    validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
+
+
+@pytest.mark.parametrize(("other", "duplicate"), [("strasse", False), ("STRAßE", True), ("stra%C3%9Fe", True)])
+def test_report_keys_follow_doi_identity_on_one_line(tmp_path: Path, other: str, duplicate: bool) -> None:
+    original, _verified, _resolution = _fixture(tmp_path)
+    path = Path(original["artifacts"][0]["path"])
+    (row,) = json.loads(path.read_bytes())
+    original["artifacts"] = [_save_report(path, [{**row, "doi": f"10.1234/{name}"} for name in ("straße", other)])]
+    if duplicate:
+        with pytest.raises(ValueError, match="repeats a DOI occurrence"):
+            inspect_manual_doi_check(original, 0, str(path))
+    else:
+        inspect_manual_doi_check(original, 0, str(path))
 
 
 def _validate_recheck_path(path: str) -> None:
@@ -190,7 +242,7 @@ def test_cff_binding_uses_actual_capture_after_current_file_is_removed(tmp_path:
     _original, verified, _resolution = _fixture(repo)
     verified["observed_source_state"] = list(source_snapshot(capture).source_state)
     (repo / "CITATION.cff").unlink()
-    assert captured_software_inputs(verified, capture) == {str(repo / "CITATION.cff"): "sha256:" + sha256(CFF_CONTENT).hexdigest()}
+    assert captured_software_inputs(verified, capture) == {str(repo / "CITATION.cff"): fixture_digest(CFF_CONTENT)}
 
 
 @pytest.mark.parametrize("redirect", [">", "1>", None, "unbound"])
@@ -224,7 +276,7 @@ def test_canonical_compilation_preserves_results_with_unrelated_reports(tmp_path
     assert record["status"] == "passed"
     assert record["executions"] == verified["executions"]
     if redirect in {">", "1>"}:
-        assert record["captured_software_inputs"] == {str(tmp_path / "CITATION.cff"): "sha256:" + sha256(CFF_CONTENT).hexdigest()}
+        assert record["captured_software_inputs"] == {str(tmp_path / "CITATION.cff"): fixture_digest(CFF_CONTENT)}
     else:
         assert "captured_software_inputs" not in record
 
@@ -243,12 +295,12 @@ def test_unusable_canonical_report_does_not_discard_other_execution_evidence(tmp
     _original, verified, _resolution = _fixture(tmp_path)
     path = tmp_path / "unusable.json"
     path.write_bytes(content)
-    artifact = {**verified["artifacts"][0], "path": str(path), "artifact_digest": "sha256:" + sha256(content).hexdigest()}
+    artifact = {**verified["artifacts"][0], "path": str(path), "artifact_digest": fixture_digest(content)}
     execution = {**verified["executions"][0], "artifact_paths": [str(path)]}
     verified["artifacts"] = [artifact, *verified["artifacts"]] if valid_report else [artifact]
     verified["executions"] = [execution, *verified["executions"]] if valid_report else [execution]
     before = deepcopy(verified)
-    expected = {str(tmp_path / "CITATION.cff"): "sha256:" + sha256(CFF_CONTENT).hexdigest()} if valid_report else {}
+    expected = {str(tmp_path / "CITATION.cff"): fixture_digest(CFF_CONTENT)} if valid_report else {}
     assert captured_software_inputs(verified, _source_capture(tmp_path)) == expected
     assert verified == before
 

@@ -1,11 +1,10 @@
 # Dependabot approval rollout
 
-Dotfiles calls the shared [v0.3.5 approval workflow](https://github.com/acgetchell/research-repo-tools/blob/55a6bb47a650e1c179dba46be73d4ad93a3e1ff3/.github/workflows/dependabot-approve.yml).
-Its workflow bytes match the previously reviewed v0.3.1 pin.
+The [approval job](workflows/dependabot-auto-merge.yml) pins the shared workflow
+to the commit for the RRT release selected in [dependency-sources.toml](../dependency-sources.toml).
 The initial rollout included shared-tools PR #54; its prerequisite pilot
 [PR #52](https://github.com/acgetchell/research-repo-tools/pull/52) merged on
-September 26, 2026. The Python tooling package's registry pin and this workflow's
-commit pin are updated independently.
+September 26, 2026. The shared Python updater resolves the workflow commit from the selected release tag.
 
 ## Contract
 

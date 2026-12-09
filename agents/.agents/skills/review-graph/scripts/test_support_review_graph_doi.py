@@ -3,18 +3,23 @@
 import base64
 import json
 from copy import deepcopy
-from hashlib import sha256
 from typing import Any
 lazy from pathlib import Path
 
 from review_graph_doi import captured_software_inputs
 from review_graph_reuse import SNAPSHOT_FORMAT, regular_file_fingerprint, source_snapshot
 from test_support_review_graph import _sparse_plan_document
+from test_support_review_graph_integrity import fixture_digest
 
-CFF_CONTENT = b"title: 'Project: Scientific software'\n"
+CFF_CONTENT = b"""title: 'Project: Scientific software'
+doi: 10.5281/zenodo.123
+date-released: 2026-01-01
+authors:
+  - family-names: Getchell
+"""
 
 
-def _source_capture(root: Path) -> dict[str, Any]:
+def _source_capture(root: Path, cff: bytes = CFF_CONTENT) -> dict[str, Any]:
     """Build a source capture whose stored fingerprint matches its fixture contents."""
     capture = {
         "repository_state_format": SNAPSHOT_FORMAT,
@@ -30,7 +35,7 @@ def _source_capture(root: Path) -> dict[str, Any]:
         "captured_worktree_fingerprint": "b" * 64,
         "repository_state_fingerprint": "pending",
         "index_fingerprint": "c" * 64,
-        "repository_path_fingerprints": {"CITATION.cff": regular_file_fingerprint("CITATION.cff", CFF_CONTENT)},
+        "repository_path_fingerprints": {"CITATION.cff": regular_file_fingerprint("CITATION.cff", cff)},
         "repository_symlink_paths": [],
     }
     capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
@@ -46,7 +51,7 @@ def _save_report(path: Path, document: list[dict[str, Any]] | dict[str, Any]) ->
         "kind": "report",
         "repository_status": "outside-repository",
         "artifact_digest_mode": "content-sha256-v1",
-        "artifact_digest": "sha256:" + sha256(content).hexdigest(),
+        "artifact_digest": fixture_digest(content),
     }
 
 
@@ -65,7 +70,7 @@ def _fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, 
     }
     canonical = {
         "path": str(tmp_path / "CITATION.cff"),
-        "digest": "sha256:" + sha256(CFF_CONTENT).hexdigest(),
+        "digest": fixture_digest(CFF_CONTENT),
         "content_base64": base64.b64encode(CFF_CONTENT).decode("ascii"),
         "doi": row["doi"],
         "title": row["resolved_title"],

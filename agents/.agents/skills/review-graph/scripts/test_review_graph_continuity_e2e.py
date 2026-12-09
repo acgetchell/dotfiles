@@ -186,6 +186,9 @@ def test_frozen_validator_handoffs_release_source_review_without_metadata_ci_rep
     assert delivery["pending_semantic_node_ids"] == []
     assert delivery["repository_readiness"] == "blocked"
     assert any("validation-contract-unavailable" in blocker for blocker in delivery["blockers"])
+    assert next(item for item in delivery["validation"] if item["node_id"] == decision["node_id"])["status"] == "historical-only"
+    previous = next(item for item in delivery["source_history"] if item["node_id"] == decision["node_id"])
+    assert (previous["status"], previous["current_disposition"]) == ("passed", "historical-scheduling-gate")
 
 
 @pytest.mark.parametrize("external_read", [False, True])

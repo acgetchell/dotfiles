@@ -151,6 +151,29 @@ def test_starter_validator_is_held_until_exact_timing_launch_exists(tmp_path: Pa
     assert entry["node_id"] not in runtime.next_ready_nodes(lifecycle, journal_events=(), dispatch_set=dispatch_set)["ready_node_ids"]
 
 
+def test_timing_requires_shell_execute_permission_at_preparation_and_dispatch(tmp_path: Path) -> None:
+    _, entries = _worker_input_fixture(tmp_path)
+    dispatch = next(entry["dispatch"] for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "validation")
+    shell = tmp_path / "validator-shell"
+    shell.write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
+    shell.chmod(0o600)
+    policy = {"shell_argv": [str(shell), "-c"]}
+    with pytest.raises(ValueError, match="executable"):
+        timing_documents(dispatch, policy)
+
+    shell.chmod(0o700)
+    writes, manifest = timing_documents(dispatch, policy)
+    for path, content in writes.items():
+        path.write_bytes(content)
+    assert timing_blocker(dispatch) is None
+
+    shell.chmod(0o600)
+    blocker = timing_blocker(dispatch)
+    assert blocker is not None
+    assert "executable" in blocker["reason"]
+    assert all(not Path(launch["receipt_path"]).exists() for launch in manifest["launches"])
+
+
 def test_timing_launches_preserve_command_directory_pairs(tmp_path: Path) -> None:
     first, second = tmp_path / "first", tmp_path / "second"
     first.mkdir()

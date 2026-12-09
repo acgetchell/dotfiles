@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -16,7 +15,7 @@ from research_repo_tools._calibration_process import capture as capture_process_
 from research_repo_tools.candidate_reuse import parse_candidate_policy, preflight_candidate_release
 from research_repo_tools.evidence import parse_evidence, sha256
 from research_repo_tools.git_inspect import git_diff_paths_bytes
-from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, resolve_executable, run_command_bytes
+from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, resolve_executable, run_git_bytes
 from research_repo_tools.review_protocol import CompletedReview
 
 DEFAULT_REVIEW_TIMEOUT = 30 * 60
@@ -79,11 +78,11 @@ def _run_review(base: str, tree: Path, timeout: int) -> subprocess.CompletedProc
 
 def _git(repo: Path, *args: str) -> bytes:
     """Run read-only Git inspection without refreshing the repository index."""
-    git = shutil.which("git")
-    if git is None:
+    try:
+        return run_git_bytes(("--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args), env=_review_environment(), timeout=120).stdout
+    except ExecutableNotFoundError as error:
         msg = "Git is required"
-        raise ValueError(msg)
-    return run_command_bytes(git, ("--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args), env=_review_environment(), timeout=120).stdout
+        raise ValueError(msg) from error
 
 
 def _paths(repo: Path, *args: str) -> list[str]:
@@ -256,12 +255,21 @@ def _completed_review(terminal: object) -> CompletedReview:
     raise ValueError(msg)
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject JSON records with ambiguous member values."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        msg = "duplicate field in branch review output"
+        raise ValueError(msg)
+    return fields
+
+
 def _terminal_record(stdout: bytes) -> dict[str, Any]:
     """Find one RRT outcome, allowing the recipe to print a plain-text footer."""
     terminal = None
     for line in stdout.splitlines():
         try:
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=_unique_fields)
         except json.JSONDecodeError, UnicodeDecodeError:
             continue
         if terminal is not None:

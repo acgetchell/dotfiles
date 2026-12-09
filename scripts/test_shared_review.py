@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from test_support_git import isolated_git
+
 REPOSITORY = Path(__file__).resolve().parents[1]
-GIT_LOCATION_VARIABLES = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_ALTERNATE_OBJECT_DIRECTORIES"})
 
 
 def _consumer(tmp_path: Path, git: str, environment: dict[str, str]) -> tuple[Path, str]:
@@ -44,9 +45,8 @@ def test_review_recipe_preserves_scope_and_shared_exit_status(tmp_path: Path, mo
     monkeypatch.setenv("GIT_INDEX_FILE", str(caller_index))
     # Git location overrides take precedence over -C, including in nested uv/just
     # commands. Keep every operation confined to the fixture repository.
-    environment = {key: value for key, value in os.environ.items() if key.upper() not in GIT_LOCATION_VARIABLES}
-    real_git = shutil.which("git")
-    assert real_git is not None
+    real_git = isolated_git(monkeypatch)
+    environment = os.environ.copy()
     root, head = _consumer(tmp_path, real_git, environment)
     log = tmp_path / "review.json"
     executable = tmp_path / "coderabbit"
