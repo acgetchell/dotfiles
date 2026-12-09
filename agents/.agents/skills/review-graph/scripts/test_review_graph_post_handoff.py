@@ -10,7 +10,7 @@ import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git, _sparse_plan_document
 from test_support_review_graph_evidence import _execution_payload, _payload, _save
 from test_support_review_graph_handoffs import _delivery_report
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry, _control_args
@@ -18,7 +18,7 @@ from test_support_review_graph_lifecycle import _baseline_planning_inputs, _comp
 CHANGED_PATHS = ("state.rs", "LICENSE", "cliff.toml", ".codecov.yml")
 
 
-def _handoff(tmp_path: Path, *, notes: str | None = None) -> tuple[str, Path, dict[str, Any], dict[str, dict[str, Any]]]:
+def _handoff(tmp_path: Path, *, notes: str | None = None, authorization: str = "review-only") -> tuple[str, Path, dict[str, Any], dict[str, dict[str, Any]]]:
     """Record two findings and two distinct validator executions in a real journal."""
     git, repository, template, _before = _baseline_planning_inputs(tmp_path)
     (repository / "state.rs").write_bytes(b"pub fn state() { }\n")
@@ -32,7 +32,7 @@ def _handoff(tmp_path: Path, *, notes: str | None = None) -> tuple[str, Path, di
     )
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
     plan = replace(plan, review_lifecycle=replace(plan.review_lifecycle, repairs_completed=2))
-    lifecycle, materialized, dispatches = _materialize(tmp_path, capture, plan)
+    lifecycle, materialized, dispatches = _materialize(tmp_path, capture, plan, authorization=authorization)
     journal = tmp_path / "original.jsonl"
     entries = {entry["node_id"]: entry for entry in materialized["dispatches"]}
     for entry in entries.values():
@@ -347,6 +347,71 @@ def test_marker_temp_cleanup_failure_rolls_back_before_directory_commit(tmp_path
     assert not list(tmp_path.iterdir())
     runtime._write_review_control_output(marker, {"schema_version": 1})
     assert json.loads(marker.read_bytes()) == {"schema_version": 1}
+
+
+def test_late_validation_uses_the_verification_child_grant(tmp_path: Path) -> None:
+    git, repository, request, parent = _handoff(tmp_path, authorization="review-and-fix")
+    (repository / "LICENSE").write_text("Updated historical placeholder.\n")
+    request.update(new_capture=_scope_data(git, repository, "baseline", None, ()), post_handoff_changes="Edited LICENSE.", verification_request="Verify.")
+    result = runtime.verify_post_handoff(request)
+    first = result["dispatch_set"]["dispatches"][0]
+    assert first == parent[first["node_id"]]
+    assert first["dispatch"]["authorization"] == "review-and-fix"
+    requirement = {
+        **_sparse_plan_document()["validation_requirements"][0],
+        "requirement_id": "late-check",
+        "expected_evidence": "Collect evidence after the fix.",
+        "expected_workspace_effects": [],
+        "requires_isolation": False,
+        "isolation_root": None,
+        "working_directories": [str(repository)],
+        "source_state": request["source_state"],
+    }
+    with pytest.raises(ValueError, match="review-only late validation cannot require post-remediation evidence"):
+        runtime.reconcile_validation_requirements({**result["lifecycle_input"], "validation_requirements": [requirement]}, _control_args(tmp_path, result))
+
+
+@pytest.mark.parametrize("during", ["packet-read", "child-sync"])
+def test_verification_rejects_edits_during_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during: str) -> None:
+    git, repository, request, _entries = _handoff(tmp_path)
+    source = repository / "state.rs"
+    corrected = b"pub fn corrected() {}\n"
+    source.write_bytes(corrected)
+    request.update(new_capture=_scope_data(git, repository, "baseline", None, ()), post_handoff_changes="Corrected state.rs.", verification_request="Verify.")
+    read = runtime._inspection_content
+    sync = runtime.sync_artifact_tree
+
+    def transient_edit(root: Path, path: str, identities: dict[str, str] | None) -> bytes | None:
+        if path != "state.rs":
+            return read(root, path, identities)
+        source.write_bytes(b"pub fn transient() {}\n")
+        try:
+            return read(root, path, identities)
+        finally:
+            source.write_bytes(corrected)
+
+    def late_edit(store: Path) -> None:
+        sync(store)
+        source.write_bytes(b"pub fn changed_late() {}\n")
+
+    with monkeypatch.context() as patch:
+        if during == "packet-read":
+            patch.setattr(runtime, "_inspection_content", transient_edit)
+        else:
+            patch.setattr(runtime, "sync_artifact_tree", late_edit)
+        with pytest.raises(ValueError, match="recapture the actual state"):
+            runtime.verify_post_handoff(request)
+    assert not list(Path(request["artifact_store"]).glob("verification-*"))
+    runtime._require_running_review(request)
+    source.write_bytes(corrected)
+    result = runtime.verify_post_handoff(request)
+    packets = [
+        entry["dispatch"]["shared_inspection_evidence"]
+        for entry in result["dispatch_set"]["dispatches"]
+        if entry["node_id"] in result["recheck_node_ids"] and "shared_inspection_evidence" in entry["dispatch"]
+    ]
+    assert packets
+    assert all(json.loads(Path(item["source_packet_path"]).read_bytes())["source_state"] == result["current_source_state"] for item in packets)
 
 
 @pytest.mark.parametrize("boundary", ["branch", "scope", "user-stop", "missing-grant", "missing-staging"])

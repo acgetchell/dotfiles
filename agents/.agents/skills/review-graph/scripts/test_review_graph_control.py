@@ -3,14 +3,17 @@
 import json
 import sys
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, asdict, replace
 from functools import partial
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import review_graph_control as control
 import review_graph_files as graph_files
 import review_graph_runtime as runtime
 import review_graph_usage as usage
@@ -67,6 +70,43 @@ def test_shared_file_lock_allows_readers_and_excludes_writers_until_close(tmp_pa
             with pytest.raises(BlockingIOError):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_control_replay_survives_first_publishers_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX flock")
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    issue = partial(issue_run_control, {"review_lifecycle": {}}, repository=repository, root=tmp_path / "control")
+    syncing, waiting = Event(), Event()
+    sync, flock = control.fsync_directory, fcntl.flock
+
+    def fail_first_sync(path: Path) -> None:
+        if not syncing.is_set():
+            syncing.set()
+            assert waiting.wait(5)
+            msg = "first sync failed"
+            raise OSError(msg)
+        sync(path)
+
+    def observe_contention(fd: int, operation: int) -> None:
+        if syncing.is_set() and not waiting.is_set():
+            with pytest.raises(BlockingIOError):
+                flock(fd, operation | fcntl.LOCK_NB)
+            waiting.set()
+        flock(fd, operation)
+
+    monkeypatch.setattr(control, "fsync_directory", fail_first_sync)
+    monkeypatch.setattr(fcntl, "flock", observe_contention)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(issue)
+        assert syncing.wait(5)
+        replay = pool.submit(issue)
+        with pytest.raises(OSError, match="first sync failed"):
+            first.result(timeout=10)
+        binding = replay.result(timeout=10)
+    assert verify_run_control(binding)["ordinal"] == 0
+    assert issue() == binding
 
 
 def test_accounting_respects_bound_checkout_before_appending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

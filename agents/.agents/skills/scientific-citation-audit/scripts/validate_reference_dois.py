@@ -43,6 +43,7 @@ from bibliography_context import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
+    from typing import Never
 
 
 STOPWORDS = {"a", "an", "and", "are", "as", "by", "for", "from", "in", "into", "is", "it", "of", "on", "or", "the", "to", "using", "with"}
@@ -311,11 +312,17 @@ def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:
     context = ssl.create_default_context()
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:  # noqa: S310
         payload = response.read().decode("utf-8")
-    parsed = json.loads(payload, object_pairs_hook=_unique_csl_fields)
+    parsed = json.loads(payload, object_pairs_hook=_unique_csl_fields, parse_constant=_reject_csl_constant)
     if not isinstance(parsed, dict):
         msg = f"DOI metadata response was not a JSON object for {doi.value}"
         raise TypeError(msg)
     return parsed
+
+
+def _reject_csl_constant(token: str) -> Never:
+    """Reject nonstandard numeric tokens in the resolver's JSON response."""
+    msg = f"DOI metadata contains an invalid JSON number: {token}"
+    raise ValueError(msg)
 
 
 def _unique_csl_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

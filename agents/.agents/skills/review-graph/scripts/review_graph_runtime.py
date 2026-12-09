@@ -80,7 +80,7 @@ from review_graph_git import (
     refresh_comparison_scope,
     validate_git_dependencies,
 )
-from review_graph_git_objects import GitPathIdentity
+from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import audit_observations, validation_observations
 from review_graph_hosted import hosted_coverage
 from review_graph_independent import CHECK_LABELS, SCHEMA as _INDEPENDENT_PAYLOAD_SCHEMA, render_independent_payload
@@ -3828,10 +3828,10 @@ def _schema_reference(path: Path) -> dict[str, Any]:
     return reference
 
 
-def _review_schema_for_coverage(schema: dict[str, Any], context: dict[str, Any] | None) -> dict[str, Any]:
+def _review_schema_for_coverage(schema: dict[str, Any], mode: str, context: dict[str, Any] | None) -> dict[str, Any]:
     """Project only the optional submissions allowed by this audit's coverage proof."""
-    fields = [] if context is not None else ["coverage_units"]
-    if context is not None:
+    fields = ["coverage_units"] if mode == "audit" and context is None else []
+    if mode == "audit" and context is not None:
         if any(unit["disposition"] == "instruction-review" for unit in context["units"]):
             fields.append("instruction_reconciliations")
         if context.get("validation_reassessment"):
@@ -3928,7 +3928,29 @@ def _independent_adversarial_checks(paths: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(checks)
 
 
-def _inspection_groups(plan: GraphPlan, source_state: tuple[str, str, str], artifact_store: Path, repository_root: Path) -> dict[str, dict[str, object]]:
+def _inspection_content(root: Path, path: str, captured_paths: dict[str, str] | None) -> bytes | None:
+    """Read a regular source file and, for a continuation, verify the bytes used for its excerpt."""
+    candidate = (root / path).resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_file():
+        return None
+    if captured_paths is None:
+        return candidate.read_bytes()
+    identity = captured_paths.get(path, "")
+    if not identity.startswith("git:"):
+        return None
+    entry = GitPathIdentity.parse(identity)
+    if entry.mode not in {"100644", "100755"}:
+        return None
+    content = candidate.read_bytes()
+    if git_object_id("blob", content, entry.algorithm) != entry.object_id:
+        msg = f"inspection bytes differ from the captured source for {path}; recapture the actual state"
+        raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)
+    return content
+
+
+def _inspection_groups(
+    plan: GraphPlan, source_state: tuple[str, str, str], artifact_store: Path, repository_root: Path, captured_paths: dict[str, str] | None = None
+) -> dict[str, dict[str, object]]:
     """Identify audits sharing coverage and prepare their common inspection data from observed repository files."""
     groups: dict[tuple[str, ...], list[str]] = {}
     for node in plan.actual_worker_nodes:
@@ -3940,11 +3962,10 @@ def _inspection_groups(plan: GraphPlan, source_state: tuple[str, str, str], arti
         excerpts: list[dict[str, object]] = []
         remaining_bytes = 65536
         for index, path in enumerate(paths):
-            candidate = (repository_root / path).resolve()
-            if not candidate.is_relative_to(repository_root) or not candidate.is_file():
+            content = _inspection_content(repository_root, path, captured_paths)
+            if content is None:
                 observations = []
                 break
-            content = candidate.read_bytes()
             # Reserve a fair share for every remaining owned path. Broad context
             # cannot consume a narrower specialist group's source budget.
             limit = min(16384, remaining_bytes // (len(paths) - index))
@@ -4580,7 +4601,8 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             raise ValueError(msg)
         if planned_states:
             source_state = planned_states.pop()
-    current_state = _current_metadata_state({**document, "source_state": list(source_state)})
+    transitions = tuple(metadata_transition(item) for item in _records(document, "external_metadata_transitions"))
+    current_state = metadata_states(source_state, transitions)[-1]
     _verified_reused_sources(plan, source_state)
     repository_root_path = Path(_required_text(document, "repository_root"))
     if not repository_root_path.is_absolute() or not repository_root_path.is_dir():
@@ -4649,8 +4671,11 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         if item.get("checks_started") and tuple(item["source_state"]) == source_state
     }
     line_bounds = dict(plan.captured_path_line_bounds)
+    captured_paths = dict(transitions[-1].after.repository_path_fingerprints) if transitions else None
     inspection_groups = (
-        _inspection_groups(plan, source_state, artifact_store, repository_root_path.resolve()) if inspection_profile == "shared-read-only" else {}
+        _inspection_groups(plan, current_state, artifact_store, repository_root_path.resolve(), captured_paths)
+        if inspection_profile == "shared-read-only"
+        else {}
     )
     for record in {str(record["artifact_path"]): record for record in inspection_groups.values()}.values():
         packet_bytes = (canonical_json(record.pop("source_packet")) + "\n").encode()
@@ -4909,7 +4934,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
                 common["payload_schema"] = independent_schema
             else:
                 common["payload_schema"] = (
-                    synthesis_schema if node.mode == "synthesis" else _review_schema_for_coverage(review_schema, common.get("coverage_reuse"))
+                    synthesis_schema if node.mode == "synthesis" else _review_schema_for_coverage(review_schema, node.mode, common.get("coverage_reuse"))
                 )
                 contract = "compact-review"
             if node.mode == "synthesis":
@@ -6255,6 +6280,7 @@ def _publish_post_handoff(  # noqa: PLR0913 - keep the verified authority and it
             _fsync_directory(directory)
             if directory == existing_parent:
                 break
+        verify_live_source(document["new_capture"])
         _write_review_control_output(
             marker,
             {
@@ -6634,6 +6660,12 @@ def _refresh_scoped_source_plan(plan: GraphPlan, capture: dict[str, Any]) -> Gra
     return replace(plan, captured_path_line_bounds=tuple(sorted(capture["captured_path_line_bounds"].items())))
 
 
+def _continuation_authorization(plan: GraphPlan, dispatch: dict[str, Any]) -> str:
+    """Use the verification generation's review-only grant even when replaying a parent's dispatch."""
+    generation = verify_run_control(plan.review_lifecycle.run_control)
+    return "review-only" if "verification_request" in generation else _required_text(dispatch, "authorization")
+
+
 def _resume_metadata(document: dict[str, Any], transition: MetadataTransition, *, verification_policy: ReviewLifecycle | None = None) -> dict[str, Any]:
     """Share publication machinery while retaining distinct transition contracts."""
     root = _metadata_proof_store(document, transition)
@@ -6679,7 +6711,7 @@ def _resume_metadata(document: dict[str, Any], transition: MetadataTransition, *
             "external_metadata_transitions": transitions,
             "artifact_store": str(root / "dispatch" if isinstance(transition, (CommitHandoffTransition, PostHandoffVerification)) else root),
             "repository_root": transition.after.repository_root,
-            "authorization": "review-only" if isinstance(transition, PostHandoffVerification) else first_entry["dispatch"]["authorization"],
+            "authorization": _continuation_authorization(plan, first_entry["dispatch"]),
             "state_verification_command": first_entry["dispatch"]["state_verification_command"],
             "routing_catalog_path": str(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)),
             "sources": _continuation_synthesis_sources(entries),
@@ -8767,7 +8799,7 @@ def reconcile_validation_requirements(document: dict[str, Any], args: argparse.N
         msg = "validation expansion requires an existing dispatch"
         raise ValueError(msg)
     sample = first_entry["dispatch"]
-    expanded = _expanded_validation_plan(document, plan, records, Path(sample["repository_root"]), authorization=_required_text(sample, "authorization"))
+    expanded = _expanded_validation_plan(document, plan, records, Path(sample["repository_root"]), authorization=_continuation_authorization(plan, sample))
     if expanded == plan:
         return {"schema_version": 1, "status": "resolved", **reconciliation}
     return _publish_validation_continuation(document, args, plan, expanded, entries, sources, records, head, status="expanded", journal_events=events)
@@ -8848,7 +8880,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
     dispatches = materialize_dispatches(
         {
             "artifact_store": str(store / "artifacts"),
-            "authorization": sample["authorization"],
+            "authorization": _continuation_authorization(expanded, sample),
             "plan": json.loads(canonical_json(asdict(expanded))),
             "repository_root": sample["repository_root"],
             "source_state": list(source_state),

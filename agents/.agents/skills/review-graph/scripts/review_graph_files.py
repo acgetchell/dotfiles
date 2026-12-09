@@ -94,29 +94,36 @@ def publish_bytes_once(path: Path, content: bytes, *, mode: int) -> Generator[bo
     """Link complete bytes at an absent path and roll back a new link if the caller fails.
 
     A false result leaves the existing entry untouched for the caller to verify.
-    The caller syncs the directory according to its replay contract.
+    The directory lock covers the caller's verification and sync through commit or rollback.
     """
-    require_coordinator_host()
-    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    temporary = Path(name)
-    created = False
+    if sys.platform == "win32":
+        raise UnsupportedCoordinatorHostError
+    # The directory inode stays stable across link creation, identical replay, and rollback.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fchmod(stream.fileno(), mode)
-            os.fsync(stream.fileno())
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        temporary = Path(name)
+        created = False
         try:
-            path.hardlink_to(temporary)
-            created = True
-        except FileExistsError:
-            pass
-        # Finish the private-name cleanup before the caller commits the link.
-        temporary.unlink()
-        yield created
-    except BaseException:
-        # A signal can arrive between link(2) succeeding and setting created.
-        if created or (temporary.exists() and path.exists() and not path.is_symlink() and temporary.samefile(path)):
-            path.unlink(missing_ok=True)
-        temporary.unlink(missing_ok=True)
-        raise
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fchmod(stream.fileno(), mode)
+                os.fsync(stream.fileno())
+            try:
+                path.hardlink_to(temporary)
+                created = True
+            except FileExistsError:
+                pass
+            # Finish the private-name cleanup before the caller commits the link.
+            temporary.unlink()
+            yield created
+        except BaseException:
+            # A signal can arrive between link(2) succeeding and setting created.
+            if created or (temporary.exists() and path.exists() and not path.is_symlink() and temporary.samefile(path)):
+                path.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
+            raise
+    finally:
+        os.close(directory)

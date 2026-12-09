@@ -203,6 +203,12 @@ def test_tampered_write_review_cannot_be_replaced_by_publication(dispatch_set: d
     assert Path(entry["worker_payload_path"]).read_bytes() == content
 
 
+@pytest.mark.parametrize("mode", ["fix", "revalidation"])
+def test_non_audit_schema_omits_coverage_submissions(mode: str) -> None:
+    schema = runtime._schema_reference(runtime._REVIEW_PAYLOAD_SCHEMA)
+    assert not runtime._review_schema_for_coverage(schema, mode, None)["optional_shapes"]
+
+
 def test_optional_coverage_shape_publishes_and_compiles_first_attempt(dispatch_set: dict[str, Any]) -> None:
     materialized = dispatch_set
     entry = next(item for item in materialized["dispatches"] if item["dispatch"].get("mode") == "audit")

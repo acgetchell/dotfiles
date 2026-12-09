@@ -476,7 +476,10 @@ def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
         raise _reject(msg)
     date.fromisoformat(primary["retrieved_on"])
     doi = _bibliography_parser()["Doi"]
-    if doi.parse(primary["doi"]).identity != doi(row["doi"]).identity or _identity(primary["title"]) != _identity(row["resolved_title"]):
+    reported = doi(row["doi"])
+    # Retained primary records can contain the exact resolver spelling copied from the report.
+    primary_name = reported.name if primary["doi"] == reported.value else primary["doi"]
+    if doi.parse(primary_name).identity != reported.identity or _identity(primary["title"]) != _identity(row["resolved_title"]):
         msg = "primary evidence identifies a different DOI or title"
         raise _reject(msg)
     _primary_excerpt(primary, row=row, field=occurrence["field"])

@@ -1389,6 +1389,18 @@ def test_ambiguous_resolver_identity_fails_canonical_software_check(software_cit
     assert "duplicate JSON fields" in result.message
 
 
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_resolver_accepts_nonstandard_constants_only_as_strings(software_citation: SoftwareCitation, monkeypatch: pytest.MonkeyPatch, token: str) -> None:
+    payload = json.dumps({**software_metadata(), "extra": token}).encode()
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
+    (entry,) = MODULE.extract_entries(SOFTWARE_LINKS[0])
+    assert MODULE.validate_entry(entry, 1, 0.45, citation=software_citation).status == MODULE.AuditStatus.OK
+    payload = payload.replace(json.dumps(token).encode(), token.encode())
+    result = MODULE.validate_entry(entry, 1, 0.45, citation=software_citation)
+    assert result.status == MODULE.AuditStatus.FAIL
+    assert token in result.message
+
+
 def test_direct_software_reconciliation_uses_the_supplied_doi_claim(software_citation: SoftwareCitation) -> None:
     raw = software_metadata()
     metadata = MODULE.CslMetadata.parse(raw)
@@ -1526,6 +1538,7 @@ def test_invalid_canonical_input_is_a_cli_error(tmp_path: Path, capsys: pytest.C
     ("content", "field"),
     [
         ('"doi": 10.1234/conflicting\n' + CFF, "doi"),
+        (CFF + "!!value doi: 10.1234/conflicting\n", "doi"),
         (CFF.replace("family-names: Getchell", "family-names: Unrelated\n    family-names: Getchell"), "family-names"),
     ],
 )

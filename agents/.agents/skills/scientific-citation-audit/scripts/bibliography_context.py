@@ -99,7 +99,7 @@ def _load_cff(content: bytes) -> object:
             node = cast("yaml.MappingNode", super().compose_mapping_node(anchor))
             fields: set[str] = set()
             for key, _ in node.value:
-                if isinstance(key, yaml.ScalarNode) and key.tag == "tag:yaml.org,2002:str":
+                if isinstance(key, yaml.ScalarNode) and key.tag in {"tag:yaml.org,2002:str", "tag:yaml.org,2002:value"}:
                     if key.value in fields:
                         msg = f"duplicate CITATION.cff field {key.value!r} on line {key.start_mark.line + 1}"
                         raise ValueError(msg)

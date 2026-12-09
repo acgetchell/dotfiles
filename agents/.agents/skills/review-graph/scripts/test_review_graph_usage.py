@@ -211,6 +211,21 @@ def test_finish_rejects_duplicate_starts_before_appending(tmp_path: Path) -> Non
     assert ledger.read_bytes() == duplicated
 
 
+@pytest.mark.parametrize("missing", ["stage", "provider", "model"])
+def test_incomplete_start_is_rejected_by_finish_and_report(tmp_path: Path, missing: str) -> None:
+    ledger = tmp_path / "usage.jsonl"
+    request_id = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    start = json.loads(ledger.read_bytes())
+    del start[missing]
+    original = (json.dumps(start) + "\n").encode()
+    ledger.write_bytes(original)
+    with pytest.raises(usage.AccountingInputError, match="invalid accounting group identity"):
+        usage.finish_request(ledger, request_id, status="succeeded", usage={"measurement_source": "fixture"})
+    assert ledger.read_bytes() == original
+    with pytest.raises(usage.AccountingInputError, match="invalid accounting group identity"):
+        usage.summarize([ledger])
+
+
 def test_finish_retry_preserves_the_first_completion(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     ledger = tmp_path / "usage.jsonl"
     request_id = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")

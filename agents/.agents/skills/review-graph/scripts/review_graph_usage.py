@@ -121,6 +121,7 @@ def _completion_exists(stream: TextIO, event: dict[str, Any]) -> bool:
         if existing.get("id") != event["id"]:
             continue
         if existing.get("event") == "started":
+            _group_key(existing)
             starts += 1
         if existing.get("event") != "finished":
             continue
@@ -255,8 +256,8 @@ def _add_measurements(group: dict[str, Any], usage: dict[str, Any]) -> None:
 
 def _group_key(start: dict[str, Any]) -> tuple[str, str, str | None]:
     """Require the same stage, provider, and optional model types as a new request."""
-    stage, provider, model = start["stage"], start["provider"], start["model"]
-    if not isinstance(stage, str) or not isinstance(provider, str) or (model is not None and not isinstance(model, str)):
+    stage, provider, model = start.get("stage"), start.get("provider"), start.get("model")
+    if not isinstance(stage, str) or not isinstance(provider, str) or "model" not in start or (model is not None and not isinstance(model, str)):
         msg = "invalid accounting group identity"
         raise AccountingInputError(msg)
     return stage, provider, model

@@ -821,6 +821,22 @@ def test_primary_doi_must_match_complete_retained_identifier(tmp_path: Path, rep
         validate_scholarly_doi_resolution(resolution, original, {})
 
 
+@pytest.mark.parametrize(
+    ("report_doi", "primary_doi"), [("10.1234/%2562", "10.1234/%62"), ("10.1234/%2562", "10.1234/%2562"), ("10%2E1234/%2562", "10%2E1234/%2562")]
+)
+def test_primary_record_accepts_report_spelling_only_with_matching_evidence(tmp_path: Path, report_doi: str, primary_doi: str) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path, first_doi=report_doi)
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    primary["doi"] = primary_doi
+    # Printing the encoded resolver path as a bare DOI fails to confirm the cited identifier.
+    with pytest.raises(ValueError, match="primary excerpt does not support"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+    excerpt = primary["excerpt"].replace(report_doi, "10.1234/%62")
+    Path(primary["path"]).write_bytes(excerpt.encode())
+    primary.update(excerpt=excerpt, digest="sha256:" + sha256(excerpt.encode()).hexdigest())
+    validate_scholarly_doi_resolution(resolution, original, {})
+
+
 def test_primary_passage_can_link_to_a_doi_foundation_page(tmp_path: Path) -> None:
     original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
