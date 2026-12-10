@@ -335,7 +335,7 @@ def generated_change_comparison(capture: Mapping[str, Any], selection: CaptureSe
 
 
 def require_complete_change_surface(command: str, capture: Mapping[str, Any], surface: Sequence[str]) -> None:
-    """Require a generated comparison to assign every captured path to the reviewer."""
+    """Require the review surface to cover every changed path selected by the generated comparison."""
     missing = sorted(set(capture["captured_scope_paths"]) - set(surface))
     if not missing or capture["capture_mode"] == "baseline":
         return
@@ -344,14 +344,19 @@ def require_complete_change_surface(command: str, capture: Mapping[str, Any], su
     except ValueError:
         return
     selection = CaptureSelection.from_tail(words)
-    if words == shlex.split(generated_change_comparison(capture, selection)):
+    if words != shlex.split(generated_change_comparison(capture, selection)):
+        return
+    if selection is not None:
+        selectors = {PurePosixPath(path) for path in selection.read()}
+        missing = [path.as_posix() for path in map(PurePosixPath, missing) if path in selectors or not selectors.isdisjoint(path.parents)]
+    if missing:
         msg = "independent review surface omits captured changes: " + ", ".join(missing)
         raise ValueError(msg)
 
 
 def branch_comparison(prefix: list[str], requested_paths: list[str], *, selection: CaptureSelection | None = None) -> str:
     """Keep the immutable comparison and the capture's literal selection independent of inventory size."""
-    if requested_paths and "--literal-pathspecs" not in prefix:
+    if (requested_paths or selection is not None) and "--literal-pathspecs" not in prefix:
         position = prefix.index("diff")
         prefix = [*prefix[:position], "--literal-pathspecs", *prefix[position:]]
     if selection is not None and literal_diff_base(prefix, staged=bool({"--cached", "--staged"}.intersection(prefix))) is not None:

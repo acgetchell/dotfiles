@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -15,9 +16,12 @@ from review_graph_git import (
     fixed_branch_comparison,
     git_dependency_blockers,
     refresh_comparison_scope,
+    require_complete_change_surface,
 )
+from review_graph_integrity import digest_json
 from review_graph_receipts import stage_receipt
 from review_graph_runtime import _load_evidence_source, _metadata_evidence_blockers, compile_review, main, resume_after_external_metadata
+from review_graph_selection import CaptureSelection
 from test_support_review_graph import _run_test_git
 from test_support_review_graph_capture import _commit_all, _git, _init_repo
 from test_support_review_graph_evidence import _accept, _discovery_payload, _publish_worker_bytes
@@ -65,6 +69,29 @@ def test_documented_branch_discovery_preserves_index_and_exposes_staged_reversal
     assert "-original\n+edited\n" in inspect("git --no-pager -c diff.autoRefreshIndex=false diff")
     assert inspect("git --no-pager --no-optional-locks status --short").splitlines() == ["M  source.txt", " M unstaged.txt", "?? new.txt"]
     assert inspect("git ls-files --others --exclude-standard") == "new.txt\n"
+
+
+@pytest.mark.parametrize("restriction", [(), ("group", "other.txt")])
+def test_retained_comparison_checks_only_changes_selected_by_literal_path(tmp_path: Path, restriction: tuple[str, ...]) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "group").mkdir()
+    changed = ("group/a.txt", "group/b.txt", "other.txt")
+    for path in changed:
+        (repo / path).write_text("original\n")
+    _commit_all(repo)
+    for path in changed:
+        (repo / path).write_text("changed\n")
+    _git(repo, "add", ".")
+    capture = _scope_data("git", repo, "staged", None, restriction)
+    manifest = tmp_path / "selection.json"
+    prefix = ["git", "--literal-pathspecs", "diff", "--cached", _git(repo, "rev-parse", "HEAD").strip()]
+    for requested, selected in ((["group/a.txt"], changed[:1]), (["group"], changed[:2]), (["."], changed)):
+        manifest.write_text(json.dumps({"requested_paths": requested}))
+        target = CaptureSelection(manifest, digest_json(requested)).diff_command(prefix)
+        require_complete_change_surface(target, capture, selected)
+        with pytest.raises(ValueError, match=f"omits captured changes: {re.escape(selected[-1])}$"):
+            require_complete_change_surface(target, capture, selected[:-1])
 
 
 def test_repair_accepts_regenerated_target_after_first_unstaged_change(tmp_path: Path) -> None:
