@@ -183,6 +183,12 @@ def test_fix_publication_and_compilation_bind_the_observed_edits(
     else:
         assert ready["ready_node_ids"]
         assert "source mutation requires a fresh plan: fix-state" not in ready["blockers"]
+    runtime.append_journal_event(journal, request, runtime.JournalEventRequest("fix-state", "invalidated", reason="Reassess the fix evidence."))
+    events, _, _ = runtime.read_execution_journal(journal, plan=runtime._graph_plan(request["plan"]), source_state=tuple(request["source_state"]))
+    invalidated = runtime.next_ready_nodes(stale, journal_events=events, dispatch_set=entries)
+    assert "fix-state" in invalidated["lifecycle"]["invalidated_node_ids"]
+    assert ("source mutation requires a fresh plan: fix-state" in invalidated["blockers"]) is bool(edited)
+    assert bool(invalidated["ready_dispatches"]) is not bool(edited)
 
 
 def test_large_audit_captures_persist_before_compact_receipts(tmp_path: Path) -> None:

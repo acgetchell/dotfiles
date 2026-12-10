@@ -64,10 +64,10 @@ Flag casts, ignores, broad mappings, or primitive reconstruction that discard al
 
 Keep nested evidence immutable. Parse edits with retained fields and construct
 replacements through the same invariant owner. Exercise supported constructors,
-defaults, deserializers, copy APIs, and `dataclasses.replace`. For editable
-models, test successful edits and rejections, including cross-field constraints
-where applicable. Verify rejection preserves the instance and persisted state,
-comparing bytes when exact storage bytes matter.
+defaults, deserializers, copy APIs, and `dataclasses.replace`. Audit field
+assignment and mutation through exposed containers. Test successful and rejected
+edits across field boundaries. Verify rejection preserves the instance and
+persisted state, comparing bytes when storage identity matters.
 
 Bind expiring facts to their owner or recheck at use. Route updates spanning caches, indexes, resources, or objects to `python-production-review`.
 

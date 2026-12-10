@@ -2337,6 +2337,7 @@ def test_first_next_ready_accepts_missing_or_zero_byte_journal(tmp_path: Path, c
 
 def test_next_ready_compact_references_worker_inputs_without_embedding_dispatches(tmp_path: Path) -> None:
     document, dispatch_set = _worker_input_fixture(tmp_path)
+    _prepare_all_fixture_timing(dispatch_set)
     lifecycle_path, dispatch_path, capture_path = _compile_cli_paths(tmp_path, document, dispatch_set)
     output_path = tmp_path / "next-ready.json"
 
@@ -2362,14 +2363,16 @@ def test_next_ready_compact_references_worker_inputs_without_embedding_dispatche
     result = json.loads(output_path.read_text(encoding="utf-8"))
 
     assert result["compact"] is True
-    assert result["ready_dispatches"]
+    modes = {entry["dispatch"]["mode"] for entry in result["ready_dispatches"]}
+    assert "validation" in modes
     assert {tuple(entry) for entry in result["ready_dispatches"]} == {("dispatch", "node_id", "result_contract", "worker_execution_path", "worker_input_path")}
     for entry in result["ready_dispatches"]:
         bound = json.loads(Path(entry["worker_input_path"]).read_text(encoding="utf-8"))
         assert entry["node_id"] == bound["node_id"]
         expected = {"mode", "skill_id", "skill_path", "execution_location", "selection_reason"}
-        assert expected <= entry["dispatch"].keys()
-        assert entry["dispatch"] == {key: bound["dispatch"][key] for key in entry["dispatch"]}
+        if bound["dispatch"]["mode"] == "validation":
+            expected.update(("executor_requirements", "timing_prerequisite", "validation_observations"))
+        assert entry["dispatch"] == {key: bound["dispatch"][key] for key in expected}
         assert entry["result_contract"] == bound["result_contract"]
 
 

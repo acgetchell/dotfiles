@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 from capture_scope import _scope_data
 from review_graph_commit import _unchanged_comparison
-from review_graph_git import branch_comparison, covers_captured_worktree, fixed_branch_comparison, git_dependency_blockers, refresh_comparison_scope
+from review_graph_git import (
+    branch_comparison,
+    captured_branch_comparison,
+    covers_captured_worktree,
+    fixed_branch_comparison,
+    git_dependency_blockers,
+    refresh_comparison_scope,
+)
 from review_graph_receipts import stage_receipt
 from review_graph_runtime import _load_evidence_source, _metadata_evidence_blockers, compile_review, main, resume_after_external_metadata
 from test_support_review_graph import _run_test_git
@@ -58,6 +65,27 @@ def test_documented_branch_discovery_preserves_index_and_exposes_staged_reversal
     assert "-original\n+edited\n" in inspect("git --no-pager -c diff.autoRefreshIndex=false diff")
     assert inspect("git --no-pager --no-optional-locks status --short").splitlines() == ["M  source.txt", " M unstaged.txt", "?? new.txt"]
     assert inspect("git ls-files --others --exclude-standard") == "new.txt\n"
+
+
+def test_repair_accepts_regenerated_target_after_first_unstaged_change(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    for name in ("first.txt", "second.txt"):
+        (repo / name).write_text("original\n")
+    _commit_all(repo)
+    (repo / "first.txt").write_text("staged\n")
+    _git(repo, "add", "first.txt")
+    previous = _scope_data("git", repo, "branch", "HEAD", ())
+    (repo / "second.txt").write_text("repair\n")
+    current = _scope_data("git", repo, "branch", "HEAD", ())
+    target = captured_branch_comparison(current)
+    assert "--branch-sides" in target
+    assert "--branch-sides" not in captured_branch_comparison(previous)
+    assert refresh_comparison_scope(target, previous, current) == target
+    for changed in ({"merge_base": "f" * 40}, {"requested_paths": ["first.txt"]}):
+        incompatible = {**current, **changed}
+        with pytest.raises(ValueError, match="original comparison base or retained path selection"):
+            refresh_comparison_scope(captured_branch_comparison(incompatible), previous, incompatible)
 
 
 @pytest.mark.parametrize("scope", ["restricted", "root"])

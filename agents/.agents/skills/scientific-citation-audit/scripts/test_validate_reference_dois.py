@@ -1536,6 +1536,21 @@ def test_direct_software_reconciliation_uses_the_supplied_doi_claim(software_cit
     assert MODULE.reconcile_software(result, metadata, {**raw, "DOI": "10.1234/other"}, software_citation).status == MODULE.AuditStatus.MISMATCH
 
 
+def test_doi_result_edits_reject_untyped_statuses() -> None:
+    entry = MODULE.extract_entries(SOFTWARE_LINKS[0])[0]
+    failed = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: {})
+    resolved = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata())
+    assert failed.status is MODULE.AuditStatus.FAIL
+    assert resolved.metadata is not None
+    for original in (failed, resolved):
+        before = original.to_json_object()
+        with pytest.raises(ValueError, match="AuditStatus"):
+            replace(original, status=original.status.value)
+        with pytest.raises(ValueError, match="AuditStatus"):
+            replace(original, local_status="OK")
+        assert original.to_json_object() == before
+
+
 def test_separately_supplied_software_doi_cannot_fill_missing_resolver_evidence(software_citation: SoftwareCitation) -> None:
     raw = software_metadata()
     observed = {key: value for key, value in raw.items() if key != "DOI"}

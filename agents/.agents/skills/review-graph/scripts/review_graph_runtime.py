@@ -8425,24 +8425,27 @@ def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input
     """Recover verified source paths and records for accepted nodes and optionally include blocked nodes."""
     state, head = _fold_execution_journal(plan, source_state, events)
     latest = {str(event["node_id"]): event for event in events}
+    last_evidence = {str(event["node_id"]): event["evidence"] for event in events if event["evidence"] is not None}
     sources: dict[str, dict[str, Any]] = {}
     records: list[EvidenceRecord] = []
     mutating_fixes: set[str] = set()
     for node in plan.actual_worker_nodes:
         status = state.get(node.node_id)
         blocked_evidence = status == "blocked" and latest[node.node_id]["evidence"] is not None
-        if status != "accepted" and not (blocked_evidence and (include_blocked or node.mode == "fix")):
+        include_record = status == "accepted" or (blocked_evidence and include_blocked)
+        # Invalidating an immutable fix report revokes its conclusions but cannot undo the source edit.
+        if not include_record and not (node.mode == "fix" and node.node_id in last_evidence):
             continue
         entry = entries[node.node_id]
         source = {"artifact_path": entry["artifact_path"], "metadata_path": entry["metadata_path"]}
         loaded = _load_evidence_source(source, require_normalized=True)
         verified, _limitations = _verified_journal_evidence(source, plan=plan, node=node, source_state=source_state, loaded=loaded)
-        if verified != latest[node.node_id]["evidence"]:
+        if verified != last_evidence[node.node_id]:
             msg = f"{status} artifact differs from journal: {node.node_id}"
             raise ValueError(msg)
         if node.mode == "fix" and loaded.evidence.source_mutated:
             mutating_fixes.add(node.node_id)
-        if blocked_evidence and not include_blocked:
+        if not include_record:
             continue
         record = _loaded_record(loaded)
         if record is not None:

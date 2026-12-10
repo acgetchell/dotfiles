@@ -271,7 +271,10 @@ def fixed_branch_comparison(command: str, base: str | None, requested_paths: Seq
 
 def refresh_comparison_scope(command: str, previous: dict[str, Any], current: dict[str, Any], *, selection: CaptureSelection | None = None) -> str:
     """Refresh only a new repair dispatch, retaining the original comparison base."""
-    if previous.get("capture_mode") == "branch" and command == captured_branch_comparison(previous, selection=selection):
+    if previous.get("capture_mode") == "branch" and command in (
+        captured_branch_comparison(previous, selection=selection),
+        captured_branch_comparison(current, selection=selection),
+    ):
         if (
             previous["merge_base"] != current["merge_base"]
             or previous["requested_paths"] != current["requested_paths"]

@@ -235,6 +235,12 @@ class _DoiReport:
     mismatched_fields: tuple[str, ...] = ()
     local_years: tuple[str, ...] = ()
 
+    def _require_typed_statuses(self) -> None:
+        """Require serializable audit outcomes for both the report and any local judgment."""
+        if not isinstance(self.status, AuditStatus) or (self.local_status is not None and not isinstance(self.local_status, AuditStatus)):
+            msg = "DOI result status and any local status must be AuditStatus values"
+            raise ValueError(msg)
+
     @property
     def resolved_title(self) -> str | None:
         """Return the resolver's title, or None when unavailable."""
@@ -291,6 +297,7 @@ class _ResolutionFailure(_DoiReport):
     metadata: None = None
 
     def __post_init__(self) -> None:
+        self._require_typed_statuses()
         if self.metadata is not None or self.status != AuditStatus.FAIL:
             msg = "failed DOI lookup requires FAIL and no resolver metadata"
             raise ValueError(msg)
@@ -303,6 +310,7 @@ class _ResolvedDoi(_DoiReport):
     metadata: CslMetadata
 
     def __post_init__(self) -> None:
+        self._require_typed_statuses()
         if not isinstance(self.metadata, CslMetadata) or self.status == AuditStatus.FAIL:
             msg = "resolved DOI requires its observed metadata and a bibliographic judgment"
             raise ValueError(msg)

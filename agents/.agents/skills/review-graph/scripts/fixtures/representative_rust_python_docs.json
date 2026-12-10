@@ -273,9 +273,9 @@
       "catalog_id": "python.style",
       "disposition": "not-applicable",
       "applicability_evidence": [
-        "The fixture's selected review covers python/bindings.py, python/tests/test_bindings.py without a separate python-style-hygiene change."
+        "The representative repository writes the same placeholder text to both Python paths. Neither fixture contains Python imports, callables, or docstrings."
       ],
-      "reason": "The fixture's selected review covers python/bindings.py, python/tests/test_bindings.py without a separate python-style-hygiene change.",
+      "reason": "The example models packaging and validation routing without a Python style change.",
       "owners": [],
       "review_surface": []
     },
