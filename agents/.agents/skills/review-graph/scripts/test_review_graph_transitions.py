@@ -431,6 +431,7 @@ def test_synthesis_cannot_use_generic_payload_or_ready_with_remaining_findings(t
     entry = next(item for item in entries["dispatches"] if item["dispatch"].get("mode") == "synthesis")
     dispatch = {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]}
     assert dispatch["payload_schema"]["id"].endswith("synthesis-payload.schema.json")
+    assert dispatch["payload_schema"]["version"] == 2
     with pytest.raises(SchemaValidationError, match="readiness_verdict"):
         compile_review({"dispatch": dispatch, "payload": _payload([])})
     payload = {

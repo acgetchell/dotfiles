@@ -4,6 +4,7 @@ import json
 import shlex
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import capture_scope
 import pytest
@@ -19,17 +20,8 @@ from test_support_review_graph_evidence import _compact_audit_payload, _compile_
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 
-@pytest.mark.parametrize(
-    ("edited", "reported", "planned"),
-    [
-        (("state.rs",), ("state.rs",), ("state.rs",)),
-        (("tool.py",), ("state.rs",), ("state.rs",)),
-        (("state.rs", "tool.py"), ("tool.py", "state.rs"), ("state.rs", "tool.py")),
-    ],
-)
-def test_fix_publication_and_compilation_bind_the_observed_edits(
-    tmp_path: Path, edited: tuple[str, ...], reported: tuple[str, ...], planned: tuple[str, ...]
-) -> None:
+def _fix_worker(tmp_path: Path, planned: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Materialize a fix worker with its own real source capture and authorized paths."""
     _, repository, template, capture = _baseline_planning_inputs(tmp_path)
     template["additional_nodes"] = [
         {
@@ -51,10 +43,73 @@ def test_fix_publication_and_compilation_bind_the_observed_edits(
     }
     entries = runtime.materialize_dispatches(request)
     entry = next(item for item in entries["dispatches"] if item["node_id"] == "fix-state")
+    return request, entries, entry
+
+
+def test_blocked_fix_can_publish_a_missing_observation_without_compiling(tmp_path: Path) -> None:
+    request, entries, entry = _fix_worker(tmp_path, ("state.rs",))
+    observations = entry["dispatch"]["fix_observations"]
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    payload = {**_compact_audit_payload(entry), "status": "blocked", "limitations": ["The capture command failed."]}
+    raw = json.dumps(payload).encode()
+    receipt = runtime.publish_worker_payload_bytes(contract, raw)
+    preflight = receipt["artifact_write_review"]["native_size_preflight"]
+    assert set(preflight["missing_observations"]) == {"before", "after"}
+    assert preflight["compilation_status"] == "blocked"
+    with pytest.raises(ValueError, match="regular non-symlink file"):
+        runtime.publish_worker_payload_bytes(contract, json.dumps(_compact_audit_payload(entry)).encode())
+    assert Path(entry["worker_payload_path"]).read_bytes() == raw
+    lifecycle, dispatches, _ = _compile_cli_paths(tmp_path, request, entries)
+    journal = tmp_path / "journal.jsonl"
+    runtime.append_journal_event(journal, request, runtime.JournalEventRequest("fix-state", "in-flight"))
+    before = journal.read_bytes()
+    assert (
+        runtime.main(
+            [
+                "compile-node",
+                "--input",
+                str(lifecycle),
+                "--dispatches",
+                str(dispatches),
+                "--node-id",
+                "fix-state",
+                "--before-capture",
+                observations["before"]["capture_path"],
+                "--after-capture",
+                observations["after"]["capture_path"],
+                "--journal",
+                str(journal),
+                "--output",
+                str(tmp_path / "result.json"),
+            ]
+        )
+        != 0
+    )
+    assert journal.read_bytes() == before
+    assert not Path(entry["artifact_path"]).exists()
+
+
+@pytest.mark.parametrize(
+    ("edited", "reported", "planned", "status"),
+    [
+        ((), (), ("state.rs",), "completed"),
+        ((), (), ("state.rs",), "blocked"),
+        (("state.rs",), ("state.rs",), ("state.rs",), "completed"),
+        (("state.rs",), ("state.rs",), ("state.rs",), "blocked"),
+        (("tool.py",), ("state.rs",), ("state.rs",), "completed"),
+        (("state.rs", "tool.py"), ("tool.py", "state.rs"), ("state.rs", "tool.py"), "completed"),
+    ],
+)
+def test_fix_publication_and_compilation_bind_the_observed_edits(
+    tmp_path: Path, edited: tuple[str, ...], reported: tuple[str, ...], planned: tuple[str, ...], status: str
+) -> None:
+    request, entries, entry = _fix_worker(tmp_path, planned)
+    repository = Path(request["repository_root"])
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     payload = {
         **_compact_audit_payload(entry),
-        "status": "completed",
+        "status": status,
+        "limitations": ["The remaining change needs a decision."] if status == "blocked" else [],
         "changes": [
             {
                 "files": [path],
@@ -80,8 +135,9 @@ def test_fix_publication_and_compilation_bind_the_observed_edits(
         return
     content = json.dumps(payload).encode()
     runtime.publish_worker_payload_bytes(contract, content)
-    with pytest.raises(ValueError, match="source-mutating payload requires change records"):
-        runtime.publish_worker_payload_bytes(contract, json.dumps({**payload, "changes": []}).encode())
+    if edited:
+        with pytest.raises(ValueError, match="source-mutating payload requires change records"):
+            runtime.publish_worker_payload_bytes(contract, json.dumps({**payload, "changes": []}).encode())
     if len(reported) > 1:
         with pytest.raises(ValueError, match="change record files must equal changed_paths"):
             runtime.publish_worker_payload_bytes(contract, json.dumps({**payload, "changes": payload["changes"][:1]}).encode())
@@ -112,10 +168,21 @@ def test_fix_publication_and_compilation_bind_the_observed_edits(
         == 0
     )
     evidence = json.loads(Path(entry["metadata_path"]).read_bytes())["evidence"]
-    assert evidence["source_mutated"] is True
+    assert evidence["source_mutated"] is bool(edited)
     assert evidence["fingerprints"]["before"] == request["source_state"]
     observed = json.loads(Path(observations["after"]["capture_path"]).read_bytes())
-    assert evidence["fingerprints"]["after"] == list(runtime.source_snapshot(observed).source_state) != request["source_state"]
+    assert evidence["fingerprints"]["after"] == list(runtime.source_snapshot(observed).source_state)
+    assert (evidence["fingerprints"]["after"] != request["source_state"]) is bool(edited)
+    events, _, _ = runtime.read_execution_journal(journal, plan=runtime._graph_plan(request["plan"]), source_state=tuple(request["source_state"]))
+    stale = {**request, "current_source_state": request["source_state"]}
+    ready = runtime.next_ready_nodes(stale, journal_events=events, dispatch_set=entries)
+    if edited:
+        assert ready["ready_dispatches"] == []
+        assert ready["ready_node_ids"] == []
+        assert "source mutation requires a fresh plan: fix-state" in ready["blockers"]
+    else:
+        assert ready["ready_node_ids"]
+        assert "source mutation requires a fresh plan: fix-state" not in ready["blockers"]
 
 
 def test_large_audit_captures_persist_before_compact_receipts(tmp_path: Path) -> None:

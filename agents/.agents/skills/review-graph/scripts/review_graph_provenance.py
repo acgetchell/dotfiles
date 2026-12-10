@@ -8,7 +8,28 @@ from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_reuse import audit_inputs_document
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from review_graph_reuse import AuditInputIdentity, MetadataTransition
+
+# A JSON Pointer into the bound worker payload. Absolute paths are outside review scope.
+INSPECTED_PATHS_POINTER = "/files_inspected"
+CONTEXT_READS_REFERENCE = "- Dependency/context reads reference: /nearby_contract_owners"
+
+
+def needs_native_path_reference(path: str) -> bool:
+    """Identify a path that cannot round-trip through a native Markdown path list."""
+    return ", " in path or "`" in path or path != path.strip() or path.splitlines() != [path]
+
+
+def independent_context_line(paths: Sequence[str], files: str, *, section_limit: int | None) -> str | None:
+    """Render observed dependencies inline when they fit and can be read unambiguously."""
+    if not paths:
+        return None
+    context = ", ".join(paths)
+    if any(map(needs_native_path_reference, paths)) or (section_limit is not None and len((files + context).encode()) > section_limit // 2):
+        return CONTEXT_READS_REFERENCE
+    return f"- Dependency/context reads: {context}"
 
 
 def metadata_transition_reference(transitions: tuple[MetadataTransition, ...]) -> dict[str, Any]:

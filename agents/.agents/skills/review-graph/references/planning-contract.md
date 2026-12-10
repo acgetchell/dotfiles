@@ -255,6 +255,12 @@ routing identity, `WorkerNode`, planner-derived evidence identity, dispatch
 expectation, and bundle gate. Neither the worker artifact nor a caller-supplied
 expectation may substitute a different target or path set.
 
+When the target is the generated comparison for a branch, staged, or worktree
+capture, its review surface must include every captured change. An additional
+independent node may inspect a narrower explicit target. Its coverage and
+evidence belong to that node. The required independent review retains its
+own target and coverage.
+
 Coalesce review requirements only when all of these match:
 
 ```text
@@ -540,12 +546,14 @@ Use a portable JSON input with `consulted_routers` plus sparse
 expands the exhaustive ledger. A caller can also supply the complete `routing_decisions` ledger.
 
 Use a repository-owned `just` recipe when one wraps this dry run. Otherwise,
-run the following from `agents/.agents/skills/review-graph`:
+save the [bootstrap bundle](bootstrap-starter.md) and run the following from
+`agents/.agents/skills/review-graph`, using the same proof directory as bootstrap:
 
 ```sh
+bundle="$REVIEW_PROOF/bootstrap.json"
 uv run --locked python scripts/review_graph_plan.py \
-  --input "$REVIEW_PLANNING_INPUT" \
-  --repository-root "$REVIEW_REPOSITORY_ROOT" \
+  --input "$bundle" \
+  --repository-root "$(jq -er '.planning_input.repository_root' "$bundle")" \
   --catalog references/routing-catalog.json \
   --skill-root ..
 ```

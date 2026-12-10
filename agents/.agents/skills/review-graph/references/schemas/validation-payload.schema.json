@@ -148,7 +148,9 @@
             "type": "string"
           },
           "elapsed": {
-            "pattern": "^[ \\t]*\\+?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \\t]*(?:ms|s|m|h)?[ \\t]*$",
+            "description": "Nonnegative seconds or a duration in ms, s, m, or h. The finite-elapsed-duration format checks that the magnitude and scaled seconds convert to finite binary64 values. External validators must implement this custom format to enforce the range.",
+            "format": "finite-elapsed-duration",
+            "pattern": "^[ \\t]*\\+?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[ \\t]*(?:ms|s|m|h))?[ \\t]*$",
             "minimum": 0,
             "type": [
               "string",

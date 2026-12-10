@@ -342,6 +342,17 @@ def test_materialization_verifies_shared_renderer_once_per_batch(tmp_path: Path,
         runtime.materialize_dispatches(document)
 
 
+@pytest.mark.parametrize("damaged_index", [0, 1])
+def test_dispatch_verifies_each_reference_shape_before_manifest_reuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damaged_index: int) -> None:
+    reference = _active_snapshot(tmp_path, monkeypatch)
+    lifecycle, entries = _worker_input_fixture(tmp_path)
+    dispatch = entries["dispatches"][damaged_index]["dispatch"]
+    dispatch["runtime_snapshot"] = {**reference, "extra": True}
+    entries["dispatch_set_digest"] = runtime.digest_json({key: value for key, value in entries.items() if key != "dispatch_set_digest"})
+    with pytest.raises(ValueError, match="runtime reference"):
+        runtime._dispatches_by_node(entries, plan=runtime._graph_plan(lifecycle["plan"]), source_state=tuple(lifecycle["source_state"]))
+
+
 def test_changed_snapshot_blocks_batch_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reference = _active_snapshot(tmp_path, monkeypatch)
     resource = Path(reference["path"]).parent / "skills/review-graph/SKILL.md"

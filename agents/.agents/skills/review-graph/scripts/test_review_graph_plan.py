@@ -1313,6 +1313,26 @@ def test_exhaustive_routing_rejects_review_surfaces_outside_captured_paths(dispo
     assert "rust.tests review_surface is outside captured_paths: src/outside.rs" in plan.blockers
 
 
+@pytest.mark.parametrize("override", [None, "Inspect the changed Rust API and its callers"])
+def test_additional_independent_node_uses_effective_change_target(rust_capture: dict[str, Any], override: str | None) -> None:
+    document = _exhaustive_rust_document(rust_capture)
+    document["additional_nodes"] = [
+        {
+            "node_id": "independent-extra",
+            "skill_id": "repository-independent-review",
+            "skill_path": "$SKILLS_ROOT/repository-independent-review/SKILL.md",
+            "mode": "independent-review",
+            "priority": "correctness-invariants",
+            "required": True,
+            "coverage": [RUST_FIXTURE_PATH],
+            **({"change_target": override} if override is not None else {}),
+        }
+    ]
+    plan = plan_from_document(document, repository_root=Path(rust_capture["repository_root"]))
+    node = next(node for node in plan.actual_worker_nodes if node.node_id == "independent-extra")
+    assert node.change_target == (override or document["change_target"])
+
+
 def test_additional_independent_node_requires_trusted_line_bounds() -> None:
     document = _sparse_plan_document()
     document["additional_nodes"] = [
@@ -2530,14 +2550,14 @@ def test_adaptive_review_accepts_the_same_proof_from_coordinator_or_worker() -> 
     assert worker.satisfies_requirements
 
 
-@pytest.mark.parametrize("schema", ["2", 2.0, True])
+@pytest.mark.parametrize("schema", [str(EVIDENCE_SCHEMA_VERSION), float(EVIDENCE_SCHEMA_VERSION), True])
 def test_review_evidence_rejects_schema_types_despite_dataclass_annotations(schema: object) -> None:
     expectation, evidence = _review_evidence()
 
     result = assess_review_evidence(expectation, replace(evidence, schema_version=cast("int", schema)))
 
     assert not result.feasible
-    assert "review evidence schema must be exactly 2" in result.blockers
+    assert f"review evidence schema must be exactly {EVIDENCE_SCHEMA_VERSION}" in result.blockers
 
 
 def test_isolated_review_rejects_coordinator_evidence() -> None:
@@ -2620,6 +2640,8 @@ def test_blocked_independent_report_binds_file_list_to_worker_observations(*, pa
     assert not _review_native_result_blockers(content, expectation, evidence)
     unbound = content.replace(b"- Worker payload reference:", b"- Audit input identity: {}\n- Worker payload reference:")
     assert "native review provenance contains an unbound audit input identity" in _review_native_result_blockers(unbound, expectation, evidence)
+    forged_context = content.replace(b"- Worker payload reference:", b"- Dependency/context reads: uninspected.txt\n- Worker payload reference:")
+    assert "native independent context paths differ from their bound evidence" in _review_native_result_blockers(forged_context, expectation, evidence)
 
 
 def test_review_and_validation_native_headers_are_exact_and_dispatch_bound() -> None:
@@ -3020,6 +3042,21 @@ def test_validation_native_result_reconciles_outcomes_counts_and_executions() ->
     assert any("exact dispatched commands" in blocker for blocker in blockers[3])
 
 
+def test_large_coalesced_validation_plan_binds_the_full_dispatch() -> None:
+    command = "check " + "x" * 3500
+    requirements = tuple(_validation_requirement(f"V{i:02}", command=command) for i in range(20))
+    (unit,), _ = coalesce_validation_requirements(requirements)
+    expectation, evidence = _validation_evidence(unit)
+    content = _validation_result_payload(expectation, evidence)
+    assert not _validation_native_result_blockers(content, expectation, evidence)
+    body = _validation_plan_expected_body(expectation)
+    assert body.startswith("- Validation plan reference: expectation.validation_unit ")
+    changed = (replace(requirements[0], authority="new authority"), *requirements[1:])
+    (changed_unit,), _ = coalesce_validation_requirements(changed)
+    blockers = _validation_native_result_blockers(content, replace(expectation, validation_unit=changed_unit), evidence)
+    assert "native validation result Validation Plan does not match its complete typed dispatch" in blockers
+
+
 def test_validation_native_plan_and_requirements_are_complete_and_dispatch_bound() -> None:
     expectation, evidence = _validation_evidence()
     content = _validation_result_payload(expectation, evidence)
@@ -3138,6 +3175,9 @@ def test_validation_native_provenance_artifacts_and_ledger_are_dispatch_bound() 
     )
     external_evidence = replace(evidence, environment_digest=external_expectation.environment_digest)
     external_content = _validation_result_payload(external_expectation, external_evidence)
+    wrong_source = external_content.replace(b"  - Status source: isolated-output-directory", b"  - Status source: repository-rule", 1)
+    source_blockers = _validation_native_result_blockers(wrong_source, external_expectation, external_evidence)
+    assert any("repository-status provenance" in blocker for blocker in source_blockers)
     assert b"  - Artifact digest: none" in external_content
     assert any(
         "requires a lowercase SHA-256 digest" in blocker
@@ -4235,7 +4275,7 @@ def test_native_artifact_gate_rejects_arbitrary_malformed_truncated_duplicate_an
         (b"review:audit-001:repository", "native result top heading must be exactly # Review Node Result"),
         (_replace_native_block(original, "{"), "native result evidence block is not valid JSON"),
         (_replace_native_block(original, '{"schema_version":NaN}'), "native result evidence block is not valid JSON"),
-        (_replace_native_block(original, '{"schema_version":2,"schema_version":2}'), "native result evidence block is not valid JSON"),
+        (_replace_native_block(original, '{"schema_version":3,"schema_version":3}'), "native result evidence block is not valid JSON"),
         (original.replace(NATIVE_EVIDENCE_BLOCK_CLOSE.encode(), b"", 1), "native result evidence block is truncated"),
         (
             original + f"\n{NATIVE_EVIDENCE_BLOCK_OPEN}{{}}{NATIVE_EVIDENCE_BLOCK_CLOSE}\n".encode(),

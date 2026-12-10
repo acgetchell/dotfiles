@@ -12,8 +12,9 @@ remain blockers. Do not change correct dates merely to match resolver metadata.
 
 Keep the exit-1 validator and its original JSON artifact intact. Add
 `scholarly_doi_resolution` to its synthesis `validation_reconciliation` row,
-retaining `result: "failed"`. Follow the
-[synthesis schema](schemas/synthesis-payload.schema.json). Each failed
+retaining `result: "failed"`. The current
+[synthesis schema](schemas/synthesis-payload.schema.json) uses the bibliography
+bytes bound to the original validation record. Each failed
 execution needs exactly one check; each year-only DOI/line occurrence needs
 exactly one disposition. A check has this shape:
 

@@ -15,7 +15,7 @@ from review_graph_continuation import NextReadyAction
 from review_graph_lifecycle import lifecycle_from_document
 from review_graph_plan import graph_plan_digest
 from review_graph_results import EvaluationBoundaryError, EvaluationRejection, RecoveryKind, RejectionKind, parse_json_object
-from review_graph_schema import SchemaValidationError, require_schema_definition, resolve_schema_ref
+from review_graph_schema import SchemaValidationError, require_schema_definition, resolve_schema_ref, schema_diagnostics
 from test_support_review_graph import _materialize, _sparse_plan, _worker_input_fixture
 from test_support_review_graph_evidence import _compact_audit_payload, _compile_cli_paths
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
@@ -34,6 +34,19 @@ def test_named_schema_keeps_its_root_and_escaped_definition_name(tmp_path: Path)
     for reference in ("#/oneOf/01", "#/oneOf/-1", "#/$defs/name~2", "#/%zz"):
         with pytest.raises(ValueError, match="schema reference"):
             resolve_schema_ref(schema, reference)
+
+
+@pytest.mark.parametrize("schema", [{"$ref": "#"}, {"oneOf": [{"$ref": "#"}]}, {"$ref": "#/$defs/item", "$defs": {"item": {"$ref": "#/$defs/item"}}}])
+def test_schema_reference_must_descend_before_revisiting_a_schema(schema: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match=r"cyclic schema reference .* at instance path \$"):
+        schema_diagnostics({}, schema)
+
+
+def test_recursive_tree_schema_checks_each_child_at_its_own_path() -> None:
+    schema = {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#"}}}}
+    assert schema_diagnostics({"children": [{"children": [{}]}, {}]}, schema) == ()
+    (diagnostic,) = schema_diagnostics({"children": [{"children": [3]}]}, schema)
+    assert (diagnostic.path, diagnostic.code) == ("$.children[0].children[0]", "type")
 
 
 @pytest.mark.parametrize(

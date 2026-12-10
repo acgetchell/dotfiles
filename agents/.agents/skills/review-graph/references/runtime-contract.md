@@ -9,7 +9,7 @@ Public contracts:
 - `schemas/planning-input.schema.json`
 - `schemas/review-payload.schema.json`
 - `schemas/independent-payload.schema.json`
-- `schemas/synthesis-payload.schema.json`
+- `schemas/synthesis-payload.schema.json` (v2)
 - `schemas/validation-payload.schema.json`
 - `schemas/check-contracts.schema.json`
 - `schemas/runtime-operation-inputs.schema.json`
@@ -137,9 +137,9 @@ reconciles predecessors; remaining findings or failed/unexecuted
 validation forbid `ready`, except
 [verified DOI reconciliation](software-doi-reconciliation.md).
 Validator-owned commands and non-catalog handoffs are rejected. One schema retry
-is permitted. A second mismatch blocks the node. Report finding IDs, files,
-changes, reasons, and preserved contracts. Run `fix_observations` before and
-after editing. Supply both captures to `compile-node`.
+is permitted. A second mismatch blocks the node. Fix workers report finding IDs,
+files, changes, reasons, and preserved contracts. Run `fix_observations` around
+edits. Read-only workers verify unchanged state. Supply both captures to `compile-node`.
 
 `compile-node` takes node ID, signed dispatches, captures, and journal; reads only
 the bound payload, preserves bytes, assigns identities, renders/verifies native

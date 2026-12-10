@@ -355,6 +355,8 @@ def parse_ledger(ledger: dict[str, Any]) -> LedgerIdentity:
     passes, loaded = ledger.get("passes"), ledger.get("loaded")
     if len(ledger) != 6 or not isinstance(passes, dict) or not isinstance(loaded, dict):
         raise ValueError("Invalid instruction ledger cache")  # noqa: EM101
+    if loaded and not passes:
+        raise ValueError("Invalid instruction ledger cache: loaded files require a recorded pass")  # noqa: EM101
     if not all(isinstance(path, str) and path and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha) for path, sha in loaded.items()):
         raise ValueError("Invalid instruction ledger cache")  # noqa: EM101
     for owner, state in passes.items():

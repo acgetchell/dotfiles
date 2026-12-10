@@ -12,7 +12,7 @@ from review_graph_instruction_delta import effective_units
 from review_graph_integrity import GIT_OBJECT_ID_RE, MAX_NATIVE_IDENTIFIER_LENGTH
 from review_graph_read_provenance import verify_runtime_inputs
 from review_graph_reads import bound_read_operands, source_read_operands
-from review_graph_selection import CaptureSelection
+from review_graph_selection import CaptureSelection, branch_sides_command
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -271,6 +271,15 @@ def fixed_branch_comparison(command: str, base: str | None, requested_paths: Seq
 
 def refresh_comparison_scope(command: str, previous: dict[str, Any], current: dict[str, Any], *, selection: CaptureSelection | None = None) -> str:
     """Refresh only a new repair dispatch, retaining the original comparison base."""
+    if previous.get("capture_mode") == "branch" and command == captured_branch_comparison(previous, selection=selection):
+        if (
+            previous["merge_base"] != current["merge_base"]
+            or previous["requested_paths"] != current["requested_paths"]
+            or (selection is not None and selection.read() != current["requested_paths"])
+        ):
+            msg = "repair differs from the original comparison base or retained path selection"
+            raise ValueError(msg)
+        return captured_branch_comparison(current, selection=selection)
     if retained := _selected_diff(command, staged=previous.get("capture_mode") == "staged"):
         base, reference = retained
         captured_base = previous["merge_base"] if previous["capture_mode"] == "branch" else previous["head"]
@@ -299,6 +308,42 @@ def refresh_comparison_scope(command: str, previous: dict[str, Any], current: di
     # A caller can supply a Git comparison with an explicit inventory. Refresh its literal paths as a group.
     expanded = branch_comparison(prefix, current["captured_scope_paths"])
     return expanded if len(expanded) <= MAX_NATIVE_IDENTIFIER_LENGTH else branch_comparison(prefix, [])
+
+
+def captured_branch_comparison(capture: Mapping[str, Any], *, selection: CaptureSelection | None = None) -> str:
+    """Keep intermediate changes visible when a branch capture spans multiple Git sides."""
+    base = capture["merge_base"]
+    paths = capture["requested_paths"]
+    status = capture.get("status", [])
+    staged = any(entry[:1] not in {" ", "?"} for entry in status)
+    working = any(entry[1:2] != " " for entry in status)
+    tracked = any(not entry.startswith("?? ") for entry in status)
+    if (staged and working) or (tracked and capture.get("head") != base):
+        return branch_sides_command(base, paths, selection)
+    return branch_comparison(["git", "diff", base], paths, selection=selection)
+
+
+def generated_change_comparison(capture: Mapping[str, Any], selection: CaptureSelection | None = None) -> str:
+    """Build the full literal comparison for a verified non-baseline capture."""
+    if capture["capture_mode"] == "branch":
+        return captured_branch_comparison(capture, selection=selection)
+    flags = ["--cached"] if capture["capture_mode"] == "staged" else []
+    return branch_comparison(["git", "diff", *flags, capture["head"]], capture["requested_paths"], selection=selection)
+
+
+def require_complete_change_surface(command: str, capture: Mapping[str, Any], surface: Sequence[str]) -> None:
+    """Require a generated comparison to assign every captured path to the reviewer."""
+    missing = sorted(set(capture["captured_scope_paths"]) - set(surface))
+    if not missing or capture["capture_mode"] == "baseline":
+        return
+    try:
+        words = literal_command_words(command)
+    except ValueError:
+        return
+    selection = CaptureSelection.from_tail(words)
+    if words == shlex.split(generated_change_comparison(capture, selection)):
+        msg = "independent review surface omits captured changes: " + ", ".join(missing)
+        raise ValueError(msg)
 
 
 def branch_comparison(prefix: list[str], requested_paths: list[str], *, selection: CaptureSelection | None = None) -> str:

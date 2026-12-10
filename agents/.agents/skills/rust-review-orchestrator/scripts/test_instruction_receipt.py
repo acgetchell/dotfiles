@@ -116,6 +116,22 @@ def test_unchanged_pass_reuses_bodies_and_shared_references(tmp_path: Path) -> N
     assert [row["status"] for row in shared["files"]] == ["reused"]
 
 
+def test_loaded_cache_without_a_pass_cannot_skip_delivery_or_replace_the_ledger(tmp_path: Path) -> None:
+    (tmp_path / "body.md").write_bytes(b"Inspect the change.\n")
+    fresh = LedgerIdentity(str(tmp_path), "live", SCOPE).empty_ledger()
+    body, completed, _ = receive(tmp_path, ["body.md"], fresh)
+    assert body == b"Inspect the change.\n"
+    target = tmp_path / "ledger.json"
+    save_ledger(target, completed)
+    saved = target.read_bytes()
+    orphaned = {**completed, "passes": {}}
+    with pytest.raises(ValueError, match="loaded files require a recorded pass"):
+        receive(tmp_path, ["body.md"], orphaned)
+    with pytest.raises(ValueError, match="loaded files require a recorded pass"):
+        save_ledger(target, orphaned)
+    assert target.read_bytes() == saved
+
+
 @pytest.mark.parametrize(("field", "bad"), [("scope", None), ("context", 42), ("root", "")])
 def test_damaged_identity_cannot_replace_receipts(tmp_path: Path, field: str, bad: object) -> None:
     paths = ["body.md"]

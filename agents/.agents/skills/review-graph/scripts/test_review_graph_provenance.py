@@ -314,7 +314,7 @@ def _whole_repository_plan(tmp_path: Path) -> tuple[dict[str, Any], plan.GraphPl
     repository = Path(_captured_rust_repository(tmp_path)["repository_root"])
     fixtures = repository / "fixtures" / "scientific_contracts"
     fixtures.mkdir(parents=True)
-    paths = [fixtures / f"numerical_contract_{index:03}.txt" for index in range(360)]
+    paths = [fixtures / f"{'numerical_contract_' * 9}{index:03}.txt" for index in range(360)]
     for path in paths:
         path.write_bytes(b"iteration-limit=1\n")
     run_command_bytes("git", ("-C", str(repository), "add", "fixtures"))
@@ -352,6 +352,8 @@ def test_whole_repository_independent_payload_reaches_synthesis(tmp_path: Path) 
     independent = next(entry for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "independent-review")
     payload = _compact_independent_payload(independent["dispatch"])
     assert len(payload["files_inspected"]) == 363
+    assert len(", ".join(payload["files_inspected"]).encode()) > plan.MAX_NATIVE_SECTION_BYTES
+    payload["files_inspected"].reverse()
     commands = ["wc -l " + " ".join(payload["files_inspected"][i : i + 5]) for i in range(129)]
     payload.update(
         status="completed",
@@ -411,6 +413,7 @@ def test_whole_repository_independent_payload_reaches_synthesis(tmp_path: Path) 
                 bundle = runtime.build_synthesis_bundle({**lifecycle, "sources": sources})
                 record = next(record for record in bundle["records"] if record.get("mode") == "independent-review")
                 assert record["commands_executed"] == commands
+                assert record["files_inspected"] == payload["files_inspected"]
                 result = _synthesis_payload(dispatch, bundle)
                 entry = {**entry, "dispatch": {**dispatch, "synthesis_bundle": bundle}}
             else:

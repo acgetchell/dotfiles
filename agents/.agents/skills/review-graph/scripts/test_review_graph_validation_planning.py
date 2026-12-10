@@ -2,10 +2,11 @@
 
 import subprocess
 from copy import deepcopy
+from dataclasses import asdict, replace
 from typing import Any, cast
 
 import pytest
-from review_graph_plan import ValidationRequirement, validation_requirements_from_document
+from review_graph_plan import ValidationArtifact, ValidationRequirement, validation_requirements_from_document
 from test_support_review_graph import _sparse_plan_document
 
 
@@ -23,6 +24,26 @@ def no_processes(monkeypatch: pytest.MonkeyPatch) -> None:
 def _validation_document() -> dict[str, Any]:
     """Extract the sparse plan's validation inputs for parser tests."""
     return {"validation_requirements": _sparse_plan_document()["validation_requirements"]}
+
+
+@pytest.mark.parametrize(
+    ("status", "source", "rule"),
+    [
+        ("ignored", "isolated-output-directory", None),
+        ("outside-repository", "repository-rule", ".gitignore:1:logs/"),
+        ("outside-repository", "isolated-output-directory", ".gitignore:1:logs/"),
+        ("ignored", "repository-rule", None),
+        ("ignored", "repository-rule", "none"),
+        ("ignored", "repository-rule", ".gitignore:1:!logs/"),
+    ],
+)
+def test_artifact_construction_and_edit_require_consistent_provenance(status: str, source: str, rule: str | None) -> None:
+    original = ValidationArtifact("logs/", "log", "ignored", "repository-rule", status_rule="nested/.gitignore:2:logs/")
+    with pytest.raises(ValueError, match="provenance"):
+        ValidationArtifact(original.path, original.kind, status, source, status_rule=rule)
+    with pytest.raises(ValueError, match="provenance"):
+        replace(original, repository_status=status, status_source=source, status_rule=rule)
+    assert original.status_rule == "nested/.gitignore:2:logs/"
 
 
 def test_validation_requirements_return_typed_values_without_mutating_input() -> None:
@@ -54,6 +75,30 @@ def test_validation_requirements_reject_non_boolean_flags(field: str, value: obj
         validation_requirements_from_document(document, repository_root=None)
 
     assert document == before
+
+
+@pytest.mark.parametrize("field", ["required", "baseline", "requires_isolation"])
+def test_requirement_construction_and_edit_reject_truthy_text_flags(field: str) -> None:
+    (original,) = validation_requirements_from_document(_validation_document(), repository_root=None)
+    before = asdict(original)
+    candidate: dict[str, Any] = {**before, field: "false"}
+    with pytest.raises(ValueError, match=field):
+        ValidationRequirement(**candidate)
+    with pytest.raises(ValueError, match=field):
+        replace(original, **{field: "false"})
+    assert asdict(original) == before
+
+
+@pytest.mark.parametrize("field", ["environment", "canonical_recipe"])
+def test_invalid_grouping_keys_fail_before_coalescing(field: str) -> None:
+    (original,) = validation_requirements_from_document(_validation_document(), repository_root=None)
+    before = asdict(original)
+    invalid: dict[str, Any] = {field: []}
+    with pytest.raises(ValueError, match="plan provenance"):
+        ValidationRequirement(**{**before, **invalid})
+    with pytest.raises(ValueError, match="plan provenance"):
+        replace(original, **invalid)
+    assert asdict(original) == before
 
 
 @pytest.mark.parametrize(

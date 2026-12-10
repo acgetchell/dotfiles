@@ -14,6 +14,7 @@ from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_results import parse_json_object, parse_json_value
 from review_graph_reuse import CommitHandoffTransition, source_snapshot
 from review_graph_schema import require_schema_definition
+from review_graph_selection import CaptureSelection, branch_sides_command
 from review_graph_validation import VerifiedValidationRecord
 
 if TYPE_CHECKING:
@@ -268,6 +269,14 @@ def pin_independent_rechecks(plan: GraphPlan, transition: CommitHandoffTransitio
     for node in plan.actual_worker_nodes:
         if node.mode == "independent-review" and node.node_id not in preserved:
             target = node.change_target or ""
+            if "--branch-sides" in target and transition.before.capture_mode == "branch":
+                words = literal_command_words(target)
+                selection = CaptureSelection.from_tail(words)
+                paths = transition.before.requested_paths
+                if target == branch_sides_command(comparison_commit(transition), paths, selection) and (selection is None or selection.read() == list(paths)):
+                    # A fresh worker can re-run all three sides at the new HEAD over the original base.
+                    nodes.append(node)
+                    continue
             if not _handoff_comparison(target, transition):
                 msg = "commit handoff cannot pin the independent comparison target; replan required"
                 raise ValueError(msg)

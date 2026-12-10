@@ -173,7 +173,7 @@ from review_graph_plan import (
     validation_requirements_from_document,
 )
 from review_graph_preflight import inspect_executor_executables
-from review_graph_provenance import independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
+from review_graph_provenance import INSPECTED_PATHS_POINTER, independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
 from review_graph_read_provenance import MissingReadProvenanceError, bind_runtime_reads, normalized_read_provenance
 from review_graph_reads import bound_read_operands
 from review_graph_receipts import artifact_reference, stage_receipt
@@ -211,7 +211,7 @@ from review_graph_reuse import (
 from review_graph_scheduling import select_execution_lanes
 from review_graph_schema import SchemaDiagnostic, SchemaValidationError, require_schema, require_schema_definition, resolve_schema_ref
 from review_graph_scope import capture_summary, excluded_paths, partial_coverage_units, scope_exclusions, specialist_inspections, validate_partial_obligations
-from review_graph_session import current_execution_context, runtime_command, verify_current_snapshot, verify_snapshot
+from review_graph_session import RuntimeReference, current_execution_context, runtime_command, verify_current_snapshot, verify_snapshot
 from review_graph_source_change import verify_live_source
 from review_graph_source_index import navigation_bytes, source_excerpt
 from review_graph_synthesis import synthesis_fields, validate_synthesis
@@ -1410,7 +1410,7 @@ def _independent_scope_blockers(body: str, dispatch: dict[str, Any]) -> tuple[st
             blockers.append(f"independent Scope Inspected requires exactly one non-empty {label} field")
     if values["Change target"] and values["Change target"][0] != expected_target:
         blockers.append("independent Scope Inspected change target differs from its dispatch")
-    if values["Files"]:
+    if values["Files"] and values["Files"] != (INSPECTED_PATHS_POINTER,):
         paths, path_blockers = _native_repository_path_list(values["Files"][0], label="independent Scope Inspected Files")
         blockers.extend(path_blockers)
         if not path_blockers and paths != expected_paths:
@@ -1533,7 +1533,12 @@ def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any
         raise ValueError(msg)
     planned_paths = _text_list(dispatch, "planned_paths", required=True)
     inspected_values = _native_field_values(sections["## Scope Inspected"], "Files")
-    inspected_paths, _ = _native_repository_path_list(inspected_values[0], label="independent Files") if len(inspected_values) == 1 else ((), ())
+    files = inspected_values[0]
+    if files == INSPECTED_PATHS_POINTER:
+        machine_files = {"inspected_paths_reference": INSPECTED_PATHS_POINTER}
+    else:
+        inspected_paths, _ = _native_repository_path_list(files, label="independent Files")
+        machine_files = {"inspected_paths": list(inspected_paths)}
     change_target = _required_text(dispatch, "change_target")
     execution_profile = _required_text(dispatch, "execution_profile")
     execution_location = _required_text(dispatch, "execution_location")
@@ -1611,7 +1616,7 @@ def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any
             f"- Repository state fingerprint: {expected[2]}",
             f"- Skill file: {skill_path}",
             f"- Change target: {change_target}",
-            f"- Files inspected: {', '.join(inspected_paths) or 'none'}",
+            f"- Files inspected: {files}",
             "- State verification before:",
             f"  - Observed scope fingerprint: {before[0]}",
             f"  - Observed worktree fingerprint: {before[1]}",
@@ -1645,7 +1650,7 @@ def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any
         "finding_ids": list(evidence.finding_ids),
         "git_mutated": False,
         "handoff_ids": list(evidence.handoff_ids),
-        "inspected_paths": list(inspected_paths),
+        **machine_files,
         "mode": "independent-review",
         "node_id": node_id,
         "predecessor_evidence_ids": [],
@@ -1758,6 +1763,14 @@ def _independent_normalized_record(content: bytes, expectation: ReviewEvidenceEx
         if expectation.canonical_worker_payload is not None or b"- Canonical worker payload: " in content
         else {}
     )
+    if context:
+        files_inspected = context["files_inspected"]
+    else:
+        files = _native_field_values(sections["## Scope Inspected"], "Files")[0]
+        paths, errors = _native_repository_path_list(files, label="independent Files")
+        if errors:
+            raise ValueError("; ".join(errors))
+        files_inspected = list(paths)
     return {
         **{key: context[key] for key in ("commands_executed", "git_dependencies", "nearby_contract_owners") if key in context},
         **normalized_read_provenance(expectation.audit_input_identity),
@@ -1765,7 +1778,7 @@ def _independent_normalized_record(content: bytes, expectation: ReviewEvidenceEx
         "artifact_id": evidence.raw_result_artifact_id,
         "changes": [],
         "evidence_id": evidence.evidence_id,
-        "files_inspected": list(expectation.planned_paths),
+        "files_inspected": files_inspected,
         "observed_source_state": list(evidence.fingerprints.after),
         "findings": findings,
         "handoffs": handoffs,
@@ -2221,7 +2234,9 @@ def _validation_executions_body(
         exit_code = raw.get("exit_code")
         exit_code_text = "none" if exit_code is None or exit_code == "none" else str(exit_code)
         elapsed = raw.get("elapsed")
-        elapsed_text = "none" if elapsed is None or elapsed == "none" else str(elapsed)
+        elapsed_text = "none" if elapsed is None else str(elapsed)
+        if isinstance(elapsed, float) and elapsed == 0:
+            elapsed_text = "0"
         bodies.append(
             "\n".join(
                 (
@@ -4362,6 +4377,20 @@ def _continuation_synthesis_sources(entries: dict[str, dict[str, Any]]) -> list[
     return list(sources.values())
 
 
+def _missing_fix_observations(dispatch: dict[str, Any]) -> list[str]:
+    """Identify absent captures or receipts for a blocked fix, verifying every available observation."""
+    missing = []
+    for phase in ("before", "after"):
+        observation = dispatch["fix_observations"][phase]
+        try:
+            _read_source_observation(dispatch, phase, Path(observation["capture_path"]))
+        except ValueError as error:
+            if not isinstance(error.__cause__, FileNotFoundError):
+                raise
+            missing.append(phase)
+    return missing
+
+
 def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
     """Preflight references or dry-compile before authorizing payload publication."""
     dispatch = _publication_dispatch(contract)
@@ -4383,12 +4412,15 @@ def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) 
         bundle = _synthesis_publication_bundle(dispatch)
         validate_synthesis(payload, _text_list(dispatch, "predecessor_evidence_ids"), bundle)
         dispatch = {**dispatch, "synthesis_bundle": bundle}
+    missing: list[str] = []
     try:
         compiler = compile_independent_payload if contract.get("mode") == "independent-review" else compile_review
-        if dispatch["mode"] == "fix":
+        if dispatch["mode"] == "fix" and payload["status"] == "blocked" and not payload["changes"]:
+            missing = _missing_fix_observations(dispatch)
+        if dispatch["mode"] == "fix" and not missing:
             dispatch = _observed_fix_dispatch(dispatch)
         else:
-            # Read-only dry compilation uses the expected state; compile-node verifies actual captures.
+            # Check presentation against expected state only. compile-node always requires the real observations.
             current_state = list(_current_metadata_state(dispatch))
             dispatch = {**dispatch, "before_state": current_state, "after_state": current_state}
         native, metadata = compiler({"dispatch": dispatch, "payload": payload})
@@ -4400,8 +4432,9 @@ def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) 
     headings = NativeHeadings(native.decode())
     sections, _blockers = headings.section_bodies(tuple(headings.positions))
     return {
+        **({"compilation_status": "blocked", "missing_observations": missing} if missing else {}),
         "result_byte_count": len(native),
-        **({"reuse_eligibility": metadata["reuse_eligibility"]} if "reuse_eligibility" in metadata else {}),
+        **({"reuse_eligibility": metadata["reuse_eligibility"]} if not missing and "reuse_eligibility" in metadata else {}),
         "result_limit": MAX_NATIVE_RESULT_BYTES,
         "section_byte_counts": {heading.removeprefix("## "): len(body.encode()) for heading, body in (sections or {}).items()},
         "section_limit": MAX_NATIVE_SECTION_BYTES,
@@ -8299,7 +8332,7 @@ def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source
         msg = "dispatch set digest does not match its content"
         raise ValueError(msg)
     entries: dict[str, dict[str, Any]] = {}
-    verified_snapshots: set[tuple[str, str]] = set()
+    verified_snapshots: set[RuntimeReference] = set()
     for entry in _records(dispatch_set, "dispatches"):
         node_id = _required_text(entry, "node_id")
         dispatch = entry.get("dispatch")
@@ -8307,10 +8340,10 @@ def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source
             msg = f"dispatch set has an invalid or duplicate node entry: {node_id}"
             raise ValueError(msg)
         if (snapshot := dispatch.get("runtime_snapshot")) is not None:
-            key = (_required_text(snapshot, "path"), _required_text(snapshot, "digest"))
-            if key not in verified_snapshots:
-                verify_snapshot(snapshot)
-                verified_snapshots.add(key)
+            reference = RuntimeReference.parse(snapshot)
+            if reference not in verified_snapshots:
+                verify_snapshot(reference)
+                verified_snapshots.add(reference)
         _verify_materialized_view(entry, node_id)
         planned_coverage = next((context for context in plan.audit_delta_reviews if context["node_id"] == node_id), None)
         coverage = dispatch.get("coverage_reuse")
@@ -8377,6 +8410,7 @@ class _JournalEvidence:
     sources: dict[str, dict[str, Any]]
     records: list[EvidenceRecord]
     reused_sources: list[dict[str, str]]
+    mutating_fix_ids: frozenset[str]
 
 
 def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input checks are independent choices.
@@ -8393,9 +8427,11 @@ def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input
     latest = {str(event["node_id"]): event for event in events}
     sources: dict[str, dict[str, Any]] = {}
     records: list[EvidenceRecord] = []
+    mutating_fixes: set[str] = set()
     for node in plan.actual_worker_nodes:
         status = state.get(node.node_id)
-        if status != "accepted" and not (include_blocked and status == "blocked" and latest[node.node_id]["evidence"] is not None):
+        blocked_evidence = status == "blocked" and latest[node.node_id]["evidence"] is not None
+        if status != "accepted" and not (blocked_evidence and (include_blocked or node.mode == "fix")):
             continue
         entry = entries[node.node_id]
         source = {"artifact_path": entry["artifact_path"], "metadata_path": entry["metadata_path"]}
@@ -8404,6 +8440,10 @@ def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input
         if verified != latest[node.node_id]["evidence"]:
             msg = f"{status} artifact differs from journal: {node.node_id}"
             raise ValueError(msg)
+        if node.mode == "fix" and loaded.evidence.source_mutated:
+            mutating_fixes.add(node.node_id)
+        if blocked_evidence and not include_blocked:
+            continue
         record = _loaded_record(loaded)
         if record is not None:
             records.append(record)
@@ -8414,7 +8454,7 @@ def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input
     for source, record in _explicit_synthesis_reuse_sources(plan, source_state, entries, verified_transitions=verified_transitions):
         sources[record["node_id"]] = source
         records.append(record)
-    return _JournalEvidence(state, head, sources, records, [source for source, _record in reused])
+    return _JournalEvidence(state, head, sources, records, [source for source, _record in reused], frozenset(mutating_fixes))
 
 
 def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str, Any], ...], dispatch_set: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
@@ -8457,11 +8497,12 @@ def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str
     pending_validation = sorted(
         {item["validation_unit_id"] for item in validation_reconciliation["requirements"] if item["resolution"] == "planned"} - accepted
     )
-    if awaiting_replan:
-        blockers.append("source mutation requires a fresh plan: " + ", ".join(sorted(awaiting_replan)))
+    needs_replan = awaiting_replan | journal.mutating_fix_ids
+    if needs_replan:
+        blockers.append("source mutation requires a fresh plan: " + ", ".join(sorted(needs_replan)))
     ready: list[str] = []
     waiting: list[dict[str, Any]] = []
-    for node in () if stop_reason is not None else plan.actual_worker_nodes:
+    for node in () if stop_reason is not None or needs_replan else plan.actual_worker_nodes:
         if node.node_id in accepted | awaiting_replan | blocked | in_flight:
             continue
         if plan.independent_review_after_audits and node.mode == "independent-review":

@@ -1241,7 +1241,7 @@ def test_validation_workspace_audit_rejects_successful_run_with_unexpected_outpu
         independence_basis="none",
         planning_blocker=None,
         allowed_artifacts=(
-            ValidationArtifact(path="dist", kind="build", repository_status="ignored", status_source="repository-rule", status_rule=".gitignore:dist/"),
+            ValidationArtifact(path="dist", kind="build", repository_status="ignored", status_source="repository-rule", status_rule=".gitignore:1:dist/"),
         ),
         canonical_recipe="uv build",
         evidence_ids=(),
@@ -3006,6 +3006,7 @@ _MISSING_ELAPSED = object()
     [
         ("passed", 0, "0s"),
         ("passed", 0, 0.125),
+        ("passed", 0, -0.0),
         ("passed", 0, 1e-7),
         ("passed", 0, "250ms"),
         ("passed", 0, "1.5m"),
@@ -3033,6 +3034,8 @@ def test_validation_execution_fields_survive_publication_and_compilation(tmp_pat
     assert metadata["evidence"]["status"] == payload["status"]
     assert metadata["normalized_record"]["executions"] == payload["executions"]
     assert f"  - Result: {result}".encode() in content
+    if isinstance(elapsed, float) and elapsed == 0:
+        assert b"  - Elapsed: 0\n" in content
 
 
 @pytest.mark.parametrize(

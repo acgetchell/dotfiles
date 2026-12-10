@@ -30,6 +30,27 @@ def test_starter_comparison_is_commit_handoff_eligible(tmp_path: Path) -> None:
     assert shlex.split(target) == ["git", "--literal-pathspecs", "diff", capture["merge_base"], "--", *capture["requested_paths"]]
 
 
+def test_generated_branch_comparison_shows_edits_undone_on_later_sides(tmp_path: Path) -> None:
+    original, choices = _fixture(tmp_path)
+    repo = Path(original["repository_root"])
+    (path,) = original["requested_paths"]
+    (repo / path).write_bytes(b"pub fn intermediate_index() {}\n")
+    _run_test_git("git", "-C", str(repo), "add", "--", path)
+    (repo / path).write_bytes(b"pub fn previous_state() {}\n")
+    capture = _scope_data("git", repo, "branch", original["merge_base"], [path])
+    starter = starter_template(capture, choices)
+    manual = {key: value for key, value in starter.items() if key != "change_target"}
+    target = bootstrap_document(capture, manual)["change_target"]
+    assert target == starter["change_target"]
+    output = subprocess.run(shlex.split(target), cwd=repo, check=True, capture_output=True, timeout=30).stdout  # noqa: S603 - generated comparison.
+    committed, staged_and_working = output.split(b"Staged\n")
+    staged, working = staged_and_working.split(b"Worktree\n")
+    assert b"-pub fn previous_state()" in committed
+    assert b"+pub fn intermediate_index()" in staged
+    assert b"-pub fn intermediate_index()" in working
+    assert b"+pub fn previous_state()" in working
+
+
 def test_whole_repository_routine_starter(tmp_path: Path) -> None:
     original, choices = _fixture(tmp_path)
     capture = _scope_data("git", Path(original["repository_root"]), "baseline", None, ())

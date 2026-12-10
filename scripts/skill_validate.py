@@ -46,7 +46,7 @@ def load_frontmatter(skill_path: Path | str) -> tuple[dict[str, object] | None, 
 
 
 def read_frontmatter_text(skill_path: Path | str) -> tuple[str | None, str]:
-    """Return raw SKILL.md frontmatter, or (None, diagnostic) if the file or block is missing."""
+    """Return (raw frontmatter, "") on success or (None, diagnostic) for a missing file or invalid block."""
     skill_md = Path(skill_path) / "SKILL.md"
     if not skill_md.exists():
         return None, "SKILL.md not found"
@@ -104,7 +104,7 @@ def validate_skill(skill_path: Path | str) -> tuple[bool, str]:
 
 
 def load_openai_metadata(skill_path: Path | str) -> tuple[dict[str, object] | None, str]:
-    """Read agents/openai.yaml and return its mapping, or (None, diagnostic) for missing or malformed metadata."""
+    """Return (metadata mapping, "") for agents/openai.yaml or (None, diagnostic) for missing or malformed metadata."""
     metadata_path = Path(skill_path) / "agents" / "openai.yaml"
     if not metadata_path.exists():
         return None, "agents/openai.yaml not found"

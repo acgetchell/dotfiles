@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 MAX_NATIVE_IDENTIFIER_LENGTH = 4_096
+MAX_NATIVE_IDENTIFIER_COUNT = 1_024
 SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 GIT_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 

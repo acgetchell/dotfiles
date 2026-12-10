@@ -4,12 +4,13 @@ import argparse
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from review_graph_integrity import digest_json, parse_sha256_digest
+from review_graph_integrity import GIT_OBJECT_ID_RE, digest_json, parse_sha256_digest
 from review_graph_results import read_json_object
 from review_graph_session import runtime_command, verify_current_snapshot
 
@@ -68,25 +69,58 @@ class CaptureSelection:
             return None
 
 
+def branch_sides_command(base: str, paths: Sequence[str], selection: CaptureSelection | None) -> str:
+    """Render separate committed, staged and working diffs over the same literal selection."""
+    tail = selection.arguments() if selection else ["--", *(paths or ["."])]
+    return shlex.join(runtime_command(Path(__file__), "--branch-sides", base, *tail))
+
+
+def _show_branch_sides(git: str, base: str, paths: Sequence[str]) -> int:
+    """Show each Git side over literal paths, preserving the first failing exit code."""
+    if not GIT_OBJECT_ID_RE.fullmatch(base):
+        msg = "branch comparison requires an immutable merge base"
+        raise ValueError(msg)
+    for label, revisions in (("Committed", [base, "HEAD"]), ("Staged", ["--cached", "HEAD"]), ("Worktree", [])):
+        print(label, flush=True)
+        result = subprocess.run([git, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", *revisions, "--", *paths], check=False)  # noqa: S603 - fixed local Git comparison, literal path operands.
+        if result.returncode:
+            return result.returncode
+    return 0
+
+
 def main() -> int:
-    """Replace the helper with Git so the executor controls its lifetime and streams."""
+    """Stream the selected Git comparisons over the original literal path selection."""
     from review_graph_git import literal_diff_base  # noqa: PLC0415 - review_graph_git imports CaptureSelection.
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--git-diff", required=True, help="Literal worktree or staged diff prefix with an immutable base")
-    parser.add_argument("--paths-from-capture", type=Path, required=True)
-    parser.add_argument("--paths-digest", required=True)
+    comparisons = parser.add_mutually_exclusive_group(required=True)
+    comparisons.add_argument("--git-diff", help="Literal worktree or staged diff prefix with an immutable base")
+    comparisons.add_argument("--branch-sides", help="Show merge base to HEAD, HEAD to index, and index to worktree")
+    parser.add_argument("--paths-from-capture", type=Path)
+    parser.add_argument("--paths-digest")
+    parser.add_argument("paths", nargs="*")
     args = parser.parse_args()
     try:
         verify_current_snapshot()
-        prefix = shlex.split(args.git_diff)
-        if literal_diff_base(prefix, staged=bool({"--cached", "--staged"}.intersection(prefix))) is None:
-            msg = "selection requires a literal diff against an immutable Git base"
+        if args.paths_from_capture is not None or args.paths_digest is not None:
+            if args.paths or args.paths_from_capture is None or args.paths_digest is None:
+                msg = "supply the capture path and digest together without inline paths"
+                raise ValueError(msg)
+            paths = CaptureSelection(args.paths_from_capture, args.paths_digest).read()
+        elif args.branch_sides is not None and args.paths:
+            paths = args.paths
+        else:
+            msg = "comparison requires a path selection"
             raise ValueError(msg)
-        paths = CaptureSelection(args.paths_from_capture, args.paths_digest).read()
         git = shutil.which("git")
         if git is None:
             msg = "git is unavailable"
+            raise ValueError(msg)
+        if args.branch_sides is not None:
+            return _show_branch_sides(git, args.branch_sides, paths)
+        prefix = shlex.split(args.git_diff)
+        if literal_diff_base(prefix, staged=bool({"--cached", "--staged"}.intersection(prefix))) is None:
+            msg = "selection requires a literal diff against an immutable Git base"
             raise ValueError(msg)
         os.execv(git, [git, *prefix[1:], "--", *paths])  # noqa: S606 - resolved Git executable, validated flags and literal operands.
     except (OSError, ValueError) as error:

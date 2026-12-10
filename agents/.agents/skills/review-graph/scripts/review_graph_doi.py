@@ -585,7 +585,7 @@ def _publication_disagreement(row: dict[str, Any], occurrence: dict[str, Any], y
     if (
         not isinstance(resolver, str)
         or not re.fullmatch(r"[1-9][0-9]{3}", resolver)
-        or row.get("local_years") != [year]
+        or _bibliography_parser()["publication_years"](row["local_claims"], row["doi"], exclude_title=row["resolved_title"]) != (year,)
         or occurrence["field"] != "year"
         or occurrence["resolver_value"] != resolver
         or resolver == year
@@ -726,25 +726,34 @@ def _primary_identity_anchor(row: dict[str, Any], primary: dict[str, Any], field
     return False
 
 
+def _article_publication_years(text: str, title: re.Pattern[str], venue: str, month: str) -> set[str]:
+    """Collect issue years after each occurrence of the title followed by its venue and article number."""
+    article_date = re.compile(rf"\s*,?\s*\d+,\s*\d+,\s*Article\s+\d+\s*\(\s*{month}\.?\s+([12]\d{{3}})\s*\)", re.IGNORECASE)
+    years: set[str] = set()
+    for match in title.finditer(text):
+        citation = text[match.end() :]
+        details = _after_citation_venue(citation, venue)
+        if details != citation and (date_match := article_date.match(details)):
+            years.add(date_match[1])
+    return years
+
+
 def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
     """Read a publication date or a venue's bibliographic date outside identity fields."""
     year = primary["publication_year"]
     text = _bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt)
-    venue_details = ""
-    for fact in (primary["title"], *primary["authors"]):
-        words = r"\W+".join(map(re.escape, _identity(fact).split()))
-        if words:
-            pattern = re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE)
-            if venue is not None and fact == primary["title"] and (title := pattern.search(text)):
-                citation = text[title.end() :]
-                details = _after_citation_venue(citation, venue)
-                if details != citation:
-                    venue_details = details
-            text = pattern.sub(" ", text)
     month = (
         r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
         r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
     )
+    article_years: set[str] = set()
+    for fact in (primary["title"], *primary["authors"]):
+        words = r"\W+".join(map(re.escape, _identity(fact).split()))
+        if words:
+            pattern = re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE)
+            if venue is not None and fact == primary["title"]:
+                article_years.update(_article_publication_years(text, pattern, venue, month))
+            text = pattern.sub(" ", text)
     date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
     label = r"(published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)"
     labelled = re.findall(rf"\b{label}(?: on| in)? {date_pattern}", _identity(text))
@@ -756,8 +765,8 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
         return {year} in years_by_kind.values()
     # Journal citations may state the date immediately after the venue and
     # volume/issue/pages, without a separate publication label.
-    if re.match(rf"\s*\d+,\s*\d+,\s*Article\s+\d+\s*\(\s*{month}\.?\s+{re.escape(year)}\s*\)", venue_details, re.IGNORECASE):
-        return True
+    if article_years:
+        return article_years == {year}
     if venue is not None and (name := _identity(html.unescape(venue))):
         journal = r"\W+".join(map(re.escape, name.split()))
         # A comma introduces the date. Numbers in a page range alone cannot supply it.

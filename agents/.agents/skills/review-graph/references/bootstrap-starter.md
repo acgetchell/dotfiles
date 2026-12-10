@@ -82,7 +82,9 @@ identities. It supplies `baseline: true` and `requested_scope: branch`; baseline
 identifies the repository gate without broadening review scope.
 
 The branch comparison uses the captured merge base and original path
-restrictions. When the literal path list would push either generated command
+restrictions. When changes span multiple Git sides, the command shows committed,
+staged, and unstaged diffs separately so a later edit can undo an earlier one
+without hiding it. When the literal path list would push either generated command
 over 4,096 characters, recapture and diff read `requested_paths` from the
 original capture and verify its SHA-256 digest. Keep that capture at its
 recorded path through repair and handoff. If it moves or the selectors

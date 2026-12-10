@@ -16,7 +16,7 @@ from review_graph_plan import plan_from_document
 from review_graph_read_provenance import _capture_output
 from review_graph_reuse import source_snapshot
 from review_graph_runtime import advance_after_mutation, materialize_dispatches, resume_after_authorized_commit
-from review_graph_selection import CaptureSelection
+from review_graph_selection import CaptureSelection, branch_sides_command
 from review_graph_starter import starter_template
 from test_support_review_graph import SKILL_ROOT, _run_test_git
 from test_support_review_graph_sessions import _cli, _fixture, _invoke
@@ -42,6 +42,18 @@ def test_selection_rejects_ambiguous_saved_paths_and_incomplete_command(tmp_path
         CaptureSelection(capture, digest_json(["last"])).read()
     with pytest.raises(ValueError, match="repair recapture"):
         recapture_selection("capture_scope.py --paths-from-capture capture.json", {})
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_empty_branch_revision_reports_an_invalid_merge_base(tmp_path: Path, *, retained: bool) -> None:
+    paths = ["example.txt"]
+    capture = tmp_path / "capture.json"
+    capture.write_text(json.dumps({"requested_paths": paths}))
+    selection = CaptureSelection(capture, digest_json(paths)) if retained else None
+    result = _run(branch_sides_command("", paths, selection), tmp_path, check=False)
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert b"branch comparison requires an immutable merge base" in result.stderr
 
 
 @pytest.fixture

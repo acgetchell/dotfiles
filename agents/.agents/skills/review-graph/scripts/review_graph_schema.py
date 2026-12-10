@@ -1,6 +1,7 @@
 """Small deterministic validator for review-graph's published JSON schemas."""
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -180,25 +181,45 @@ def _valid_uri(value: str) -> bool:
         return False
 
 
-def _diagnose(  # noqa: C901, PLR0912, PLR0915
-    value: object, schema: dict[str, Any], root: dict[str, Any], path: str, output: list[SchemaDiagnostic]
+def valid_elapsed_duration(value: object) -> bool:
+    """Check that the execution's magnitude and its conversion to seconds are finite."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return value >= 0 and math.isfinite(value)
+        except OverflowError:
+            return False
+    if not isinstance(value, str):
+        return False
+    duration = re.fullmatch(r"\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:([eE][+-]?[0-9]+))?[ \t]*(ms|s|m|h)?", value.strip(" \t"))
+    if duration is None:
+        return False
+    magnitude = float(duration[1] + (duration[2] or ""))
+    return math.isfinite(magnitude * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[duration[3] or "s"])
+
+
+def _diagnose(  # noqa: C901, PLR0912, PLR0913, PLR0915 - references track recursion at the current instance path.
+    value: object, schema: dict[str, Any], root: dict[str, Any], path: str, output: list[SchemaDiagnostic], *, references: frozenset[int] = frozenset()
 ) -> None:
     """Append path-specific diagnostics for the value and its nested schema constraints."""
     reference = schema.get("$ref")
     if isinstance(reference, str):
-        _diagnose(value, resolve_schema_ref(root, reference), root, path, output)
+        target = resolve_schema_ref(root, reference)
+        if id(target) in references:
+            msg = f"cyclic schema reference {reference} at instance path {path}"
+            raise ValueError(msg)
+        _diagnose(value, target, root, path, output, references=references | {id(target)})
         return
     if isinstance(condition := schema.get("if"), dict) and isinstance(consequence := schema.get("then"), dict):
         condition_errors: list[SchemaDiagnostic] = []
-        _diagnose(value, condition, root, path, condition_errors)
+        _diagnose(value, condition, root, path, condition_errors, references=references)
         if not condition_errors:
-            _diagnose(value, consequence, root, path, output)
+            _diagnose(value, consequence, root, path, output, references=references)
     one_of = schema.get("oneOf")
     if isinstance(one_of, list) and one_of and all(isinstance(branch, dict) for branch in one_of):
         branch_diagnostics: list[list[SchemaDiagnostic]] = []
         for branch in one_of:
             diagnostics: list[SchemaDiagnostic] = []
-            _diagnose(value, branch, root, path, diagnostics)
+            _diagnose(value, branch, root, path, diagnostics, references=references)
             branch_diagnostics.append(diagnostics)
         matching = tuple(diagnostics for diagnostics in branch_diagnostics if not diagnostics)
         if not matching:
@@ -221,6 +242,8 @@ def _diagnose(  # noqa: C901, PLR0912, PLR0915
         output.append(SchemaDiagnostic(path, "pattern", f"does not match {pattern}", schema.get("description") or f"string matching {pattern}"))
     elif isinstance(value, str) and schema.get("format") == "uri" and not _valid_uri(value):
         output.append(SchemaDiagnostic(path, "format", "invalid URI", schema.get("description") or "absolute URI"))
+    elif value is not None and schema.get("format") == "finite-elapsed-duration" and not valid_elapsed_duration(value):
+        output.append(SchemaDiagnostic(path, "format", "duration must convert to finite seconds", schema.get("description") or "finite nonnegative duration"))
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         minimum, maximum = schema.get("minimum"), schema.get("maximum")
         if isinstance(minimum, (int, float)) and value < minimum:

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
-from review_graph_git import branch_comparison, compact_branch_target
+from review_graph_git import compact_branch_target, generated_change_comparison
 from review_graph_handoffs import literal_command_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_json
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, PLANNING_SCHEMA, plan_from_document
@@ -59,6 +59,8 @@ def _long_selection(capture: dict[str, Any], capture_path: Path, template: dict[
     if not paths:
         return None
     target = template.get("change_target")
+    if target is None and capture.get("capture_mode") == "branch" and isinstance(capture.get("merge_base"), str):
+        target = generated_change_comparison(capture)
     if len(_capture_command(capture)) <= MAX_NATIVE_IDENTIFIER_LENGTH and (not isinstance(target, str) or len(target) <= MAX_NATIVE_IDENTIFIER_LENGTH):
         return None
     return CaptureSelection(capture_path.resolve(), digest_json(paths))
@@ -101,10 +103,12 @@ def _bind_comparison(merged: dict[str, Any], capture: dict[str, Any], selection:
         return
     if "change_target" in merged:
         if selection is not None and isinstance(target := merged["change_target"], str):
-            merged["change_target"] = compact_branch_target(target, base, requested, selection, staged=mode == "staged")
+            if target == generated_change_comparison(capture):
+                merged["change_target"] = generated_change_comparison(capture, selection)
+            else:
+                merged["change_target"] = compact_branch_target(target, base, requested, selection, staged=mode == "staged")
     elif paths and merged["concrete_change_target"] is True:
-        prefix = ["git", "diff", "--cached", base] if mode == "staged" else ["git", "diff", base]
-        merged["change_target"] = branch_comparison(prefix, requested, selection=selection)
+        merged["change_target"] = generated_change_comparison(capture, selection)
 
 
 def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, selection: CaptureSelection | None = None) -> dict[str, Any]:

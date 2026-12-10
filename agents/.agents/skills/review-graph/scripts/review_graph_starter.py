@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from review_graph_git import branch_comparison
+from review_graph_git import captured_branch_comparison
 from review_graph_plan import (
     DEFAULT_ROUTING_CATALOG,
     DEFAULT_SKILL_ROOT,
@@ -75,11 +75,7 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
         "consulted_routers": choices["consulted_routers"],
         "instruction_paths": sorted(instructions),
         "execution_profile": choices["execution_profile"],
-        **(
-            {"release_readiness": release}
-            if mode == "baseline"
-            else {"change_target": branch_comparison(["git", "diff", capture["merge_base"]], capture["requested_paths"])}
-        ),
+        **({"release_readiness": release} if mode == "baseline" else {"change_target": captured_branch_comparison(capture)}),
         "routing_overrides": choices.get("routing_overrides", []),
         "captured_path_dispositions": choices.get("captured_path_dispositions", []),
         "review_scope_exclusions": choices.get("review_scope_exclusions", []),

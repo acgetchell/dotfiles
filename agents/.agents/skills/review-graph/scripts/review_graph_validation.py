@@ -116,6 +116,9 @@ def _require_outcome(result: ExecutionResult, exit_code: object, elapsed: object
     if exit_code is not None and type(exit_code) is not int:
         msg = "execution exit_code must be an integer or null"
         raise TypeError(msg)
+    if elapsed is not None and not isinstance(elapsed, int | float | str):
+        msg = "execution elapsed must be a number, string, or null"
+        raise TypeError(msg)
     if isinstance(elapsed, str) and elapsed.strip(" \t") == "none":
         msg = "execution elapsed requires null for an absent duration"
         raise ValueError(msg)

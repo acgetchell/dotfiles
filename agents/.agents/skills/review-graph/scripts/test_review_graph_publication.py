@@ -269,7 +269,7 @@ def _validation_fixture(tmp_path: Path, *, coverage_product: bool = False) -> tu
             "coverage-product" if coverage_product else "build",
             "ignored",
             "repository-rule",
-            status_rule=".gitignore:target/",
+            status_rule=".gitignore:1:target/",
         ),
         ValidationArtifact(str(effects / "run.log" if coverage_product else effects), "log", "outside-repository", "isolated-output-directory"),
     )

@@ -1,6 +1,7 @@
 """Standard typed validation handoffs preserve executions without metadata reruns."""
 
 import json
+import sys
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,9 @@ import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_plan import ValidationRequirementBinding
 from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM, AuthorizedGitContextTransition, source_snapshot
+from review_graph_schema import SchemaValidationError, require_schema
 from review_graph_validation import (
+    VALIDATION_PAYLOAD_SCHEMA,
     BlockedExecution,
     FailedExecution,
     NotRunExecution,
@@ -87,6 +90,32 @@ def _source_only_payload(command: str) -> dict[str, Any]:
         "limitations": [],
         "git_dependencies": [],
     }
+
+
+def test_blocked_execution_rejects_path_that_renders_as_absent_duration() -> None:
+    original = BlockedExecution(None, None)
+    with pytest.raises(TypeError, match="elapsed"):
+        BlockedExecution(None, Path("none"))  # ty: ignore[invalid-argument-type] - direct runtime construction.
+    with pytest.raises(TypeError, match="elapsed"):
+        replace(original, elapsed=Path("none"))
+    assert original.elapsed is None
+
+
+def test_elapsed_units_obey_the_same_finite_range_in_schema_and_execution() -> None:
+    payload = _source_only_payload("just check")
+    row = payload["executions"][0]
+    rounded_max = int(sys.float_info.max) + 1
+    for value in ("1e3h", "1e308s", "1 \t", "1 \tms \t", rounded_max, f"{rounded_max}s"):
+        row["elapsed"] = value
+        require_schema(payload, VALIDATION_PAYLOAD_SCHEMA)
+        assert ValidationPayload.from_raw(payload).executions[0].outcome == PassedExecution(value)
+    for value in ("1e308h", 10**400, f"{10**400}s"):
+        row["elapsed"] = value
+        with pytest.raises(SchemaValidationError) as error:
+            require_schema(payload, VALIDATION_PAYLOAD_SCHEMA)
+        assert [(item.path, item.code) for item in error.value.diagnostics] == [("$.executions[0].elapsed", "format")]
+        with pytest.raises(ValueError, match="elapsed"):
+            ValidationExecution.from_raw(row)
 
 
 @pytest.mark.parametrize("damage", ["missing-exit", "missing-elapsed", "extra-field", "native-ci-shape"])

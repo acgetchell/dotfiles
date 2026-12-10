@@ -239,13 +239,13 @@ def test_checker_output_reconciles_doi_digits_and_adjacent_items(tmp_path: Path,
     validate_scholarly_doi_resolution(resolution, original, {original["evidence_id"]: original})
 
 
-def test_issue_year_reconciles_with_four_digit_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("title", "observed_years"), [("Accurate Sum and Dot Product", ["2005"]), ("A survey of 1955\u20131988", ["1955", "1988", "2005"])])
+def test_issue_year_reconciles_with_four_digit_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, title: str, observed_years: list[str]) -> None:
     doi = "10.1137/030601818"
     original, _, resolution, capture = _scholarly_fixture(tmp_path, first_doi=doi)
     occurrence = resolution["checks"][0]["occurrences"][0]
     resolution["checks"][0]["occurrences"] = [occurrence]
     authors = ["Ogita", "Rump", "Oishi"]
-    title = "Accurate Sum and Dot Product"
     markdown = (
         f'Ogita, Takeshi, Siegfried M. Rump, and Shin\'ichi Oishi. "{title}." *SIAM Journal on Scientific Computing* '
         f"26.6 (2005): 1955\u20131988. [DOI](https://doi.org/{doi})."
@@ -260,7 +260,7 @@ def test_issue_year_reconciles_with_four_digit_pages(tmp_path: Path, monkeypatch
         "date_provenance": {"published-online": "2006", "published-print": "2005"},
     }
     rows = _checker_report(markdown, [resolver], source, monkeypatch)
-    assert rows[0]["local_years"] == ["2005"]
+    assert rows[0]["local_years"] == observed_years
     _save_captured_report(original, capture, rows, content)
     primary = occurrence["primary_record"]
     excerpt = f"{', '.join(authors)}. {title}. Published in print 2005. DOI {doi}."
@@ -278,14 +278,20 @@ def test_issue_year_reconciles_with_four_digit_pages(tmp_path: Path, monkeypatch
         validate_scholarly_doi_resolution(resolution, original, {})
 
 
-@pytest.mark.parametrize("defect", ["", "wrong-issue-year", "different-venue", "different-doi"])
+@pytest.mark.parametrize("defect", ["", "venue-comma", "repeated-title", "conflicting-dates", "wrong-issue-year", "different-venue", "different-doi"])
 def test_acm_article_number_and_parenthesized_issue_date(tmp_path: Path, defect: str) -> None:
     doi = "10.1145/3054947"
     title = "On the robustness of the 2Sum and Fast2Sum algorithms"
     venue = "ACM Trans. Math. Softw." if defect != "different-venue" else "Some Other Journal"
+    if defect == "venue-comma":
+        venue += ","
     issue = "July 2018" if defect == "wrong-issue-year" else "July 2017"
     printed_doi = doi + "1" if defect == "different-doi" else doi
     excerpt = f"Sylvie Boldo, Stef Graillat, and Jean-Michel Muller. 2017. {title}. {venue} 44, 1, Article 4 ({issue}), 14 pages. DOI: http://dx.doi.org/{printed_doi}"
+    if defect == "repeated-title":
+        excerpt = f"{title}. {excerpt}. {title}."
+    elif defect == "conflicting-dates":
+        excerpt = f"{title}. {venue} 44, 1, Article 4 (May 2018). {excerpt}"
     path = tmp_path / "primary.txt"
     path.write_bytes(excerpt.encode())
     primary = {
@@ -298,7 +304,7 @@ def test_acm_article_number_and_parenthesized_issue_date(tmp_path: Path, defect:
         "digest": fixture_digest(path.read_bytes()),
     }
     row = {"doi": doi, "resolved_container": "ACM Transactions on Mathematical Software"}
-    if defect:
+    if defect not in {"", "venue-comma", "repeated-title"}:
         with pytest.raises(ValueError, match="primary excerpt does not support"):
             _primary_excerpt(primary, row=row, field="year")
     else:

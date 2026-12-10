@@ -1,7 +1,7 @@
 {
   "$id": "https://openai.com/codex/review-graph/synthesis-payload.schema.json",
   "title": "Synthesis payload",
-  "x-format-version": 1,
+  "x-format-version": 2,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "primarySourceUrl": {
