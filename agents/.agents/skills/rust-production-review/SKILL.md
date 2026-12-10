@@ -105,7 +105,7 @@ For every finding, show file/line evidence, the trigger and observable consequen
 ## Final Report
 
 In graph synthesis mode, return the dispatched
-[SynthesisPayload](../review-graph/references/schemas/synthesis-payload-v1.schema.json):
+[SynthesisPayload](../review-graph/references/schemas/synthesis-payload.schema.json):
 typed `readiness_verdict` (`ready`, `not-ready`, `blocked`) and `verdict_reasons`,
 canonical findings with owner/disposition/source references, predecessor
 coverage, routing closure, validation reconciliation, and cross-surface risks.

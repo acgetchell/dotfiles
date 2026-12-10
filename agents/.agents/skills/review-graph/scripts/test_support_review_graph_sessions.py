@@ -2,21 +2,17 @@
 
 import json
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Literal
 
-import review_graph_runtime as runtime
 from capture_scope import _scope_data, persist_capture
 from review_graph_bootstrap import main
 from review_graph_reuse import source_snapshot
-from review_graph_session import freeze_runtime
 from review_graph_starter import STARTER_EXAMPLE
 from test_support_review_graph import SKILL_ROOT, _assessed_fixture_candidates, _captured_rust_repository, _complete_structural_fixture_routing, _run_test_git
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
-lazy import pytest
 
 
 def _fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -62,20 +58,6 @@ def _cli(script: Path, *arguments: str, stdin: bytes | None = None) -> subproces
     return subprocess.run(  # noqa: S603 - fixed repository scripts with isolated fixture paths.
         [sys.executable, "-B", str(script), *arguments], input=stdin, capture_output=True, check=True, timeout=60
     )
-
-
-def _use_historical_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    """Materialize the legacy unbound format using different frozen guidance."""
-    live = tmp_path / "historical-skills"
-    shutil.copytree(SKILL_ROOT, live, ignore=shutil.ignore_patterns("__pycache__", "test_*.py", "*.pyc"))
-    renderer = live / "review-graph/scripts/review_graph_views.py"
-    content = renderer.read_text().replace("Read skill/instructions", "Historical guidance: read skill/instructions")
-    renderer.write_text(content.replace(' + "\\n").encode()', ' + "\\r\\n").encode()'))
-    reference = freeze_runtime(live, tmp_path / "frozen", repository=SKILL_ROOT.parents[2])
-    monkeypatch.setattr(runtime, "verify_current_snapshot", lambda: reference)
-    # Historical materialization did not bind guidance into the canonical input.
-    monkeypatch.setattr(runtime, "bind_execution_instructions", lambda _entry, **_kwargs: None)
-    return reference
 
 
 def _frozen_run(

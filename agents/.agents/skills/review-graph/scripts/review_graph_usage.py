@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -29,7 +29,7 @@ class AccountingInputError(ValueError):
 
 def digest(value: object) -> str:
     """Identify exact JSON inputs, rejecting non-finite numbers."""
-    return digest_json(value, allow_nan=False)
+    return digest_json(value)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -118,6 +118,8 @@ def write_json(path: Path, value: object) -> None:
 
 
 class _FinishStatus(StrEnum):
+    """Terminal outcomes recorded for a provider request."""
+
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -125,24 +127,58 @@ class _FinishStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class _Started:
+    """The accounting group and request identity established by a start event."""
+
     request_id: str
-    group: tuple[str, str, str | None]
+    stage: str
+    provider: str
+    model: str | None
+
+    def __post_init__(self) -> None:
+        _request_id(self.request_id)
+        if not isinstance(self.stage, str) or not isinstance(self.provider, str) or not (self.model is None or isinstance(self.model, str)):
+            msg = "invalid accounting group identity"
+            raise AccountingInputError(msg)
 
 
 @dataclass(frozen=True, slots=True)
 class _KnownCost:
+    """A nonnegative USD amount with its measured or estimated basis."""
+
     basis: Literal["measured", "estimated"]
     usd: int | float
+
+    def __post_init__(self) -> None:
+        if self.basis not in ("measured", "estimated"):
+            msg = "cost_basis must be measured or estimated when cost_usd is supplied"
+            raise AccountingInputError(msg)
+        if _amount(self.usd, "cost_usd") is None:
+            msg = "cost_basis must be unavailable when cost_usd is null; measured or estimated requires a supplied cost_usd"
+            raise AccountingInputError(msg)
 
 
 @dataclass(frozen=True, slots=True)
 class _Measurements:
+    """Provider usage and its source, with unavailable measurements represented by None."""
+
     input_tokens: int | None
     output_tokens: int | None
     cached_input_tokens: int | None
     elapsed_seconds: int | float | None
     cost: _KnownCost | None
     source: str
+
+    def __post_init__(self) -> None:
+        _require_token_count(self.input_tokens, "input_tokens")
+        _require_token_count(self.output_tokens, "output_tokens")
+        _require_token_count(self.cached_input_tokens, "cached_input_tokens")
+        _amount(self.elapsed_seconds, "elapsed_seconds")
+        if self.cost is not None and not isinstance(self.cost, _KnownCost):
+            msg = "cost must bind an amount to a known basis"
+            raise AccountingInputError(msg)
+        if not isinstance(self.source, str) or not self.source.strip():
+            msg = "measurement_source is required and must be a nonempty string, including for unavailable measurements"
+            raise AccountingInputError(msg)
 
     def as_document(self) -> dict[str, Any]:
         """Emit the existing provider and ledger measurement fields."""
@@ -159,9 +195,17 @@ class _Measurements:
 
 @dataclass(frozen=True, slots=True)
 class _Finished:
+    """A terminal request event with its status and attributed measurements."""
+
     request_id: str
     status: _FinishStatus
     usage: _Measurements
+
+    def __post_init__(self) -> None:
+        _request_id(self.request_id)
+        if not isinstance(self.status, _FinishStatus) or not isinstance(self.usage, _Measurements):
+            msg = "invalid completion status or measurements"
+            raise AccountingInputError(msg)
 
 
 def _request_id(raw: object) -> str:
@@ -178,43 +222,71 @@ def _ledger_event(raw: object) -> _Started | _Finished:
         raise AccountingInputError(msg)
     request_id = _request_id(raw.get("id"))
     if raw.get("event") == "started":
-        return _Started(request_id, _group_key(raw))
+        if not {"stage", "provider", "model"} <= raw.keys():
+            msg = "invalid accounting group identity"
+            raise AccountingInputError(msg)
+        event = _Started(request_id, raw["stage"], raw["provider"], raw["model"])
+        if set(raw) != {"event", "id", "stage", "provider", "model", "scope_digest", "started_at"} or not isinstance(raw["scope_digest"], str):
+            msg = "unsupported usage start fields"
+            raise AccountingInputError(msg)
+        if _amount(raw["started_at"], "started_at") is None:
+            msg = "usage start requires a timestamp"
+            raise AccountingInputError(msg)
+        return event
     if raw.get("event") == "finished":
-        return _Finished(request_id, _finished_status(raw.get("status")), _parse_measurements(raw))
+        status = _finished_status(raw.get("status"))
+        usage = _parse_measurements(raw)
+        if set(raw) != {"event", "id", "status", "finished_at", *usage.as_document()}:
+            msg = "unsupported usage completion fields"
+            raise AccountingInputError(msg)
+        if _amount(raw["finished_at"], "finished_at") is None:
+            msg = "usage completion requires a timestamp"
+            raise AccountingInputError(msg)
+        return _Finished(request_id, status, usage)
     msg = "unknown usage event"
     raise AccountingInputError(msg)
 
 
-def _completion_exists(stream: TextIO, event: _Finished, document: dict[str, Any]) -> bool:
-    """Require one matching start and identify an identical completion under the write lock."""
+class _AppendAction(Enum):
+    """Prefix for a new JSON line, or an already recorded completion."""
+
+    APPEND = ""
+    SEPARATE_AND_APPEND = "\n"
+    ALREADY_RECORDED = None
+
+
+def _append_action(stream: TextIO, event: _Started | _Finished) -> _AppendAction:
+    """Check prior events and the record boundary under the write lock."""
     stream.seek(0)
-    expected = {key: value for key, value in document.items() if key != "finished_at"}
     found = False
     starts = 0
+    action = _AppendAction.APPEND
     for line in stream:
-        saved = parse_json(line)
-        existing = _ledger_event(saved)
+        existing = _ledger_event(parse_json(line))
+        if not line.endswith("\n"):
+            action = _AppendAction.SEPARATE_AND_APPEND
         if existing.request_id != event.request_id:
             continue
+        if isinstance(event, _Started):
+            msg = "ledger already contains this request id"
+            raise AccountingInputError(msg)
         if isinstance(existing, _Started):
             starts += 1
             continue
         if found:
             msg = "ledger already contains duplicate completions"
             raise AccountingInputError(msg)
-        # Older providers may carry extra fields or omit optional measurements.
-        # Retry identity includes their original transport fields, even when reporting does not use them.
-        if {key: value for key, value in saved.items() if key != "finished_at"} != expected:
+        if existing != event:
             msg = "usage retry conflicts with the recorded completion"
             raise AccountingInputError(msg)
         found = True
-    if starts == 0:
+    if starts == 0 and isinstance(event, _Finished):
         msg = "usage completion has no matching start"
         raise AccountingInputError(msg)
     if starts > 1:
         msg = "ledger contains duplicate starts for this request"
         raise AccountingInputError(msg)
-    return found
+    return _AppendAction.ALREADY_RECORDED if found else action
 
 
 def append_event(path: Path, event: dict[str, Any]) -> None:
@@ -238,8 +310,9 @@ def _append_event(path: Path, event: _Started | _Finished, document: dict[str, A
         return os.fdopen(fd, "a+", encoding="utf-8")
 
     with locked_file(open_ledger) as stream:
-        if isinstance(event, _Started) or not _completion_exists(stream, event, document):
-            stream.write(content)
+        prefix = _append_action(stream, event).value
+        if prefix is not None:
+            stream.write(prefix + content)
             stream.flush()
         os.fsync(stream.fileno())
 
@@ -254,13 +327,15 @@ def start_request(path: Path, *, stage: str, provider: str, model: str | None, s
     return request_id
 
 
-def _token_count(raw: object, name: str) -> int | None:
+def _require_token_count(raw: object, name: str) -> None:
+    """Require a nonnegative integer count or None for an unavailable measurement."""
     if raw is None or (type(raw) is int and raw >= 0):
-        return raw
+        return
     raise AccountingInputError(f"{name} must be a nonnegative integer or null")
 
 
 def _amount(raw: object, name: str) -> int | float | None:
+    """Return a nonnegative finite amount, preserving None for unavailable measurements."""
     if raw is None:
         return None
     if type(raw) is int or type(raw) is float:
@@ -274,11 +349,7 @@ def _amount(raw: object, name: str) -> int | float | None:
 
 def _parse_measurements(value: dict[str, Any]) -> _Measurements:
     """Parse only measured facts and bind every available price to its basis."""
-    input_tokens = _token_count(value.get("input_tokens"), "input_tokens")
-    output_tokens = _token_count(value.get("output_tokens"), "output_tokens")
-    cached_input_tokens = _token_count(value.get("cached_input_tokens"), "cached_input_tokens")
-    elapsed = _amount(value.get("elapsed_seconds"), "elapsed_seconds")
-    price = _amount(value.get("cost_usd"), "cost_usd")
+    price = value.get("cost_usd")
     basis = value.get("cost_basis", "unavailable")
     if isinstance(basis, str) and basis in {"measured", "estimated"}:
         if price is None:
@@ -286,18 +357,21 @@ def _parse_measurements(value: dict[str, Any]) -> _Measurements:
             raise AccountingInputError(msg)
         cost = _KnownCost(basis, price)
     elif basis == "unavailable":
-        if price is not None:
+        if _amount(price, "cost_usd") is not None:
             msg = "cost_basis must be measured or estimated when cost_usd is supplied; unavailable requires null cost_usd"
             raise AccountingInputError(msg)
         cost = None
     else:
         msg = "cost_basis must be measured, estimated, or unavailable"
         raise AccountingInputError(msg)
-    source = value.get("measurement_source")
-    if not isinstance(source, str) or not source.strip():
-        msg = "measurement_source is required and must be a nonempty string, including for unavailable measurements"
-        raise AccountingInputError(msg)
-    return _Measurements(input_tokens, output_tokens, cached_input_tokens, elapsed, cost, source)
+    return _Measurements(
+        value.get("input_tokens"),
+        value.get("output_tokens"),
+        value.get("cached_input_tokens"),
+        value.get("elapsed_seconds"),
+        cost,
+        value.get("measurement_source", ""),
+    )
 
 
 def measurements(value: dict[str, Any]) -> dict[str, Any]:
@@ -346,15 +420,6 @@ def _add_measurements(group: dict[str, Any], usage: _Measurements | None) -> Non
             raise AccountingInputError(f"{cost.basis} cost total exceeds the finite reporting range")
 
 
-def _group_key(start: dict[str, Any]) -> tuple[str, str, str | None]:
-    """Require the same stage, provider, and optional model types as a new request."""
-    stage, provider, model = start.get("stage"), start.get("provider"), start.get("model")
-    if not isinstance(stage, str) or not isinstance(provider, str) or "model" not in start or (model is not None and not isinstance(model, str)):
-        msg = "invalid accounting group identity"
-        raise AccountingInputError(msg)
-    return stage, provider, model
-
-
 def summarize(paths: list[Path]) -> dict[str, Any]:
     """Group ledger attempts by stage, provider, and model, including unfinished attempts.
 
@@ -380,13 +445,12 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
         raise ValueError(msg)
     groups: dict[tuple[str, str, str | None], dict[str, Any]] = {}
     for request_id, start in starts.items():
-        key = start.group
         group = groups.setdefault(
-            key,
+            (start.stage, start.provider, start.model),
             {
-                "stage": key[0],
-                "provider": key[1],
-                "model": key[2],
+                "stage": start.stage,
+                "provider": start.provider,
+                "model": start.model,
                 "attempts": 0,
                 "succeeded": 0,
                 "failed": 0,

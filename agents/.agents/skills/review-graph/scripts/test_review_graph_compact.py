@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import pytest
 import review_graph_runtime as runtime
-from review_graph_benchmark import _read_worker_sources, benchmark_fixture
 from review_graph_independent import CHECK_LABELS, SCHEMA
+from review_graph_replay import _read_worker_sources, benchmark_fixture
 from review_graph_schema import require_schema
 from test_support_review_graph import _prepare_all_fixture_timing, _publish
 from test_support_review_graph_evidence import _compact_audit_payload, _compact_independent_payload, _execution_payload

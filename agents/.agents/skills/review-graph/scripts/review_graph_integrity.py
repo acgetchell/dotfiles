@@ -22,9 +22,9 @@ def parse_sha256_digest(value: object, label: str) -> str:
     return value
 
 
-def canonical_json(value: object, *, allow_nan: bool = True) -> str:
-    """Preserve the graph's existing compact, ASCII-escaped JSON identities."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=allow_nan)
+def canonical_json(value: object) -> str:
+    """Encode compact ASCII JSON, rejecting non-finite numbers at any depth."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def digest_bytes(value: bytes) -> str:
@@ -32,9 +32,9 @@ def digest_bytes(value: bytes) -> str:
     return "sha256:" + sha256(value)
 
 
-def digest_json(value: object, *, allow_nan: bool = True) -> str:
+def digest_json(value: object) -> str:
     """Hash graph JSON without adopting a different serialization convention."""
-    return digest_bytes(canonical_json(value, allow_nan=allow_nan).encode("utf-8"))
+    return digest_bytes(canonical_json(value).encode("utf-8"))
 
 
 def changed_identity_keys(before: Mapping[str, object], after: Mapping[str, object]) -> set[str]:

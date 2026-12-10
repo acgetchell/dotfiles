@@ -8,7 +8,7 @@ import shlex
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from review_graph_integrity import digest_bytes, parse_sha256_digest
 from review_graph_plan import (
@@ -24,10 +24,13 @@ from review_graph_plan import (
 )
 from review_graph_results import parse_json_object
 from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM, ReviewSourceSnapshot, source_snapshot
+from review_graph_schema import require_schema
 from review_graph_validation_contracts import CONTRACT_PATH, ContractBinding, ContractGitInput, object_fields
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+VALIDATION_PAYLOAD_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/validation-payload.schema.json"
 
 
 class ValidationStatus(StrEnum):
@@ -102,6 +105,91 @@ def _require_tuple(raw: object, element_type: type, label: str) -> None:
         raise TypeError(msg)
 
 
+type Duration = int | float | str
+
+
+def _require_outcome(result: ExecutionResult, exit_code: object, elapsed: object) -> None:
+    """Use the native report's exit-code and duration rules at every construction boundary."""
+    if isinstance(exit_code, bool) or isinstance(elapsed, bool):
+        msg = "execution requires non-boolean exit/timing values"
+        raise TypeError(msg)
+    if exit_code is not None and type(exit_code) is not int:
+        msg = "execution exit_code must be an integer or null"
+        raise TypeError(msg)
+    if isinstance(elapsed, str) and elapsed.strip(" \t") == "none":
+        msg = "execution elapsed requires null for an absent duration"
+        raise ValueError(msg)
+    blockers = validation_execution_result_blockers(result=result, exit_code=exit_code, elapsed=elapsed, label="execution")
+    if blockers:
+        raise ValueError("; ".join(blockers))
+
+
+@dataclass(frozen=True, slots=True)
+class PassedExecution:
+    """A completed successful command always has a duration and exit code zero."""
+
+    elapsed: Duration
+    result: ClassVar = ExecutionResult.PASSED
+    exit_code: ClassVar = 0
+
+    def __post_init__(self) -> None:
+        """Require a finite, nonnegative duration."""
+        _require_outcome(self.result, self.exit_code, self.elapsed)
+
+
+@dataclass(frozen=True, slots=True)
+class FailedExecution:
+    """A completed failure retains the nonzero code and duration that were reported."""
+
+    exit_code: int
+    elapsed: Duration
+    result: ClassVar = ExecutionResult.FAILED
+
+    def __post_init__(self) -> None:
+        """Require a nonzero exit code and a measured duration."""
+        _require_outcome(self.result, self.exit_code, self.elapsed)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedExecution:
+    """A blocked command may have partial exit and timing evidence."""
+
+    exit_code: int | None
+    elapsed: Duration | None
+    result: ClassVar = ExecutionResult.BLOCKED
+
+    def __post_init__(self) -> None:
+        """Check the optional exit and timing measurements independently."""
+        _require_outcome(self.result, self.exit_code, self.elapsed)
+
+
+@dataclass(frozen=True, slots=True)
+class NotRunExecution:
+    """A command that never ran has no exit or timing evidence."""
+
+    result: ClassVar = ExecutionResult.NOT_RUN
+    exit_code: ClassVar = None
+    elapsed: ClassVar = None
+
+
+type ExecutionOutcome = PassedExecution | FailedExecution | BlockedExecution | NotRunExecution
+
+
+def _parse_outcome(result: ExecutionResult, exit_code: int | None, elapsed: Duration | None) -> ExecutionOutcome:
+    """Parse current JSON fields into the indicated outcome."""
+    if result is ExecutionResult.PASSED and type(exit_code) is int and exit_code == 0 and elapsed is not None:
+        return PassedExecution(elapsed)
+    if result is ExecutionResult.FAILED and exit_code is not None and elapsed is not None:
+        return FailedExecution(exit_code, elapsed)
+    if result is ExecutionResult.BLOCKED:
+        return BlockedExecution(exit_code, elapsed)
+    _require_outcome(result, exit_code, elapsed)
+    if result is ExecutionResult.NOT_RUN:
+        return NotRunExecution()
+    msg = "execution outcome lacks required exit or timing evidence"
+    raise ValueError(msg)
+
+
 @dataclass(frozen=True, slots=True)
 class ValidationExecution:
     """A command outcome with result-dependent exit and timing invariants."""
@@ -110,9 +198,7 @@ class ValidationExecution:
     working_directory: str
     executor: str
     evidence: str
-    result: ExecutionResult
-    exit_code: int | str | None
-    elapsed: int | float | str | None
+    outcome: ExecutionOutcome
     artifact_paths: tuple[str, ...]
 
     def __post_init__(self) -> None:
@@ -121,33 +207,35 @@ class ValidationExecution:
         _text(self.working_directory, "execution working_directory")
         _text(self.executor, "execution executor")
         _text(self.evidence, "execution evidence")
-        if not isinstance(self.result, ExecutionResult) or isinstance(self.exit_code, bool) or isinstance(self.elapsed, bool):
-            msg = "execution requires a typed result and non-boolean exit/timing values"
+        if not isinstance(self.outcome, (PassedExecution, FailedExecution, BlockedExecution, NotRunExecution)):
+            msg = "execution requires a parsed command outcome"
             raise TypeError(msg)
-        blockers = validation_execution_result_blockers(result=self.result, exit_code=self.exit_code, elapsed=self.elapsed, label="execution")
-        if blockers:
-            raise ValueError("; ".join(blockers))
         _require_tuple(self.artifact_paths, str, "execution artifact_paths")
         if len(set(self.artifact_paths)) != len(self.artifact_paths) or any(not path.strip() for path in self.artifact_paths):
             msg = "execution artifact paths must be unique and nonempty"
             raise TypeError(msg)
 
+    @property
+    def result(self) -> ExecutionResult:
+        """Report the existing machine-readable disposition."""
+        return self.outcome.result
+
     @classmethod
     def from_raw(cls, raw: object) -> ValidationExecution:
         """Parse one already schema-bound execution into immutable data."""
-        data = _object(raw, "execution")
+        data = object_fields(
+            raw, "execution", required={"command", "working_directory", "executor", "result", "exit_code", "elapsed", "evidence", "artifact_paths"}
+        )
         exit_code, elapsed = data.get("exit_code"), data.get("elapsed")
-        if not isinstance(exit_code, (int, str, type(None))) or not isinstance(elapsed, (int, float, str, type(None))):
-            msg = "execution exit_code and elapsed have invalid types"
+        if not isinstance(exit_code, (int, type(None))) or not isinstance(elapsed, (int, float, str, type(None))):
+            msg = "execution exit_code must be integer or null and elapsed must be a duration or null"
             raise TypeError(msg)
         return cls(
             _text(data.get("command"), "execution command"),
             _text(data.get("working_directory"), "execution working_directory"),
             _text(data.get("executor"), "execution executor"),
             _text(data.get("evidence"), "execution evidence"),
-            ExecutionResult(_text(data.get("result"), "execution result")),
-            exit_code,
-            elapsed,
+            _parse_outcome(ExecutionResult(_text(data.get("result"), "execution result")), exit_code, elapsed),
             _texts(data.get("artifact_paths"), "execution artifact_paths"),
         )
 
@@ -269,14 +357,10 @@ class ValidationPayload:
     @classmethod
     def from_raw(cls, raw: object) -> ValidationPayload:
         """Parse untrusted transport once into finite, immutable fields."""
-        data = object_fields(
-            raw,
-            "validation payload",
-            required={"schema_version", "status", "executions", "limitations"},
-            optional={"git_dependencies", "failure_kind", "artifacts", "native_ci"},
-        )
-        if type(data["schema_version"]) is not int or data["schema_version"] != 3:
-            msg = "unsupported validation format; only version 3 is accepted"
+        require_schema(raw, VALIDATION_PAYLOAD_SCHEMA)
+        data = _object(raw, "validation payload")
+        if type(data["schema_version"]) is not int:
+            msg = "unsupported validation format; schema_version must be an integer"
             raise ValueError(msg)
         dependencies = data.get("git_dependencies")
         return cls(
@@ -351,9 +435,7 @@ class ValidationRecord:
             if self.source_inputs.source_state != self.source_state:
                 msg = "validation source inputs differ from its observed source state"
                 raise ValueError(msg)
-        if any(dependency.kind == GitDependencyKind.INPUT_SELECTION for dependency in self.git_dependencies or ()) and (
-            self.source_inputs is None or self.source_inputs.repository_selection_paths is None
-        ):
+        if any(dependency.kind == GitDependencyKind.INPUT_SELECTION for dependency in self.git_dependencies or ()) and self.source_inputs is None:
             msg = "input-selection validation requires runtime-captured selection membership; recapture before execution"
             raise ValueError(msg)
 
@@ -369,7 +451,11 @@ class ValidationRecord:
             msg = "validation source_state requires three fingerprints"
             raise ValueError(msg)
         payload = ValidationPayload.from_raw(
-            {key: value for key, value in data.items() if key in {"schema_version", "status", "executions", "limitations", "git_dependencies", "failure_kind"}}
+            {
+                key: value
+                for key, value in data.items()
+                if key in {"schema_version", "status", "executions", "limitations", "git_dependencies", "failure_kind", "native_ci"}
+            }
         )
         inputs = data.get("source_inputs")
         return cls(
@@ -497,7 +583,7 @@ class VerifiedValidationRecord:
         dependencies = set(contract.git_inputs)
         for dependency in record.git_dependencies or ():
             if dependency.kind == GitDependencyKind.INPUT_SELECTION:
-                if original.repository_selection_paths is None or original.repository_selection_paths != target.repository_selection_paths:
+                if original.repository_selection_paths != target.repository_selection_paths:
                     return [{"reason_code": "validation-selection-changed", "reason": "Tracked/nonignored worktree selection changed or is unproven."}]
                 continue
             if dependency.kind == GitDependencyKind.SOURCE_DISCOVERY:
@@ -554,7 +640,7 @@ class VerifiedValidationRecord:
             "repository_path_fingerprints",
             "repository_symlink_paths",
         )
-        if record.git_dependencies and (origin.repository_selection_paths is None or origin.repository_selection_paths != target.repository_selection_paths):
+        if record.git_dependencies and (origin.repository_selection_paths != target.repository_selection_paths):
             return False
         return all(getattr(origin, key) == getattr(target, key) for key in fields) and not _unproven_inputs(
             origin.repository_path_fingerprints, origin.repository_symlink_paths
@@ -578,12 +664,12 @@ def bind_validation_payload(payload: ValidationPayload, unit: ValidationUnit) ->
         raise ValueError(msg)
     if unit.dependency_policy == "stop-on-failure":
         stopping_index = next(
-            (index for index, execution in enumerate(payload.executions) if execution.result in {ExecutionResult.FAILED, ExecutionResult.BLOCKED}), None
+            (index for index, execution in enumerate(payload.executions) if isinstance(execution.outcome, (FailedExecution, BlockedExecution))), None
         )
-        if stopping_index is not None and any(execution.result != ExecutionResult.NOT_RUN for execution in payload.executions[stopping_index + 1 :]):
+        if stopping_index is not None and any(not isinstance(execution.outcome, NotRunExecution) for execution in payload.executions[stopping_index + 1 :]):
             msg = "stop-on-failure validation must record subsequent commands as not-run"
             raise ValueError(msg)
-    if unit.dependency_policy == "continue-independent" and any(execution.result == ExecutionResult.NOT_RUN for execution in payload.executions):
+    if unit.dependency_policy == "continue-independent" and any(isinstance(execution.outcome, NotRunExecution) for execution in payload.executions):
         msg = "continue-independent validation cannot skip dispatched command executions"
         raise ValueError(msg)
     if any(execution.executor.strip() == "none" for execution in payload.executions):
@@ -606,10 +692,10 @@ def bind_validation_payload(payload: ValidationPayload, unit: ValidationUnit) ->
 
 def _require_disposition(status: ValidationStatus, executions: tuple[ValidationExecution, ...], limitations: tuple[str, ...]) -> None:
     """Require validation status to agree with the executions and any reported limitations."""
-    if status == ValidationStatus.PASSED and (not executions or any(item.result != ExecutionResult.PASSED for item in executions)):
+    if status == ValidationStatus.PASSED and (not executions or any(not isinstance(item.outcome, PassedExecution) for item in executions)):
         msg = "passed validation requires passed executions"
         raise ValueError(msg)
-    if status == ValidationStatus.FAILED and not any(item.result == ExecutionResult.FAILED for item in executions):
+    if status == ValidationStatus.FAILED and not any(isinstance(item.outcome, FailedExecution) for item in executions):
         msg = "failed validation requires a failed execution"
         raise ValueError(msg)
     if status == ValidationStatus.BLOCKED and not limitations:

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
-from review_graph_reuse import StagedExternalSourceTransition, metadata_transition, source_snapshot
+from review_graph_reuse import StagedExternalSourceTransition, metadata_transition, snapshot_fingerprint, source_snapshot
 from test_support_review_graph import _materialize, _run_test_git
 from test_support_review_graph_evidence import _payload
 from test_support_review_graph_handoffs import _external
@@ -113,6 +113,8 @@ def test_staged_external_change_requires_unambiguous_attribution(tmp_path: Path,
 @pytest.mark.parametrize("defect", ["head", "branch", "base", "scope", "inventory", "mode", "instructions", "staged-scope", "unknown-selection"])
 def test_staged_external_change_rejects_unsupported_boundaries_before_publication(tmp_path: Path, defect: str) -> None:
     git, repository, request, _validator, _entries = _staged_external(tmp_path)
+    capture_mode = "baseline"
+    expected = r"external source|unchanged Git"
     if defect == "head":
         _run_test_git(git, "-C", str(repository), "commit", "-m", "Maintainer commit")
     elif defect == "branch":
@@ -123,19 +125,22 @@ def test_staged_external_change_rejects_unsupported_boundaries_before_publicatio
         (repository / "README.md").chmod(0o755)
     elif defect == "instructions":
         (repository / "AGENTS.md").write_text("Changed instructions.\n")
-    request["new_capture"] = _scope_data(git, repository, "baseline", None, ("README.md",) if defect == "scope" else ())
-    if defect in {"base", "staged-scope", "unknown-selection"}:
-        for endpoint in ("previous_capture", "new_capture") if defect != "base" else ("new_capture",):
-            capture = request[endpoint]
-            if defect == "base":
-                capture["base_ref"] = "HEAD"
-            elif defect == "staged-scope":
-                capture["capture_mode"] = "staged"
-            else:
-                capture.pop("repository_selection_paths")
-            capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    elif defect == "staged-scope":
+        capture_mode = "staged"
+        request["previous_capture"] = _scope_data(git, repository, capture_mode, None, ())
+        (repository / "README.md").write_text("A further staged edit.\n")
+        _run_test_git(git, "-C", str(repository), "add", "--", "README.md")
+        expected = "proven non-staged selection"
+    request["new_capture"] = _scope_data(git, repository, capture_mode, None, ("README.md",) if defect == "scope" else ())
+    if defect == "base":
+        capture = request["new_capture"]
+        capture["base_ref"] = "HEAD"
+        capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
+    elif defect == "unknown-selection":
+        request["new_capture"].pop("repository_selection_paths")
+        expected = "source snapshot repository_selection_paths"
     index = (repository / ".git/index").read_bytes()
-    with pytest.raises(ValueError, match=r"external source|unchanged Git"):
+    with pytest.raises(ValueError, match=expected):
         runtime.resume_after_external_source(request)
     assert not Path(request["artifact_store"]).exists()
     assert (repository / ".git/index").read_bytes() == index

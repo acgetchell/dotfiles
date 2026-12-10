@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
-from review_graph_git import compact_branch_target
+from review_graph_git import branch_comparison, compact_branch_target
 from review_graph_handoffs import literal_command_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_json
-from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, plan_from_document
+from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, PLANNING_SCHEMA, plan_from_document
 from review_graph_receipts import artifact_reference, stage_receipt
 from review_graph_results import EvaluationRejection, read_json_object
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
@@ -25,8 +25,7 @@ from review_graph_starter import STARTER_EXAMPLE, STARTER_SCHEMA, starter_metric
 from review_graph_user_instruction import frozen_user_instruction, verified_user_instruction
 from review_graph_validation_contracts import validation_reuse_prerequisite
 
-PLANNING_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "planning-input-v1.schema.json"
-RUNTIME_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "runtime-operation-inputs-v1.schema.json"
+RUNTIME_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "runtime-operation-inputs.schema.json"
 _SCOPE_MODES = {"baseline": "baseline", "branch": "branch", "staged": "staged-only", "worktree": "changed-file-only"}
 
 
@@ -86,6 +85,28 @@ def _detach_containers(value: Any) -> Any:
     return value
 
 
+def _bind_comparison(merged: dict[str, Any], capture: dict[str, Any], selection: CaptureSelection | None) -> None:
+    """Bind a change template to the selected Git side and literal path boundary."""
+    mode = capture.get("capture_mode")
+    paths = capture.get("captured_scope_paths")
+    if mode == "baseline":
+        merged.setdefault("concrete_change_target", False)
+        return
+    if not isinstance(paths, list):
+        return
+    merged.setdefault("concrete_change_target", bool(paths))
+    base = capture.get("merge_base" if mode == "branch" else "head")
+    requested = capture.get("requested_paths")
+    if mode not in {"branch", "staged", "worktree"} or not isinstance(base, str) or not isinstance(requested, list):
+        return
+    if "change_target" in merged:
+        if selection is not None and isinstance(target := merged["change_target"], str):
+            merged["change_target"] = compact_branch_target(target, base, requested, selection, staged=mode == "staged")
+    elif paths and merged["concrete_change_target"] is True:
+        prefix = ["git", "diff", "--cached", base] if mode == "staged" else ["git", "diff", base]
+        merged["change_target"] = branch_comparison(prefix, requested, selection=selection)
+
+
 def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, selection: CaptureSelection | None = None) -> dict[str, Any]:
     """Return an independently editable planning document bound to the supplied capture."""
     merged = dict(template)
@@ -93,8 +114,7 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, sel
         merged["instruction_paths"] = [path for path in paths if path not in (binding["path"], binding["resolved_path"])] + [binding["path"]]
     capture_mode = capture.get("capture_mode")
     captured_paths = capture.get("captured_scope_paths")
-    if selection is not None and capture_mode == "branch" and isinstance(target := merged.get("change_target"), str):
-        merged["change_target"] = compact_branch_target(target, capture["merge_base"], capture["requested_paths"], selection)
+    _bind_comparison(merged, capture, selection)
     merged.update(
         {
             "base_ref": capture.get("base_ref"),
@@ -119,14 +139,11 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, sel
     merged.setdefault("authorization", "review-only")
     merged.setdefault("execution_profile", "grouped")
     merged.setdefault("release_readiness", False)
-    merged.setdefault("routing_overrides", [])
+    if "routing_decisions" not in merged:
+        merged.setdefault("routing_overrides", [])
     merged.setdefault("schema_version", 1)
     if capture_mode in _SCOPE_MODES:
         merged.setdefault("scope_mode", _SCOPE_MODES[capture_mode])
-    if capture_mode == "baseline":
-        merged.setdefault("concrete_change_target", False)
-    elif isinstance(captured_paths, list):
-        merged.setdefault("concrete_change_target", bool(captured_paths))
 
     capture_command = _capture_command(capture, selection)
     raw_requirements = merged.get("validation_requirements", [])

@@ -23,7 +23,7 @@ the native-environment observation comes from the coordinator. An omitted
 prerequisite remains uninspected and blocks execution readiness. These checks
 describe the current executor; they cannot certify a different sandbox's
 permissions or toolchain. See the `preflight-validation` definition in
-[operation schemas](schemas/runtime-operation-inputs-v1.schema.json).
+[operation schemas](schemas/runtime-operation-inputs.schema.json).
 
 Declare a required permission mode in the validation requirement's `features`
 as `executor-permissions=require_escalated` or `executor-permissions=use_default`.

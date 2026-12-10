@@ -40,6 +40,11 @@ Return errors that callers can distinguish from successful empty results.
 - Keep trusted objects immutable where mutation could break the invariant;
   TypeScript readonly does not freeze an object at runtime.
 
+Parse a patch, merge it with the current value, and pass the complete candidate
+through the domain parser before publication. An object spread is a shallow
+copy. Test a cross-field failure with the original object and its nested data
+still observable by another caller. See the [shared edit example](../review-graph/references/type-driven-design.md#treat-edits-as-construction).
+
 Validate before cache insertion, state publication, external effects, or persistence.
 Avoid reparsing the same trusted value in every component. Keep server authorization
 authoritative even if forms or client schemas validate the same field.

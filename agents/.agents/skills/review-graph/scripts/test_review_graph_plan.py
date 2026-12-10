@@ -10,7 +10,9 @@ from typing import Any, cast
 
 import pytest
 import review_graph_runtime as runtime
-from review_graph_bootstrap import PLANNING_SCHEMA
+from capture_scope import _scope_data
+from review_graph_bootstrap import PLANNING_SCHEMA, bootstrap_document
+from review_graph_integrity import canonical_json
 from review_graph_plan import (
     EVIDENCE_SCHEMA_VERSION,
     NATIVE_EVIDENCE_BLOCK_CLOSE,
@@ -23,7 +25,6 @@ from review_graph_plan import (
     ExecutionLedger,
     FingerprintEvidence,
     MigrationTrial,
-    NodeAcceptanceEvidence,
     PlanNode,
     RepositoryReviewProof,
     RepositoryReviewProofExpectation,
@@ -54,7 +55,6 @@ from review_graph_plan import (
     assess_completion,
     assess_evidence_bundle,
     assess_migration_trials,
-    assess_node_acceptance,
     assess_repository_classifier_floor,
     assess_repository_review_proof,
     assess_review_evidence,
@@ -83,8 +83,10 @@ from review_graph_plan import (
     validation_evidence_expectation,
     validation_execution_result_blockers,
 )
+from review_graph_provenance import worker_payload_reference
 from review_graph_schema import SchemaValidationError, require_schema_definition
 from test_support_review_graph import _captured_rust_repository, _sparse_plan, _sparse_plan_document, _worker_input_document
+from test_support_review_graph_capture import _commit_all, _init_repo
 from test_support_review_graph_evidence import _compact_independent_payload
 from test_support_review_graph_integrity import fixture_digest
 
@@ -1311,6 +1313,24 @@ def test_exhaustive_routing_rejects_review_surfaces_outside_captured_paths(dispo
     assert "rust.tests review_surface is outside captured_paths: src/outside.rs" in plan.blockers
 
 
+def test_additional_independent_node_requires_trusted_line_bounds() -> None:
+    document = _sparse_plan_document()
+    document["additional_nodes"] = [
+        {
+            "node_id": "independent-extra",
+            "skill_id": "repository-independent-review",
+            "skill_path": "$SKILLS_ROOT/repository-independent-review/SKILL.md",
+            "mode": "independent-review",
+            "priority": "correctness-invariants",
+            "required": True,
+            "coverage": [RUST_FIXTURE_PATH],
+            "change_target": f"git diff HEAD -- {RUST_FIXTURE_PATH}",
+        }
+    ]
+    with pytest.raises(ValueError, match="independent-extra lacks trusted captured_path_line_bounds"):
+        plan_from_document(document, repository_root=REPOSITORY_ROOT)
+
+
 def test_exhaustive_routing_rejects_additional_node_coverage_outside_captured_paths(rust_capture: dict[str, Any]) -> None:
     repository = Path(rust_capture["repository_root"])
     document = _exhaustive_rust_document(rust_capture)
@@ -1574,6 +1594,13 @@ def test_repository_routing_surface_migration_matrix() -> None:
         assert set(signals) == set(case["expected_surfaces"]), case["id"]
 
 
+@pytest.mark.parametrize("sequential", [True, False])
+def test_cyclic_dependencies_cannot_receive_a_deadline_guarantee(*, sequential: bool) -> None:
+    nodes = (PlanNode("A", 1, ("B",)), PlanNode("B", 1, ("A",)))
+    with pytest.raises(ValueError, match="dependency cycle"):
+        assess_time_budget(nodes, TimeBudget(10, 0, 0, sequential=sequential))
+
+
 def test_bounded_critical_path_over_deadline_runs_with_explicit_risk() -> None:
     nodes = tuple(PlanNode(f"A{index:02}", 300) for index in range(1, 20))
 
@@ -1708,6 +1735,15 @@ def _validation_requirement(requirement_id: str, *, command: str = "just ci", ev
     )
 
 
+def test_validation_requirement_edits_bind_each_command_to_its_directory() -> None:
+    original = _validation_requirement("check-source")
+    edited = replace(original, commands=("just check", "just ci"), working_directories=(".", "source"))
+    assert coalesce_validation_requirements((edited,))[0][0].working_directories == (".", "source")
+    with pytest.raises(ValueError, match="map every command"):
+        replace(original, working_directories=())
+    assert coalesce_validation_requirements((original,))[0][0].working_directories == original.working_directories
+
+
 def test_validation_isolation_root_partitions_coalescing_and_evidence_identity() -> None:
     first = replace(_validation_requirement("V01"), isolation_root="/external/validation-a")
     second = replace(_validation_requirement("V02"), isolation_root="/external/validation-b")
@@ -1720,12 +1756,9 @@ def test_validation_isolation_root_partitions_coalescing_and_evidence_identity()
 
 
 def test_isolated_validation_rejects_working_directory_outside_isolation_root() -> None:
-    requirement = replace(
-        _validation_requirement("V01"), isolation_root="/external/validation", requires_isolation=True, working_directories=("/external/unrelated",)
-    )
-
+    requirement = _validation_requirement("V01")
     with pytest.raises(ValueError, match="working directories must be absolute and under its isolation root"):
-        coalesce_validation_requirements((requirement,))
+        replace(requirement, isolation_root="/external/validation", requires_isolation=True, working_directories=("/external/unrelated",))
 
 
 def _synthesis(node_id: str = "rust-synthesis") -> WorkerNode:
@@ -1841,25 +1874,12 @@ def test_plan_rejects_missing_baseline_validation_before_dispatch() -> None:
         plan_graph((_review_requirement(1),), (_validation_requirement("V-focused"),), (_synthesis(),))
 
 
-def test_graph_document_rejects_selected_only_legacy_routing_without_fixture_escape_hatch() -> None:
-    with pytest.raises(ValueError, match="exhaustive routing_decisions"):
-        plan_from_document({"review_requirements": []})
-
-
-@pytest.mark.parametrize("allow_legacy_fixture", [1, "false"])
-def test_graph_document_rejects_non_boolean_legacy_fixture_escape_hatch(allow_legacy_fixture: object) -> None:
-    with pytest.raises(ValueError, match="allow_legacy_fixture must be a boolean"):
-        plan_from_document({"allow_legacy_fixture": allow_legacy_fixture, "review_requirements": []})
-
-
 @pytest.mark.parametrize(
     ("contents", "expected_message"),
     [
         ("{", "Expecting property name enclosed in double quotes"),
         ("[]", "input root must be a JSON object"),
-        ("{}", "graph documents require exhaustive routing_decisions"),
-        ('{"allow_legacy_fixture":true,"validation_requirements":[5]}', "validation_requirements must be a list of objects"),
-        ('{"allow_legacy_fixture":true,"additional_nodes":{}}', "additional_nodes must be a list of objects"),
+        ("{}", "schema https://openai.com/codex/review-graph/planning-input.schema.json rejected"),
     ],
 )
 def test_main_reports_malformed_input_without_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str], contents: str, expected_message: str) -> None:
@@ -1896,10 +1916,40 @@ def test_main_reports_undecodable_input_without_traceback(tmp_path: Path, capsys
     assert "Traceback" not in stderr
 
 
-def test_main_preserves_successful_plan_output(capsys: pytest.CaptureFixture[str]) -> None:
-    fixture = Path(__file__).with_name("fixtures") / "representative_rust_python_docs.json"
+@pytest.fixture
+def representative_plan_input(tmp_path: Path) -> tuple[Path, Path]:
+    """Commit the example sources and bootstrap their real capture into a planning input."""
+    template = json.loads((Path(__file__).with_name("fixtures") / "representative_rust_python_docs.json").read_bytes())
+    root = tmp_path / "repository"
+    _init_repo(root)
+    for name in template["captured_paths"]:
+        path = root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text("Fixture source\n", encoding="utf-8")
+    _commit_all(root)
+    capture = _scope_data("git", root, "baseline", None, ())
+    document = bootstrap_document(capture, template)
+    output = tmp_path / "planning.json"
+    output.write_text(json.dumps(document), encoding="utf-8")
+    return output, root
 
-    assert main(["--input", str(fixture)]) == 0
+
+@pytest.mark.parametrize(("field", "malformed"), [("validation_requirements", [5]), ("additional_nodes", {})])
+def test_main_rejects_malformed_planning_records(
+    representative_plan_input: tuple[Path, Path], capsys: pytest.CaptureFixture[str], field: str, malformed: object
+) -> None:
+    fixture, root = representative_plan_input
+    document = json.loads(fixture.read_bytes())
+    document[field] = malformed
+    fixture.write_text(json.dumps(document), encoding="utf-8")
+    assert main(["--input", str(fixture), "--repository-root", str(root)]) == 2
+    assert f"$.{field}" in capsys.readouterr().err
+
+
+def test_main_preserves_successful_plan_output(representative_plan_input: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    fixture, root = representative_plan_input
+
+    assert main(["--input", str(fixture), "--repository-root", str(root)]) == 0
 
     assert json.loads(capsys.readouterr().out)["dispatch_allowed"] is True
 
@@ -2080,15 +2130,6 @@ def test_incomplete_graph_cannot_report_completed_outcome() -> None:
     assert any("undispatched nodes remain" in blocker for blocker in result.blockers)
 
 
-def test_meaningful_skip_cannot_satisfy_an_applicable_requirement() -> None:
-    result = assess_completion(
-        replace(_complete_evidence(execution_profile="grouped", isolation_failures=()), completed_requirement_ids=(), meaningful_skip_requirement_ids=("R01",))
-    )
-
-    assert not result.feasible
-    assert any("cannot complete through meaningful skips" in blocker for blocker in result.blockers)
-
-
 def test_completion_api_has_no_caller_assertable_bundle_assessment() -> None:
     assert "repository_review_bundle" not in CompletionEvidence.__dataclass_fields__
 
@@ -2099,7 +2140,6 @@ def _complete_evidence(*, execution_profile: str, isolation_failures: tuple[str,
     return CompletionEvidence(
         required_requirement_ids=("R01",),
         completed_requirement_ids=("R01",),
-        meaningful_skip_requirement_ids=(),
         required_documentation_ids=(),
         completed_documentation_ids=(),
         required_validation_node_ids=("validation-001",),
@@ -2402,41 +2442,6 @@ def test_migration_gate_allows_a_recovered_trailing_streak() -> None:
     assert result.feasible
 
 
-def test_node_acceptance_requires_isolation_skill_reference_and_fingerprint_proof() -> None:
-    expected = ("scope", "worktree", "repository")
-    accepted = assess_node_acceptance(
-        NodeAcceptanceEvidence(
-            node_id="A01",
-            worker_created=True,
-            fresh_context=True,
-            expected_skill_path="/skills/rust-scientific-correctness/SKILL.md",
-            loaded_skill_path="/skills/rust-scientific-correctness/SKILL.md",
-            required_static_references=("/skills/rust-review-orchestrator/references/la-stack.md",),
-            loaded_static_references=("/skills/rust-review-orchestrator/references/la-stack.md",),
-            fingerprints=FingerprintEvidence(expected=expected, before=expected, after=expected),
-            report_complete=True,
-            timed_out=True,
-        )
-    )
-    rejected = assess_node_acceptance(
-        NodeAcceptanceEvidence(
-            node_id="A02",
-            worker_created=True,
-            fresh_context=False,
-            expected_skill_path="/skills/rust-test-quality/SKILL.md",
-            loaded_skill_path=None,
-            required_static_references=("/skills/rust-review-orchestrator/references/la-stack.md",),
-            loaded_static_references=(),
-            fingerprints=FingerprintEvidence(expected=expected, before=expected, after=("scope", "changed", "repository")),
-            report_complete=False,
-        )
-    )
-
-    assert accepted.feasible
-    assert not rejected.feasible
-    assert len(rejected.blockers) == 5
-
-
 def _review_evidence(*, profile: str = "grouped", execution_location: str = "coordinator") -> tuple[ReviewEvidenceExpectation, ReviewEvidence]:
     """Pair an audit expectation with matching specialist evidence for a stable source state."""
     state = ("scope", "worktree", "repository")
@@ -2474,7 +2479,6 @@ def _review_evidence(*, profile: str = "grouped", execution_location: str = "coo
         handoff_ids=(),
         raw_result_artifact_id="artifact://audit-001",
         raw_result_digest=_result_digest("review:audit-001:repository"),
-        report_complete=True,
     )
     return expectation, evidence
 
@@ -2524,16 +2528,6 @@ def test_adaptive_review_accepts_the_same_proof_from_coordinator_or_worker() -> 
     assert coordinator.satisfies_requirements
     assert worker.feasible
     assert worker.satisfies_requirements
-
-
-def test_review_evidence_v2_rejects_legacy_v1_envelopes() -> None:
-    expectation, evidence = _review_evidence()
-
-    result = assess_review_evidence(expectation, replace(evidence, schema_version=1))
-
-    assert EVIDENCE_SCHEMA_VERSION == 2
-    assert not result.feasible
-    assert "review evidence schema must be exactly 2" in result.blockers
 
 
 @pytest.mark.parametrize("schema", ["2", 2.0, True])
@@ -2602,6 +2596,30 @@ def test_independent_native_result_accepts_reconciled_completed_no_findings_and_
     assert not _review_native_result_blockers(_review_result_payload(no_findings_expectation, no_findings), no_findings_expectation, no_findings)
     assert not _review_native_result_blockers(_review_result_payload(blocked_expectation, blocked), blocked_expectation, blocked)
     assert not _review_native_result_blockers(_review_result_payload(handoff_expectation, handoff), handoff_expectation, handoff)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_blocked_independent_report_binds_file_list_to_worker_observations(*, partial: bool) -> None:
+    expectation, evidence = _independent_review_evidence(status="blocked", finding_ids=())
+    assigned = expectation.planned_paths
+    observed = assigned[:1] if partial else assigned
+    payload = _compact_independent_payload({"planned_paths": list(reversed(observed)), "adversarial_checks": [], "source_state": expectation.source_state})
+    payload.update(status="blocked", limitations=["Waiting for a worker."])
+    expectation = replace(expectation, canonical_worker_payload=payload)
+    reference = canonical_json(worker_payload_reference(payload))
+    content = _review_result_payload(expectation, evidence)
+    listed = ", ".join(assigned)
+    scope = f"- Files: {listed}"
+    content = content.replace(scope.encode(), f"{scope}\n- Worker payload reference: {reference}".encode())
+    if partial:
+        assert "native independent Files differ from the bound worker payload's inspected paths" in _review_native_result_blockers(
+            content, expectation, evidence
+        )
+        content = _review_result_payload(replace(expectation, planned_paths=observed), evidence)
+        content = content.replace(f"- Files: {observed[0]}".encode(), f"- Files: {observed[0]}\n- Worker payload reference: {reference}".encode())
+    assert not _review_native_result_blockers(content, expectation, evidence)
+    unbound = content.replace(b"- Worker payload reference:", b"- Audit input identity: {}\n- Worker payload reference:")
+    assert "native review provenance contains an unbound audit input identity" in _review_native_result_blockers(unbound, expectation, evidence)
 
 
 def test_review_and_validation_native_headers_are_exact_and_dispatch_bound() -> None:
@@ -3654,7 +3672,6 @@ def _verified_binding(expectation: RepositoryReviewProofExpectation) -> _Evidenc
                     handoff_ids=(),
                     raw_result_artifact_id=f"artifact://{node.node_id}",
                     raw_result_digest=_result_digest(evidence_id),
-                    report_complete=True,
                     predecessor_evidence_ids=review_expectation.predecessor_evidence_ids,
                 ),
             )
@@ -3702,7 +3719,6 @@ def _verified_binding(expectation: RepositoryReviewProofExpectation) -> _Evidenc
                     handoff_ids=(),
                     raw_result_artifact_id=f"artifact://reused-{ordinal:03d}",
                     raw_result_digest=_result_digest(reuse.evidence_id),
-                    report_complete=True,
                 ),
             )
         )
@@ -3859,7 +3875,6 @@ def test_exact_routed_reuse_satisfies_only_its_requirement_without_execution(cat
     completion = CompletionEvidence(
         required_requirement_ids=fixture.expectation.required_review_requirement_ids,
         completed_requirement_ids=fixture.expectation.plan.selected_review_requirements,
-        meaningful_skip_requirement_ids=(),
         required_documentation_ids=(),
         completed_documentation_ids=(),
         required_validation_node_ids=validation_nodes,
@@ -4503,19 +4518,9 @@ def test_evidence_bundle_rejects_validation_native_semantic_adversaries() -> Non
         assert any("native validation result" in blocker or "native result" in blocker for blocker in result.blockers)
 
 
-def test_native_artifact_structure_not_report_complete_boolean_proves_completeness() -> None:
-    fixture = _evidence_bundle_fixture()
-    review_records = tuple(
-        (record_expectation, replace(evidence, report_complete=False))
-        if evidence.evidence_id == "review:audit-001:repository"
-        else (record_expectation, evidence)
-        for record_expectation, evidence in fixture.review_records
-    )
-    fixture = _bind_artifacts(fixture.expectation, fixture.proof, review_records, fixture.validation_records)
-
-    result = fixture.assess()
-
-    assert result.feasible
+def test_native_artifact_completeness_requires_no_caller_assertion() -> None:
+    assert "report_complete" not in ReviewEvidence.__dataclass_fields__
+    assert _evidence_bundle_fixture().assess().feasible
 
 
 @pytest.mark.parametrize(
@@ -4646,9 +4651,9 @@ def test_validation_proof_mappings_reject_mismatched_empty_and_swapped_ownership
     assert sum("validation proof requirement is not owned" in blocker for blocker in swapped.blockers) == 4
 
 
-def test_representative_rust_python_docs_fixture_stays_within_budget() -> None:
-    fixture = Path(__file__).with_name("fixtures") / "representative_rust_python_docs.json"
-    plan = plan_from_document(json.loads(fixture.read_text(encoding="utf-8")))
+def test_representative_rust_python_docs_fixture_stays_within_budget(representative_plan_input: tuple[Path, Path]) -> None:
+    fixture, root = representative_plan_input
+    plan = plan_from_document(json.loads(fixture.read_bytes()), repository_root=root)
 
     assert plan.dispatch_allowed
     assert plan.execution_profile == "grouped"
@@ -4660,7 +4665,7 @@ def test_representative_rust_python_docs_fixture_stays_within_budget() -> None:
     order = [node.node_id for node in plan.actual_worker_nodes]
     assert order.index("validation-001") < order.index("rust-synthesis")
     assert order.index("validation-002") < order.index("python-synthesis")
-    assert any("la-stack.md" in reference for item in json.loads(fixture.read_text())["review_requirements"] for reference in item["static_references"])
+    assert any("la-stack.md" in reference for node in plan.actual_worker_nodes for reference in node.static_references)
 
 
 def test_graph_document_propagates_validation_parser_rejection(rust_capture: dict[str, Any]) -> None:

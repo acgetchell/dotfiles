@@ -1,15 +1,16 @@
 """Validate substantive independent-review evidence and render the native contract."""
 
-__lazy_modules__ = ("review_graph_git", "review_graph_schema")
+__lazy_modules__ = ("review_graph_git", "review_graph_provenance", "review_graph_schema")
 
 from pathlib import Path
 from typing import Any
 
 from review_graph_git import validate_git_dependencies
 from review_graph_integrity import canonical_json
+from review_graph_provenance import worker_payload_reference
 from review_graph_schema import require_schema, require_schema_definition
 
-SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/independent-payload-v1.schema.json"
+SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/independent-payload.schema.json"
 CHECK_LABELS = frozendict(
     {
         "fallback": "fallback absence and failure",
@@ -61,7 +62,7 @@ def _evidence_blockers(payload: dict[str, Any], dispatch: dict[str, Any]) -> lis
     return blockers
 
 
-def render_independent_payload(payload: dict[str, Any], dispatch: dict[str, Any]) -> bytes:
+def render_independent_payload(payload: dict[str, Any], dispatch: dict[str, Any], *, section_limit: int | None = None) -> bytes:
     """Render supplied judgments only; neither infer missing checks nor repair evidence."""
     require_schema(payload, SCHEMA)
     validate_git_dependencies(payload)
@@ -96,6 +97,12 @@ def render_independent_payload(payload: dict[str, Any], dispatch: dict[str, Any]
         key = check["check_id"]
         evidence.extend((f"- Inspected: {CHECK_LABELS[key]}", f"  - Evidence: {check['evidence']}", f"  - Files: {', '.join(check['inspected_paths'])}"))
     evidence.append("- Canonical worker payload: " + canonical_json(payload))
+    if section_limit is not None and len("\n".join(evidence).encode()) > section_limit:
+        scope += "\n- Worker payload reference: " + canonical_json(worker_payload_reference(payload))
+        evidence.pop()
+        # Per-check path inventories can exceed the limit even without the canonical JSON.
+        if len("\n".join(evidence).encode()) > section_limit:
+            evidence = [line for line in evidence if not line.startswith("  - Files: ")]
     handoffs = (
         "\n".join(
             "\n".join(

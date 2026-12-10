@@ -76,8 +76,7 @@ run from the reviewed repository:
 
 The operation requires compiled partial evidence, a content-bound capture equal
 to the original source state, unchanged instructions and dependencies, and
-quiescent execution. It also accepts an older `completed` payload with truthful
-scope limitations. It rejects uncompiled blocks, source changes, overlapping
+quiescent execution. It rejects uncompiled blocks, source changes, overlapping
 classifications, missing omission reasons and stopped runs. If the frozen
 runtime predates this operation, use an updated runtime with the original
 lifecycle, captures and frozen skill paths; never edit the old snapshot or plan.

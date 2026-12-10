@@ -13,7 +13,7 @@ remain blockers. Do not change correct dates merely to match resolver metadata.
 Keep the exit-1 validator and its original JSON artifact intact. Add
 `scholarly_doi_resolution` to its synthesis `validation_reconciliation` row,
 retaining `result: "failed"`. Follow the
-[synthesis schema](schemas/synthesis-payload-v1.schema.json). Each failed
+[synthesis schema](schemas/synthesis-payload.schema.json). Each failed
 execution needs exactly one check; each year-only DOI/line occurrence needs
 exactly one disposition. A check has this shape:
 
@@ -83,16 +83,9 @@ and a verbatim `excerpt` pairing the complete DOI
 with the exact IEEE designation and edition. Obtain this record independently
 of the local bibliography. A missing cross-reference leaves the occurrence open.
 
-New checker JSON retains the Markdown bytes. `compile-node` binds them to the
-validator's source capture and retains the capture in metadata. For a historical
-report, a check may instead supply `source_evidence` with `capture_path`,
-`capture_digest`, `bibliography_path`, and `bibliography_digest`. Use the already
-retained capture and original bibliography bytes; the verifier checks both
-digests, the capture's source-state triple, and the captured regular-file identity.
-The old checker's exact year-only message is eligible when title/author scores
-also pass. Missing retained evidence cannot be reconstructed from today's file
-or filled in by altering the original report. This path needs no repeated DOI
-check when the historical evidence is sufficient.
+The `doi-report-v2` capture table retains the Markdown bytes. Compilation binds
+those bytes to the source capture. Reconciliation reads the structured
+`mismatched_fields` and checks the reported years against the captured text.
 
 For mixed scholarly/software failures, plan canonical CFF checking initially.
 If a follow-up is needed, use the existing

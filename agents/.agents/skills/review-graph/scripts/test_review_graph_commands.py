@@ -113,7 +113,7 @@ def test_altered_payload_and_native_commands_fail_identity_checks(tmp_path: Path
     assert any("exact dispatched commands" in blocker or "ordered dispatch prefix" in blocker for blocker in blockers)
 
 
-def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     document, dispatches, entry = _command_fixture(tmp_path, ("true", "printf first\ntrue", " true "))
     payload = _execution_payload(entry, "passed", 0, "0.125s")
     execution = payload["executions"][0]
@@ -148,21 +148,10 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
         str(output),
     ]
 
-    def legacy_field(command: object) -> tuple[str, str]:
-        """Render the command as a legacy text field to exercise recovery of an older saved result."""
-        return "Command", runtime._required_text({"command": command}, "command")
-
     def forbid_execution(*args: object, **kwargs: object) -> None:
         pytest.fail("Saved validation evidence must compile without executing commands")
 
     monkeypatch.setattr(runtime, "run_command_bytes", forbid_execution)
-    with monkeypatch.context() as patch:
-        patch.setattr(runtime, "validation_command_field", legacy_field)
-        assert runtime.main(arguments) == 2
-    assert "command must be nonblank text without a line feed" in capsys.readouterr().err
-    assert not journal.exists()
-    assert not Path(entry["artifact_path"]).exists()
-
     assert runtime.main(arguments) == 0
     result = json.loads(output.read_bytes())
     assert result["journal_event"]["status"] == "accepted"

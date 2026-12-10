@@ -56,7 +56,7 @@ def test_frozen_validator_handoffs_release_source_review_without_metadata_ci_rep
     receipt_bytes = receipt_path.read_bytes()
     timing = json.loads(receipt_bytes.splitlines()[-1])
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "status": "passed",
         "limitations": [],
         "git_dependencies": [],
@@ -250,7 +250,7 @@ def test_frozen_audit_repair_reuse_and_range_read_commit_continuation(tmp_path: 
     independent = next(entry for entry in result["dispatch_set"]["dispatches"] if entry["dispatch"]["mode"] == "independent-review")
     dispatch = independent["dispatch"]
     comparison = shlex.split(dispatch["change_target"])
-    assert comparison[2] == bundle["capture"]["head"]
+    assert comparison[comparison.index("diff") + 1] == bundle["capture"]["head"]
     assert comparison[comparison.index("--") + 1 :] == current["captured_scope_paths"]
     # The original immutable plan/dispatch continues to advertise only its old scope.
     assert "extra.txt" not in bundle["planning_input"]["change_target"]

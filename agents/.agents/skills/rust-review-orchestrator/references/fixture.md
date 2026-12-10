@@ -6,11 +6,8 @@ Run from the dotfiles checkout:
 just rust-review-fixture
 ```
 
-This reads the immutable issue #84 baseline
-`fa7231d431db9d6207bed98be0e719d085a700bf` through `git show`; it never checks out
-or changes Git state. Output goes to a fresh temporary directory. The baseline
-must exist locally; supply another locally available revision as the recipe's
-argument only for an intentionally different comparison.
+The recipe reads the current checkout's skill files and writes the report and
+fixture artifacts to a fresh temporary directory.
 
 The tests and callback probe build explicitly for rustc's host target because
 they execute locally, overriding Cargo target defaults. The library path comes
@@ -33,26 +30,15 @@ documentation and justfile as part of the trial.
 `report.json` records the exact 14 selected skills from #84, seven explicit
 skips, each body/reference path, SHA-256, byte length, loaded/reused status,
 source fingerprint, compiler host/version, command, profile, feature set,
-validation result, and deterministic downstream probe output. The original
-selected bodies total 106,848 bytes; this excludes the parent and references.
+validation result, and deterministic downstream probe output.
 `handoff.json` contains only source, selection, and initial validation evidence
 for a blinded behavioral review; it omits the callback probe and its result.
 
-The harness reads and writes the full selected instructions into `before/` and
-`after/`. It includes the parent and routing reference, applicable tooling,
-numeric-refinement and benchmark references, and the old tooling standalone reference
-required by its unqualified direct-invocation rule. The new parent contract is
-included only after the change. This is controlled execution of an explicit
-reference selection, not an automatic trace of arbitrary agent behavior.
-
-It measures a first pass and one deliberately unchanged revisit. Legacy loading
-replays full bodies; execution-v1 reuses the receipt. Unique content is counted
-by path and digest, and repeated emitted content is counted separately. Source
-and probe bytes are separate inventory fields; repeated compiler or model source
-reads are not measured. File hashing and executable helper code
-are not counted as model instruction reads. No token, latency, or general review
-quality inference follows from these bytes. The revisit is an explicit fixture
-scenario, not a claim that every historical review reread every file.
+The harness writes the delivered instructions to `instructions/`. It reads
+the orchestrator, routing and execution references, and the selected specialists'
+bodies and references. It then revisits the same paths with the same receipt.
+The `instructions` field in `report.json` counts first loads and rereads by
+path and digest. The source and probe inventories count their bytes separately.
 
 The `resumable_delivery` section replays the six specialist bodies from the
 oversized load in #298. It cuts off an offered response after the first file
@@ -86,9 +72,9 @@ the narrow correction to a temporary copy and proves all eight counts become
 zero while the transition/boundary tests still pass. Do not "fix" the stored
 counterexample; it is deliberate review input.
 
-For a behavioral comparison, give independent reviewers the same source,
-selection/skips, and initial transition-validation receipt, with either the
-baseline or current instruction tree. Withhold callback expectations, probe,
+For a behavioral review, give independent reviewers the same source,
+selection/skips, initial transition-validation receipt, and current skill files.
+Withhold callback expectations, probe,
 measurement report, and the other reviewer's findings. Require source references,
 new deterministic evidence, explicit no-finding rows, validation reuse, and one
 final synthesis. Compare actual findings; a smaller instruction artifact alone

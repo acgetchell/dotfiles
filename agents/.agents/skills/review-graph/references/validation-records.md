@@ -1,9 +1,11 @@
 # Validation Record Handoffs
 
-Validation payloads and normalized records explicitly identify version 3.
-Payload v1/v2 readers and handwritten commit `local_validation` declarations are
+Validation payloads and normalized records explicitly identify version 4.
+Payload v1–v3 readers and handwritten commit `local_validation` declarations are
 retired. Incoming evidence uses the immutable `VerifiedValidationRecord` variant
 from the same evidence loader used by scheduling, journal admission and reports.
+Encode exit codes as JSON integers and absent exit codes or durations as JSON
+null. Start a fresh run for evidence produced with an earlier payload version.
 
 `load_validation_record(metadata_path=..., artifact_path=...)` exposes the typed
 boundary. `validation_applicability(record, target=..., current_unit=...)`

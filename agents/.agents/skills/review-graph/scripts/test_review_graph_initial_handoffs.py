@@ -370,6 +370,23 @@ def test_frozen_uv_runner_supplies_writable_cache_for_capture_and_publication(tm
     assert not Path(launch["receipt_path"]).exists()
 
 
+def test_captured_runner_owns_its_arguments_environment_and_file_selection(tmp_path: Path) -> None:
+    prerequisite = tmp_path / "runner input"
+    prerequisite.write_bytes(b"original")
+    argv = [sys.executable]
+    environment: dict[str, str] = {}
+    files = [str(prerequisite)]
+    context = capture_execution_context({"argv": argv, "working_directory": str(tmp_path), "environment": environment, "identity_files": files}, tmp_path)
+    argv.append("-B")
+    environment["RUNNER_SETTING"] = "changed"
+    files.clear()
+    assert command_prefix(context) == [sys.executable]
+    assert context["identity_files"] == [str(prerequisite)]
+    prerequisite.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="prerequisite identity changed"):
+        command_prefix(context)
+
+
 def test_runner_rejects_interpreter_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, stdout='{"path":"different"}'))
     with pytest.raises(ValueError, match="different interpreter"):

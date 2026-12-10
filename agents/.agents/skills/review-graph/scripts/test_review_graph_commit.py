@@ -239,7 +239,7 @@ def test_commit_handoff_preserves_evidence_and_finalizes_exact_commit(  # noqa: 
         runtime.finalize_proof({**lifecycle, "sources": list(sources.values())})
 
 
-@pytest.mark.parametrize("damage", ["authorization", "content", "mode", "new-path", "live-drift", "execution", "comparison", "native-sha"])
+@pytest.mark.parametrize("damage", ["authorization", "content", "mode", "new-path", "live-drift", "comparison", "native-sha"])
 def test_handoff_rejects_unproved_transition(tmp_path: Path, damage: str) -> None:
     request, _entries, _sources = _commit_fixture(tmp_path)
     repository = Path(request["new_capture"]["repository_root"])
@@ -258,13 +258,11 @@ def test_handoff_rejects_unproved_transition(tmp_path: Path, damage: str) -> Non
         next(iter(request["native_ci"].values()))["commands"] = [f"native-ci --commit {request['new_capture']['head']}"]
     elif damage == "live-drift":
         (repository / "tool.py").write_text("uncommitted drift\n")
-    elif damage == "execution":
-        request["local_validation"] = {}
     elif damage == "comparison":
         next(iter(request["independent_reviews"].values()))["comparison_commit"] = request["new_capture"]["head"]
     else:
         next(iter(request["native_ci"].values()))["commands"] = [f"native-ci --commit {request['previous_capture']['head']}"]
-    with pytest.raises(ValueError, match=r"handoff|reuse|replacement|local_validation"):
+    with pytest.raises(ValueError, match=r"handoff|reuse|replacement"):
         runtime.resume_after_authorized_commit(request)
     assert not Path(request["artifact_store"]).exists()
 

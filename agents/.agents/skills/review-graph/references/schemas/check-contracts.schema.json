@@ -1,7 +1,9 @@
 {
-  "$id": "https://openai.com/codex/review-graph/check-contracts-v1.schema.json",
+  "$id": "https://openai.com/codex/review-graph/check-contracts.schema.json",
+  "title": "Repository validation check contracts",
+  "x-format-version": 1,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Repository Validation Check Contracts v1",
+
   "type": "object",
   "additionalProperties": false,
   "required": [

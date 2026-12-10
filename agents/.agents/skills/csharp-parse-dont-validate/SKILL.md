@@ -38,8 +38,12 @@ the domain. Check serializer/model-binder paths, not only normal constructors.
 ## Preserve the invariant
 
 Do not expose setters or mutable collections that invalidate a constructed value.
-Remember that record with-expressions and ORM materialization can bypass intended
-factory paths. EF configurations, migrations, unique indexes, and relational tests
+Parse an edit DTO and use the factory to construct a replacement from the
+edited and retained fields. Record `with` expressions and ORM materialization
+can bypass factory checks. Test a valid edit and a cross-field rejection with
+the original record and persisted state intact. See the
+[shared edit example](../review-graph/references/type-driven-design.md#treat-edits-as-construction).
+EF configurations, migrations, unique indexes, and relational tests
 must agree with the domain contract.
 
 Keep raw HTTP query strings, Graph/OData links, and configuration values out of

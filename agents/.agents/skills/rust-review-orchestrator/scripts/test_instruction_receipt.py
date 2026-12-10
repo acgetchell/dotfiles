@@ -4,12 +4,13 @@ import json
 import re
 import subprocess
 import sys
+from dataclasses import FrozenInstanceError, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from instruction_receipt import deliver_instructions, digest
+from instruction_receipt import AwaitingAcknowledgement, CompletePass, FileProgress, LedgerIdentity, PassReceipt, acknowledge, deliver_instructions, save_ledger
 
 if TYPE_CHECKING:
     from instruction_receipt import Receipt
@@ -18,8 +19,9 @@ SCOPE = "repository:changed-files"
 
 
 def receive(  # noqa: PLR0913 - vary each receipt identity in the fixture
-    root: Path, paths: list[str], ledger: dict[str, Any], *, context: str = "live", scope: str = SCOPE, skill_id: str = "api"
+    root: Path, paths: list[str], ledger: dict[str, Any] | None, *, context: str = "live", scope: str = SCOPE, skill_id: str = "api"
 ) -> tuple[bytes, dict[str, Any], Receipt]:
+    """Acknowledge every offered chunk and return the assembled bytes, updated ledger, and final receipt."""
     step = partial(deliver_instructions, root, paths, context=context, scope=scope, skill_id=skill_id)
     delivery, ledger, receipt = step(ledger)
     contents = bytearray()
@@ -29,11 +31,80 @@ def receive(  # noqa: PLR0913 - vary each receipt identity in the fixture
     return bytes(contents), ledger, receipt
 
 
+def test_ledger_identity_construction_and_replacement_share_the_invariant(tmp_path: Path) -> None:
+    identity = LedgerIdentity(str(tmp_path), "live", SCOPE)
+    assert replace(identity, context="second") == LedgerIdentity(str(tmp_path), "second", SCOPE)
+    for root in ("", "relative/path"):
+        with pytest.raises(ValueError, match="ledger identity"):
+            LedgerIdentity(root, "live", SCOPE)
+        with pytest.raises(ValueError, match="ledger identity"):
+            replace(identity, root=root)
+    with pytest.raises(FrozenInstanceError):
+        setattr(identity, "scope", "")  # noqa: B010 - exercise runtime assignment.
+    assert identity == LedgerIdentity(str(tmp_path), "live", SCOPE)
+
+
+def test_delivery_result_accepts_ordered_paths_and_keeps_tuple_unpacking(tmp_path: Path) -> None:
+    (tmp_path / "x").write_bytes(b"f")
+    step = partial(deliver_instructions, tmp_path, context="live", scope=SCOPE, skill_id="api")
+    result = step(("x",), None)
+    offer, ledger, receipt = result
+    assert result.delivery is offer
+    assert offer is not None
+    assert result.ledger is ledger
+    assert result.receipt is receipt
+    assert step(("x",), ledger, ack=offer.token).delivery is None
+    (tmp_path / "body.md").write_bytes(b"body")
+    single = step("body.md", None).delivery
+    assert single is not None
+    assert single.content == b"body"
+    invalid_chunk: Any = 4.5
+    with pytest.raises(ValueError, match="Chunk size"):
+        step(("x",), None, chunk_bytes=invalid_chunk)
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_presentation_edits_leave_saved_pass_intact(tmp_path: Path, *, complete: bool) -> None:
+    (tmp_path / "body.md").write_bytes(b"read me")
+    step = partial(deliver_instructions, tmp_path, ["body.md"], context="live", scope=SCOPE, skill_id="api")
+    offer, ledger, receipt = step(None)
+    assert offer is not None
+    if complete:
+        _, ledger, receipt = step(ledger, ack=offer.token)
+    original = json.dumps(ledger)
+    receipt["files"][0]["reread"] = True
+    receipt["files"].clear()
+    assert json.dumps(ledger) == original
+    retried, _, restored = step(ledger)
+    assert retried == (None if complete else offer)
+    assert restored["files"][0]["status"] == ("reused" if complete else "pending")
+
+
+def test_offer_replacement_and_acknowledgement_keep_the_previous_receipt() -> None:
+    item = FileProgress("body.md", "a" * 64, 12)
+    receipt = PassReceipt("owner", invalidated=False, files=(item,))
+    initial = AwaitingAcknowledgement(receipt, 0, 4, "b" * 32)
+    final = replace(initial, offered_end=12)
+    with pytest.raises(ValueError, match="chunk progress"):
+        replace(initial, offered_end=13)
+    with pytest.raises(ValueError, match="chunk progress"):
+        CompletePass(receipt)
+    with pytest.raises(ValueError, match="file inventory"):
+        replace(receipt, files=(item, item))
+    loaded: dict[str, str] = {}
+    completed = acknowledge(final, final.token, receipt.signature, loaded)
+    assert isinstance(completed, CompletePass)
+    assert completed.receipt.files[0].status == "loaded"
+    assert loaded == {item.path: item.sha256}
+    assert initial.offered_end == 4
+    assert initial.receipt.files[0].status == "pending"
+
+
 def test_unchanged_pass_reuses_bodies_and_shared_references(tmp_path: Path) -> None:
     (tmp_path / "body.md").write_bytes(b"domain checklist\n")
     (tmp_path / "common.md").write_bytes(b"shared contract\n")
     paths = ["body.md", "common.md"]
-    body, ledger, first = receive(tmp_path, paths, {})
+    body, ledger, first = receive(tmp_path, paths, None)
     assert body == b"domain checklist\nshared contract\n"
     assert [row["status"] for row in first["files"]] == ["loaded", "loaded"]
     body, ledger, reused = receive(tmp_path, paths, ledger)
@@ -45,6 +116,80 @@ def test_unchanged_pass_reuses_bodies_and_shared_references(tmp_path: Path) -> N
     assert [row["status"] for row in shared["files"]] == ["reused"]
 
 
+@pytest.mark.parametrize(("field", "bad"), [("scope", None), ("context", 42), ("root", "")])
+def test_damaged_identity_cannot_replace_receipts(tmp_path: Path, field: str, bad: object) -> None:
+    paths = ["body.md"]
+    (tmp_path / paths[0]).write_text("read this")
+    _, ledger, _ = receive(tmp_path, paths, None, skill_id="alpha")
+    _, ledger, _ = receive(tmp_path, paths, ledger, skill_id="beta")
+    if bad is None:
+        del ledger[field]
+    else:
+        ledger[field] = bad
+    path = tmp_path / "ledger.json"
+    original = json.dumps(ledger).encode()
+    path.write_bytes(original)
+    command = [
+        sys.executable,
+        str(Path(__file__).with_name("instruction_receipt.py")),
+        "--root",
+        str(tmp_path),
+        "--ledger",
+        str(path),
+        "--context",
+        "live",
+        "--scope",
+        SCOPE,
+        "--skill-id",
+        "alpha",
+        *paths,
+    ]
+    result = subprocess.run(command, capture_output=True, timeout=10, check=False)  # noqa: S603
+    assert result.returncode == 2
+    assert b"ledger identity" in result.stderr
+    assert path.read_bytes() == original
+
+
+def test_rejected_edit_to_another_pass_preserves_saved_ledger(tmp_path: Path) -> None:
+    (tmp_path / "body.md").write_bytes(b"abc")
+    _, ledger, _ = receive(tmp_path, ["body.md"], None, skill_id="alpha")
+    _, ledger, _ = receive(tmp_path, ["body.md"], ledger, skill_id="beta")
+    path = tmp_path / "ledger.json"
+    save_ledger(path, ledger)
+    original = path.read_bytes()
+    candidate = json.loads(original)
+    candidate["passes"]["beta"]["receipt"]["files"][0]["status"] = "pending"
+    with pytest.raises(ValueError, match="Invalid instruction ledger"):
+        save_ledger(path, candidate)
+    with pytest.raises(ValueError, match="Invalid instruction ledger"):
+        receive(tmp_path, ["body.md"], candidate, skill_id="alpha", scope="new scope")
+    assert json.loads(original) == ledger
+    assert path.read_bytes() == original
+
+
+def test_current_offer_resumes_and_completion_has_no_offer_fields(tmp_path: Path) -> None:
+    (tmp_path / "body").write_bytes(b"abcdefgh")
+    step = partial(deliver_instructions, tmp_path, ["body"], context="live", scope=SCOPE, skill_id="api", chunk_bytes=4)
+    first, ledger, _ = step(None)
+    assert first is not None
+    assert first.content == b"abcd"
+    saved = json.loads(json.dumps(ledger))
+    assert saved["version"] == 3
+    assert saved["passes"]["api"] == {"state": "offered", "receipt": ledger["passes"]["api"]["receipt"], "offset": 0, "offered_end": 4, "token": first.token}
+    second, ledger, _ = step(saved, ack=first.token)
+    assert second is not None
+    assert second.content == b"efgh"
+    done, ledger, receipt = step(ledger, ack=second.token)
+    assert done is None
+    assert receipt["files"][0]["status"] == "loaded"
+    assert ledger["passes"]["api"] == {"state": "complete", "receipt": receipt}
+    with pytest.raises(ValueError, match="does not match"):
+        step(ledger, ack=second.token)
+    reused, _, receipt = step(ledger)
+    assert reused is None
+    assert receipt["files"][0]["status"] == "reused"
+
+
 def test_nested_discovery_extends_completed_view_without_replay(tmp_path: Path) -> None:
     paths = ["parser/SKILL.md", "parser/modeling.md", "shared/numeric.md"]
     contents = [b"Read modeling.md", b"Read ../shared/numeric.md", b"numeric rules\n" * 1000]
@@ -52,13 +197,13 @@ def test_nested_discovery_extends_completed_view_without_replay(tmp_path: Path) 
         path = tmp_path / name
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(content)
-    ledger = {}
+    ledger: dict[str, Any] | None = None
     for count, content in enumerate(contents, start=1):
         delivered, ledger, receipt = receive(tmp_path, paths[:count], ledger)
         assert delivered == content
         assert [row["status"] for row in receipt["files"]] == ["reused"] * (count - 1) + ["loaded"]
         assert receipt["invalidated"] == (count > 1)
-        _, _, complete = receive(tmp_path, paths[:count], {})
+        _, _, complete = receive(tmp_path, paths[:count], None)
         assert receipt["signature"] == complete["signature"]
 
 
@@ -67,7 +212,7 @@ def test_unacknowledged_chunk_cannot_complete_an_expanded_view(tmp_path: Path) -
     for name in paths:
         (tmp_path / name).write_bytes(name.encode())
     step = partial(deliver_instructions, tmp_path, context="live", scope=SCOPE, skill_id="api", chunk_bytes=4)
-    first, ledger, _ = step(paths[:1], {})
+    first, ledger, _ = step(paths[:1], None)
     assert first is not None
     interrupted, ledger, _ = step(paths[:1], ledger, ack=first.token)
     assert interrupted is not None
@@ -83,7 +228,7 @@ def test_expansion_rejects_an_inconsistent_saved_prefix(tmp_path: Path, field: s
     paths = ["body.md", "extra.md"]
     for name in paths:
         (tmp_path / name).write_bytes(name.encode())
-    _, ledger, _ = receive(tmp_path, paths[:1], {})
+    _, ledger, _ = receive(tmp_path, paths[:1], None)
     ledger["passes"]["api"]["receipt"]["files"][0][field] = invalid
     with pytest.raises(ValueError, match="Invalid instruction ledger file inventory"):
         receive(tmp_path, paths, ledger)
@@ -94,7 +239,7 @@ def test_required_changes_force_complete_pass_reload(tmp_path: Path, change: str
     paths = ["body.md", "reference.md"]
     for name in paths:
         (tmp_path / name).write_bytes(name.encode())
-    _, ledger, original = receive(tmp_path, paths, {})
+    _, ledger, original = receive(tmp_path, paths, None)
     context, scope = "live", SCOPE
     if change in {"body", "reference"}:
         (tmp_path / f"{change}.md").write_bytes(b"changed contract")
@@ -122,7 +267,7 @@ def test_changed_reference_rejects_an_unacknowledged_offer(tmp_path: Path) -> No
     reference = tmp_path / "reference.md"
     reference.write_bytes(b"old reference\n")
     step = partial(deliver_instructions, tmp_path, paths, context="live", scope=SCOPE, skill_id="api")
-    body, ledger, _ = step({})
+    body, ledger, _ = step(None)
     assert body is not None
     pending, ledger, _ = step(ledger, ack=body.token)
     assert pending is not None
@@ -136,7 +281,9 @@ def test_changed_reference_rejects_an_unacknowledged_offer(tmp_path: Path) -> No
 
 
 def test_missing_or_outside_reference_fails_before_recording(tmp_path: Path) -> None:
-    ledger: dict[str, Any] = {}
+    (tmp_path / "body.md").write_bytes(b"loaded")
+    _, ledger, _ = receive(tmp_path, ["body.md"], None)
+    original = json.dumps(ledger)
     step = partial(deliver_instructions, context="live", scope=SCOPE, skill_id="api")
     with pytest.raises(FileNotFoundError):
         step(tmp_path, ["missing.md"], ledger)
@@ -144,25 +291,14 @@ def test_missing_or_outside_reference_fails_before_recording(tmp_path: Path) -> 
     (tmp_path / "outside.md").write_bytes(b"outside")
     with pytest.raises(ValueError, match="inside"):
         step(tmp_path / "nested", ["../outside.md"], ledger)
-    assert ledger == {}
-
-
-def test_old_ledger_cannot_supply_an_acknowledged_receipt(tmp_path: Path) -> None:
-    payload = b"unacknowledged checklist\n"
-    (tmp_path / "body.md").write_bytes(payload)
-    ledger = {"version": 1, "root": str(tmp_path.resolve()), "context": "live", "scope": SCOPE, "passes": {}, "loaded": {"body.md": digest(payload)}}
-    delivery, ledger, receipt = deliver_instructions(tmp_path, ["body.md"], ledger, context="live", scope=SCOPE, skill_id="api")
-    assert delivery is not None
-    assert delivery.content == payload
-    assert ledger["loaded"] == {}
-    assert receipt["files"][0]["status"] == "pending"
+    assert json.dumps(ledger) == original
 
 
 @pytest.mark.parametrize("damage", ["unknown-status", "missing-file", "completed-with-offer", "out-of-range", "split-start", "split-end", "invalid-token"])
 def test_invalid_saved_progress_is_rejected_on_retry_and_ack(tmp_path: Path, damage: str) -> None:
     (tmp_path / "body.md").write_bytes("one🦀two".encode())
     step = partial(deliver_instructions, tmp_path, ["body.md"], context="live", scope=SCOPE, skill_id="api", chunk_bytes=4)
-    offered, ledger, _ = step({})
+    offered, ledger, _ = step(None)
     assert offered is not None
     state = ledger["passes"]["api"]
     match damage:
@@ -188,7 +324,7 @@ def test_invalid_saved_progress_is_rejected_on_retry_and_ack(tmp_path: Path, dam
 def test_smaller_retry_replaces_only_the_unacknowledged_offer(tmp_path: Path) -> None:
     (tmp_path / "body.md").write_bytes(b"firstsecondthird")
     step = partial(deliver_instructions, tmp_path, ["body.md"], context="live", scope=SCOPE, skill_id="api")
-    first, ledger, _ = step({}, chunk_bytes=5)
+    first, ledger, _ = step(None, chunk_bytes=5)
     assert first is not None
     large, ledger, _ = step(ledger, ack=first.token)
     assert large is not None

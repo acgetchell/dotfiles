@@ -22,10 +22,10 @@ from review_graph_results import read_json_object
 from review_graph_schema import require_schema, require_schema_definition
 
 REFERENCE_ROOT = Path(__file__).resolve().parents[1] / "references"
-STARTER_SCHEMA = REFERENCE_ROOT / "schemas" / "bootstrap-starter-v1.schema.json"
+STARTER_SCHEMA = REFERENCE_ROOT / "schemas" / "bootstrap-starter.schema.json"
 STARTER_EXAMPLE = REFERENCE_ROOT / "bootstrap-starter-v1.json"
 RELEASE_EXAMPLE = REFERENCE_ROOT / "baseline-release-starter-v1.json"
-RUNTIME_SCHEMA = REFERENCE_ROOT / "schemas" / "runtime-operation-inputs-v1.schema.json"
+RUNTIME_SCHEMA = REFERENCE_ROOT / "schemas" / "runtime-operation-inputs.schema.json"
 
 
 def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[str, Any]:

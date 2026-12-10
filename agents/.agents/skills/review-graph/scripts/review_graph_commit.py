@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 def verify_commit_transition(transition: CommitHandoffTransition) -> None:
     """Replay path, boundary, authorization, and retained-history identities."""
     proof = transition.commit_handoff
-    schema = Path(__file__).resolve().parents[1] / "references" / "schemas" / "runtime-operation-inputs-v1.schema.json"
+    schema = Path(__file__).resolve().parents[1] / "references" / "schemas" / "runtime-operation-inputs.schema.json"
     require_schema_definition(proof, schema, "commitHandoff")
     verify_commit_identity(transition)
     retained = {}
@@ -189,9 +189,6 @@ def reconciliation_policy(
 ) -> dict[str, Any]:
     """Bind explicit execution/comparison declarations to accepted evidence identities."""
     preserved: dict[str, Any] = {}
-    if "local_validation" in document:
-        msg = "legacy local_validation declarations are retired; validation reuse derives from verified version 3 records and repository contracts"
-        raise ValueError(msg)
     # Validation applicability is evaluated by the runtime's typed record API.
     # The resulting binding preserves history without rewriting execution IDs.
     for node_id, trusted in records.items():

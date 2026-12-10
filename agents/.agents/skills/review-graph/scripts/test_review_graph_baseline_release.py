@@ -357,6 +357,23 @@ def test_verification_followup_rejects_substituted_repair_origin_types(tmp_path:
             verify_followup_origin(document, {"reason": "Recheck the affected scientific expression.", "previous_repair": reference})
 
 
+def _assert_cyclic_evidence_rejected(source: dict[str, Any], proof_path: Path) -> None:
+    """Exercise the cycle guard with a digest-bound proof, then restore the accepted evidence."""
+    metadata_path = Path(source["metadata_path"])
+    original_metadata = metadata_path.read_bytes()
+    cyclic = json.loads(original_metadata)
+    cyclic_context = deepcopy(runtime._coverage_proof(cyclic["expectation"]["coverage_reuse"]))
+    cyclic_context["metadata_path"] = str(metadata_path)
+    proof = runtime.canonical_json(cyclic_context).encode()
+    proof_path.write_bytes(proof)
+    cyclic["expectation"]["coverage_reuse"] = runtime.coverage_execution_view(cyclic_context, {"path": str(proof_path), "digest": digest_bytes(proof)})
+    metadata_path.write_text(json.dumps(cyclic))
+    with pytest.raises(ValueError, match="cyclic audit evidence"):
+        runtime._load_evidence_source(source, require_normalized=True)
+    metadata_path.write_bytes(original_metadata)
+    assert runtime._load_evidence_source(source, require_normalized=True).to_document() is not None
+
+
 def test_verification_followup_keeps_batch_and_rejects_repeated_or_expanded_work(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Corrupt and restore earlier evidence, then check that only one follow-up can cover the remaining paths."""
     request, result, _metrics = _repair(tmp_path, capsys)
@@ -383,19 +400,7 @@ def test_verification_followup_keeps_batch_and_rejects_repeated_or_expanded_work
         ],
     }
     source = _accept(lifecycle, scientific, payload)
-    # Malformed legacy inline metadata must fail before recursive proof loading
-    # can loop; restoring identical bytes leaves the accepted evidence usable.
-    metadata_path = Path(source["metadata_path"])
-    original_metadata = metadata_path.read_bytes()
-    cyclic = json.loads(original_metadata)
-    cyclic_context = deepcopy(runtime._coverage_proof(cyclic["expectation"]["coverage_reuse"]))
-    cyclic_context["metadata_path"] = str(metadata_path)
-    cyclic["expectation"]["coverage_reuse"] = cyclic_context
-    metadata_path.write_text(json.dumps(cyclic))
-    with pytest.raises(ValueError, match="cyclic audit evidence"):
-        runtime._load_evidence_source(source, require_normalized=True)
-    metadata_path.write_bytes(original_metadata)
-    assert runtime._load_evidence_source(source, require_normalized=True).to_document() is not None
+    _assert_cyclic_evidence_rejected(source, tmp_path / "cycle-proof.json")
     followup = {
         "previous_repair": {"path": str(previous_path), "digest": digest_bytes(previous_path.read_bytes())},
         "finding_evidence_id": scientific["dispatch"]["evidence_id"],

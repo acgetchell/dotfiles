@@ -1,7 +1,6 @@
 # Review Graph Node Contract
 
-This documents the compiled native compatibility artifact and legacy direct
-node format. New runtime workers return the compact `ReviewPayload` from
+This documents the compiled native review artifact. Runtime workers return the compact `ReviewPayload` from
 `runtime-contract.md`; `review_graph_runtime.py` renders and verifies the native
 artifact below. Workers do not read this file.
 
@@ -353,8 +352,7 @@ unaccepted evidence in the resume manifest.
 Do not upgrade an incomplete result to success during synthesis.
 
 After native acceptance, persist the complete result, compute its artifact
-digest, construct `ReviewEvidence`, and run `assess_review_evidence`. Preserve
-`report_complete` only as compatibility metadata; the final bundle derives
+digest, construct `ReviewEvidence`, and run `assess_review_evidence`. The final bundle derives
 completeness from the exact heading set and parsed Machine Evidence block.
 Native acceptance without an accepted evidence envelope does not satisfy a
 requirement.

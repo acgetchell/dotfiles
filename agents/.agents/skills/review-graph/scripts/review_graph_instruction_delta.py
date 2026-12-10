@@ -98,12 +98,13 @@ def effective_units(context: dict[str, Any]) -> list[dict[str, Any]]:
     if any(item["disposition"] != "source-independent" for item in context.get("validation_reassessments", [])):
         return [resolved_unit(unit, "recheck") for unit in context["units"]]
     decisions = {item["unit_id"]: item for item in context.get("instruction_reconciliations", [])}
-    return [
-        resolved_unit(unit, "reused" if decisions.get(unit["unit_id"], {}).get("disposition") == "unchanged" else "recheck")
-        if unit["disposition"] == "instruction-review"
-        else unit
-        for unit in context["units"]
-    ]
+    units = []
+    for unit in context["units"]:
+        if unit["disposition"] == "instruction-review":
+            decision = decisions.get(unit["unit_id"], {})
+            unit = resolved_unit(unit, "reused" if decision.get("disposition") == "unchanged" else "recheck")
+        units.append(unit)
+    return units
 
 
 def _check_judgment(judgment: dict[str, Any], unit: dict[str, Any], payload: dict[str, Any]) -> None:

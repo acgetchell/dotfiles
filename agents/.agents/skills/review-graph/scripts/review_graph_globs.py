@@ -34,7 +34,10 @@ def _characters_overlap(left: str, right: str) -> bool:
     boundaries = {0, 1, 0x10FFFF}
     for character in left + right:
         boundaries.update(value for value in (ord(character) - 1, ord(character), ord(character) + 1) if 0 <= value <= 0x10FFFF)
-    return any(chr(value) not in {"/", "\0"} and all(pattern == "*" or fnmatchcase(chr(value), pattern) for pattern in (left, right)) for value in boundaries)
+    for character in map(chr, boundaries):
+        if character not in {"/", "\0"} and all(pattern == "*" or fnmatchcase(character, pattern) for pattern in (left, right)):
+            return True
+    return False
 
 
 @lru_cache(maxsize=4096)

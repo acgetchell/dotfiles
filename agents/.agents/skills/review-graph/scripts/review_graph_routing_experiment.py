@@ -9,8 +9,10 @@ import sys
 import tempfile
 import time
 from copy import deepcopy
+from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, override
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -45,8 +47,16 @@ class NoRedirect(HTTPRedirectHandler):
         """Reject redirects, including same-host ones, for this fixed API."""
 
 
-def _paths(scope: dict[str, Any]) -> list[str]:
-    """Validate the bounded scope and return its unique normalized source paths in input order."""
+@dataclass(frozen=True, slots=True)
+class _Scope:
+    """Ordered experiment paths and the caller's declaration of completeness."""
+
+    paths: tuple[str, ...]
+    complete: bool
+
+
+def _parse_scope(scope: object) -> _Scope:
+    """Parse the ordered source paths and require an explicit completeness flag for every input."""
     if not isinstance(scope, dict):
         msg = "scope must be an object"
         raise TypeError(msg)
@@ -76,7 +86,7 @@ def _paths(scope: dict[str, Any]) -> list[str]:
     if len(json.dumps(scope, ensure_ascii=False).encode()) > MAX_STATE_BYTES:
         msg = "scope exceeds the pilot size limit; split it explicitly without truncating context"
         raise ValueError(msg)
-    return paths
+    return _Scope(tuple(paths), scope["complete"] and all(file["complete"] for file in files))
 
 
 def candidates() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -134,7 +144,7 @@ def prepare(case: dict[str, Any], *, plan: dict[str, Any] | None = None) -> dict
     """Freeze the same source and catalog for both methods; keep answers out of API input."""
     case = deepcopy(case)
     scope = case["scope"]
-    paths = _paths(scope)
+    paths = _parse_scope(scope).paths
     leaves, protected = candidates()
     ids = {entry["catalog_id"] for entry in leaves}
     baseline = baseline_from_plan(plan, ids) if plan is not None else case.get("baseline", {"method": "unavailable", "decisions": {}})
@@ -332,26 +342,47 @@ def _quality(expected: dict[str, bool | None], decisions: dict[str, bool | None]
     }
 
 
-def evidence_status(packet: dict[str, Any], result: dict[str, Any]) -> str:
+@dataclass(frozen=True, slots=True)
+class _CompleteEvidence:
+    """Verified catalog probabilities available for threshold comparisons."""
+
+    probabilities: MappingProxyType[str, float]
+
+
+@dataclass(frozen=True, slots=True)
+class _UnavailableEvidence:
+    """The reason routing probabilities cannot support a selection."""
+
+    reason: str
+
+
+def _routing_evidence(packet: dict[str, Any], result: dict[str, Any]) -> _CompleteEvidence | _UnavailableEvidence:
     """Gate all selections, including sweeps, on complete and correctly bound evidence."""
+    scope = _parse_scope(packet["request"]["state"])
     if result.get("status") != "succeeded":
         failure = str(result.get("error", result.get("status", "not-run")))
-        return "invalid-response" if failure == "complete" else failure
+        return _UnavailableEvidence("invalid-response" if failure == "complete" else failure)
     if (
         result.get("request_digest") != packet["request_digest"]
         or digest(packet["request"]) != packet["request_digest"]
         or result.get("response_model") != packet["request"]["model"]
         or packet["request"]["model"] != MODEL
     ):
-        return "stale-response-or-model"
-    if not packet["request"]["state"]["complete"] or not all(f["complete"] for f in packet["request"]["state"]["files"]):
-        return "insufficient-evidence"
+        return _UnavailableEvidence("stale-response-or-model")
+    if not scope.complete:
+        return _UnavailableEvidence("insufficient-evidence")
     probabilities = result.get("probabilities", {})
     if isinstance(probabilities, dict) and set(probabilities) != set(packet["request"]["questions"]):
-        return "partial-response"
+        return _UnavailableEvidence("partial-response")
     if not isinstance(probabilities, dict) or any(type(p) not in {int, float} or not 0 <= p <= 1 for p in probabilities.values()):
-        return "invalid-response"
-    return "complete"
+        return _UnavailableEvidence("invalid-response")
+    return _CompleteEvidence(MappingProxyType(dict(probabilities)))
+
+
+def evidence_status(packet: dict[str, Any], result: dict[str, Any]) -> str:
+    """Return the report disposition for saved routing evidence."""
+    evidence = _routing_evidence(packet, result)
+    return evidence.reason if isinstance(evidence, _UnavailableEvidence) else "complete"
 
 
 def compare(
@@ -367,16 +398,17 @@ def compare(
     if not 0 <= inclusion_threshold <= 1:
         msg = "inclusion threshold must lie in [0, 1]"
         raise ValueError(msg)
-    status = evidence_status(packet, result)
-    probabilities = result.get("probabilities")
+    evidence = _routing_evidence(packet, result)
+    observed = result.get("probabilities")
     rows: list[dict[str, Any]] = []
     counts = {"missed_required": 0, "unnecessary": 0, "unresolved_required": 0, "labeled": 0}
     for candidate in packet["catalog"]:
         key = candidate["catalog_id"]
-        probability = probabilities.get(key) if isinstance(probabilities, dict) else None
+        probability = observed.get(key) if isinstance(observed, dict) else None
         decision = "uncertain"
         band = "unknown"
-        if status == "complete" and probability is not None:
+        if isinstance(evidence, _CompleteEvidence) and key in evidence.probabilities:
+            probability = evidence.probabilities[key]
             decision = "applicable" if probability >= inclusion_threshold else "not-applicable"
             band = "positive" if probability >= yes_threshold else "negative" if probability <= no_threshold else "ambiguous"
         baseline = packet["baseline"]["decisions"].get(key)
@@ -410,7 +442,7 @@ def compare(
         "execution_routing_changed": False,
         "label_status": packet["label_status"],
         "split": packet["split"],
-        "evidence_status": status,
+        "evidence_status": evidence.reason if isinstance(evidence, _UnavailableEvidence) else "complete",
         "thresholds": {"include_at_or_above": inclusion_threshold, "no": no_threshold, "yes": yes_threshold, "calibrated": False},
         "selected_catalog_ids": [row["catalog_id"] for row in rows if row["selected"] is True],
         "baseline_selected_catalog_ids": [row["catalog_id"] for row in rows if row["baseline"] is True],
@@ -423,7 +455,7 @@ def compare(
                 packet["expected"], {r["catalog_id"]: r["catalog_id"] in packet["projection_selected"] for r in rows}
             ),
         },
-        "inclusion_threshold_sweep": threshold_sweep(packet, result),
+        "inclusion_threshold_sweep": _threshold_sweep(packet, evidence),
         "agreement_sample": sample,
         "disagreements": [row["catalog_id"] for row in rows if row["disagrees"]],
         "uncertain": [row["catalog_id"] for row in rows if row["jev"] == "uncertain"],
@@ -446,8 +478,9 @@ def assess_borderline(
     if not 0 <= coordinator_floor < inclusion_threshold <= 1:
         msg = "coordinator floor must be below the inclusion threshold, within [0, 1]"
         raise ValueError(msg)
-    complete = evidence_status(packet, result) == "complete"
-    probabilities = result["probabilities"] if complete else {}
+    evidence = _routing_evidence(packet, result)
+    complete = isinstance(evidence, _CompleteEvidence)
+    probabilities = evidence.probabilities if isinstance(evidence, _CompleteEvidence) else {}
     borderline = sorted(key for key, p in probabilities.items() if coordinator_floor <= p < inclusion_threshold)
     binding = {
         "packet_digest": packet["packet_digest"],
@@ -501,13 +534,18 @@ def assess_borderline(
 
 def threshold_sweep(packet: dict[str, Any], result: dict[str, Any]) -> list[dict[str, Any]]:
     """Evaluate inclusion cutoffs on saved probabilities without new inference."""
-    complete = evidence_status(packet, result) == "complete"
+    return _threshold_sweep(packet, _routing_evidence(packet, result))
+
+
+def _threshold_sweep(packet: dict[str, Any], evidence: _CompleteEvidence | _UnavailableEvidence) -> list[dict[str, Any]]:
+    """Score each cutoff against labeled entries and count unavailable decisions as unknown."""
+    probabilities = evidence.probabilities if isinstance(evidence, _CompleteEvidence) else {}
     rows = []
     for cutoff in (0.1, 0.2, 0.35, 0.5, 0.65, 0.8):
-        decisions = {
-            entry["catalog_id"]: result["probabilities"][entry["catalog_id"]] >= cutoff if complete and entry["catalog_id"] in result["probabilities"] else None
-            for entry in packet["catalog"]
-        }
+        decisions = {}
+        for entry in packet["catalog"]:
+            catalog_id = entry["catalog_id"]
+            decisions[catalog_id] = probabilities[catalog_id] >= cutoff if catalog_id in probabilities else None
         rows.append(
             {
                 "include_at_or_above": cutoff,

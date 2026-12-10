@@ -11,6 +11,7 @@ from review_graph_reuse import (
     StagedIndexSnapshot,
     metadata_transition,
     regular_file_fingerprint,
+    snapshot_fingerprint,
     source_snapshot,
 )
 from test_support_review_graph_integrity import fixture_digest
@@ -19,12 +20,23 @@ from test_support_review_graph_integrity import fixture_digest
 def _metadata_change() -> dict[str, Any]:
     """Build a pair of self-consistent snapshots for a Git metadata transition."""
     before = ReviewSourceSnapshot(
-        SNAPSHOT_FORMAT, "/fixture", CaptureMode.BASELINE, "head", "main", None, None, (), (), "a" * 64, "b" * 64, "", "c" * 64, (), ()
+        SNAPSHOT_FORMAT, "/fixture", CaptureMode.BASELINE, "head", "main", None, None, (), (), "a" * 64, "b" * 64, "c" * 64, (), (), ()
     )
-    before = replace(before, repository_state_fingerprint=before.computed_fingerprint())
     after = replace(before, index_fingerprint="d" * 64)
-    after = replace(after, repository_state_fingerprint=after.computed_fingerprint())
     return {"before": asdict(before), "after": asdict(after)}
+
+
+def test_snapshot_edits_recompute_identity_and_restore_requires_the_original_digest() -> None:
+    raw = _metadata_change()["before"]
+    before = source_snapshot(raw)
+    after = replace(before, branch="review")
+    assert after.repository_state_fingerprint != before.repository_state_fingerprint
+    assert source_snapshot(asdict(after)) == after
+    with pytest.raises(ValueError, match="repository fingerprint"):
+        source_snapshot({**raw, "branch": "review"})
+    with pytest.raises(ValueError, match="scope requires"):
+        replace(before, captured_scope_paths=("missing.py",))
+    assert asdict(before) == raw
 
 
 @pytest.mark.parametrize(
@@ -46,17 +58,15 @@ def test_source_snapshot_cannot_restore_an_unknown_mode_or_relabel_a_retained_in
     before = _metadata_change()["before"]
     with pytest.raises(ValueError, match="CaptureMode"):
         source_snapshot({**before, "capture_mode": "custom"})
-    staged = source_snapshot(
-        {
-            **before,
-            "capture_mode": "staged",
-            "index_fingerprint": fixture_digest(b"").removeprefix("sha256:"),
-            "repository_selection_paths": [],
-            "staged_index_base64": "",
-        }
-    )
+    manifest = {
+        **before,
+        "capture_mode": "staged",
+        "index_fingerprint": fixture_digest(b"").removeprefix("sha256:"),
+        "repository_selection_paths": [],
+        "staged_index_base64": "",
+    }
+    staged = source_snapshot({**manifest, "repository_state_fingerprint": snapshot_fingerprint(manifest)})
     assert isinstance(staged, StagedIndexSnapshot)
-    staged = replace(staged, repository_state_fingerprint=staged.computed_fingerprint())
     staged.verify()
     assert staged.capture_mode is CaptureMode.STAGED
     with pytest.raises(ValueError, match="retained index requires a staged selection"):
@@ -65,8 +75,8 @@ def test_source_snapshot_cannot_restore_an_unknown_mode_or_relabel_a_retained_in
 
 def test_saved_capture_cannot_claim_scope_without_a_path_identity() -> None:
     raw = _metadata_change()
-    before = replace(source_snapshot(raw["before"]), captured_scope_paths=("unobserved.py",))
-    raw["before"] = asdict(replace(before, repository_state_fingerprint=before.computed_fingerprint()))
+    raw["before"]["captured_scope_paths"] = ["unobserved.py"]
+    raw["before"]["repository_state_fingerprint"] = snapshot_fingerprint(raw["before"])
     with pytest.raises(ValueError, match="scope requires"):
         metadata_transition(raw)
 
@@ -80,16 +90,14 @@ def test_post_handoff_respects_captured_symlink_traversal(changed_path: str) -> 
         identities = {path: regular_file_fingerprint(path, b"old") for path in paths}
         if phase == "after":
             identities[changed_path] = regular_file_fingerprint(changed_path, b"new")
-        snapshot = source_snapshot(
-            {
-                **raw[phase],
-                "captured_scope_paths": paths,
-                "repository_selection_paths": paths,
-                "repository_symlink_paths": [linked_path],
-                "repository_path_fingerprints": identities,
-            }
-        )
-        raw[phase] = asdict(replace(snapshot, repository_state_fingerprint=snapshot.computed_fingerprint()))
+        manifest = {
+            **raw[phase],
+            "captured_scope_paths": paths,
+            "repository_selection_paths": paths,
+            "repository_symlink_paths": [linked_path],
+            "repository_path_fingerprints": identities,
+        }
+        raw[phase] = {**manifest, "repository_state_fingerprint": snapshot_fingerprint(manifest)}
     request = {
         **raw,
         "verification_request": "Verify the fix",

@@ -1,6 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "independent-payload-v1.schema.json",
+  "$id": "https://openai.com/codex/review-graph/independent-payload.schema.json",
+  "title": "Independent review payload",
+  "x-format-version": 1,
   "type": "object",
   "additionalProperties": false,
   "required": ["status", "files_inspected", "branches", "boundary_cases", "tests", "findings", "no_finding_evidence", "adversarial_checks", "handoffs", "before_state", "after_state", "source_mutated", "git_mutated", "command_policy_attested", "commands_executed", "limitations"],

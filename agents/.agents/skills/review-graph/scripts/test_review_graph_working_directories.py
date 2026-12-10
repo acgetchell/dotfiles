@@ -61,7 +61,7 @@ def test_relative_directory_without_explicit_root_is_rejected() -> None:
         validation_requirements_from_document(document, None)
 
 
-def test_legacy_relative_directory_is_not_reported_ready(tmp_path: Path) -> None:
+def test_preflight_blocks_relative_working_directories(tmp_path: Path) -> None:
     request = _preflight_request(tmp_path)
     request["plan"]["coalesced_validation_units"][0]["working_directories"] = ["."]
     report = runtime.preflight_validation(request)

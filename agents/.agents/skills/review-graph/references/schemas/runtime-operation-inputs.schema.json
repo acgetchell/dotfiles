@@ -1,7 +1,9 @@
 {
-  "$id": "https://openai.com/codex/review-graph/runtime-operation-inputs-v1.schema.json",
+  "$id": "https://openai.com/codex/review-graph/runtime-operation-inputs.schema.json",
+  "title": "Runtime operation inputs",
+  "x-format-version": 1,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Review Graph Runtime Operation Inputs v1",
+
   "$defs": {
     "review-control": {
       "oneOf": [
@@ -1330,14 +1332,7 @@
       "type": "object"
     },
     "persist-worker-payload": {
-      "oneOf": [
-        {
-          "$ref": "#/$defs/stdinWorkerPayloadContract"
-        },
-        {
-          "$ref": "#/$defs/legacyWorkerPayloadContract"
-        }
-      ]
+      "$ref": "#/$defs/stdinWorkerPayloadContract"
     },
     "compilerPreflight": {
       "additionalProperties": false,
@@ -1399,62 +1394,7 @@
         }
       },
       "required": [
-        "mode",
-        "node_id",
-        "owned_paths",
-        "result_contract",
-        "schema_version",
-        "worker_payload_path"
-      ],
-      "type": "object"
-    },
-    "legacyWorkerPayloadContract": {
-      "additionalProperties": false,
-      "properties": {
-        "coverage_reuse": {
-          "type": "object"
-        },
-        "compiler_preflight": {
-          "$ref": "#/$defs/compilerPreflight"
-        },
-        "candidate_path": {
-          "minLength": 1,
-          "type": "string"
-        },
-        "mode": {
-          "enum": [
-            "audit",
-            "fix",
-            "independent-review",
-            "revalidation",
-            "synthesis",
-            "validation"
-          ]
-        },
-        "node_id": {
-          "minLength": 1,
-          "type": "string"
-        },
-        "owned_paths": {
-          "$ref": "#/$defs/stringArray"
-        },
-        "result_contract": {
-          "enum": [
-            "compact-review",
-            "compact-validation",
-            "compact-independent-review"
-          ]
-        },
-        "schema_version": {
-          "const": 1
-        },
-        "worker_payload_path": {
-          "minLength": 1,
-          "type": "string"
-        }
-      },
-      "required": [
-        "candidate_path",
+        "compiler_preflight",
         "mode",
         "node_id",
         "owned_paths",

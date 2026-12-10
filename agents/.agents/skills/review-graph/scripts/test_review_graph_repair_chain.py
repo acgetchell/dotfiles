@@ -10,7 +10,7 @@ import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_git import intervening_metadata_blockers
-from review_graph_reuse import ObservedSourceTransition, metadata_states, metadata_transition, source_snapshot
+from review_graph_reuse import ObservedSourceTransition, metadata_states, metadata_transition, snapshot_fingerprint, source_snapshot
 from test_support_review_graph import _run_test_git
 from test_support_review_graph_lifecycle import _captured_baseline_repository
 from test_support_review_graph_repair_staging import _finish_repair, _interleaved
@@ -91,10 +91,10 @@ def test_source_bridge_rejects_a_changed_boundary(ordinary_captures: tuple[dict[
     elif field in {"captured_scope_paths", "repository_selection_paths"}:
         changed[field] = ["state.rs"]
     elif field == "capture_mode":
-        changed[field] = "staged"
+        changed = _scope_data("git", Path(after["repository_root"]), "staged", None, ())
     else:
         changed[field] = "other"
-    changed["repository_state_fingerprint"] = source_snapshot(changed).computed_fingerprint()
+    changed["repository_state_fingerprint"] = snapshot_fingerprint(changed)
     with pytest.raises(ValueError, match="observed source bridge"):
         metadata_transition({"before": before, "after": changed, "observed_source_only": True})
 

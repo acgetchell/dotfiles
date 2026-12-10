@@ -85,7 +85,7 @@ Do not provide a default when no genuine valid default exists. Keep `*_unchecked
 
 Check that:
 
-- setters and builders validate complete dependent state before commit
+- parse an edit, combine it with retained fields, and pass the candidate through the same fallible constructor before assignment
 - failed updates leave the prior value unchanged
 - mutable field, slice, collection, or interior-mutability exposure cannot bypass the owner
 - operations are named for valid domain transitions rather than generic mutation when that clarifies the contract

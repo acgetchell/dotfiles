@@ -14,7 +14,7 @@ from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_lifecycle import ReviewLifecycle, lifecycle_from_document
 from review_graph_plan import graph_plan_digest, plan_from_document
-from review_graph_reuse import source_snapshot
+from review_graph_reuse import snapshot_fingerprint, source_snapshot
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _prepare_all_fixture_timing, _run_test_git, _sparse_plan
 from test_support_review_graph_evidence import _payload, _save
 from test_support_review_graph_handoffs import _commit_fixture
@@ -345,7 +345,7 @@ def test_control_rejects_substituted_capture_root_before_writes(tmp_path: Path, 
     capture = json.loads(args.current_capture.read_bytes())
     capture["repository_root"] = str(tmp_path / "unrelated-repository")
     if rehash:
-        capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+        capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
     args.current_capture.write_text(json.dumps(capture))
     request["artifact_store"] = str(repository / "control-artifacts")
     original_journal = args.journal.read_bytes()

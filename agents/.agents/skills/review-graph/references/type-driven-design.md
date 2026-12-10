@@ -1,6 +1,6 @@
 # Type-Driven Design
 
-Shared modeling guidance for the Rust and Python parse-don't-validate skills.
+Shared modeling guidance for the parse-don't-validate skills.
 Use it for design and review independently of review orchestration; follow the
 calling skill for language-specific enforcement and scope.
 
@@ -42,6 +42,20 @@ operation. Document exactly what each type proves.
 Use ordinary optional and success/failure types when they express the domain.
 Introduce named alternatives when meanings or payloads differ. Keep booleans
 for genuinely independent yes/no facts, not tags for dependent optional fields.
+
+## Treat Edits as Construction
+
+Parse the proposed edit, apply it to the current value to form a candidate,
+and construct the replacement through the same invariant checks as a new
+value. Check relationships against retained fields as well as edited ones.
+Publish the complete replacement only on success. A rejected edit must
+preserve the original value, its observable aliases, and any persisted record.
+
+For example, a range with endpoints 2 and 8 can accept an edit that sets the
+upper bound to 4. Setting it to 1 must fail even though 1 is a valid endpoint.
+Exercise both edits through the public update path and compare the original
+value and stored bytes after rejection. The same invalid range must also be
+unconstructible through direct construction, deserialization, or copy-with APIs.
 
 ## Make Signatures Carry Evidence
 

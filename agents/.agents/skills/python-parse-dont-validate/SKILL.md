@@ -62,7 +62,12 @@ Flag casts, ignores, broad mappings, or primitive reconstruction that discard al
 
 ## Keep Trusted Objects Valid
 
-Prefer immutable validated objects; frozen models do not freeze nested collections or aliases. Validate replacements before assignment. Audit direct constructors, defaults, copy/update helpers, deserialization, and bypass APIs. Avoid placeholder invalid defaults, mutable fields checked only in `__post_init__`, mutation-then-validation, and fallible getters over supposedly trusted state.
+Keep nested evidence immutable. Parse edits with retained fields and construct
+replacements through the same invariant owner. Exercise supported constructors,
+defaults, deserializers, copy APIs, and `dataclasses.replace`. For editable
+models, test successful edits and rejections, including cross-field constraints
+where applicable. Verify rejection preserves the instance and persisted state,
+comparing bytes when exact storage bytes matter.
 
 Bind expiring facts to their owner or recheck at use. Route updates spanning caches, indexes, resources, or objects to `python-production-review`.
 

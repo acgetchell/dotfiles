@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from itertools import takewhile
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,17 @@ def interpreter_identity() -> dict[str, str]:
     return {"path": str(path), "digest": file_digest(path), "version": sys.version}
 
 
-def _runner_policy(raw: object, repository: Path) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class _RunnerPolicy:
+    """Owned literal invocation selected for the interpreter probe and future launches."""
+
+    argv: tuple[str, ...]
+    directory: Path
+    environment: tuple[tuple[str, str], ...]
+    identity_files: tuple[str, ...]
+
+
+def _runner_policy(raw: object, repository: Path) -> _RunnerPolicy:
     """Validate the explicit runner without executing it."""
     if not isinstance(raw, dict) or set(raw) != {"argv", "working_directory", "environment", "identity_files"}:
         msg = "Python runner requires argv, working_directory, environment and identity_files"
@@ -58,7 +69,7 @@ def _runner_policy(raw: object, repository: Path) -> dict[str, Any]:
         msg = "Python runner identity_files requires unique existing absolute files"
         raise ValueError(msg)
     _check_uv_policy(executable, argv, directory, paths, environment, repository=repository)
-    return raw
+    return _RunnerPolicy(tuple(argv), directory.resolve(), tuple(sorted(environment.items())), tuple(files))
 
 
 def _check_uv_policy(  # noqa: PLR0913 - explicit policy components, no ambient runner configuration.
@@ -82,9 +93,9 @@ def _check_uv_policy(  # noqa: PLR0913 - explicit policy components, no ambient 
 def capture_execution_context(raw: object, repository: Path) -> dict[str, Any]:
     """Probe only the operator-selected runner and retain its prerequisite identities."""
     policy = _runner_policy(raw, repository)
-    argv, environment = policy["argv"], policy["environment"]
-    executable, directory = Path(argv[0]), Path(policy["working_directory"])
-    paths = [Path(path) for path in policy["identity_files"]]
+    argv, environment = policy.argv, dict(policy.environment)
+    executable, directory = Path(argv[0]), policy.directory
+    paths = [Path(path) for path in policy.identity_files]
     env_executable = shutil.which("env") if environment else None
     if environment and env_executable is None:
         msg = "environment-bearing Python runner requires an available env executable"
@@ -100,7 +111,14 @@ def capture_execution_context(raw: object, repository: Path) -> dict[str, Any]:
     if json.loads(result.stdout) != interpreter_identity():
         msg = "Python runner resolves to a different interpreter than the frozen runtime"
         raise ValueError(msg)
-    context = {**policy, "working_directory": str(directory.resolve()), "identities": identities, "env_executable": env_executable}
+    context = {
+        "argv": list(argv),
+        "working_directory": str(directory),
+        "environment": environment,
+        "identity_files": list(policy.identity_files),
+        "identities": identities,
+        "env_executable": env_executable,
+    }
     verify_execution_context(context)
     return context
 

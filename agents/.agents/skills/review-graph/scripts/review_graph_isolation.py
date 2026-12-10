@@ -35,7 +35,6 @@ def forbidden_artifacts(node_id: str, entries: dict[str, dict[str, Any]]) -> lis
                 "metadata_path",
                 "worker_input_path",
                 "worker_execution_path",
-                "worker_payload_candidate_path",
                 "worker_payload_contract_path",
                 "worker_payload_path",
             ):
@@ -51,7 +50,10 @@ def isolation_violations(dispatch: dict[str, Any], payload: dict[str, Any]) -> t
     if dispatch.get("fresh_context") is not True or dispatch.get("mode") not in {"audit", "independent-review"}:
         return ()
     root = Path(dispatch.get("repository_root", Path.cwd()))
-    artifacts = _artifact_selectors(dispatch.get("fresh_context_forbidden_artifacts", []))
+    artifacts = dispatch.get("fresh_context_forbidden_artifacts", [])
+    if any(not Path(path).is_absolute() for path in artifacts):
+        msg = "isolation requires absolute artifact selectors; rematerialize the dispatch"
+        raise ValueError(msg)
 
     @cache
     def selector(path: str) -> str:
@@ -74,21 +76,6 @@ def isolation_violations(dispatch: dict[str, Any], payload: dict[str, Any]) -> t
             or any(path_globs_intersect(selector(operand), selector(path)) for operand in operands)
         )
     return tuple(violations)
-
-
-def _artifact_selectors(paths: list[str]) -> set[str]:
-    """Retain directory identity, including legacy basename/sidecar bindings."""
-    absolute = {path for path in paths if Path(path).is_absolute()}
-    result = set(absolute)
-    for path in paths:
-        if Path(path).is_absolute():
-            continue
-        matches = [item for item in absolute if Path(item).name.startswith(path) if path.endswith(".") or Path(item).name == path]
-        if path.endswith("."):
-            result.update(str(Path(item).parent / (path + "*")) for item in matches)
-        elif not matches:
-            result.add(path)  # Saved contracts with only relative bindings.
-    return result
 
 
 def _read_operands(words: list[str]) -> list[str]:

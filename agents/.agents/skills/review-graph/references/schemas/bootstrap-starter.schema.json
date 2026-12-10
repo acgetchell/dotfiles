@@ -1,7 +1,9 @@
 {
-  "$id": "https://openai.com/codex/review-graph/bootstrap-starter-v1.schema.json",
+  "$id": "https://openai.com/codex/review-graph/bootstrap-starter.schema.json",
+  "title": "Bootstrap operator choices",
+  "x-format-version": 1,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Just-ci Bootstrap Operator Choices v1",
+
   "type": "object",
   "additionalProperties": false,
   "required": [

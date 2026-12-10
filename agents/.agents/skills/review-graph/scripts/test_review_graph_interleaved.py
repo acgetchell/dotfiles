@@ -9,7 +9,7 @@ import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_results import EvaluationBoundaryError, EvaluationRejection, RecoveryKind, RejectionKind
-from review_graph_reuse import metadata_transition, source_snapshot
+from review_graph_reuse import metadata_transition, snapshot_fingerprint
 from review_graph_schema import SchemaValidationError, require_schema_definition
 from test_support_review_graph import SCHEMA_ROOT, _run_test_git
 from test_support_review_graph_repair_staging import _finish_repair, _interleaved
@@ -84,12 +84,11 @@ def test_interleaved_repair_rejects_unproven_changes_before_publication(tmp_path
         request["interleaved_staging"]["trust_me"] = True
     elif change == "both-paths":
         request["post_repair_capture"] = request["new_capture"]
-    request["new_capture"] = _scope_data(git, repository, "baseline", None, ("state.rs",) if change == "scope" else ())
-    if change in {"base", "capture-mode"}:
-        field = "base_ref" if change == "base" else "capture_mode"
-        request["new_capture"][field] = "HEAD" if change == "base" else "staged"
-        snapshot = runtime.source_snapshot(request["new_capture"])
-        request["new_capture"]["repository_state_fingerprint"] = snapshot.computed_fingerprint()
+    capture_mode = "staged" if change == "capture-mode" else "baseline"
+    request["new_capture"] = _scope_data(git, repository, capture_mode, None, ("state.rs",) if change == "scope" else ())
+    if change == "base":
+        request["new_capture"]["base_ref"] = "HEAD"
+        request["new_capture"]["repository_state_fingerprint"] = snapshot_fingerprint(request["new_capture"])
     history[repository / ".git" / "index"] = (repository / ".git" / "index").read_bytes()
     with pytest.raises(ValueError, match=r"interleaved|repair_paths|schema|Git path identity"):
         runtime.advance_after_mutation(request)
@@ -130,7 +129,7 @@ def test_interleaved_repair_types_unsupported_endpoint_identities(tmp_path: Path
     _git, _repository, request, _audit, _history = _interleaved(tmp_path)
     capture = request[endpoint]
     capture["repository_path_fingerprints"]["state.rs"] = identity
-    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
     with pytest.raises(EvaluationBoundaryError) as failure:
         metadata_transition(
             {
@@ -150,7 +149,7 @@ def test_interleaved_repair_types_malformed_snapshot_identities(tmp_path: Path, 
     _git, _repository, request, _audit, history = _interleaved(tmp_path)
     capture = request[endpoint]
     capture["repository_path_fingerprints"]["state.rs"] = identity
-    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
     with pytest.raises(EvaluationBoundaryError) as failure:
         runtime.advance_after_mutation(request)
     assert failure.value.kind is RejectionKind.UNSUPPORTED_TRANSITION
@@ -167,7 +166,7 @@ def test_mutation_schema_requires_paired_history_paths(paths: tuple[str, ...]) -
     for key in ("journal_path", "dispatches_path"):
         request.pop(key, None)
     request.update({key: f"history/{key}.json" for key in paths})
-    schema_path = SCHEMA_ROOT / "runtime-operation-inputs-v1.schema.json"
+    schema_path = SCHEMA_ROOT / "runtime-operation-inputs.schema.json"
     if len(paths) == 1:
         missing = "dispatches_path" if paths[0] == "journal_path" else "journal_path"
         with pytest.raises(SchemaValidationError) as failure:

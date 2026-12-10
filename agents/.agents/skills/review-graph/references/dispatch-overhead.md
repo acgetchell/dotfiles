@@ -169,53 +169,15 @@ review latency, and semantic finding recall are unobserved; the printed report
 uses `null` for model measurements. Retaining two seeded findings demonstrates
 provenance preservation, not model recall.
 
-## Repeatable Protocol Benchmark
+## Current Protocol Fixture
 
-Run from the dotfiles checkout:
-
-```sh
-just review-workflow-benchmark
-# Compare only the current uncommitted runtime against the checked-in runtime:
-just review-workflow-benchmark HEAD
-```
-
-The Just recipe defaults to `eeead7c646a45ca8227bc7fc057e6f2e1bdf52bf`,
-the earlier publication comparison. The direct Python entrypoint defaults to
-`da0e045d420a890d53a1e0993a0ecdfee5057c72`, the #87 comparison. Pass the
-chosen revision explicitly when comparing results from these entrypoints.
-
-The command prints an external `report.json` path. It resolves the selected
-trusted Git revision to a commit and exports its review-graph scripts and
-references into the benchmark directory with `git archive`. The report records
-the resolved commit in `baseline_commit`. The revision must be available locally.
-For a chosen new output directory or repeat count, use
-`scripts/review_graph_benchmark.py --help` inside this skill.
-
-Each run defaults to 265 Python/tooling/documentation files (`--scale 20`), performs exhaustive
-catalog routing, and selects ten audits, including Python style hygiene across
-the generated modules, script, and test. The plan also includes one conclusion-blind
-independent dispatch, three validators, and two syntheses. The current planner builds
-one plan for both arms. Each trial starts a fresh interpreter and uses the same
-fixture, skill files, and replay driver. Each runtime loads its own helpers and
-schemas to verify its evidence. Timings begin after interpreter setup. Serialized
-byte counts include absolute paths to the baseline snapshot or current checkout. The report
-projects dependency-ordered waves with four slots, including for runtimes that
-predate the optional `concurrent_worker_limit` input.
-
-Five paired trials alternate baseline/current execution order. Each materializes
-all workers, follows source packets with direct-read fallback, publishes and
-compiles ten scripted audit payloads, and checks exact payload bytes, approval
-receipts, accepted status, and equality of four seeded findings. Each also replays
-one independent transcript through publication/compilation. The legacy transcript
-starts with a deliberate `Check`/`Inspected` label mismatch, then retries with
-correct labels; structured input supplies stable IDs and the same observations.
-These attempt/retry counts describe this scripted failure, not observed model retry
-rates. The report retains source/implementation identities, individual timings,
-byte counts, and verification outcomes. Fixtures and protocol artifacts are
-scratch data and may be deleted after inspecting the comparison. Independent
-workers receive raw source only. No actual model review,
-validator commands, or synthesis runs in this protocol benchmark; no semantic
-recall or model latency is inferred from seeded transcripts.
+`just python315-benchmark` measures the current planner and publication
+protocol with the Python JIT off and on. By default the fixture has 265 files.
+Each replay checks the published payload bytes and receipts and compiles four
+seeded findings across ten audits. It also publishes and compiles one
+independent review. The trial manifest records the dispatch sizes and source
+reads. The [Python 3.15 benchmark guide](../../../../../docs/python315-adoption.md)
+describes the timing boundaries and report.
 
 Shared packets divide their existing 64 KiB budget (at most 16 KiB/file) between
 excerpt text and compact navigation JSON. Incomplete Rust excerpts include
@@ -275,7 +237,7 @@ Keep these elapsed boundaries separate:
   These separately measured boundaries must not be summed or used to infer a
   full-suite before/after speedup.
 
-For dispatch transport, `just review-workflow-benchmark HEAD 3` compared the
+For dispatch transport, three paired trials compared the
 baseline and final runtime on the same 265-file fixture and 15-node plan. Its
 source identity was
 `sha256:dbb4bb61f2f4505faafdcaf82618c32c0aef2fa358aeceb105ac7ed0d6e620de`;
@@ -347,9 +309,7 @@ retain the same substantive observations; only the structured protocol owns labe
 
 ## Earlier Publication And Shared-Packet Replay
 
-The following smaller 18-file measurements predate #87 and used the older default
-baseline; use `--baseline-ref eeead7c646a45ca8227bc7fc057e6f2e1bdf52bf --scale 1`
-for that historical comparison.
+The following 18-file measurements predate #87.
 
 The September 2026 rerun against `eeead7c646a45ca8227bc7fc057e6f2e1bdf52bf`
 measured:

@@ -3,20 +3,36 @@
 import json
 import shlex
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from capture_scope import _run_git, _scope_data
-from review_graph_bootstrap import main as bootstrap, recapture_selection
+from review_graph_bootstrap import _long_selection, bootstrap_document, main as bootstrap, recapture_selection
 from review_graph_git import covers_captured_worktree, fixed_branch_comparison, refresh_comparison_scope
 from review_graph_integrity import digest_json
+from review_graph_plan import plan_from_document
 from review_graph_read_provenance import _capture_output
+from review_graph_reuse import source_snapshot
 from review_graph_runtime import advance_after_mutation, materialize_dispatches, resume_after_authorized_commit
 from review_graph_selection import CaptureSelection
 from review_graph_starter import starter_template
 from test_support_review_graph import SKILL_ROOT, _run_test_git
 from test_support_review_graph_sessions import _cli, _fixture, _invoke
+
+
+def test_selection_arguments_round_trip_and_invalid_edits_preserve_source(tmp_path: Path) -> None:
+    selection = CaptureSelection(tmp_path / "input.json", digest_json(["first"]))
+    assert CaptureSelection.from_tail(tuple(selection.arguments())) == selection
+    assert replace(selection, capture=tmp_path / "other.json").digest == selection.digest
+    with pytest.raises(ValueError, match="absolute capture path"):
+        replace(selection, capture=Path("relative.json"))
+    with pytest.raises(ValueError, match="SHA-256 digest"):
+        replace(selection, digest="bad")
+    assert CaptureSelection.from_tail(("--paths-from-capture", "relative.json", "--paths-digest", selection.digest)) is None
+    assert CaptureSelection.from_tail(("--paths-from-capture", str(selection.capture), "--paths-digest", "bad")) is None
+    assert selection.arguments() == ["--paths-from-capture", str(tmp_path / "input.json"), "--paths-digest", digest_json(["first"])]
 
 
 def test_selection_rejects_ambiguous_saved_paths_and_incomplete_command(tmp_path: Path) -> None:
@@ -30,6 +46,7 @@ def test_selection_rejects_ambiguous_saved_paths_and_incomplete_command(tmp_path
 
 @pytest.fixture
 def long_branch(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Build a branch whose literal selection exceeds the inline limit and excludes a separate edit."""
     original, choices = _fixture(tmp_path)
     repo = Path(original["repository_root"])
     first = original["requested_paths"][0]
@@ -51,7 +68,44 @@ def _run(command: str, repo: Path, *, check: bool = True) -> subprocess.Complete
     return subprocess.run(shlex.split(command), cwd=repo, capture_output=True, check=check, timeout=30)  # noqa: S603 - generated fixture commands.
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_long_staged_comparison_reads_index_bytes_and_preserves_literal_selection(
+    tmp_path: Path, long_branch: tuple[dict[str, Any], dict[str, Any], str], *, explicit: bool
+) -> None:
+    branch, choices, other = long_branch
+    repo = Path(branch["repository_root"])
+    selected = branch["captured_scope_paths"][0]
+    _run_test_git("git", "-C", str(repo), "add", "--", selected)
+    (repo / selected).write_text("pub fn worktree_only() {}\n", encoding="utf-8")
+    capture = _scope_data("git", repo, "staged", None, branch["requested_paths"])
+    snapshot = source_snapshot(capture)
+    assert capture["captured_scope_paths"] == [selected]
+    source = tmp_path / "staged capture.json"
+    source.write_text(json.dumps(capture), encoding="utf-8")
+    template = starter_template(branch, choices)
+    if explicit:
+        template["change_target"] = shlex.join(["git", "--literal-pathspecs", "diff", "--cached", snapshot.head, "--", *snapshot.requested_paths])
+    else:
+        del template["change_target"]
+    selection = _long_selection(capture, source, template)
+    assert selection is not None
+    document = bootstrap_document(capture, template, selection=selection)
+    target = document["change_target"]
+    assert len(target) <= 4096
+    assert plan_from_document(document, repository_root=repo).dispatch_allowed
+    expected = _run_git("git", repo, ("diff", "--cached", snapshot.head, "--", selected))
+    assert b"+pub fn in_scope()" in expected
+    assert b"worktree_only" not in expected
+    assert _run(target, repo).stdout == expected
+    assert not fixed_branch_comparison(target, snapshot.head, snapshot.requested_paths)
+    assert refresh_comparison_scope(target, capture, capture) == target
+    inline = shlex.join(["git", "--literal-pathspecs", "diff", "--cached", snapshot.head, "--", selected])
+    changed_inventory = {**capture, "captured_scope_paths": [selected, other]}
+    assert refresh_comparison_scope(inline, capture, changed_inventory, selection=selection) == target
+
+
 def _assert_replay(dispatch_set: dict[str, Any], capture: dict[str, Any]) -> tuple[str, str]:
+    """Replay both bounded commands and compare their capture and diff with the original selection."""
     review = next(item["dispatch"] for item in dispatch_set["dispatches"] if item["dispatch"]["mode"] == "independent-review")
     target, recapture = review["change_target"], review["state_verification_command"]
     assert isinstance(target, str)

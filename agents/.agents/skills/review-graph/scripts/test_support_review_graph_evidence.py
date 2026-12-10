@@ -72,7 +72,7 @@ def _execution_payload(entry: dict[str, Any], result: str, exit_code: object, el
     """Encode a fixture validation outcome with the corresponding execution details and limitations."""
     unit = entry["dispatch"]["validation_unit"]
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "status": "blocked" if result == "not-run" else result,
         "executions": [
             {
@@ -172,7 +172,7 @@ def _compile_passing_validation(dispatch: dict[str, Any]) -> tuple[bytes, dict[s
         dispatch.update({"workspace_after": snapshot, "workspace_before": snapshot})
     unit = dispatch["validation_unit"]
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "artifacts": [],
         "executions": [
             {
@@ -403,7 +403,7 @@ def _validation_payload(entry: dict[str, Any], *, blocked: bool = False) -> dict
     """Build command results for a passed validation or a blocked native CI handoff."""
     unit = entry["dispatch"]["validation_unit"]
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "status": "blocked" if blocked else "passed",
         "artifacts": [],
         "limitations": ["Native CI unavailable before authorized commit and push."] if blocked else [],

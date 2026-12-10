@@ -7,7 +7,7 @@ separate artifact declarations, compact launch manifests, and repair continuatio
 Use `review_graph_bootstrap.py --starter-config` for a branch review whose
 repository gate is `just ci` on a POSIX executor. It expands the
 [operator choices](bootstrap-starter-v1.json) into the complete public
-[planning input](schemas/planning-input-v1.schema.json), plans the graph, and
+[planning input](schemas/planning-input.schema.json), plans the graph, and
 runs read-only validation preflight in one invocation. Use general `--input`
 for other commands, scopes, execution isolation, or multiple validation units.
 

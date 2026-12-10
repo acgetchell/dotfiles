@@ -38,7 +38,14 @@ from review_graph_git import metadata_audit_blockers
 from review_graph_integrity import digest_bytes
 from review_graph_plan import plan_from_document
 from review_graph_read_provenance import bind_runtime_reads
-from review_graph_reuse import AuditInputIdentity, AuditReuseTransition, ExternalMetadataTransition, regular_file_fingerprint, source_snapshot
+from review_graph_reuse import (
+    AuditInputIdentity,
+    AuditReuseTransition,
+    ExternalMetadataTransition,
+    regular_file_fingerprint,
+    snapshot_fingerprint,
+    source_snapshot,
+)
 from review_graph_runtime import advance_after_mutation, materialize_dispatches
 from review_graph_scope import capture_summary
 from review_graph_views import execution_view_bytes
@@ -46,6 +53,11 @@ from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_str
 from test_support_review_graph_evidence import _accept, _payload
 from test_support_review_graph_handoffs import _staging_fixture
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _baseline_repository
+
+
+def test_saved_execution_view_requires_bound_instructions() -> None:
+    with pytest.raises(ValueError, match="bound instructions"):
+        execution_view_bytes({}, b"{}")
 
 
 def _archive(path: Path, member: str, content: bytes) -> None:
@@ -56,6 +68,7 @@ def _archive(path: Path, member: str, content: bytes) -> None:
 
 
 def _dispatch(tmp_path: Path, capture: dict[str, Any]) -> dict[str, Any]:
+    """Persist the before capture and bind the fixture's artifact reader to it."""
     path = tmp_path / "before.capture.json"
     path.write_text(json.dumps(capture))
     dispatch = {
@@ -277,8 +290,6 @@ def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> No
     )
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["skill_id"] == "python-cli-review")
     dispatch = entry["dispatch"]
-    legacy = {**entry, "dispatch": {key: value for key, value in dispatch.items() if key != "artifact_read_command"}}
-    assert "artifact_read_command" not in json.loads(execution_view_bytes(legacy, json.dumps(legacy).encode()))["dispatch"]
     Path(dispatch["audit_observations"]["before"]["capture_path"]).write_text(json.dumps(capture))
     prefix = json.loads(Path(entry["worker_execution_path"]).read_bytes())["dispatch"]["artifact_read_command"]
     read = shlex.join([*prefix, "cargo-manifest", str(manifest)])
@@ -511,8 +522,9 @@ def test_staged_archive_reuse_verifies_the_entry_in_each_original_capture(tmp_pa
     inputs.verify_discoveries(origin, target)
     with pytest.raises(ValueError, match="artifact read differs"):
         inputs.verify_discoveries(origin, source_snapshot(_scope_data(git, root, "staged", None, (archive.name,))))
+    inconsistent = {**before, "staged_index_base64": ""}
     with pytest.raises(ValueError, match="retained index differs"):
-        source_snapshot({**before, "staged_index_base64": ""}).retained_index()
+        source_snapshot({**inconsistent, "repository_state_fingerprint": snapshot_fingerprint(inconsistent)})
 
 
 def test_scope_counts_deleted_and_specialist_reviewed_cpp_sources() -> None:
@@ -714,10 +726,6 @@ def test_failed_comparison_rechecks_only_the_dependent_unit(tmp_path: Path, monk
     else:
         _run_test_git(git, "-C", str(root), "rm", "tool.py")
     capture = _scope_data(git, root, mode, "HEAD" if mode == "branch" else None, ())
-    if mode == "staged":
-        # Historical producers hashed the snapshot before retained index records were introduced.
-        del capture["staged_index_base64"]
-        capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
     command = artifact_command(_dispatch(tmp_path, capture))
     proof, _, _ = inspect_artifact(command[-3], command[-1], "removed-blob", "tool.py")
     owned = ("state.rs", "LICENSE")
@@ -737,13 +745,16 @@ def test_failed_comparison_rechecks_only_the_dependent_unit(tmp_path: Path, monk
 
     def fail_lookup(*_args: object) -> bytes:
         if error is None:
-            return b"mismatched index records"
+            return b""
         raise error
 
     monkeypatch.setattr("review_graph_artifact_read._git_bytes", fail_lookup)
     decisions = coverage_decisions({"findings": [], "coverage_units": units}, snapshot, snapshot, inputs, transition)
     assert [unit["disposition"] for unit in decisions] == ["recheck", "reused"]
-    assert (str(error) if error is not None else "index no longer matches") in decisions[0]["reason"]
+    assert (str(error) if error is not None else "regular blob") in decisions[0]["reason"]
+    if mode == "staged":
+        with pytest.raises(ValueError, match=r"could not verify staged index|index no longer matches"):
+            inspect_artifact(command[-3], command[-1], "removed-blob", "tool.py")
 
 
 def test_external_manifest_unit_keeps_the_lock_proof(tmp_path: Path) -> None:

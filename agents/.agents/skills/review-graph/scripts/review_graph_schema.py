@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -73,15 +73,25 @@ class SchemaValidationError(ValueError):
 
 def resolve_schema_ref(root: dict[str, Any], reference: str) -> dict[str, Any]:
     """Resolve a local JSON pointer against the root schema and require an object at its destination."""
-    if not reference.startswith("#/"):
+    if reference == "#":
+        return root
+    pointer = unquote(reference, errors="strict")
+    if not reference.startswith("#") or not pointer.startswith("#/"):
         msg = f"only local schema references are supported: {reference}"
         raise ValueError(msg)
+    if re.search(r"%(?![0-9A-Fa-f]{2})", reference) or re.search(r"~(?![01])", pointer):
+        msg = f"invalid schema reference escape: {reference}"
+        raise ValueError(msg)
     current: object = root
-    for token in reference.removeprefix("#/").split("/"):
-        if not isinstance(current, dict) or token not in current:
+    for component in pointer[2:].split("/"):
+        token = component.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif isinstance(current, list) and re.fullmatch(r"0|[1-9][0-9]*", token) and int(token) < len(current):
+            current = current[int(token)]
+        else:
             msg = f"schema reference does not resolve: {reference}"
             raise ValueError(msg)
-        current = current[token]
     if not isinstance(current, dict):
         msg = f"schema reference is not an object: {reference}"
         raise TypeError(msg)
@@ -277,17 +287,20 @@ def load_schema(path: Path) -> dict[str, Any]:
 
 def schema_diagnostics(value: object, schema: dict[str, Any]) -> tuple[SchemaDiagnostic, ...]:
     """Return every supported structural failure in stable path order."""
+    return _schema_diagnostics(value, schema, schema)
+
+
+def _schema_diagnostics(value: object, schema: dict[str, Any], root: dict[str, Any]) -> tuple[SchemaDiagnostic, ...]:
+    """Check a subschema against its original document root and sort diagnostics by path, code, and message."""
     output: list[SchemaDiagnostic] = []
-    _diagnose(value, schema, schema, "$", output)
+    _diagnose(value, schema, root, "$", output)
     return tuple(sorted(output, key=lambda item: (item.path, item.code, item.message)))
 
 
-def require_schema(value: object, schema_path: Path, *, allow_legacy_duplicates: bool = False) -> None:
-    """Raise one aggregate error, optionally tolerating duplicates in previously sealed payloads."""
+def require_schema(value: object, schema_path: Path) -> None:
+    """Require the same current schema for new and retained payloads."""
     schema = load_schema(schema_path)
     diagnostics = schema_diagnostics(value, schema)
-    if allow_legacy_duplicates:
-        diagnostics = tuple(item for item in diagnostics if item.code != "uniqueItems")
     if diagnostics:
         raise SchemaValidationError(str(schema.get("$id", schema_path)), diagnostics)
 
@@ -309,7 +322,7 @@ def require_schema_definition(value: object, schema_path: Path, definition_name:
                 "required": [key for key in definition["required"] if key not in omit_context],
             },
         }
-    schema = {"$defs": definitions, "$id": f"{root.get('$id', schema_path)}#/$defs/{definition_name}", "$ref": f"#/$defs/{definition_name}"}
-    diagnostics = schema_diagnostics(value, schema)
+    diagnostics = _schema_diagnostics(value, definitions[definition_name], {**root, "$defs": definitions})
     if diagnostics:
-        raise SchemaValidationError(str(schema["$id"]), diagnostics)
+        token = quote(definition_name.replace("~", "~0").replace("/", "~1"), safe="")
+        raise SchemaValidationError(f"{root.get('$id', schema_path)}#/$defs/{token}", diagnostics)

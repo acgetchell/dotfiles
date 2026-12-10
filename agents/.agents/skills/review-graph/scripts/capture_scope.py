@@ -37,7 +37,7 @@ from research_repo_tools.process import ExecutableNotFoundError, format_exceptio
 from review_graph_capture_timing import collect_timings, phase, timed_phase
 from review_graph_environment import check_helper_compatibility
 from review_graph_git_objects import CaptureMode, GitPathIdentity, git_object_id
-from review_graph_reuse import SNAPSHOT_FORMAT, source_snapshot
+from review_graph_reuse import SNAPSHOT_FORMAT, snapshot_from_observations, source_snapshot
 from review_graph_selection import CaptureSelection
 
 if TYPE_CHECKING:
@@ -541,12 +541,12 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
 
 
 @timed_phase("repository_state")
-def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, captured_paths: Sequence[str]) -> tuple[str, dict[str, str], bytes, list[str]]:
-    """Hash HEAD, branch, index, tracked worktree, and nonignored untracked content."""
+def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, captured_paths: Sequence[str]) -> tuple[dict[str, str], bytes, list[str]]:
+    """Capture path identities, retained index bytes and selection membership."""
     tracked = _decode_zlist(_run_git(git, repo, ("ls-files", "-z")))
     untracked = _decode_zlist(_run_git(git, repo, ("ls-files", "--others", "--exclude-standard", "-z")))
     path_fingerprints: dict[str, str] = {}
-    worktree = _worktree_fingerprint(
+    _worktree_fingerprint(
         git=git,
         identity=(("head", head.encode()), ("branch", branch.encode()), ("mode", b"repository-state")),
         pathspecs=(),
@@ -555,17 +555,12 @@ def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, 
         path_fingerprints=path_fingerprints,
     )
     index_entries = _run_git(git, repo, ("ls-files", "--stage", "-z"))
-    digest = hashlib.sha256()
-    _update_part(digest, "head", head.encode())
-    _update_part(digest, "branch", branch.encode())
-    _update_part(digest, "index-entries", index_entries)
-    _update_part(digest, "worktree", worktree.encode())
     # Deleted branch/index paths remain in the review scope but not ls-files.
     for relative in sorted(set(captured_paths) - path_fingerprints.keys()):
         path_digest = hashlib.sha256()
         algorithm = _decode(_run_git(git, repo, ("rev-parse", "--show-object-format")))
         path_fingerprints[relative] = _update_worktree_path(path_digest, git, repo, relative, algorithm)
-    return digest.hexdigest(), path_fingerprints, index_entries, sorted(set(tracked) | set(untracked))
+    return path_fingerprints, index_entries, sorted(set(tracked) | set(untracked))
 
 
 def _branch_paths(git: str, repo: Path, head: str, merge_base: str, pathspecs: Sequence[str]) -> list[str]:
@@ -579,12 +574,14 @@ def _branch_paths(git: str, repo: Path, head: str, merge_base: str, pathspecs: S
 
 
 def _verify_index(expected: bytes, observed: bytes) -> None:
+    """Reject a capture if Git's staged entry bytes changed during collection."""
     if expected != observed:
         message = "staged index changed during scope capture"
         raise RuntimeError(message)
 
 
 def _confirm_git_boundary(git: str, repo: Path, head: str, branch: str, expected_index: bytes) -> None:
+    """Re-read the index, HEAD and branch before returning a capture."""
     _verify_index(expected_index, _run_git(git, repo, ("ls-files", "--stage", "-z")))
     if _decode(_run_git(git, repo, ("rev-parse", "HEAD"))) != head:
         message = "HEAD changed during scope capture"
@@ -595,6 +592,7 @@ def _confirm_git_boundary(git: str, repo: Path, head: str, branch: str, expected
 
 
 def _untracked_paths(git: str, repo: Path, pathspecs: Sequence[str]) -> list[str]:
+    """List nonignored untracked paths within the literal selection."""
     return _decode_zlist(_run_git(git, repo, _with_paths(("ls-files", "--others", "--exclude-standard", "-z"), pathspecs)))
 
 
@@ -630,6 +628,7 @@ def _verify_snapshot_paths(scope: dict[str, str], worktree: dict[str, str], repo
 
 
 def _capture_mode(value: str, base: str | None) -> CaptureMode:
+    """Parse the capture mode and reject a base outside branch mode."""
     try:
         mode = CaptureMode(value)
     except ValueError as error:
@@ -683,7 +682,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         git=git, identity=worktree_identity, pathspecs=pathspecs, paths=captured_worktree_paths, repo=repo, path_fingerprints=worktree_identities
     )
     status = _status(repo, pathspecs)
-    repository_state_fingerprint, repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
+    repository_path_fingerprints, index_entries, selection_paths = _repository_state_snapshot(
         git=git, repo=repo, head=head, branch=branch, captured_paths=(*captured_scope_paths, *captured_worktree_paths)
     )
     _verify_index(initial_index, index_entries)
@@ -728,16 +727,15 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
             for relative in sorted(repository_path_fingerprints)
             if any((repo / component).is_symlink() for component in (Path(relative), *Path(relative).parents) if component != Path())
         ],
-        "repository_state_fingerprint": repository_state_fingerprint,
         "repository_state_format": SNAPSHOT_FORMAT,
         "requested_paths": list(pathspecs),
         "scope_fingerprint": scope_fingerprint,
         "status": status,
         "untracked_paths": selected_untracked,
     }
-    snapshot = source_snapshot(manifest)
+    snapshot = snapshot_from_observations(manifest)
+    manifest["repository_state_fingerprint"] = snapshot.repository_state_fingerprint
     manifest["repository_git_tree_id"] = snapshot.git_tree_id
-    manifest["repository_state_fingerprint"] = snapshot.computed_fingerprint()
     return manifest
 
 

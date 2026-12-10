@@ -32,7 +32,7 @@ from test_support_review_graph import (
 from test_support_review_graph_evidence import _accept, _compact_independent_payload, _discovery_payload, _payload, _publish_worker_bytes
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry
 from test_support_review_graph_reuse import _audit_request
-from test_support_review_graph_sessions import _cli, _fixture as _starter_fixture, _use_historical_views
+from test_support_review_graph_sessions import _cli, _fixture as _starter_fixture
 
 
 def test_runtime_reference_rejects_ambiguous_manifest_path(tmp_path: Path) -> None:
@@ -92,7 +92,7 @@ def test_bootstrap_freezes_resources_and_recovers_signed_dispatch_publication(tm
     (live / "review-graph/scripts/review_graph_runtime.py").write_text("raise RuntimeError('changed live runtime')\n")
     environment = live / "review-graph/scripts/review_graph_environment.py"
     environment.write_text(environment.read_text() + "\ndef check_helper_compatibility():\n    raise ValueError('updated live helper contract')\n")
-    (live / "review-graph/references/schemas/runtime-operation-inputs-v1.schema.json").write_text("{}")
+    (live / "review-graph/references/schemas/runtime-operation-inputs.schema.json").write_text("{}")
     (live / "review-graph/references/routing-catalog.json").write_text("{}")
     (live / "python-cli-review/SKILL.md").write_text("changed live skill")
     _cli(bootstrap, *arguments)  # Recovery must use the original bundle, not replan.
@@ -260,7 +260,7 @@ def test_blocked_starter_resume_retains_original_runtime_and_plan(tmp_path: Path
     (live / "review-graph/scripts/review_graph_runtime.py").write_text("raise RuntimeError('live update')\n")
     environment = live / "review-graph/scripts/review_graph_environment.py"
     environment.write_text(environment.read_text() + "\ndef check_helper_compatibility():\n    raise ValueError('updated live helper contract')\n")
-    (live / "review-graph/references/schemas/runtime-operation-inputs-v1.schema.json").write_text("{}")
+    (live / "review-graph/references/schemas/runtime-operation-inputs.schema.json").write_text("{}")
     resumed_path = tmp_path / "resumed.json"
     _cli(bootstrap, *arguments, "--resume-from", str(output), "--output", str(resumed_path))
     resumed = json.loads(resumed_path.read_bytes())
@@ -375,14 +375,13 @@ def test_dispatch_rejects_a_recorded_digest_that_differs_from_the_frozen_manifes
 
 
 def test_updated_runtime_accepts_frozen_guidance_and_rejects_tampering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    reference = _use_historical_views(tmp_path, monkeypatch)
+    reference = _active_snapshot(tmp_path, monkeypatch)
     lifecycle, entries = _worker_input_fixture(tmp_path)
     audit = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
     view_path = Path(audit["worker_execution_path"])
     original = view_path.read_bytes()
-    assert original.endswith(b"\r\n")
     view = json.loads(original)
-    assert view["instructions"].startswith("Historical guidance:")
+    assert view["instructions"] == audit["execution_view_instructions"]
     plan = runtime._graph_plan(lifecycle["plan"])
     state = tuple(lifecycle["source_state"])
     assert runtime._dispatches_by_node(entries, plan=plan, source_state=state)[audit["node_id"]] == audit
@@ -407,7 +406,8 @@ def test_updated_runtime_accepts_frozen_guidance_and_rejects_tampering(tmp_path:
 
 
 def test_historical_renderer_excludes_launch_directory_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _use_historical_views(tmp_path, monkeypatch)
+    reference = freeze_runtime(SKILL_ROOT, tmp_path / "frozen", repository=SKILL_ROOT.parents[2])
+    monkeypatch.setattr(runtime, "verify_current_snapshot", lambda: reference)
     marker = tmp_path / "imported-sentinel"
     (tmp_path / "json.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_bytes(b'imported')\nraise RuntimeError('untrusted json')\n")
     monkeypatch.chdir(tmp_path)
@@ -419,7 +419,6 @@ def test_historical_renderer_excludes_launch_directory_imports(tmp_path: Path, m
 def test_historical_renderer_uses_its_imported_instructions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reference = freeze_runtime(SKILL_ROOT, tmp_path / "frozen", repository=SKILL_ROOT.parents[2])
     monkeypatch.setattr(runtime, "verify_current_snapshot", lambda: reference)
-    monkeypatch.setattr(runtime, "bind_execution_instructions", lambda _entry, **_kwargs: None)
     original = views.ISOLATION_INSTRUCTIONS
     monkeypatch.setattr(views, "ISOLATION_INSTRUCTIONS", "Different guidance from the current installation.")
     _document, dispatches = _worker_input_fixture(tmp_path)
@@ -430,11 +429,10 @@ def test_historical_renderer_uses_its_imported_instructions(tmp_path: Path, monk
 
 
 @pytest.mark.parametrize("output", [b"", b"not json", b"[]", b"{}", b'{"instructions":null}'])
-def test_instruction_binding_rejects_bad_renderer_output_without_mutation(monkeypatch: pytest.MonkeyPatch, output: bytes) -> None:
+def test_instruction_binding_rejects_bad_renderer_output_without_mutation(output: bytes) -> None:
     entry = {"execution_view_instructions": "retained", "dispatch": {"node_id": "audit-1"}}
-    monkeypatch.setattr(views, "execution_view_bytes", lambda _entry, _canonical: output)
     with pytest.raises((ValueError, TypeError)):
-        views.bind_execution_instructions(entry)
+        views.bind_execution_instructions(entry, renderer=lambda _entry, _canonical: output)
     assert entry == {"execution_view_instructions": "retained", "dispatch": {"node_id": "audit-1"}}
 
 

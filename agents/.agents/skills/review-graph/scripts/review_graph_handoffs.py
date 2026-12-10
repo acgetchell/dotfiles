@@ -1,4 +1,4 @@
-"""Executable validator observations bound to the node's publication contract."""
+"""Build capture and workspace commands for audit, fix, and validation nodes."""
 
 import re
 import shlex
@@ -61,38 +61,46 @@ def audit_observations(dispatch: dict[str, Any], contract: Path) -> dict[str, An
     words = _capture_words(dispatch)
     if words is None:
         return {}
-    return {
-        phase: {
+    observations = {}
+    for phase in ("before", "after"):
+        path = contract.parent / f"{dispatch['node_id']}.{phase}.capture.json"
+        observations[phase] = {
             "capture_path": str(path),
             "receipt_path": str(path.with_suffix(".receipt.json")),
             "capture_command": shlex.join([*words, "--output", str(path)]),
         }
-        for phase in ("before", "after")
-        for path in (contract.parent / f"{dispatch['node_id']}.{phase}.capture.json",)
-    }
+    return observations
+
+
+def source_observations(dispatch: dict[str, Any], contract: Path) -> dict[str, Any]:
+    """Bind both observations to files, including captures emitted on standard output."""
+    observations = audit_observations(dispatch, contract)
+    if observations:
+        return observations
+    for phase in ("before", "after"):
+        capture = contract.parent / f"{dispatch['node_id']}.{phase}.capture.json"
+        observations[phase] = {"capture_path": str(capture), "capture_command": dispatch["state_verification_command"] + " > " + shlex.quote(str(capture))}
+    return observations
 
 
 def validation_observations(dispatch: dict[str, Any], contract: Path) -> dict[str, Any]:
     """Allocate fresh captures and workspace snapshots in this dispatch generation."""
-    durable = audit_observations(dispatch, contract)
-    result = {}
-    for phase in ("before", "after"):
-        capture = contract.parent / f"{dispatch['node_id']}.{phase}.capture.json"
+    result = source_observations(dispatch, contract)
+    for phase, observation in result.items():
         workspace = contract.parent / f"{dispatch['node_id']}.{phase}.workspace.json"
-        result[phase] = {
-            "capture_path": str(capture),
-            "capture_command": dispatch["state_verification_command"] + " > " + shlex.quote(str(capture)),
-            **durable.get(phase, {}),
-            "workspace_path": str(workspace),
-            "workspace_command": runtime_command(
-                Path(__file__).with_name("review_graph_runtime.py"),
-                "snapshot-workspace",
-                "--input",
-                str(contract),
-                "--current-capture",
-                str(capture),
-                "--output",
-                str(workspace),
-            ),
-        }
+        observation.update(
+            {
+                "workspace_path": str(workspace),
+                "workspace_command": runtime_command(
+                    Path(__file__).with_name("review_graph_runtime.py"),
+                    "snapshot-workspace",
+                    "--input",
+                    str(contract),
+                    "--current-capture",
+                    observation["capture_path"],
+                    "--output",
+                    str(workspace),
+                ),
+            }
+        )
     return result

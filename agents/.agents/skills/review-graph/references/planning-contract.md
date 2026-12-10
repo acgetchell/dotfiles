@@ -36,7 +36,7 @@ closure, path validation, coalescing, epochs, acceptance, resume, and completion
 
 ## Routing Inputs
 
-`references/schemas/planning-input-v1.schema.json` is the versioned public
+`references/schemas/planning-input.schema.json` is the versioned public
 input schema. Build it with `scripts/review_graph_bootstrap.py`, which merges the
 trusted `capture_scope.py` manifest, binds every validation requirement to the
 captured fingerprint triple, and returns aggregate JSON-path diagnostics before
@@ -337,7 +337,7 @@ state.
 Supply the immediately preceding `previous_capture`, not the initial planning
 template's capture. Its fingerprint triple must equal the prior plan state.
 `capture_scope.py` records per-path content/type/mode identities for the whole
-repository and an index identity. V2 repository fingerprints bind those maps
+repository and an index identity. Current repository fingerprints bind those maps
 and the capture context together. Compare the maps to derive `changed_paths`, including repeated
 edits to already-dirty files, additions, removals, and mode changes. Reject
 caller-declared deltas that differ, capture-boundary changes, and HEAD, branch,
@@ -376,8 +376,7 @@ the verified source-only transition without rewriting the original digest.
 Convert their exact routed requirements to non-executable reuse before
 materialization; exclude their original IDs from the stale set. Required
 validators, independent reviews, and syntheses still execute against the new
-capture. Unbound legacy reports/captures and failed unchanged-input checks leave
-the audit executable; never assert reuse solely because a node was unaffected.
+capture. Current evidence must pass the unchanged-input checks for reuse; never assert reuse solely because a node was unaffected.
 
 The plan's `audit_reuse_transitions` binds each original evidence ID, source and
 target states, artifact digest and persisted source locations, and current
@@ -538,15 +537,15 @@ the explicitly narrowed request and must remain visible in limitations.
 
 Use a portable JSON input with `consulted_routers` plus sparse
 `routing_overrides`. The planner derives skill paths from the catalog and
-expands the exhaustive ledger. Full `routing_decisions` remain accepted for
-compatibility; legacy `review_requirements` are test-fixture-only.
+expands the exhaustive ledger. A caller can also supply the complete `routing_decisions` ledger.
 
 Use a repository-owned `just` recipe when one wraps this dry run. Otherwise,
 run the following from `agents/.agents/skills/review-graph`:
 
 ```sh
 uv run --locked python scripts/review_graph_plan.py \
-  --input scripts/fixtures/representative_rust_python_docs.json \
+  --input "$REVIEW_PLANNING_INPUT" \
+  --repository-root "$REVIEW_REPOSITORY_ROOT" \
   --catalog references/routing-catalog.json \
   --skill-root ..
 ```

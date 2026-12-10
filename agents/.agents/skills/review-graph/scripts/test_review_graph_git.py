@@ -60,7 +60,7 @@ def test_documented_branch_discovery_preserves_index_and_exposes_staged_reversal
     assert inspect("git ls-files --others --exclude-standard") == "new.txt\n"
 
 
-@pytest.mark.parametrize("scope", ["restricted", "root", "legacy-explicit"])
+@pytest.mark.parametrize("scope", ["restricted", "root"])
 def test_repaired_comparison_selects_literal_files_in_git(tmp_path: Path, scope: str) -> None:
     repo = tmp_path / "repository"
     _init_repo(repo)
@@ -78,8 +78,6 @@ def test_repaired_comparison_selects_literal_files_in_git(tmp_path: Path, scope:
     previous = _scope_data("git", repo, "branch", base, requested)
     prefix = ["git", "diff", "--name-only", "-z", base]
     target = branch_comparison(prefix, requested)
-    if scope == "legacy-explicit":
-        target = shlex.join([*prefix, "--", initial.relative_to(repo).as_posix()])
     added.write_bytes(b"repair\n")
     current = _scope_data("git", repo, "branch", base, requested)
     updated = refresh_comparison_scope(target, previous, current)
@@ -218,14 +216,12 @@ def test_inflight_discovery_compiles_through_real_cli(tmp_path: Path, timing: st
     assert not _metadata_evidence_blockers(result["lifecycle_input"], [metadata["normalized_record"]])
 
 
-@pytest.mark.parametrize("kind", ["index", "head", "history", "legacy", "unclassified"])
+@pytest.mark.parametrize("kind", ["index", "head", "history", "unclassified"])
 def test_semantic_dependencies_recheck_with_exact_reasons_and_current_state_acceptance(tmp_path: Path, kind: str) -> None:
     _git, _repository, request, audit, _entries = _staging_fixture(tmp_path)
     command = "git --no-pager diff --cached --stat"
     payload = _discovery_payload(audit, command)
-    if kind == "legacy":
-        payload["git_sensitive"] = True
-    elif kind == "unclassified":
+    if kind == "unclassified":
         payload.pop("git_dependencies")
     else:
         payload["git_dependencies"][0].update(kind=kind, reason="The judgment depends on this Git metadata.")

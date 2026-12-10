@@ -10,6 +10,7 @@ import pytest
 import review_graph_plan as plan
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
+from research_repo_tools.process import run_command_bytes
 from review_graph_bootstrap import bootstrap_document
 from review_graph_integrity import digest_bytes
 from test_support_review_graph import (
@@ -18,10 +19,21 @@ from test_support_review_graph import (
     STATE_FIXTURE,
     _captured_rust_repository,
     _json_plan,
+    _materialize,
+    _prepare_all_fixture_timing,
+    _publish,
     _sparse_plan_document,
     _worker_input_fixture,
 )
-from test_support_review_graph_evidence import _compact_audit_payload, _compact_independent_payload, _compile_cli_paths, _payload, _save
+from test_support_review_graph_evidence import (
+    _compact_audit_payload,
+    _compact_independent_payload,
+    _compile_cli_paths,
+    _payload,
+    _save,
+    _synthesis_payload,
+    _validation_payload,
+)
 
 
 @pytest.fixture
@@ -226,28 +238,19 @@ def test_compact_reference_cannot_verify_without_bound_payload(broad_audit: dict
         runtime._canonical_worker_payload(content)
 
 
-def test_retained_audit_with_legacy_duplicate_facts_verifies_without_rewriting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_retained_audit_with_duplicate_facts_are_rejected_without_rewriting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lifecycle, dispatches = _worker_input_fixture(tmp_path)
     audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "audit")
     payload = {**_compact_audit_payload(audit), "execution_facts": ["git-not-mutated", "git-not-mutated"]}
-    require_schema = runtime.require_schema
-
-    def validate_as_legacy(value: object, schema_path: Path, *, allow_legacy_duplicates: bool = False) -> None:
-        require_schema(value, schema_path, allow_legacy_duplicates=allow_legacy_duplicates or schema_path == runtime._REVIEW_PAYLOAD_SCHEMA)
-
-    with monkeypatch.context() as legacy:
-        legacy.setattr(runtime, "require_schema", validate_as_legacy)
+    with monkeypatch.context() as historical_writer:
+        historical_writer.setattr(runtime, "require_schema", lambda *_args: None)
         source = _save(audit, lifecycle, tmp_path / "journal.jsonl", payload)
 
     artifact = Path(source["artifact_path"])
     sealed = artifact.read_bytes()
-    bound = runtime._load_evidence_source(source, require_normalized=True)
-    assert isinstance(bound, runtime.LoadedReviewSource)
-    verified = bound.artifact_bytes
-    record = bound.to_document()
-    assert record is not None
-    assert verified == sealed == artifact.read_bytes()
-    assert runtime._canonical_worker_payload(verified)["execution_facts"] == payload["execution_facts"]
+    with pytest.raises(ValueError, match="duplicate"):
+        runtime._load_evidence_source(source, require_normalized=True)
+    assert artifact.read_bytes() == sealed
 
 
 @pytest.mark.parametrize("large", [False, True])
@@ -304,3 +307,121 @@ def test_independent_instruction_provenance_is_bounded_and_verified(tmp_path: Pa
     meta.write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match=r"provenance|canonical payload|identity"):
         runtime._load_evidence_source(source, require_normalized=True)
+
+
+def _whole_repository_plan(tmp_path: Path) -> tuple[dict[str, Any], plan.GraphPlan, str]:
+    """Capture 61 changes and 302 unchanged paths from one review worktree."""
+    repository = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    fixtures = repository / "fixtures" / "scientific_contracts"
+    fixtures.mkdir(parents=True)
+    paths = [fixtures / f"numerical_contract_{index:03}.txt" for index in range(360)]
+    for path in paths:
+        path.write_bytes(b"iteration-limit=1\n")
+    run_command_bytes("git", ("-C", str(repository), "add", "fixtures"))
+    run_command_bytes("git", ("-C", str(repository), "commit", "-m", "Baseline contracts"))
+    for path in paths[:61]:
+        path.write_bytes(b"iteration-limit=0\n")
+    capture = _scope_data("git", repository, "baseline", None, ())
+    planning = _sparse_plan_document()
+    planning.update(change_target="git diff HEAD -- .", concrete_change_target=True)
+    planning["consulted_routers"].append("docs-review-orchestrator")
+    planning["routing_overrides"][0]["review_surface"].extend(path.relative_to(repository).as_posix() for path in paths)
+    planning["routing_overrides"].append(
+        {
+            "catalog_id": "docs.repository",
+            "disposition": "selected",
+            "review_surface": ["AGENTS.md"],
+            "owners": ["documentation"],
+            "reason": "The baseline includes operating instructions.",
+            "applicability_evidence": ["AGENTS.md contains the repository instructions."],
+        }
+    )
+    graph = plan.plan_from_document(bootstrap_document(capture, planning), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
+    assert graph.dispatch_allowed, graph.blockers
+    return capture, graph, paths[0].relative_to(repository).as_posix()
+
+
+def test_whole_repository_independent_payload_reaches_synthesis(tmp_path: Path) -> None:
+    capture, graph, changed_path = _whole_repository_plan(tmp_path)
+    lifecycle, entries, _ = _materialize(tmp_path, capture, graph)
+    lifecycle.update(current_source_state=lifecycle["source_state"], capture=capture)
+    lifecycle_path, dispatch_path, capture_path = _compile_cli_paths(tmp_path, lifecycle, entries)
+    journal = tmp_path / "journal.jsonl"
+    _prepare_all_fixture_timing(entries)
+    sources = []
+    independent = next(entry for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "independent-review")
+    payload = _compact_independent_payload(independent["dispatch"])
+    assert len(payload["files_inspected"]) == 363
+    commands = ["wc -l " + " ".join(payload["files_inspected"][i : i + 5]) for i in range(129)]
+    payload.update(
+        status="completed",
+        commands_executed=commands,
+        findings=[
+            {
+                "severity": "P2",
+                "location": f"{changed_path}:1",
+                "summary": "Zero limit disables work.",
+                "evidence": "The changed constant evaluates to zero.",
+                "impact": "No iterations run.",
+                "owner": "repository",
+                "remediation": "Keep a positive limit.",
+            }
+        ],
+    )
+    receipt = _publish(independent, payload)
+    sizes = receipt["artifact_write_review"]["native_size_preflight"]
+    assert max(sizes["section_byte_counts"].values()) <= sizes["section_limit"]
+    assert (
+        runtime.main(
+            [
+                "compile-node",
+                "--input",
+                str(lifecycle_path),
+                "--dispatches",
+                str(dispatch_path),
+                "--node-id",
+                independent["node_id"],
+                "--before-capture",
+                str(capture_path),
+                "--after-capture",
+                str(capture_path),
+                "--journal",
+                str(journal),
+                "--output",
+                str(tmp_path / "compiled.json"),
+            ]
+        )
+        == 0
+    )
+    sources.append({key: independent[key] for key in ("artifact_path", "metadata_path")})
+    metadata = json.loads(Path(independent["metadata_path"]).read_bytes())
+    assert json.loads(Path(metadata["worker_payload_path"]).read_bytes()) == metadata["expectation"]["canonical_worker_payload"] == payload
+
+    for _ in range(graph.complete_node_count):
+        events, _, _ = runtime.read_execution_journal(journal, plan=graph, source_state=tuple(lifecycle["source_state"]))
+        ready = runtime.next_ready_nodes(lifecycle, journal_events=events, dispatch_set=entries)
+        if ready["complete"]:
+            break
+        assert ready["ready_dispatches"], ready["blockers"]
+        for entry in ready["ready_dispatches"]:
+            dispatch = entry["dispatch"]
+            if dispatch["mode"] == "validation":
+                result = _validation_payload(entry)
+            elif dispatch["mode"] == "synthesis":
+                bundle = runtime.build_synthesis_bundle({**lifecycle, "sources": sources})
+                record = next(record for record in bundle["records"] if record.get("mode") == "independent-review")
+                assert record["commands_executed"] == commands
+                result = _synthesis_payload(dispatch, bundle)
+                entry = {**entry, "dispatch": {**dispatch, "synthesis_bundle": bundle}}
+            else:
+                result = _compact_audit_payload(entry)
+            sources.append(_save(entry, lifecycle, journal, result))
+    synthesis = next(entry for entry in entries["dispatches"] if entry["dispatch"]["skill_id"] == "repository-production-review")
+    final = json.loads(Path(synthesis["metadata_path"]).read_bytes())
+    assert final["normalized_record"]["findings"][0]["summary"] == "Zero limit disables work."
+
+    metadata["expectation"]["canonical_worker_payload"]["commands_executed"].pop()
+    altered = tmp_path / "altered.json"
+    altered.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"provenance|payload"):
+        runtime.build_synthesis_bundle({**lifecycle, "sources": [{"artifact_path": independent["artifact_path"], "metadata_path": str(altered)}]})

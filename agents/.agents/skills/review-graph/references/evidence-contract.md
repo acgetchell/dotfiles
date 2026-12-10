@@ -59,7 +59,7 @@ routing_discoveries: typed handoff ID, source node, catalog ID, and observed evi
 predecessor_evidence_ids: exact accepted predecessor evidence for synthesis,
   otherwise empty
 raw_result_artifact_id, raw_result_digest
-report_complete, source_mutated, git_mutated: exact booleans
+source_mutated, git_mutated: exact booleans
 ```
 
 For `independent-review`, the planner-derived `ReviewEvidenceExpectation` also
@@ -182,8 +182,7 @@ results must state exact `none` limitations; blocked results must state one
 concrete limitation. For synthesis,
 it also derives predecessor evidence IDs from the proof's planner-owned node
 mapping, adds final exact-reuse evidence where applicable, and requires the
-expectation, envelope, and native payload to match exactly. The compatibility
-`report_complete` Boolean is not completeness evidence at this gate.
+expectation, envelope, and native payload to match exactly.
 
 Oversized audit scopes use a compact native view bound to the metadata artifact:
 `Worker payload reference` identifies `expectation.canonical_worker_payload`

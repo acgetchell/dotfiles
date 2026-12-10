@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -10,7 +11,16 @@ from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 from typing import Any
 
 import pytest
-from benchmark_review import GIT_LOCATION_VARIABLES, _completed_review, _run_review, _terminal_record, _verify_worktree, main, reconcile_review
+from benchmark_review import (
+    GIT_LOCATION_VARIABLES,
+    _completed_review,
+    _run_review,
+    _staged_siblings,
+    _terminal_record,
+    _verify_worktree,
+    main,
+    reconcile_review,
+)
 from research_repo_tools.candidate_reuse import CandidatePreflight
 from research_repo_tools.evidence import sha256
 from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
@@ -23,10 +33,20 @@ def _isolate_fixture_repositories(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key, raising=False)
 
 
+def _recipe_output(change: str, terminal: dict[str, Any]) -> bytes:
+    """Encode the terminal record and any simulated recipe footer."""
+    output = b"" if change == "no-output" else json.dumps({} if change == "no-terminal" else terminal).encode()
+    if change == "recipe-footer":
+        output += b"\nBranch review complete.\n"
+    if change == "duplicate-terminal":
+        output += b"\n" + json.dumps(terminal).encode()
+    return output
+
+
 def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: Path, sibling: str, change: str) -> list[tuple[str, ...]]:
     """Install a fake review runner and return the call list it appends to during reconciliation."""
     calls: list[tuple[str, ...]] = []
-    reviewed = [] if change == "skipped-sibling" else [sibling]
+    reviewed = [] if change == "skipped-sibling" else sorted([sibling, "Report.md"] if change == "case-rename" else [sibling])
     terminal = {
         "type": "rrt_review_result",
         "schema": "research-repo-tools/review-result/v1",
@@ -51,16 +71,18 @@ def _mock_branch_review(monkeypatch: pytest.MonkeyPatch, tree: Path, checkout: P
                 run_command_bytes("git", ("-C", str(tree), "update-ref", "--create-reflog", "refs/heads/base", revision))
         if change == "changed-during":
             (tree / sibling).write_text("changed during review")
+        if change == "switched-head-during":
+            run_command_bytes("git", ("-C", str(tree), "switch", "-c", "other-review"))
         if change == "restored-during":
             original = (tree / sibling).read_bytes()
             (tree / sibling).write_bytes(b"different while the review was reading")
             (tree / sibling).write_bytes(original)
-        output = b"" if change == "no-output" else json.dumps({} if change == "no-terminal" else terminal).encode()
-        if change == "recipe-footer":
-            output += b"\nBranch review complete.\n"
-        if change == "duplicate-terminal":
-            output += b"\n" + json.dumps(terminal).encode()
-        return CompletedProcess(args, 3 if change == "failed-review" else 0, output, b"")
+        if change == "index-refresh":
+            index = tree / ".git/index"
+            before = index.read_bytes()
+            run_command_bytes("git", ("-C", str(tree), "status", "--porcelain"))
+            assert index.read_bytes() != before
+        return CompletedProcess(args, 3 if change == "failed-review" else 0, _recipe_output(change, terminal), b"")
 
     monkeypatch.setattr("benchmark_review._run_review", recorded_run)
     return calls
@@ -131,6 +153,7 @@ def _change_projection(request: Namespace, sibling: str, change: str, monkeypatc
 
 
 def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: str) -> str:
+    """Build a stale remote-tracking ref when the case requires a freshness check."""
     if change not in {"stale-origin-main", "stale-full-origin-main"}:
         return "base"
     run_command_bytes("git", ("-C", str(tree), "remote", "add", "origin", str(checkout)))
@@ -144,6 +167,8 @@ def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: st
     ("change", "error", "invocations"),
     [
         ("none", None, 1),
+        ("index-refresh", None, 1),
+        ("case-rename", None, 1),
         ("caller-index", None, 1),
         ("checkout-line-endings", "worktree bytes or mode differ", 0),
         ("skipped-sibling", "terminal branch review lacks complete coverage", 1),
@@ -160,6 +185,7 @@ def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: st
         ("omitted-gitlink", "staged review must contain every sibling", 0),
         ("hidden-sibling", "index flags", 0),
         ("changed-during", "unstaged or untracked changes", 1),
+        ("switched-head-during", "selection changed during", 1),
         ("restored-during", "selection changed during", 1),
         ("no-terminal", "terminal branch review lacks complete coverage", 1),
         ("recipe-footer", None, 1),
@@ -182,6 +208,9 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     git("config", "core.autocrlf", "false")
     git("config", "user.email", "test@example.org")
     git("config", "user.name", "Fixture")
+    if change == "case-rename":
+        (tree / "Report.md").write_bytes(b"Findings\n")
+        git("add", "Report.md")
     git("commit", "--allow-empty", "-m", "base")
     base = git("rev-parse", "HEAD")
     git("switch", "-c", "preparation")
@@ -189,6 +218,8 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     (tree / raw).parent.mkdir(parents=True)
     (tree / raw).write_bytes(b"verified payload")
     sibling = "report.md"
+    if change == "case-rename":
+        git("rm", "Report.md")
     (tree / sibling).write_bytes(b"Findings\n")
     git("add", ".")
     if change == "omitted-gitlink":
@@ -198,6 +229,8 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     prep = git("rev-parse", "HEAD")
     checkout = _clone_preparation(tree, base)
     git("switch", "--detach", base)
+    if change == "case-rename":
+        git("rm", "Report.md")
     _stage_projection(tree, sibling, prep)
     for name, data in (
         ("publication.json", json.dumps({"identity": "fixture", "archive": "studies"}).encode()),
@@ -229,7 +262,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
         assert result["payload"] == raw.as_posix()
         assert result["preparation"] == prep
         assert result["base_tip"] == base
-        assert result["staged_paths"] == result["terminal_review"]["reviewed_files"] == [sibling]
+        assert result["staged_paths"] == result["terminal_review"]["reviewed_files"] == (["Report.md", sibling] if change == "case-rename" else [sibling])
     assert len(calls) == invocations
 
 
@@ -237,7 +270,7 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
     "failure",
     [
         ExecutableNotFoundError("just is unavailable"),
-        TimeoutExpired("git", 120),
+        TimeoutExpired(["git", "rev-parse", "HEAD"], 120, output=b"git progress\n", stderr=b"git stalled\n"),
         RuntimeError("cleanup did not finish"),
         CalledProcessError(1, "git", stderr=b"filter failed"),
     ],
@@ -246,7 +279,7 @@ def test_cli_reports_process_failures(monkeypatch: pytest.MonkeyPatch, capsys: p
     def fail(_args: Namespace) -> None:
         raise failure
 
-    monkeypatch.setattr("benchmark_review.reconcile_review", fail)
+    monkeypatch.setattr("benchmark_review._selection", fail)
     options = ["checkout", "review-tree", "owner", "base", "base-tip", "preparation", "acquisition-sha256", "publication-sha256"]
     monkeypatch.setattr(sys, "argv", ["benchmark_review", *(arg for option in options for arg in ("--" + option, "fixture"))])
     assert main() == 2
@@ -255,6 +288,10 @@ def test_cli_reports_process_failures(monkeypatch: pytest.MonkeyPatch, capsys: p
     if isinstance(failure, CalledProcessError):
         assert "exit status 1" in captured.err
         assert "filter failed" in captured.err
+    elif isinstance(failure, TimeoutExpired):
+        assert "120 seconds" in captured.err
+        assert str(failure) in captured.err
+        assert captured.err.count("git progress") == captured.err.count("git stalled") == 1
     else:
         assert captured.err.strip() == str(failure)
 
@@ -295,6 +332,28 @@ def test_ignored_worktree_copy_of_removed_sibling(tmp_path: Path) -> None:
         _verify_worktree(tmp_path, ["old.txt"])
 
 
+@pytest.mark.parametrize(("base_mode", "index_mode"), [("120000", None), ("120000", "100644"), ("100644", "120000"), ("100644", None)])
+def test_staged_sibling_checks_both_git_modes(tmp_path: Path, base_mode: str, index_mode: str | None) -> None:
+    def git(*args: str) -> str:
+        return run_command_bytes("git", ("-C", str(tmp_path), *args)).stdout.decode().strip()
+
+    git("init")
+    (tmp_path / "name").write_bytes(b"target")
+    blob = git("hash-object", "-w", "name")
+    git("update-index", "--add", "--cacheinfo", f"{base_mode},{blob},name")
+    git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "-c", "commit.gpgSign=false", "commit", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    if index_mode is not None:
+        git("update-index", "--cacheinfo", f"{index_mode},{blob},name")
+    else:
+        git("update-index", "--force-remove", "name")
+    if "120000" in (base_mode, index_mode):
+        with pytest.raises(ValueError, match="full local review for changed symbolic link: name"):
+            _staged_siblings(tmp_path, base)
+    else:
+        assert _staged_siblings(tmp_path, base) == ["name"]
+
+
 def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr("benchmark_review._selection", lambda _args: {"staged_paths": ["a"]})
 
@@ -305,9 +364,16 @@ def test_review_timeout_keeps_partial_diagnostics(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(TimeoutExpired) as error:
         reconcile_review(Namespace(review_timeout=17, review_tree=tmp_path, base="main"))
     assert error.value.timeout == 17
+    direct = capsys.readouterr()
+    assert direct.out == ""
+    assert direct.err.splitlines() == ["waiting", "review started"]
+    options = ["checkout", "review-tree", "owner", "base", "base-tip", "preparation", "acquisition-sha256", "publication-sha256"]
+    monkeypatch.setattr(sys, "argv", ["benchmark_review", "--review-timeout", "17", *(arg for option in options for arg in ("--" + option, "fixture"))])
+    assert main() == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.splitlines() == ["waiting", "review started"]
+    assert "17 seconds" in captured.err
+    assert captured.err.count("waiting") == captured.err.count("review started") == 1
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
@@ -332,18 +398,42 @@ def test_supervisor_failure_preserves_both_logs(
     assert result.err.splitlines() == ["partial stderr", "partial stdout"]
 
 
-def test_timeout_releases_descendant_resources_and_preserves_its_output(tmp_path: Path) -> None:
+def test_timeout_releases_descendant_resources_and_preserves_its_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Run with the real just executable installed by the locked RRT tooling environment."""
     shell = json.dumps([sys.executable, "-c"])
     (tmp_path / "justfile").write_text(
         f"set shell := {shell}\nset windows-shell := {shell}\nreview base:\n"
         '    @import subprocess, sys, time; subprocess.Popen([sys.executable, "child.py"]); time.sleep(90)\n'
     )
-    (tmp_path / "child.py").write_text(
-        'import socket, time\ns = socket.socket()\ns.bind(("127.0.0.1", 0))\ns.listen()\nprint(s.getsockname()[1], flush=True)\ntime.sleep(90)\n'
-    )
-    with pytest.raises(TimeoutExpired) as timed_out:
-        _run_review("main", tmp_path, 5)
+    # Exercise the standalone PATH example with just available only beside the tooling Python.
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent))
+    with socket.socket(type=socket.SOCK_DGRAM) as ready:
+        ready.bind(("127.0.0.1", 0))
+        ready.settimeout(30)
+        (tmp_path / "child.py").write_text(
+            'import socket, time\ns = socket.socket()\ns.bind(("127.0.0.1", 0))\ns.listen()\n'
+            "port = str(s.getsockname()[1])\nprint(port, flush=True)\n"
+            f'with socket.socket(type=socket.SOCK_DGRAM) as ready: ready.sendto(port.encode(), ("127.0.0.1", {ready.getsockname()[1]}))\ntime.sleep(90)\n'
+        )
+        enter = subprocess.Popen.__enter__
+        ready_port = None
+
+        def await_startup(process: subprocess.Popen[bytes]) -> subprocess.Popen[bytes]:
+            # Both supplier supervisors start the launcher before entering its timed wait.
+            nonlocal ready_port
+            if ready_port is None:
+                try:
+                    ready_port = ready.recv(16)
+                except TimeoutError:
+                    ready_port = b""  # Let the supervisor clean up before reporting startup failure.
+            return enter(process)
+
+        monkeypatch.setattr(subprocess.Popen, "__enter__", await_startup)
+        with pytest.raises(TimeoutExpired) as timed_out:
+            _run_review("main", tmp_path, 1)
+    assert ready_port is not None
+    assert ready_port != b"", "descendant did not report a listening port within 30 seconds"
     assert timed_out.value.stdout is not None
+    assert timed_out.value.stdout.splitlines() == [ready_port]
     with socket.socket() as probe:
-        probe.bind(("127.0.0.1", int(timed_out.value.stdout)))
+        probe.bind(("127.0.0.1", int(ready_port)))

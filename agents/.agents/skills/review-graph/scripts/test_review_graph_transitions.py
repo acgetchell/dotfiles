@@ -139,7 +139,7 @@ def test_manifest_delta_reuses_implementation_and_preserves_findings(tmp_path: P
     }
     updated = {**_payload(["pyproject.toml"], dispatch=delta["dispatch"]), "status": "completed"}
     contract = json.loads(Path(delta["worker_payload_contract_path"]).read_text())
-    require_schema_definition(contract, SCHEMA_ROOT / "runtime-operation-inputs-v1.schema.json", "stdinWorkerPayloadContract")
+    require_schema_definition(contract, SCHEMA_ROOT / "runtime-operation-inputs.schema.json", "stdinWorkerPayloadContract")
     _publish_worker_bytes(delta, json.dumps(updated).encode())
     state = result["new_source_state"]
     compiled, metadata = compile_review({"dispatch": {**delta["dispatch"], "before_state": state, "after_state": state}, "payload": updated})
@@ -253,7 +253,7 @@ def test_external_staging_between_dispatch_and_compile_completes_without_rollbac
             if entry["result_contract"] == "compact-validation":
                 unit = dispatch["validation_unit"]
                 payload = {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "status": "passed",
                     "limitations": [],
                     "executions": [
@@ -430,7 +430,7 @@ def test_synthesis_cannot_use_generic_payload_or_ready_with_remaining_findings(t
     lifecycle, entries, _dispatches = _materialize(tmp_path, capture, plan)
     entry = next(item for item in entries["dispatches"] if item["dispatch"].get("mode") == "synthesis")
     dispatch = {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]}
-    assert dispatch["payload_schema"]["id"].endswith("synthesis-payload-v1.schema.json")
+    assert dispatch["payload_schema"]["id"].endswith("synthesis-payload.schema.json")
     with pytest.raises(SchemaValidationError, match="readiness_verdict"):
         compile_review({"dispatch": dispatch, "payload": _payload([])})
     payload = {
@@ -596,7 +596,7 @@ def test_synthesis_uses_bound_validator_platform_and_exposes_execution_configura
     content, metadata = compile_validation(
         {
             "dispatch": {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]},
-            "payload": {"schema_version": 3, "status": "passed", "limitations": ["Linux boundary emulation only."], "executions": executions},
+            "payload": {"schema_version": 4, "status": "passed", "limitations": ["Linux boundary emulation only."], "executions": executions},
         }
     )
     Path(entry["artifact_path"]).write_bytes(content)

@@ -15,10 +15,25 @@ from review_graph_continuation import NextReadyAction
 from review_graph_lifecycle import lifecycle_from_document
 from review_graph_plan import graph_plan_digest
 from review_graph_results import EvaluationBoundaryError, EvaluationRejection, RecoveryKind, RejectionKind, parse_json_object
-from review_graph_schema import SchemaValidationError
+from review_graph_schema import SchemaValidationError, require_schema_definition, resolve_schema_ref
 from test_support_review_graph import _materialize, _sparse_plan, _worker_input_fixture
 from test_support_review_graph_evidence import _compact_audit_payload, _compile_cli_paths
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
+
+
+def test_named_schema_keeps_its_root_and_escaped_definition_name(tmp_path: Path) -> None:
+    schema = {"$id": "urn:test", "$defs": {"name/~ data": {"$ref": "#/oneOf/0"}}, "oneOf": [{"type": "string"}]}
+    path = tmp_path / "schema.json"
+    path.write_text(json.dumps(schema), encoding="utf-8")
+    require_schema_definition("example", path, "name/~ data")
+    with pytest.raises(SchemaValidationError) as failure:
+        require_schema_definition(7, path, "name/~ data")
+    assert failure.value.schema_id == "urn:test#/$defs/name~1~0%20data"
+    assert resolve_schema_ref(schema, "#/$defs/name~1~0%20data") == {"$ref": "#/oneOf/0"}
+    assert resolve_schema_ref(schema, "#") is schema
+    for reference in ("#/oneOf/01", "#/oneOf/-1", "#/$defs/name~2", "#/%zz"):
+        with pytest.raises(ValueError, match="schema reference"):
+            resolve_schema_ref(schema, reference)
 
 
 @pytest.mark.parametrize(

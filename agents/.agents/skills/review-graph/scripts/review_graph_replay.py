@@ -1,26 +1,17 @@
-"""Replay review dispatch and publication costs; never simulate model review timing."""
+"""Exercise the current planner and publication protocol on a shared benchmark fixture."""
 
-import argparse
 import io
 import json
-import statistics
-import subprocess
-import sys
-import tarfile
-import tempfile
 import time
 from contextlib import redirect_stdout
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import review_graph_runtime as runtime
-from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes, run_git_bytes
-from review_graph_benchmark_evidence import SEED_SUMMARIES, seeded_findings_identity
-from review_graph_independent import CHECK_LABELS, render_independent_payload
+from review_graph_independent import CHECK_LABELS
 from review_graph_integrity import digest_bytes
-from review_graph_metrics import projected_waves, source_demand
 from review_graph_plan import (
     DEFAULT_ROUTING_CATALOG,
     ValidationRequirement,
@@ -35,18 +26,16 @@ from review_graph_plan import (
 )
 
 if TYPE_CHECKING:
-    import types
     from collections.abc import Callable
 
     from review_graph_plan import GraphPlan
 
-RUNTIME_PATH = Path(runtime.__file__).resolve()
-RUNTIME_INPUT_SCHEMA = RUNTIME_PATH.parents[1] / "references/schemas/runtime-operation-inputs-v1.schema.json"
-BASELINE_REF = "da0e045d420a890d53a1e0993a0ecdfee5057c72"
-
 
 def prepare_benchmark_fixture(root: Path, *, scale: int = 1) -> tuple[dict[str, Any], Callable[[], GraphPlan]]:
-    """Prepare the replay document and bind the same planner inputs for repeated measurements."""
+    """Write the fixture under root and return a dispatch request and a callable that reruns its planner.
+
+    Reusing the callable measures planning without rewriting the source files.
+    """
     if scale < 1:
         msg = "fixture scale must be positive"
         raise ValueError(msg)
@@ -166,30 +155,9 @@ def prepare_benchmark_fixture(root: Path, *, scale: int = 1) -> tuple[dict[str, 
 
 
 def benchmark_fixture(root: Path, *, scale: int = 1) -> dict[str, Any]:
-    """Write a mixed Python, tooling, and documentation fixture and return its dispatch plan."""
+    """Write the mixed-language fixture and return the request accepted by materialize-dispatches."""
     dispatch, _build_plan = prepare_benchmark_fixture(root, scale=scale)
     return dispatch
-
-
-def _snapshot_baseline(skill: Path, ref: str, destination: Path) -> str:
-    """Save the trusted revision's runtime, helpers, and references and return its commit ID."""
-    if not ref or ref.startswith("-"):
-        msg = "baseline-ref must be a nonempty Git revision, not an option"
-        raise ValueError(msg)
-    directory = ("-C", str(skill.resolve()))
-    try:
-        commit = run_git_bytes((*directory, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")).stdout.decode("ascii").strip()
-        archive = run_git_bytes((*directory, "archive", "--format=tar", commit, "scripts", "references", ":(exclude)scripts/test_*.py")).stdout
-    except ExecutableNotFoundError as error:
-        msg = "benchmark comparison requires Git to read the baseline runtime"
-        raise ValueError(msg) from error
-    except (OSError, subprocess.SubprocessError) as error:
-        msg = f"cannot read benchmark baseline {ref} from local Git history: {format_exception_diagnostics(error)}"
-        raise ValueError(msg) from error
-    destination.mkdir()
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as snapshot:
-        snapshot.extractall(destination, filter="data")
-    return commit
 
 
 def _payload(entry: dict[str, Any], ordinal: int) -> dict[str, Any]:
@@ -257,8 +225,8 @@ def _read_worker_sources(entries: list[dict[str, Any]], repository: Path) -> dic
     }
 
 
-def _independent_replay(module: types.ModuleType, entry: dict[str, Any], state: list[str]) -> dict[str, int]:
-    """Replay a known native-label error; counts are scripted, not model retry rates."""
+def _independent_replay(entry: dict[str, Any], state: list[str]) -> dict[str, int]:
+    """Publish and compile the independent review payload."""
     dispatch = {**entry["dispatch"], "before_state": state, "after_state": state}
     payload = {
         "status": "no-findings",
@@ -288,51 +256,13 @@ def _independent_replay(module: types.ModuleType, entry: dict[str, Any], state: 
         ],
     }
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-    attempts = retries = operations = 0
-
-    def publish(content: bytes) -> None:
-        """Publish the replay bytes with the selected revision and count the attempted publication."""
-        nonlocal attempts, operations
-        attempts += 1
-        if hasattr(module, "publish_worker_payload_bytes"):
-            operations += 1
-            receipt = module.publish_worker_payload_bytes(contract, content)
-        else:
-            operations += 1
-            approval = module.review_worker_payload_write(contract, content)
-            operations += 1
-            receipt = module.persist_worker_payload_bytes(contract, content, approval_identity=approval["approval_identity"])
-        _verify_publication(receipt, entry, content)
-
-    if entry["result_contract"] == "compact-independent-review":
-        publish(json.dumps(payload).encode())
-        operations += 1
-        native, metadata = module.compile_independent_payload({"dispatch": dispatch, "payload": payload})
-    else:
-        # Strip the structured binding for the legacy worker transcript, then
-        # change only labels. Substantive observations remain identical.
-        correct = (
-            b"\n".join(line for line in render_independent_payload(payload, dispatch).splitlines() if not line.startswith(b"- Canonical worker payload:"))
-            + b"\n"
-        )
-        malformed = correct.replace(b"- Inspected:", b"- Check:")
-        try:
-            publish(malformed)
-            operations += 1
-            module.compile_independent_review({"dispatch": dispatch, "status": "no-findings", "limitations": []}, malformed)
-        except ValueError as error:
-            if "adversarial" not in str(error):
-                raise
-            retries += 1
-        else:
-            msg = "legacy formatting replay unexpectedly accepted missing Inspected labels"
-            raise ValueError(msg)
-        publish(correct)
-        operations += 1
-        native, metadata = module.compile_independent_review({"dispatch": dispatch, "status": "no-findings", "limitations": []}, correct)
+    content = json.dumps(payload).encode()
+    receipt = runtime.publish_worker_payload_bytes(contract, content)
+    _verify_publication(receipt, entry, content)
+    native, metadata = runtime.compile_independent_payload({"dispatch": dispatch, "payload": payload})
     Path(entry["artifact_path"]).write_bytes(native)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")
-    return {"publication_attempts": attempts, "formatting_only_retries": retries, "coordinator_api_operations": operations}
+    return {"publication_attempts": 1, "formatting_only_retries": 0, "coordinator_api_operations": 2}
 
 
 def _verify_publication(receipt: dict[str, Any], entry: dict[str, Any], content: bytes) -> None:
@@ -354,9 +284,8 @@ def _validation_identity_metrics(entries: list[dict[str, Any]]) -> dict[str, Any
         for record in entry["dispatch"].get("command_policy", {}).get("planned_validation_units", []):
             if "execution_identity" in record:
                 embedded.append(json.dumps(record["execution_identity"], sort_keys=True, separators=(",", ":")).encode())
-            else:
-                path = record["execution_identity_reference"]["path"]
-                sidecars[path] = Path(path).stat().st_size
+            path = record["execution_identity_reference"]["path"]
+            sidecars[path] = Path(path).stat().st_size
     return {
         "embedded_validation_identity_bytes": sum(map(len, embedded)),
         "repeated_validation_identity_bytes": sum(map(len, embedded)) - sum(map(len, set(embedded))),
@@ -380,17 +309,18 @@ def _partition_payload(entry: dict[str, Any], payload: dict[str, Any]) -> bool:
     return True
 
 
-def _trial(module: types.ModuleType, document: dict[str, Any], store: Path) -> dict[str, Any]:
-    """Replay the fixture with the supplied runtime and return the benchmark manifest.
+def replay_trial(document: dict[str, Any], store: Path) -> dict[str, Any]:
+    """Replay the fixture with the current runtime and return the benchmark manifest.
 
     Use a fresh store for each trial. Dispatch input and output JSON go beside
     it, while worker artifacts and benchmark-manifest.json go inside it.
     """
     started = time.perf_counter()
-    input_path, output_path = store.with_suffix(".input.json"), store.with_suffix(".output.json")
+    input_path = store.with_name(store.name + ".input.json")
+    output_path = store.with_name(store.name + ".output.json")
     input_path.write_text(json.dumps({**document, "artifact_store": str(store)}), encoding="utf-8")
     with redirect_stdout(io.StringIO()) as stdout:
-        result = module.main(["materialize-dispatches", "--input", str(input_path), "--output", str(output_path)])
+        result = runtime.main(["materialize-dispatches", "--input", str(input_path), "--output", str(output_path)])
     if result != 0:
         msg = "benchmark materialization CLI failed"
         raise ValueError(msg)
@@ -411,17 +341,12 @@ def _trial(module: types.ModuleType, document: dict[str, Any], store: Path) -> d
         partitioned_workers += _partition_payload(entry, payload)
         content = json.dumps(payload).encode()
         contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-        if hasattr(module, "publish_worker_payload_bytes"):
-            receipt = module.publish_worker_payload_bytes(contract, content)
-            operations += 1
-        else:
-            review = module.review_worker_payload_write(contract, content)
-            receipt = module.persist_worker_payload_bytes(contract, content, approval_identity=review["approval_identity"])
-            operations += 2
+        receipt = runtime.publish_worker_payload_bytes(contract, content)
+        operations += 1
         _verify_publication(receipt, entry, content)
         receipts.append(receipt)
         dispatch = {**entry["dispatch"], "before_state": document["source_state"], "after_state": document["source_state"]}
-        native, metadata = module.compile_review({"dispatch": dispatch, "payload": payload})
+        native, metadata = runtime.compile_review({"dispatch": dispatch, "payload": payload})
         if Path(entry["worker_payload_path"]).read_bytes() != content or metadata["evidence"]["status"] != payload["status"]:
             msg = "benchmark publication changed payload bytes or status"
             raise ValueError(msg)
@@ -433,7 +358,7 @@ def _trial(module: types.ModuleType, document: dict[str, Any], store: Path) -> d
     if len(independent) != 1 or "shared_inspection_evidence" in independent[0]["dispatch"]:
         msg = "benchmark must preserve one conclusion-blind independent dispatch"
         raise ValueError(msg)
-    independent_replay = _independent_replay(module, independent[0], document["source_state"])
+    independent_replay = _independent_replay(independent[0], document["source_state"])
     manifest = {
         "dispatches": dispatches,
         "receipts": receipts,
@@ -441,7 +366,7 @@ def _trial(module: types.ModuleType, document: dict[str, Any], store: Path) -> d
         "metrics": {
             "default_cli_output_bytes": cli_bytes,
             "full_result_bytes": output_path.stat().st_size,
-            "coordinator_result_bytes": cli_bytes or output_path.stat().st_size,
+            "coordinator_result_bytes": cli_bytes,
             "per_worker_input_bytes": {item["node_id"]: Path(item["worker_input_path"]).stat().st_size for item in entries},
             **_validation_identity_metrics(entries),
             "independent_protocol_replay": independent_replay,
@@ -451,17 +376,12 @@ def _trial(module: types.ModuleType, document: dict[str, Any], store: Path) -> d
                 "formatting_only_retries": 0,
             },
             "worker_input_bytes": sum(Path(item["worker_input_path"]).stat().st_size for item in entries),
-            "worker_execution_bytes": sum(Path(item.get("worker_execution_path", item["worker_input_path"])).stat().st_size for item in entries),
-            "execution_instruction_bytes": sum(
-                len(json.loads(Path(item["worker_execution_path"]).read_bytes())["instructions"].encode())
-                if "worker_execution_path" in item
-                else len(item["worker_prompt"].encode())
-                for item in entries
-            ),
+            "worker_execution_bytes": sum(Path(item["worker_execution_path"]).stat().st_size for item in entries),
+            "execution_instruction_bytes": sum(len(json.loads(Path(item["worker_execution_path"]).read_bytes())["instructions"].encode()) for item in entries),
             "worker_prompt_bytes": sum(len(item["worker_prompt"].encode()) for item in entries),
             "scripted_reads": reads,
             "coordinator_api_operations": operations + independent_replay["coordinator_api_operations"],
-            "projected_publication_cli_invocations": sum(1 if "publish_command" in item["dispatch"]["worker_payload_persistence"] else 2 for item in entries),
+            "projected_publication_cli_invocations": len(entries),
             "materialize_seconds": materialize_seconds,
             "scripted_read_seconds": read_seconds,
             "publication_and_compile_seconds": time.perf_counter() - publish_started,
@@ -475,120 +395,3 @@ def _trial(module: types.ModuleType, document: dict[str, Any], store: Path) -> d
     }
     (store / "benchmark-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
-
-
-@dataclass(frozen=True, slots=True)
-class ReplayTrial:
-    """Retain report metrics alongside the checked values used to compare trials."""
-
-    finding_identity: str
-    materialize_seconds: float
-    total_seconds: float
-    metrics: dict[str, Any]
-
-    @classmethod
-    def parse(cls, raw: object) -> ReplayTrial:
-        """Admit only comparable timings and the four complete fixture findings."""
-        if not isinstance(raw, dict) or not isinstance(metrics := raw.get("metrics"), dict):
-            msg = "benchmark manifest requires a metrics object"
-            raise ValueError(msg)  # noqa: TRY004 - invalid serialized trial data.
-
-        def seconds(key: str) -> float:
-            """Read a finite, positive duration from this trial."""
-            value = metrics.get(key)
-            if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
-                raise ValueError(f"benchmark metric {key} must be finite and positive")
-            return float(value)
-
-        return cls(seeded_findings_identity(raw.get("findings")), seconds("materialize_seconds"), seconds("total_seconds"), metrics)
-
-
-def _replay_trial(scripts: Path, fixture: Path, store: Path) -> ReplayTrial:
-    """Run the shared trial driver with the selected runtime in its own interpreter."""
-    from review_graph_results import read_json_object  # noqa: PLC0415 - only the coordinator parses current reports, including from older workers.
-
-    worker = RUNTIME_PATH.with_name("review_graph_benchmark_worker.py")
-    try:
-        run_command_bytes(sys.executable, ("-I", "-B", str(worker), str(scripts), str(fixture), str(store)), timeout=None)
-    except (ExecutableNotFoundError, OSError, subprocess.SubprocessError) as error:
-        msg = f"benchmark trial {store.name} failed: {format_exception_diagnostics(error)}"
-        raise ValueError(msg) from error
-    return ReplayTrial.parse(read_json_object(store / "benchmark-manifest.json"))
-
-
-def run_benchmark(output: Path, *, baseline_ref: str = BASELINE_REF, repeats: int = 5, scale: int = 20) -> dict[str, Any]:
-    """Retain paired immutable trials and honest measurements in a new output directory."""
-    if repeats < 1:
-        msg = "repeats must be positive"
-        raise ValueError(msg)
-    output = output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
-    document = benchmark_fixture(output / "repository", scale=scale)
-    baseline = output / "baseline"
-    commit = _snapshot_baseline(RUNTIME_PATH.parents[1], baseline_ref, baseline)
-    fixture_path = output / "fixture.json"
-    fixture_path.write_text(json.dumps(document), encoding="utf-8")
-    trials: dict[str, list[ReplayTrial]] = {"before": [], "after_": []}
-    for index in range(repeats):
-        # Alternate first execution to reduce warm-cache ordering bias.
-        order = [("before", baseline / "scripts"), ("after_", RUNTIME_PATH.parent)]
-        for name, scripts in order if index % 2 == 0 else reversed(order):
-            trials[name].append(_replay_trial(scripts, fixture_path, output / f"{name}-{index:03d}"))
-        if any(samples[-1].finding_identity != trials["before"][0].finding_identity for samples in trials.values()):
-            msg = "baseline/current compiled findings differ"
-            raise ValueError(msg)
-    nodes = document["plan"]["actual_worker_nodes"]
-    report = {
-        "schema_version": 1,
-        "fixture_source_state": document["source_state"],
-        "baseline_ref": baseline_ref,
-        "baseline_commit": commit,
-        "baseline_runtime_digest": digest_bytes((baseline / "scripts" / RUNTIME_PATH.name).read_bytes()),
-        "baseline_input_schema_digest": digest_bytes((baseline / "references/schemas" / RUNTIME_INPUT_SCHEMA.name).read_bytes()),
-        "current_input_schema_digest": digest_bytes(RUNTIME_INPUT_SCHEMA.read_bytes()),
-        "current_runtime_digest": digest_bytes(RUNTIME_PATH.read_bytes()),
-        "plan": document["plan"],
-        "concurrent_worker_limit": 4,
-        "projected_waves": projected_waves(nodes, 4),
-        "source_demand": source_demand(nodes, Path(document["repository_root"])),
-        "seeded_findings_preserved": len(SEED_SUMMARIES),
-        "repeats": repeats,
-        "results": {
-            name.rstrip("_"): {
-                "samples": [trial.metrics for trial in samples],
-                "median_materialize_seconds": statistics.median(trial.materialize_seconds for trial in samples),
-                "median_total_seconds": statistics.median(trial.total_seconds for trial in samples),
-            }
-            for name, samples in trials.items()
-        },
-        "limits": "Scripted protocol replay with projected four-slot waves. Each audit payload is published and compiled. "
-        "One independent transcript is published/compiled with a scripted legacy label error and retry; "
-        "validation/synthesis dispatches are not executed. Reads follow complete source packets with direct fallback. "
-        "Four seeded findings test preservation. Both runtimes replay the same current plan and skills using their own helpers and schemas. "
-        "Coordinator bytes count stdout, or a full saved-result read when the legacy CLI is silent; actual stdout bytes are reported separately. "
-        "No repository checks or Git mutations run. Timings exclude model work, interpreter startup, and Git baseline loading.",
-    }
-    (output / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return report
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Run a paired benchmark without changing source or Git state."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, help="New output directory; default is a unique temporary directory")
-    parser.add_argument("--baseline-ref", default=BASELINE_REF, help="Trusted local Git revision of the baseline runtime")
-    parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--scale", type=int, default=20, help="Mixed whole-repository fixture scale; 20 creates 265 paths")
-    args = parser.parse_args(argv)
-    output = args.output or Path(tempfile.mkdtemp(prefix="review-workflow-benchmark-")) / "results"
-    try:
-        run_benchmark(output, baseline_ref=args.baseline_ref, repeats=args.repeats, scale=args.scale)
-    except (OSError, ValueError) as error:
-        print(f"review_graph_benchmark: {error}", file=sys.stderr)
-        return 2
-    print(output.resolve() / "report.json")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

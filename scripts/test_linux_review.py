@@ -584,15 +584,19 @@ def test_direct_check_distinguishes_scanner_pin_mismatch_from_unavailability(
     assert "private-marker" not in report_path.read_text()
 
 
-def test_empty_version_output_is_an_unavailable_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_empty_version_output_is_an_unavailable_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = tmp_path / "stow"
+    executable(tool, "exit 0")
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     original = linux_review.command_output
 
     def output(argv: list[str]) -> str:
-        return "" if argv[-1] == "--version" else original(argv)
+        return "" if argv[-1] == "--version" and argv[0] != str(tool) else original(argv)
 
     monkeypatch.setattr(linux_review, "command_output", output)
     tools = linux_review.inventory()["tools"]
-    assert isinstance(tools, dict)
+    assert tools["stow"]["executable"] == str(tool)
+    assert tools["stow"]["identity"] == "unavailable"
     assert all(not tool["available"] for tool in tools.values())
 
 

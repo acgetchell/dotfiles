@@ -65,6 +65,8 @@ def _baseline_planning_inputs(tmp_path: Path, *, instructions: bool = False) -> 
     """Prepare the routing template and source capture for the committed fixture."""
     git, repository, capture = _captured_baseline_repository(tmp_path, instructions=instructions)
     template = _sparse_plan_document()
+    # The same template is used with real baseline and change captures; bootstrap derives the comparison from that capture.
+    del template["concrete_change_target"]
     # These literal placeholders have no active license/configuration semantics;
     # retain them as unowned transport history for mutation and provenance tests.
     template["captured_path_dispositions"] = [
@@ -175,7 +177,7 @@ def _compile_repair_fixture_entry(entry: dict[str, Any], lifecycle: dict[str, An
     if entry["result_contract"] == "compact-validation":
         unit = dispatch["validation_unit"]
         payload = {
-            "schema_version": 3,
+            "schema_version": 4,
             "artifacts": [],
             "executions": [
                 {
@@ -264,7 +266,7 @@ def _late_validation_plan() -> dict[str, Any]:
             "isolation_root": None,
         }
     )
-    require_schema_definition(requirement, SCHEMA_ROOT / "planning-input-v1.schema.json", "validationRequirement")
+    require_schema_definition(requirement, SCHEMA_ROOT / "planning-input.schema.json", "validationRequirement")
     return requirement
 
 

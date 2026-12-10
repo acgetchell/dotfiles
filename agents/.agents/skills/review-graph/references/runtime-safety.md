@@ -49,12 +49,9 @@ the complete write-review evidence as an immutable digest-addressed sibling in
 the proof store. The stdin contract contains no candidate path.
 Source captures and other workflow proof artifacts remain authorized under the
 external temporary store; the payload restriction does not prohibit those writes.
-Legacy `--payload` inputs retain a separate candidate-bearing schema for saved
-dispatches. New audit contracts include a digest-bound compiler preflight so
-generated native output that exceeds section limits fails before publication.
-Preflight dry-compiles with hypothetical equal captures; it does not attest to
-execution. Actual capture verification still runs during compilation. Saved contracts
-without preflight remain supported.
+Use the dispatch's standard-input contract. Its compiler preflight checks
+generated native output against the section limits before publication. Actual
+compilation verifies the independently observed source captures.
 
 Completed audits and independent reviews must declare the actually read
 `required_read_paths` in `nearby_contract_owners` (or `files_inspected` when
@@ -88,8 +85,7 @@ proof. Preserve all dependency paths and coverage partitions; compact rendering
 does not require changing the worker payload or lifting native size limits.
 Verification binds every reference and count, rederives normalized evidence,
 and compares the canonical payload with sealed worker bytes when present.
-Missing or changed bound metadata or sealed bytes fail verification. Smaller
-audits and previously compiled inline reports retain their existing format.
+Missing or changed bound metadata or sealed bytes fail verification. The compiler emits small audit payloads inline.
 
 Publication and persistence receipts default to compact status/identity fields
 and `artifact_write_review_reference` (path, exact byte digest, and byte count).

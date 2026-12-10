@@ -1,6 +1,7 @@
 """A baseline repair requires its complete change, without inventing context reads."""
 
 import json
+import shlex
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _captured_rust_repository, _json_plan, _sparse_plan_document
 from test_support_review_graph_evidence import _compact_independent_payload
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
 
@@ -78,6 +79,48 @@ def test_baseline_repair_publishes_complete_change_and_separate_context(tmp_path
     assert metadata["evidence"]["status"] == "no-findings"
     assert b"LICENSE, new.txt, tool.py" in content
     assert json.loads(Path(entry["worker_payload_path"]).read_bytes()) == payload
+
+
+@pytest.mark.parametrize("scope", ["branch", "baseline-repair"])
+def test_verified_change_requires_a_concrete_review_target(tmp_path: Path, scope: str) -> None:
+    if scope == "branch":
+        capture = _captured_rust_repository(tmp_path, branch=True)
+        document = bootstrap_document(capture, _sparse_plan_document())
+        assert "change_target" not in document
+    else:
+        request = _repair(tmp_path, "baseline")
+        capture = request["new_capture"]
+        document = bootstrap_document(capture, request["planning_template"])
+        document["planning_purpose"] = "repair-verification"
+    assert document["concrete_change_target"] is False
+    with pytest.raises(ValueError, match="verified changes require concrete_change_target"):
+        plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=Path(capture["repository_root"]))
+
+
+def test_initial_baseline_can_inventory_a_dirty_checkout_without_a_comparison(tmp_path: Path) -> None:
+    request = _repair(tmp_path, "baseline")
+    capture = request["new_capture"]
+    document = bootstrap_document(capture, request["planning_template"])
+    plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=Path(capture["repository_root"]))
+    assert "new.txt" in capture["untracked_paths"]
+    assert plan.dispatch_allowed, plan.blockers
+    assert all(node.mode != "independent-review" for node in plan.actual_worker_nodes)
+
+
+@pytest.mark.parametrize("mode", ["staged", "worktree"])
+def test_bootstrap_binds_comparison_to_selected_git_side(mode: str) -> None:
+    capture = {"capture_mode": mode, "head": "a" * 40, "captured_scope_paths": ["literal [a].py"], "requested_paths": ["literal [a].py"]}
+    document = bootstrap_document(capture, {})
+    assert document["concrete_change_target"] is True
+    assert shlex.split(document["change_target"]) == [
+        "git",
+        "--literal-pathspecs",
+        "diff",
+        *(["--cached"] if mode == "staged" else []),
+        capture["head"],
+        "--",
+        "literal [a].py",
+    ]
 
 
 @pytest.mark.parametrize("missing", ["LICENSE", "new.txt", "tool.py"])

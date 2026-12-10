@@ -55,6 +55,15 @@ def test_accounting_retains_nonfinite_rejection_with_shared_hashing(nonfinite: f
         digest({"cost": nonfinite})
 
 
+@pytest.mark.parametrize("number", [float("inf"), float("-inf"), float("nan")])
+def test_graph_encoders_reject_unreadable_values_before_assigning_an_identity(number: float) -> None:
+    value = {"sample": [number]}
+    with pytest.raises(ValueError, match="Out of range float"):
+        canonical_json(value)
+    with pytest.raises(ValueError, match="Out of range float"):
+        digest_json(value)
+
+
 @pytest.mark.parametrize(
     ("content", "error", "message"),
     [

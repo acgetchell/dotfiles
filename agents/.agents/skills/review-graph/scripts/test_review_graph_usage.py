@@ -1,6 +1,7 @@
 """Usage CLI inputs are discoverable, sanitized, and retain unknown measurements."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -201,6 +202,38 @@ def test_unknown_finish_keeps_the_ledger_usable(tmp_path: Path, capsys: pytest.C
     assert usage.summarize([ledger])["groups"][0]["succeeded"] == 1
 
 
+def test_measurement_replacement_preserves_valid_cost_and_counts() -> None:
+    original = usage._parse_measurements({"input_tokens": 5, "cost_usd": 0.25, "cost_basis": "measured", "measurement_source": "fixture"})
+    assert original.cost is not None
+    before = original.as_document()
+    assert replace(original, cost=replace(original.cost, basis="estimated")).as_document()["cost_basis"] == "estimated"
+    with pytest.raises(usage.AccountingInputError, match="cost_usd"):
+        replace(original.cost, usd=float("nan"))
+    with pytest.raises(usage.AccountingInputError, match="input_tokens"):
+        replace(original, input_tokens=-1)
+    with pytest.raises(usage.AccountingInputError, match="input_tokens"):
+        usage._Measurements(-1, None, None, None, original.cost, "fixture")
+    assert original.as_document() == before
+
+
+def test_append_after_unterminated_json_record_preserves_events_and_retry(tmp_path: Path) -> None:
+    path = tmp_path / "usage.jsonl"
+    request = usage.start_request(path, stage="review", provider="local", model=None, scope_digest="fixture")
+    start = path.read_bytes().rstrip(b"\r\n")
+    path.write_bytes(start)
+    assert usage.summarize([path])["groups"][0]["unfinished"] == 1
+    measurements = {"measurement_source": "fixture"}
+    usage.finish_request(path, request, status="succeeded", usage=measurements)
+    first, last = path.read_bytes().splitlines()
+    assert first == start
+    assert json.loads(last)["id"] == request
+    assert usage.summarize([path])["groups"][0]["succeeded"] == 1
+    completed = path.read_bytes().rstrip(b"\r\n")
+    path.write_bytes(completed)
+    usage.finish_request(path, request, status="succeeded", usage=measurements)
+    assert path.read_bytes() == completed
+
+
 def test_invalid_ledger_event_is_rejected_before_append_and_on_restore(tmp_path: Path) -> None:
     path = tmp_path / "usage.jsonl"
     invalid = {"event": "started", "id": "r", "stage": [], "provider": "local", "model": None}
@@ -261,18 +294,25 @@ def test_finish_retry_preserves_the_first_completion(tmp_path: Path, capsys: pyt
     assert group["input_tokens_known"] == 4
 
 
-def test_retry_preserves_legacy_fields_and_distinguishes_absence_from_null(tmp_path: Path) -> None:
+@pytest.mark.parametrize("change", ["extra-field", "missing-measurement", "missing-timestamp"])
+def test_unsupported_usage_events_cannot_be_restored_or_extended(tmp_path: Path, change: str) -> None:
     ledger = tmp_path / "usage.jsonl"
     request = usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
-    legacy = {"event": "finished", "id": request, "status": "succeeded", "measurement_source": "fixture", "provider_metadata": {"version": 2}}
-    usage.append_event(ledger, legacy)
-    original = ledger.read_bytes()
-    usage.append_event(ledger, {**legacy, "finished_at": 10})
-    for change in ({"cost_usd": None}, {"provider_metadata": {"version": 3}}):
-        with pytest.raises(usage.AccountingInputError, match="conflicts"):
-            usage.append_event(ledger, {**legacy, **change})
-    assert ledger.read_bytes() == original
-    assert usage.summarize([ledger])["groups"][0]["unknown_cost_attempts"] == 1
+    usage.finish_request(ledger, request, status="succeeded", usage={"measurement_source": "fixture"})
+    start, end = map(json.loads, ledger.read_bytes().splitlines())
+    if change == "extra-field":
+        end["provider_metadata"] = {"version": 2}
+    else:
+        del end["finished_at" if change == "missing-timestamp" else "cost_usd"]
+    ledger.write_text(f"{json.dumps(start)}\n{json.dumps(end)}\n", encoding="utf-8")
+    before = ledger.read_bytes()
+    with pytest.raises(usage.AccountingInputError, match="unsupported usage completion fields"):
+        usage.summarize([ledger])
+    with pytest.raises(usage.AccountingInputError, match="unsupported usage completion fields"):
+        usage.start_request(ledger, stage="review", provider="local", model=None, scope_digest="fixture")
+    with pytest.raises(usage.AccountingInputError, match="unsupported usage completion fields"):
+        usage.finish_request(ledger, request, status="succeeded", usage={"measurement_source": "fixture"})
+    assert ledger.read_bytes() == before
 
 
 def test_malformed_completion_is_rejected_before_append(tmp_path: Path) -> None:
