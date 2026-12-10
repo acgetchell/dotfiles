@@ -1,13 +1,21 @@
 """Prompt budgets and semantic routing guards collected before graph execution."""
 
 import json
+import re
 import shlex
 from pathlib import Path
 from string import Template
 
 import pytest
 from review_graph_bootstrap import bootstrap_document
-from review_graph_plan import expand_compact_routing, load_routing_catalog, plan_from_document, validate_routing_ledger
+from review_graph_plan import (
+    EVIDENCE_SCHEMA_VERSION,
+    NATIVE_EVIDENCE_BLOCK_OPEN,
+    expand_compact_routing,
+    load_routing_catalog,
+    plan_from_document,
+    validate_routing_ledger,
+)
 from review_graph_runtime import build_routing_projection_document
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, VALIDATOR_CONTRACT, VALIDATOR_SKILL, _assessed_fixture_candidates, _sparse_plan_document
 from test_support_review_graph_capture import _capture, _commit_all, _git, _init_repo
@@ -273,6 +281,51 @@ def test_markdown_example_preserves_explicit_style_assessment_for_python_source(
         )
 
 
+@pytest.mark.parametrize("mode", ["branch", "staged", "worktree"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_generated_comparison_requires_the_entire_independent_surface(tmp_path: Path, mode: str, *, quoted: bool) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    for name in ("a.txt", "b.txt"):
+        (repo / name).write_text("original\n")
+    _commit_all(repo)
+    for name in ("a.txt", "b.txt"):
+        (repo / name).write_text("changed\n")
+    _git(repo, "add", ".")
+    capture = _capture(repo, mode, *(("--base", "HEAD") if mode == "branch" else ()))
+    decision = {"catalog_id": "repo.independent", "disposition": "selected", "reason": "Inspect both captured changes.", "review_surface": ["a.txt"]}
+    decision.update(owners=["repository"], applicability_evidence=["Both text files have changed."])
+    template = {**_sparse_plan_document(), "consulted_routers": ["review-graph"], "routing_overrides": [decision]}
+    template.pop("change_target", None)
+    template["concrete_change_target"] = True
+    document = bootstrap_document(capture, template)
+    if quoted:
+        executable, arguments = document["change_target"].split(" ", 1)
+        document["change_target"] = f"'{executable}'  {arguments}"
+    with pytest.raises(ValueError, match=r"independent review surface omits captured changes: b\.txt"):
+        plan_from_document(document, repository_root=repo)
+    decision["review_surface"] = ["b.txt", "a.txt"]
+    template["change_target"] = document["change_target"]
+    document = bootstrap_document(capture, template)
+    document["additional_nodes"] = [
+        {
+            "node_id": "focused-review",
+            "skill_id": "repository-independent-review",
+            "skill_path": "$SKILLS_ROOT/repository-independent-review/SKILL.md",
+            "mode": "independent-review",
+            "priority": "correctness-invariants",
+            "coverage": ["a.txt"],
+            "change_target": "git diff --cached HEAD -- a.txt",
+        }
+    ]
+    complete = plan_from_document(document, repository_root=repo)
+    (independent,) = (node for node in complete.actual_worker_nodes if node.mode == "independent-review" and node.node_id != "focused-review")
+    focused = next(node for node in complete.actual_worker_nodes if node.node_id == "focused-review")
+    assert set(independent.coverage) == {"a.txt", "b.txt"}
+    assert focused.coverage == ("a.txt",)
+    assert focused.change_target == "git diff --cached HEAD -- a.txt"
+
+
 def test_sparse_routing_expands_to_exhaustive_catalog_records() -> None:
     catalog = load_routing_catalog(ROUTING_CATALOG, skill_roots=(SKILL_ROOT,))
     decisions = expand_compact_routing(
@@ -457,6 +510,23 @@ def test_projection_exclusions_preserve_semantic_overrides(catalog_id: str, path
     assert decision.disposition == "selected"
     assert decision.review_surface == (path,)
     assert validate_routing_ledger(catalog, decisions, consulted_routers=routers).feasible
+
+
+def test_published_evidence_examples_match_the_verifier_version() -> None:
+    references = SKILL_ROOT / "review-graph" / "references"
+    evidence_contract = (references / "evidence-contract.md").read_text(encoding="utf-8")
+    for contract in (
+        evidence_contract,
+        (references / "node-contract.md").read_text(encoding="utf-8"),
+        (SKILL_ROOT / "review-validator/references/result-contract.md").read_text(encoding="utf-8"),
+    ):
+        versions = re.findall(r"^(?:- )?(?:Evidence schema version|(?:evidence_)?schema_version): (\d+)$", contract, re.MULTILINE)
+        assert set(versions) == {str(EVIDENCE_SCHEMA_VERSION)}
+    blocks = re.findall(r"^(<!-- review-graph-evidence-v\d+\n)([^\n]+)\n-->$", evidence_contract, re.MULTILINE)
+    assert {json.loads(body)["result_type"] for _, body in blocks} == {"<review-node-result|independent-review-result>", "validation-result"}
+    for marker, body in blocks:
+        assert marker == NATIVE_EVIDENCE_BLOCK_OPEN
+        assert json.loads(body)["schema_version"] == EVIDENCE_SCHEMA_VERSION
 
 
 def test_ordinary_validator_and_all_surface_prompt_budgets() -> None:

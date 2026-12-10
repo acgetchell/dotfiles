@@ -8,9 +8,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+import review_graph_plan as plan
 import review_graph_runtime as runtime
-from review_graph_benchmark import _read_worker_sources, benchmark_fixture
 from review_graph_independent import CHECK_LABELS, SCHEMA
+from review_graph_replay import _read_worker_sources, benchmark_fixture
 from review_graph_schema import require_schema
 from test_support_review_graph import _prepare_all_fixture_timing, _publish
 from test_support_review_graph_evidence import _compact_audit_payload, _compact_independent_payload, _execution_payload
@@ -479,9 +480,29 @@ def test_blocked_review_never_invents_inspections(materialized: dict[str, Any]) 
     assert b"- Files inspected: none" in content
     assert b"- Inspected:" not in content
     assert metadata["evidence"]["status"] == "blocked"
+    assert metadata["normalized_record"]["files_inspected"] == []
     payload["status"] = "no-findings"
     with pytest.raises(ValueError, match="missing dispatched checks"):
         _publish(entry, payload)
+
+
+@pytest.mark.parametrize("path", ["none", "part, two", "`quoted`", "part\u2028two"])
+def test_blocked_review_keeps_literal_inspected_path(materialized: dict[str, Any], path: str) -> None:
+    entry = _independent_entry(materialized)
+    dispatch = {
+        **entry["dispatch"],
+        "planned_paths": [path, "another"],
+        "planned_path_line_bounds": [[path, 1], ["another", 1]],
+        "before_state": materialized["source_state"],
+        "after_state": materialized["source_state"],
+    }
+    payload = _compact_independent_payload(dispatch)
+    payload.update(status="blocked", files_inspected=[path], adversarial_checks=[], limitations=["Another file could not be read."])
+    content, metadata = runtime.compile_independent_payload({"dispatch": dispatch, "payload": payload})
+    assert b"- Files: /files_inspected\n" in content
+    assert b"- Files inspected: /files_inspected\n" in content
+    assert metadata["normalized_record"]["files_inspected"] == [path]
+    assert metadata["expectation"]["canonical_worker_payload"] == payload
 
 
 @pytest.mark.parametrize("damage", ["missing-digest", "rendered-text", "sealed-payload"])
@@ -557,6 +578,63 @@ def test_independent_path_order_is_rendered_without_rewriting_payload(materializ
     assert payload == original
     assert runtime._canonical_worker_payload(content) == original
     assert ("- Files: " + ", ".join(dispatch["planned_paths"])).encode() in content
+
+
+def test_independent_context_preserves_a_unicode_line_separator(materialized: dict[str, Any]) -> None:
+    entry = _independent_entry(materialized)
+    dispatch = {**entry["dispatch"], "before_state": materialized["source_state"], "after_state": materialized["source_state"]}
+    payload = _compact_independent_payload(dispatch)
+    path = "dependency\u2028contract.txt"
+    (Path(dispatch["repository_root"]) / path).write_bytes(b"Shared contract.\n")
+    payload["nearby_contract_owners"].append(path)
+    _publish(entry, payload)
+    content, metadata = runtime.compile_independent_payload({"dispatch": dispatch, "payload": payload})
+    assert b"- Dependency/context reads reference: /nearby_contract_owners\n" in content
+    assert metadata["normalized_record"]["nearby_contract_owners"] == payload["nearby_contract_owners"]
+
+
+@pytest.mark.parametrize("count", [0, 1, 360])
+def test_independent_context_paths_publish_and_replay_at_both_sizes(materialized: dict[str, Any], count: int) -> None:
+    entry = _independent_entry(materialized)
+    dispatch = {**entry["dispatch"], "before_state": materialized["source_state"], "after_state": materialized["source_state"]}
+    payload = _compact_independent_payload(dispatch)
+    context = payload["nearby_contract_owners"]
+    # Force a bound payload even when the context itself fits inline.
+    if count == 1:
+        payload["no_finding_evidence"].append("Observed dispatched behavior. " * 1200)
+    for index in range(count):
+        relative = f"context/{'dependency_' * 17}{index:03}.txt"
+        path = Path(dispatch["repository_root"]) / relative
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"Shared contract.\n")
+        context.append(relative)
+    receipt = _publish(entry, payload)
+    sizes = receipt["artifact_write_review"]["native_size_preflight"]
+    assert sizes["section_byte_counts"]["Scope Inspected"] <= sizes["section_limit"]
+    content, metadata = runtime.compile_independent_payload({"dispatch": dispatch, "payload": payload})
+    scope = content.split(b"## Scope Inspected\n", 1)[1].split(b"\n## ", 1)[0]
+    if count < 360:
+        assert ("- Dependency/context reads: " + ", ".join(context)).encode() in scope
+        if count == 1:
+            assert metadata["expectation"]["canonical_worker_payload"]["nearby_contract_owners"] == context
+    else:
+        assert len(", ".join(context).encode()) > sizes["section_limit"]
+        assert b"- Dependency/context reads reference: /nearby_contract_owners" in scope
+        assert metadata["expectation"]["canonical_worker_payload"]["nearby_contract_owners"] == context
+    Path(entry["artifact_path"]).write_bytes(content)
+    Path(entry["metadata_path"]).write_text(json.dumps(metadata))
+    source = {key: entry[key] for key in ("artifact_path", "metadata_path")}
+    bound = runtime._load_evidence_source(source, require_normalized=True)
+    assert isinstance(bound, runtime.LoadedReviewSource)
+    record = bound.to_document()
+    assert record is not None
+    assert record["nearby_contract_owners"] == context
+    (line,) = (line for line in scope.splitlines() if line.startswith(b"- Dependency/context reads"))
+    forged = b"- Dependency/context reads: context/uninspected.txt"
+    for replacement in (b"", forged, line + b"\n" + forged):
+        altered_scope = scope.replace(line, replacement, 1)
+        altered = content.replace(scope, altered_scope, 1)
+        assert any("context paths" in blocker for blocker in plan._review_native_result_blockers(altered, bound.expectation, bound.evidence))
 
 
 def test_missing_normalized_record_cannot_bypass_independent_payload_binding(materialized: dict[str, Any]) -> None:

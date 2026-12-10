@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -91,14 +92,41 @@ def _paths(repo: Path, *args: str) -> list[str]:
     return [os.fsdecode(path) for path in paths.split(b"\0") if path]
 
 
-def _verify_deleted_siblings(tree: Path, deleted: set[str]) -> None:
+def _staged_siblings(tree: Path, base: str) -> list[str]:
+    """Check the base and index modes even for deleted and replaced links."""
+    records = _git(tree, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", base, "--")
+    paths = []
+    for header, path in batched(records.split(b"\0")[:-1], 2, strict=True):
+        old_mode, new_mode, *_ = header.removeprefix(b":").split()
+        if b"120000" in (old_mode, new_mode):
+            msg = f"use full local review for changed symbolic link: {os.fsdecode(path)}"
+            raise ValueError(msg)
+        paths.append(os.fsdecode(path))
+    return paths
+
+
+def _case_alias(tree: Path, deleted: str, verified: str) -> bool:
+    """Distinguish one case-insensitive directory entry from two hard links."""
+    if deleted.casefold() != verified.casefold() or not (tree / deleted).samefile(tree / verified):
+        return False
+    parent = tree
+    for old, new in zip(deleted.split("/"), verified.split("/"), strict=True):
+        if old != new:
+            names = {entry.name for entry in parent.iterdir()}
+            if old in names or new not in names:
+                return False
+        parent /= new
+    return True
+
+
+def _verify_deleted_siblings(tree: Path, deleted: set[str], verified: set[str]) -> None:
     """Allow a removed file to be absent or replaced by a directory."""
     for name in deleted:
         try:
             mode = (tree / name).lstat().st_mode
         except FileNotFoundError, NotADirectoryError:
             continue
-        if not stat.S_ISDIR(mode):
+        if not stat.S_ISDIR(mode) and not (stat.S_ISREG(mode) and any(_case_alias(tree, name, other) for other in verified)):
             msg = f"deleted sibling remains in the review worktree: {name}"
             raise ValueError(msg)
 
@@ -130,14 +158,14 @@ def _verify_worktree(tree: Path, staged: list[str]) -> None:
         ):
             msg = f"review worktree bytes or mode differ from the staged sibling: {name}"
             raise ValueError(msg)
-    _verify_deleted_siblings(tree, selected)
+    _verify_deleted_siblings(tree, selected, set(staged) - selected)
 
 
 def _review_stamps(tree: Path, staged: list[str]) -> str:
-    """Detect ordinary edits followed by restoration, including removal and restaging."""
-    index = Path(os.fsdecode(_git(tree, "rev-parse", "--path-format=absolute", "--git-path", "index").rstrip(b"\r\n")))
+    """Detect edits to materialized inputs, independently of index stat-cache refreshes."""
     stamps = []
-    for selected in (index, *(tree / name for name in staged)):
+    for name in staged:
+        selected = tree / name
         path = selected
         while True:
             try:
@@ -202,7 +230,7 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
         msg = "review tree must start at the unique preparation merge base"
         raise ValueError(msg)
     outgoing = _paths(tree, base, preflight.commit)
-    staged = _paths(tree, "--cached", base)
+    staged = _staged_siblings(tree, base)
     if raw not in outgoing or set(staged) != set(outgoing) - {raw} or _paths(tree, "--cached", preflight.commit) != [raw]:
         msg = "staged review must contain every sibling at its exact preparation identity and omit only the verified payload"
         raise ValueError(msg)
@@ -214,6 +242,7 @@ def _selection(args: argparse.Namespace) -> dict[str, Any]:
         "base_tip": args.base_tip,
         "base_reflog_sha256": ref_history,
         "canonical_base_ref": canonical_ref,
+        "review_head_ref": os.fsdecode(_git(tree, "rev-parse", "--symbolic-full-name", "HEAD")).rstrip("\r\n"),
         "merge_base": base,
         "payload": raw,
         "publication_sha256": sha256(publication),
@@ -289,23 +318,23 @@ def reconcile_review(args: argparse.Namespace) -> dict[str, Any]:
     if type(timeout) is not int or timeout <= 0:
         msg = "review timeout must be a positive number of seconds"
         raise ValueError(msg)
-    selection = _selection(args)
     try:
+        selection = _selection(args)
         result = _run_review(args.base, args.review_tree, timeout)
+        _review_log(result.stderr, result.stdout)
+        if result.returncode or not result.stdout.strip():
+            msg = f"local branch review requires successful terminal completion (exit {result.returncode})"
+            raise ValueError(msg)
+        terminal = _terminal_record(result.stdout)
+        if sorted(_completed_review(terminal).reviewed_files) != sorted(selection["staged_paths"]):
+            msg = "terminal branch review lacks complete coverage of the staged inventory"
+            raise ValueError(msg)
+        if _selection(args) != selection:
+            msg = "benchmark preparation or review selection changed during the branch review"
+            raise ValueError(msg)
     except subprocess.TimeoutExpired as error:
         _review_log(error.stderr, error.stdout)
         raise
-    _review_log(result.stderr, result.stdout)
-    if result.returncode or not result.stdout.strip():
-        msg = f"local branch review requires successful terminal completion (exit {result.returncode})"
-        raise ValueError(msg)
-    terminal = _terminal_record(result.stdout)
-    if sorted(_completed_review(terminal).reviewed_files) != sorted(selection["staged_paths"]):
-        msg = "terminal branch review lacks complete coverage of the staged inventory"
-        raise ValueError(msg)
-    if _selection(args) != selection:
-        msg = "benchmark preparation or review selection changed during the branch review"
-        raise ValueError(msg)
     return {**selection, "review_exit_code": result.returncode, "review_stdout_sha256": sha256(result.stdout), "terminal_review": terminal}
 
 

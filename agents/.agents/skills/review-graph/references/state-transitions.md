@@ -260,15 +260,11 @@ and verifies its run control and evidence; it consumes the already requested rep
 epoch once and does not restart the comprehensive review. Follow only the returned
 continuation paths. Never patch the old frozen resources or signed plan.
 
-Updated-runtime continuation also preserves historical execution-view guidance.
-New canonical inputs bind their exact instruction text. Older inputs without that
-binding are rendered by their original frozen runtime after its manifest,
-resource inventory, interpreter, and helper origin pass verification. The
-updated runtime compares the complete view bytes, including command, scope,
-payload, and instruction bindings. A changed instruction string is not silently
-ignored, and the old view is never regenerated on disk. Keep the original
-runtime and Python runner available for `compile-node`, `continue-partial-audit`,
-and source-preserving validation expansion.
+Execution views bind the instruction text at materialization. Continuation verifies
+the frozen runtime and checks the complete view against the saved input, including
+its commands, scope, payload schema and instructions. Rematerialize dispatches
+that lack this binding. Keep the original runtime and Python runner available
+for compilation and source-preserving continuation.
 
 Per-node `reuse_decisions` explain disposition and reason code, distinguishing
 `coverage-limitations`, `unclassified-limitations`, `unresolved-uncertainty`,
@@ -307,8 +303,7 @@ proved reused coverage, carries original finding provenance forward, and keeps
 historical rechecked findings visible. Reconcile original validation needs and
 handoffs in the new payload. Validators still run for the new source. Omitted
 partitions, uncertain dependencies, changed instructions, or changed routing
-require fresh inspection. Legacy audits without partitions retain whole-audit
-reuse behavior. A completed delta audit may become a later origin only through
+require fresh inspection. Audits without declared partitions use whole-audit coverage. A completed delta audit may become a later origin only through
 replay of its full compiler-bound inheritance chain. Its fresh reads stay distinct
 from inherited paths; the runtime preserves proved units and conservatively groups
 the rechecked surface, retaining findings and validation/handoff obligations.
@@ -322,9 +317,7 @@ instruction, and finding provenance checks. Missing or altered proofs block
 acceptance even after a report has been compiled. The full proof also remains
 plan-bound; keep it with the other immutable artifacts. Original typed context
 remains attributed to its evidence ID
-in `inherited_audit_context`; it is not a fresh worker assertion. Older inline
-coverage proofs and saved dispatches remain readable under the existing native
-size limits. New external-proof publication contracts require compiler preflight.
+in `inherited_audit_context`. Coverage reuse requires the external proof and compiler preflight.
 The coverage proof also retains `original_git_context`, verified against the
 original immutable artifact. Git dependencies and unclassified commands apply
 to every reused unit because the payload has no unit-specific Git attribution.
@@ -342,8 +335,8 @@ identity, and original artifacts remain available as history.
 If an older runtime published a worker payload but failed compilation because
 the generated coverage proof exceeded a native section limit, retry
 `compile-node` using the updated runtime and the same saved lifecycle,
-dispatches, journal, before/after captures, and payload bytes. Saved publication
-contracts remain compatible. Do not edit the dispatch, republish the payload,
+dispatches, journal, before/after captures, and payload bytes. Use a saved publication
+contract only when it satisfies the current schema. Do not edit the dispatch, republish the payload,
 or advance the repair epoch for this retry. Accepted original evidence stays
 unchanged; an interrupted compilation can retry the same operation paths.
 
@@ -416,8 +409,7 @@ Earlier ordinary repairs compose through their saved endpoint proof; unchanged
 audits do not restart solely because staging happened in a later repair epoch.
 
 Follow the compact receipt's typed `next_action` (`continue-review`, operation
-`next-ready`) with its argument-vector `command`; `next_command` remains the
-compatible direct form. `proof_limitations` explicitly records
+`next-ready`) with its argument-vector `command`. `proof_limitations` explicitly records
 `missing-intermediate-capture`: endpoint proof cannot establish intermediate
 source/index contents or the order of edits and staging. Final verification is
 still required. The lifecycle retains the affected repair epochs, and both
@@ -481,9 +473,7 @@ can include:
 
 The compiler binds these declarations to the immutable payload and rejects
 missing ledger commands or unsupported discovery forms. Undeclared commands
-retain conservative classification; `git_sensitive: true` remains a legacy
-override even when discovery is declared. Do not reclassify a staging judgment
-as discovery to gain preservation.
+retain conservative classification. Use `git_dependencies` for any judgment that depends on staging.
 
 Accepted source-only audits survive when all recorded reads have unchanged
 captured identities. Reads outside the captured repository require rechecking.
@@ -567,7 +557,7 @@ Reconciliation is explicit and defaults to rechecking uncertain evidence:
   scope and the original merge base SHA for branch scope. They must not compare
   against the new `HEAD` and silently inspect an empty diff. An unprovable
   comparison target requires replanning.
-- Local validation reuse is derived from verified version 3 records and the
+- Local validation reuse is derived from verified version 4 records and the
   captured repository-owned `review-validation-contracts.json`. Exact commands,
   directories, environment, selected input membership and output identities must
   match. Deterministic source failures remain failed; transient or incomplete
@@ -702,8 +692,7 @@ authorization, including when all agent repair batches have been used. It binds
 the actual changed path identities, checks the live source again before publication,
 and preserves original evidence files. Follow its returned lifecycle, dispatches,
 journal and capture. The existing serialized `external_metadata_transitions`
-chain also carries this explicitly typed source transition; the name is retained
-for saved-record compatibility.
+chain also carries this explicitly typed source transition.
 
 For remaining authorized repairs, use the returned lifecycle, dispatches,
 journal, and actual capture with `review-control action: begin-repair`, retaining

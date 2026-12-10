@@ -1,10 +1,11 @@
 """Small deterministic validator for review-graph's published JSON schemas."""
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -73,15 +74,25 @@ class SchemaValidationError(ValueError):
 
 def resolve_schema_ref(root: dict[str, Any], reference: str) -> dict[str, Any]:
     """Resolve a local JSON pointer against the root schema and require an object at its destination."""
-    if not reference.startswith("#/"):
+    if reference == "#":
+        return root
+    pointer = unquote(reference, errors="strict")
+    if not reference.startswith("#") or not pointer.startswith("#/"):
         msg = f"only local schema references are supported: {reference}"
         raise ValueError(msg)
+    if re.search(r"%(?![0-9A-Fa-f]{2})", reference) or re.search(r"~(?![01])", pointer):
+        msg = f"invalid schema reference escape: {reference}"
+        raise ValueError(msg)
     current: object = root
-    for token in reference.removeprefix("#/").split("/"):
-        if not isinstance(current, dict) or token not in current:
+    for component in pointer[2:].split("/"):
+        token = component.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif isinstance(current, list) and re.fullmatch(r"0|[1-9][0-9]*", token) and int(token) < len(current):
+            current = current[int(token)]
+        else:
             msg = f"schema reference does not resolve: {reference}"
             raise ValueError(msg)
-        current = current[token]
     if not isinstance(current, dict):
         msg = f"schema reference is not an object: {reference}"
         raise TypeError(msg)
@@ -170,25 +181,45 @@ def _valid_uri(value: str) -> bool:
         return False
 
 
-def _diagnose(  # noqa: C901, PLR0912, PLR0915
-    value: object, schema: dict[str, Any], root: dict[str, Any], path: str, output: list[SchemaDiagnostic]
+def valid_elapsed_duration(value: object) -> bool:
+    """Check that the execution's magnitude and its conversion to seconds are finite."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return value >= 0 and math.isfinite(value)
+        except OverflowError:
+            return False
+    if not isinstance(value, str):
+        return False
+    duration = re.fullmatch(r"\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:([eE][+-]?[0-9]+))?[ \t]*(ms|s|m|h)?", value.strip(" \t"))
+    if duration is None:
+        return False
+    magnitude = float(duration[1] + (duration[2] or ""))
+    return math.isfinite(magnitude * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[duration[3] or "s"])
+
+
+def _diagnose(  # noqa: C901, PLR0912, PLR0913, PLR0915 - references track recursion at the current instance path.
+    value: object, schema: dict[str, Any], root: dict[str, Any], path: str, output: list[SchemaDiagnostic], *, references: frozenset[int] = frozenset()
 ) -> None:
     """Append path-specific diagnostics for the value and its nested schema constraints."""
     reference = schema.get("$ref")
     if isinstance(reference, str):
-        _diagnose(value, resolve_schema_ref(root, reference), root, path, output)
+        target = resolve_schema_ref(root, reference)
+        if id(target) in references:
+            msg = f"cyclic schema reference {reference} at instance path {path}"
+            raise ValueError(msg)
+        _diagnose(value, target, root, path, output, references=references | {id(target)})
         return
     if isinstance(condition := schema.get("if"), dict) and isinstance(consequence := schema.get("then"), dict):
         condition_errors: list[SchemaDiagnostic] = []
-        _diagnose(value, condition, root, path, condition_errors)
+        _diagnose(value, condition, root, path, condition_errors, references=references)
         if not condition_errors:
-            _diagnose(value, consequence, root, path, output)
+            _diagnose(value, consequence, root, path, output, references=references)
     one_of = schema.get("oneOf")
     if isinstance(one_of, list) and one_of and all(isinstance(branch, dict) for branch in one_of):
         branch_diagnostics: list[list[SchemaDiagnostic]] = []
         for branch in one_of:
             diagnostics: list[SchemaDiagnostic] = []
-            _diagnose(value, branch, root, path, diagnostics)
+            _diagnose(value, branch, root, path, diagnostics, references=references)
             branch_diagnostics.append(diagnostics)
         matching = tuple(diagnostics for diagnostics in branch_diagnostics if not diagnostics)
         if not matching:
@@ -211,6 +242,8 @@ def _diagnose(  # noqa: C901, PLR0912, PLR0915
         output.append(SchemaDiagnostic(path, "pattern", f"does not match {pattern}", schema.get("description") or f"string matching {pattern}"))
     elif isinstance(value, str) and schema.get("format") == "uri" and not _valid_uri(value):
         output.append(SchemaDiagnostic(path, "format", "invalid URI", schema.get("description") or "absolute URI"))
+    elif value is not None and schema.get("format") == "finite-elapsed-duration" and not valid_elapsed_duration(value):
+        output.append(SchemaDiagnostic(path, "format", "duration must convert to finite seconds", schema.get("description") or "finite nonnegative duration"))
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         minimum, maximum = schema.get("minimum"), schema.get("maximum")
         if isinstance(minimum, (int, float)) and value < minimum:
@@ -277,17 +310,20 @@ def load_schema(path: Path) -> dict[str, Any]:
 
 def schema_diagnostics(value: object, schema: dict[str, Any]) -> tuple[SchemaDiagnostic, ...]:
     """Return every supported structural failure in stable path order."""
+    return _schema_diagnostics(value, schema, schema)
+
+
+def _schema_diagnostics(value: object, schema: dict[str, Any], root: dict[str, Any]) -> tuple[SchemaDiagnostic, ...]:
+    """Check a subschema against its original document root and sort diagnostics by path, code, and message."""
     output: list[SchemaDiagnostic] = []
-    _diagnose(value, schema, schema, "$", output)
+    _diagnose(value, schema, root, "$", output)
     return tuple(sorted(output, key=lambda item: (item.path, item.code, item.message)))
 
 
-def require_schema(value: object, schema_path: Path, *, allow_legacy_duplicates: bool = False) -> None:
-    """Raise one aggregate error, optionally tolerating duplicates in previously sealed payloads."""
+def require_schema(value: object, schema_path: Path) -> None:
+    """Require the same current schema for new and retained payloads."""
     schema = load_schema(schema_path)
     diagnostics = schema_diagnostics(value, schema)
-    if allow_legacy_duplicates:
-        diagnostics = tuple(item for item in diagnostics if item.code != "uniqueItems")
     if diagnostics:
         raise SchemaValidationError(str(schema.get("$id", schema_path)), diagnostics)
 
@@ -309,7 +345,7 @@ def require_schema_definition(value: object, schema_path: Path, definition_name:
                 "required": [key for key in definition["required"] if key not in omit_context],
             },
         }
-    schema = {"$defs": definitions, "$id": f"{root.get('$id', schema_path)}#/$defs/{definition_name}", "$ref": f"#/$defs/{definition_name}"}
-    diagnostics = schema_diagnostics(value, schema)
+    diagnostics = _schema_diagnostics(value, definitions[definition_name], {**root, "$defs": definitions})
     if diagnostics:
-        raise SchemaValidationError(str(schema["$id"]), diagnostics)
+        token = quote(definition_name.replace("~", "~0").replace("/", "~1"), safe="")
+        raise SchemaValidationError(f"{root.get('$id', schema_path)}#/$defs/{token}", diagnostics)

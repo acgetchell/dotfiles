@@ -264,24 +264,60 @@ def test_ci_runs_disjoint_prompt_and_remaining_test_phases_once(request: pytest.
             assert is_contract, item.nodeid
 
 
-def test_contract_gate_collects_only_its_module() -> None:
+def test_contract_gate_collects_only_its_module(monkeypatch: pytest.MonkeyPatch) -> None:
     """The bounded early collector must not import other review-graph test modules."""
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-v")
     arguments = [CONTRACT_TESTS, "--collect-only", "-q", "--color=no"]
     program = (
         "import sys, pytest\n"
-        f"code = pytest.main({arguments!r})\n"
+        "from pathlib import Path\n"
+        "class Inventory:\n"
+        "    def pytest_collection_finish(self, session):\n"
+        "        self.items = list(session.items)\n"
+        "inventory = Inventory()\n"
+        f"code = pytest.main({arguments!r}, plugins=[inventory])\n"
         "unexpected = [name for name in sys.modules if name.startswith('test_review_graph_') and name != 'test_review_graph_contracts']\n"
         "assert not unexpected, unexpected\n"
+        "assert inventory.items\n"
+        f"assert all(item.path == Path({CONTRACT_TESTS!r}).resolve() for item in inventory.items)\n"
+        "assert any('test_ordinary_validator_and_all_surface_prompt_budgets' in item.name for item in inventory.items)\n"
         "raise SystemExit(code)\n"
     )
     result = subprocess.run(  # noqa: S603 - only the explicit local contract module is collected.
         [sys.executable, "-c", program], cwd=REPOSITORY_ROOT, capture_output=True, text=True, check=False, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    nodes = [line for line in result.stdout.splitlines() if ".py::" in line]
-    assert nodes
-    assert all(Path(node.split("::", 1)[0]) == Path(CONTRACT_TESTS) for node in nodes)
-    assert any("test_ordinary_validator_and_all_surface_prompt_budgets" in node for node in nodes)
+
+
+def test_capture_fixture_is_independent_of_personal_commit_signing(tmp_path: Path) -> None:
+    config = tmp_path / "gitconfig"
+    config.write_text("[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = missing-test-signing-program\n", encoding="utf-8")
+    capture_test = (
+        "agents/.agents/skills/review-graph/scripts/test_capture_scope.py::test_selection_capture_preserves_union_across_staging_and_detects_ignore_changes"
+    )
+    result = subprocess.run(  # noqa: S603 - exercise an existing disposable Git fixture with controlled external config.
+        [sys.executable, "-m", "pytest", "-q", "--color=no", "--basetemp", str(tmp_path / "pytest"), "-p", "no:cacheprovider", capture_test],
+        cwd=REPOSITORY_ROOT,
+        env={
+            **os.environ,
+            "GIT_CONFIG_SYSTEM": str(config),
+            "GIT_CONFIG_NOSYSTEM": "0",
+            "GIT_CONFIG_GLOBAL": str(config),
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "commit.gpgSign",
+            "GIT_CONFIG_VALUE_0": "true",
+            "GIT_CONFIG_KEY_1": "gpg.program",
+            "GIT_CONFIG_VALUE_1": "missing-test-signing-program",
+            "GIT_CONFIG_PARAMETERS": "'commit.gpgSign'='true' 'gpg.program'='missing-test-signing-program'",
+            "PYTEST_ADDOPTS": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
 
 
 def _assert_focused_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: str | None) -> None:

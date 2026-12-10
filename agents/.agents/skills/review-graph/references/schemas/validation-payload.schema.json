@@ -1,5 +1,7 @@
 {
-  "$id": "https://openai.com/codex/review-graph/validation-payload-v3.schema.json",
+  "$id": "https://openai.com/codex/review-graph/validation-payload.schema.json",
+  "title": "Validation payload",
+  "x-format-version": 4,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -146,6 +148,10 @@
             "type": "string"
           },
           "elapsed": {
+            "description": "Nonnegative seconds or a duration in ms, s, m, or h. The finite-elapsed-duration format checks that the magnitude and scaled seconds convert to finite binary64 values. External validators must implement this custom format to enforce the range.",
+            "format": "finite-elapsed-duration",
+            "pattern": "^[ \\t]*\\+?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[ \\t]*(?:ms|s|m|h))?[ \\t]*$",
+            "minimum": 0,
             "type": [
               "string",
               "number",
@@ -159,10 +165,8 @@
             "type": "string"
           },
           "exit_code": {
-            "pattern": "^(?:-?[0-9]+|none)$",
             "type": [
               "integer",
-              "string",
               "null"
             ]
           },
@@ -206,7 +210,7 @@
       ]
     },
     "schema_version": {
-      "const": 3
+      "const": 4
     },
     "failure_kind": {
       "enum": [
@@ -223,6 +227,6 @@
     "executions",
     "limitations"
   ],
-  "title": "Review Graph ValidationPayload v3",
+
   "type": "object"
 }

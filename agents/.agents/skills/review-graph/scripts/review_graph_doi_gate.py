@@ -46,6 +46,8 @@ class SoftwareDoiRecheck:
 
     def __post_init__(self) -> None:
         """Protect direct construction, restoration and replacement from invalid state."""
+        from review_graph_validation import FailedExecution  # noqa: PLC0415 - validation models depend on the plan module.
+
         for label in ("node_id", "requirement_id", "original_report", "original_record_json"):
             _text(getattr(self, label), label)
         original = self.original
@@ -53,7 +55,7 @@ class SoftwareDoiRecheck:
             msg = "software DOI execution index must identify an original failed command"
             raise ValueError(msg)
         execution = original.executions[self.execution_index]
-        if execution.result.value != "failed" or str(execution.exit_code) != "1" or self.original_report not in execution.artifact_paths:
+        if not isinstance(execution.outcome, FailedExecution) or execution.outcome.exit_code != 1 or self.original_report not in execution.artifact_paths:
             msg = "software DOI binding requires an exit-1 execution and its retained report"
             raise ValueError(msg)
 

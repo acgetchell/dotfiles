@@ -13,14 +13,14 @@ from typing import TYPE_CHECKING, Any, cast, override
 
 from review_graph_git_objects import GitPathIdentity
 from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes
-from review_graph_results import EvaluationBoundaryError, RejectionKind, parse_json_object, parse_json_value
+from review_graph_results import EvaluationBoundaryError, RejectionKind, parse_json_value
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
 from review_graph_schema import require_schema_definition
 
 if TYPE_CHECKING:
     from bibliography_context import SoftwareCitation
 
-SYNTHESIS_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/synthesis-payload-v1.schema.json"
+SYNTHESIS_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/synthesis-payload.schema.json"
 
 
 class _UnusableReportError(ValueError):
@@ -46,8 +46,8 @@ def _execution(record: dict[str, Any], index: int, result: str) -> dict[str, Any
         msg = "execution index is outside the accepted validator"
         raise _reject(msg)
     execution = executions[index]
-    expected_code = "1" if result == "failed" else "0"
-    if execution["result"] != result or str(execution.get("exit_code")) != expected_code:
+    expected_code = 1 if result == "failed" else 0
+    if execution["result"] != result or type(execution.get("exit_code")) is not int or execution["exit_code"] != expected_code:
         msg = "requires an exit-1 DOI check and an exit-0 canonical check"
         raise _reject(msg)
     return execution
@@ -99,9 +99,7 @@ def _command_inputs(execution: dict[str, Any]) -> tuple[Path, Path | None]:
 
 
 def _report_rows(document: Any, expected_source: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Resolve compact capture references for the same evidence checks used on retained row-array reports."""
-    if isinstance(document, list):
-        return document
+    """Resolve source references in the versioned DOI report."""
     if not isinstance(document, dict) or document.get("format") != "doi-report-v2":
         msg = "software DOI reconciliation: unknown report format"
         raise _UnusableReportError(msg)
@@ -263,7 +261,7 @@ def _canonical_rows(record: dict[str, Any]) -> list[tuple[Path, dict[str, Any]]]
     """Collect successful canonical software rows from usable CFF-backed checker reports."""
     rows = []
     for execution in record["executions"]:
-        if execution["result"] not in {"passed", "failed"} or str(execution.get("exit_code")) not in {"0", "1"}:
+        if execution["result"] not in {"passed", "failed"} or type(execution.get("exit_code")) is not int or execution["exit_code"] not in {0, 1}:
             continue
         try:
             _markdown, cff = _command_inputs(execution)
@@ -290,12 +288,11 @@ def captured_software_inputs(record: dict[str, Any], capture: dict[str, Any]) ->
     rows = _canonical_rows(record)
     if not rows:
         return {}
-    snapshot = source_snapshot(capture)
-    if list(snapshot.source_state) != record["observed_source_state"]:
+    if [capture.get(key) for key in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")] != record["observed_source_state"]:
         msg = "CFF capture differs from the validator's observed source state"
         raise _reject(msg)
     try:
-        snapshot.verify()
+        snapshot = source_snapshot(capture)
     except EvaluationBoundaryError as error:
         if error.kind == RejectionKind.MISSING_EVIDENCE:
             return {}
@@ -315,11 +312,8 @@ def captured_doi_inputs(record: dict[str, Any], capture: dict[str, Any]) -> dict
     """Bind retained bibliography bytes to the validator's immutable source capture."""
     if not any("validate_reference_dois.py" in execution.get("command", "") for execution in record["executions"]):
         return {}
-    try:
-        snapshot = source_snapshot(capture)
-        snapshot.verify()
-    except TypeError, ValueError:
-        return {}  # A legacy capture cannot grant bibliography reconciliation eligibility.
+    snapshot = source_snapshot(capture)
+    snapshot.verify()
     if list(snapshot.source_state) != record["observed_source_state"]:
         msg = "bibliography capture differs from observed source state"
         raise _reject(msg)
@@ -416,7 +410,7 @@ def _reconcile_reports(original: dict[str, Any], verified: dict[str, Any], check
         ):
             msg = "canonical report lacks a bound Markdown source"
             raise _reject(msg)
-        if "source" in old and any(old["source"].get(field) != source.get(field) for field in ("path", "digest")):
+        if any(old["source"].get(field) != source.get(field) for field in ("path", "digest")):
             msg = "Markdown source changed between checks"
             raise _reject(msg)
         fields = ("resolved_title", "resolved_year", "resolved_authors", "resolved_container")
@@ -591,7 +585,7 @@ def _publication_disagreement(row: dict[str, Any], occurrence: dict[str, Any], y
     if (
         not isinstance(resolver, str)
         or not re.fullmatch(r"[1-9][0-9]{3}", resolver)
-        or row.get("local_years") != [year]
+        or _bibliography_parser()["publication_years"](row["local_claims"], row["doi"], exclude_title=row["resolved_title"]) != (year,)
         or occurrence["field"] != "year"
         or occurrence["resolver_value"] != resolver
         or resolver == year
@@ -635,6 +629,7 @@ class _PrimaryListings(HTMLParser):
 
     @override
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Begin a passage at each listing entry and keep nested blocks within it."""
         if tag in self._entries:
             if tag in {"li", "tr"} and self.open_elements and self.open_elements[-1] == tag:
                 self.open_elements.pop()
@@ -649,6 +644,7 @@ class _PrimaryListings(HTMLParser):
 
     @override
     def handle_endtag(self, tag: str) -> None:
+        """Separate adjacent entries even when the publisher omitted an end tag."""
         entry_ended = (tag in self._entries or tag in self._containers) and self._close_element(tag)
         if entry_ended or (tag in {"div", "p", "section"} and not self._in_entry):
             self.passages.append([])
@@ -657,6 +653,7 @@ class _PrimaryListings(HTMLParser):
 
     @override
     def handle_data(self, data: str) -> None:
+        """Collapse whitespace within listing entries and retain other text as supplied."""
         self.passages[-1].append(re.sub(r"\s+", " ", data) if self._in_entry else data)
 
 
@@ -729,18 +726,34 @@ def _primary_identity_anchor(row: dict[str, Any], primary: dict[str, Any], field
     return False
 
 
+def _article_publication_years(text: str, title: re.Pattern[str], venue: str, month: str) -> set[str]:
+    """Collect issue years after each occurrence of the title followed by its venue and article number."""
+    article_date = re.compile(rf"\s*,?\s*\d+,\s*\d+,\s*Article\s+\d+\s*\(\s*{month}\.?\s+([12]\d{{3}})\s*\)", re.IGNORECASE)
+    years: set[str] = set()
+    for match in title.finditer(text):
+        citation = text[match.end() :]
+        details = _after_citation_venue(citation, venue)
+        if details != citation and (date_match := article_date.match(details)):
+            years.add(date_match[1])
+    return years
+
+
 def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
     """Read a publication date or a venue's bibliographic date outside identity fields."""
     year = primary["publication_year"]
     text = _bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt)
-    for fact in (primary["title"], *primary["authors"]):
-        words = r"\W+".join(map(re.escape, _identity(fact).split()))
-        if words:
-            text = re.sub(rf"(?<!\w){words}(?!\w)", " ", text, flags=re.IGNORECASE)
     month = (
         r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
         r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
     )
+    article_years: set[str] = set()
+    for fact in (primary["title"], *primary["authors"]):
+        words = r"\W+".join(map(re.escape, _identity(fact).split()))
+        if words:
+            pattern = re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE)
+            if venue is not None and fact == primary["title"]:
+                article_years.update(_article_publication_years(text, pattern, venue, month))
+            text = pattern.sub(" ", text)
     date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
     label = r"(published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)"
     labelled = re.findall(rf"\b{label}(?: on| in)? {date_pattern}", _identity(text))
@@ -752,6 +765,8 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
         return {year} in years_by_kind.values()
     # Journal citations may state the date immediately after the venue and
     # volume/issue/pages, without a separate publication label.
+    if article_years:
+        return article_years == {year}
     if venue is not None and (name := _identity(html.unescape(venue))):
         journal = r"\W+".join(map(re.escape, name.split()))
         # A comma introduces the date. Numbers in a page range alone cannot supply it.
@@ -776,17 +791,17 @@ def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str
         raise _reject(msg)
 
 
-def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any], retained: bytes | None = None) -> dict[str, Any]:
+def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any]) -> dict[str, Any]:
     """Verify the reported DOI at its captured bibliography line and recover the publication years from that entry."""
     source = row.get("source", {})
     if not isinstance(source, dict):
         msg = "scholarly report has an invalid bibliography source"
         raise _reject(msg)
-    if retained is None and (source.get("path") != str(markdown) or source.get("digest") != original.get("captured_doi_inputs", {}).get(str(markdown))):
+    if source.get("path") != str(markdown) or source.get("digest") != original.get("captured_doi_inputs", {}).get(str(markdown)):
         msg = "scholarly report is not bound to captured bibliography bytes"
         raise _reject(msg)
-    content = retained if retained is not None else base64.b64decode(source["content_base64"], validate=True)
-    if source and (source.get("path") != str(markdown) or digest_bytes(content) != source.get("digest")):
+    content = _retained_input_bytes(source)
+    if digest_bytes(content) != source["digest"]:
         msg = "retained bibliography bytes changed"
         raise _reject(msg)
     lines = content.decode("utf-8").splitlines()
@@ -806,42 +821,8 @@ def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any], r
 
 
 def _year_only(row: dict[str, Any]) -> bool:
-    """Recognize new typed disagreements and the old checker's exact year-only result."""
-    return bool(
-        row.get("status") == "MISMATCH"
-        and (
-            row.get("mismatched_fields") == ["year"]
-            or ("mismatched_fields" not in row and row.get("message") == "resolved year does not appear in local entry")
-        )
-    )
-
-
-def _retained_bibliography(binding: dict[str, Any], markdown: Path, original: dict[str, Any]) -> bytes:
-    """Reconcile historical reports using already retained, source-bound evidence."""
-    contents = []
-    for prefix in ("capture", "bibliography"):
-        path = Path(binding[f"{prefix}_path"])
-        if not path.is_absolute() or path.is_symlink() or not path.is_file():
-            msg = "historical source evidence requires absolute regular files"
-            raise _reject(msg)
-        content = path.read_bytes()
-        if digest_bytes(content) != binding[f"{prefix}_digest"]:
-            msg = "historical source evidence bytes changed"
-            raise _reject(msg)
-        contents.append(content)
-    snapshot = source_snapshot(parse_json_object(contents[0]))
-    snapshot.verify()
-    relative = markdown.relative_to(snapshot.repository_root).as_posix()
-    fingerprints = dict(snapshot.repository_path_fingerprints)
-    if list(snapshot.source_state) != original["observed_source_state"] or relative in snapshot.repository_symlink_paths:
-        msg = "historical source evidence differs from validator source state"
-        raise _reject(msg)
-    captured = fingerprints.get(relative)
-    algorithm = GitPathIdentity.parse(captured).algorithm if captured is not None else "sha1"
-    if captured not in {regular_file_fingerprint(relative, contents[1], executable=mode, algorithm=algorithm) for mode in (False, True)}:
-        msg = "historical bibliography bytes do not match captured source"
-        raise _reject(msg)
-    return contents[1]
+    """Identify year-only discrepancies from the checker's structured fields."""
+    return bool(row.get("status") == "MISMATCH" and row.get("mismatched_fields") == ["year"])
 
 
 def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]]) -> None:
@@ -870,9 +851,8 @@ def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict
         if any(_year_only(row) and key not in scholarly for key, row in rows.items()):
             msg = "missing a required year-only DOI occurrence from the original report"
             raise _reject(msg)
-        retained = _retained_bibliography(check["source_evidence"], markdown, original) if "source_evidence" in check else None
         for key in scholarly:
-            checked = _source_row(rows[key], markdown, original, retained)
+            checked = _source_row(rows[key], markdown, original)
             _verify_primary(checked, occurrences[key])
         software = {key for key, row in rows.items() if row.get("status") != "OK"} - scholarly
         verification = check.get("software_verification")
@@ -912,7 +892,7 @@ def _scholarly_software_followup(  # noqa: PLR0913 - bind both source reports an
         if any(old.get(field) != new.get(field) for field in ("resolved_title", "resolved_year", "resolved_authors", "resolved_container")):
             msg = "source or resolved identity changed during software follow-up"
             raise _reject(msg)
-        if "source" in old and any(old["source"].get(field) != new.get("source", {}).get(field) for field in ("path", "digest")):
+        if any(old["source"].get(field) != new.get("source", {}).get(field) for field in ("path", "digest")):
             msg = "Markdown source changed during software follow-up"
             raise _reject(msg)
         if key not in occurrences and old.get("status") != "OK":

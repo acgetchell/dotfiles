@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from linux_review import SourceIdentity, git_source_paths, source_identity
+from linux_review import SourceIdentity, git_source_paths, gitlinks, selected_content_digest, source_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,7 +18,12 @@ def snapshot(destination: Path) -> SourceIdentity:
     if git is None:
         msg = "Git is required for read-only source selection"
         raise ValueError(msg)
-    for entry in git_source_paths(git, ROOT, include_untracked=False, timeout=30):
+    if destination.is_symlink() or (destination.exists() and any(destination.iterdir())):
+        msg = "Docker snapshot requires an empty destination"
+        raise ValueError(msg)
+    entries = git_source_paths(git, ROOT, include_untracked=False, timeout=30)
+    links = gitlinks(git, ROOT)
+    for entry in entries:
         path = entry.relative
         if path.name.endswith(".local"):
             raise ValueError(f"Nonportable Docker source selection: {path}")
@@ -30,7 +35,8 @@ def snapshot(destination: Path) -> SourceIdentity:
             target.symlink_to(source.readlink(), target_is_directory=source.is_dir())
         else:
             shutil.copy2(source, target)
-    if before != source_identity(ROOT, include_untracked=False):
+    copied = selected_content_digest(destination, entries, links, include_untracked=False)
+    if copied != before["content_digest"] or before != source_identity(ROOT, include_untracked=False):
         msg = "Working files changed while preparing the rebuild snapshot; rerun"
         raise ValueError(msg)
     return before

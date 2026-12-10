@@ -13,8 +13,9 @@ verify every sibling matches the preparation and the raw path matches the base.
 Materialized siblings must have the exact staged bytes, including line endings,
 and the staged executable bit on POSIX. A checkout filter that changes a sibling's
 bytes requires a fresh byte-preserving projection or a full local review.
-Use full local review for a changed symbolic link. The benchmark projection
-requires each materialized sibling to be a regular file.
+Use full local review for a symbolic link on either side of a changed path,
+including a deleted link or one replaced by a regular file. Each materialized
+sibling in a benchmark review must be a regular file.
 Stop at those staged inventory checks in the supplier's example. Use the helper
 below in place of its `just review` line. Retain the receipt and review log
 before removing the review worktree.
@@ -22,9 +23,20 @@ Use a review worktree only where the consumer's local worktree policy permits
 it. If that setup is unavailable, use full local review or hold the push.
 If candidate preflight rejects a submodule anywhere in the index or HEAD,
 including an unchanged submodule, use a supported full-review path or hold the push.
-Keep the review tree exclusive and its comparison branch stable for the whole invocation. The helper checks
-file and index change timestamps as well as Git identities to catch ordinary
-edits that are reverted during review. The provider reports the reviewed paths;
+RRT 0.3.6 also exports the entire preparation commit during offline preflight.
+A symbolic link anywhere in that commit, including an unchanged link, requires ordinary full local review.
+
+Before contacting the provider, RRT observes the materialized index paths,
+non-ignored untracked files and applicable instruction files. Its default budget is
+64 MiB per file and 256 MiB total. Unchanged files inherited from the merge base
+count, including earlier raw benchmark runs still present in the review tree.
+If the inventory exceeds either limit, hold the push until a supported review
+can cover it. Keep every sibling in scope. A rejected observation produces no receipt.
+
+Keep the review tree exclusive and its comparison branch stable for the whole invocation.
+The helper compares staged content, modes and branch identities before and after review.
+Worktree timestamps also expose ordinary file edits reverted during the run. A Git stat-cache refresh is allowed.
+The provider reports the reviewed paths;
 it does not attest the uploaded bytes or freeze a shared checkout.
 Run the helper below once in the trusted pinned tooling environment. It runs
 the consumer's normal `just review` against the named base branch on the verified staged selection.
@@ -47,7 +59,8 @@ worktrees so creating the output files preserves both clean-checkout checks.
 Set `tooling_python` to the absolute Python executable in a trusted, already
 installed environment outside both worktrees with the consumer's pinned RRT. Set `SKILLS_ROOT`
 to the trusted installed skills directory. The helper still invokes the
-consumer's own review recipe in its review worktree.
+consumer's own review recipe in its review worktree. Prepend the tooling
+interpreter's directory to `PATH` so the helper finds the pinned `just`.
 Prepare the consumer recipe's dependencies before starting the helper. For a
 uv-based recipe, set `UV_PROJECT_ENVIRONMENT` to a dedicated absolute path
 outside both worktrees and sync the recipe's locked dependency group there.
@@ -69,7 +82,7 @@ mkdir -p "$evidence_dir"
 run_dir=$(mktemp -d "$evidence_dir/review.XXXXXXXX")
 receipt="$run_dir/receipt.json"
 review_log="$run_dir/review.log"
-"$tooling_python" -I "$SKILLS_ROOT/pr-push-gate/scripts/benchmark_review.py" \
+PATH="${tooling_python%/*}:$PATH" "$tooling_python" -I "$SKILLS_ROOT/pr-push-gate/scripts/benchmark_review.py" \
   --checkout "$checkout" --preparation "$preparation_commit" --owner "$owner" \
   --acquisition-sha256 "$acquisition_sha256" --publication-sha256 "$publication_sha256" \
   --review-tree "$review_tree" --base "$base_ref" --base-tip "$base_tip" \

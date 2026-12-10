@@ -144,15 +144,12 @@ def test_typed_caveats_control_unit_reuse_and_explain_rejections(tmp_path: Path,
         assert inherited == {"evidence_id": record["evidence_id"], **{key: payload[key] for key in ("execution_facts", "validation_limits") if key in payload}}
 
 
-def test_saved_payload_compiles_unchanged_and_legacy_native_proof_still_verifies(tmp_path: Path) -> None:
+def test_saved_payload_compiles_unchanged_and_proof_reference_is_verified(tmp_path: Path) -> None:
     request, original, _payload_before = _audit_request(tmp_path)
     result = runtime.advance_after_mutation(request)
     entry = next(item for item in result["dispatch_set"]["dispatches"] if item["dispatch"]["skill_id"] == original["dispatch"]["skill_id"])
     saved_dispatch = Path(result["dispatches_path"]).read_bytes()
-    # Model a publication made under the previous contract, before preflight existed.
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-    del contract["compiler_preflight"]
-    contract["coverage_reuse"] = runtime._coverage_proof(contract["coverage_reuse"])
     payload_bytes = json.dumps(_payload(request["changed_paths"], dispatch=entry["dispatch"])).encode()
     receipt = runtime.publish_worker_payload_bytes(contract, payload_bytes)
     assert receipt["artifact_write_review"]["audit_path_roles"]["omitted_dispatch_owned_paths"] == []
@@ -166,26 +163,21 @@ def test_saved_payload_compiles_unchanged_and_legacy_native_proof_still_verifies
     record = bound.to_document()
     assert isinstance(record, dict)
     assert record is not None
-    context = entry["dispatch"]["coverage_reuse"]
-    legacy = "- Coverage reuse: " + json.dumps(context, sort_keys=True, separators=(",", ":"))
     native = content.decode()
     reference = next(line for line in native.splitlines() if line.startswith("- Coverage reuse reference:"))
     metadata = json.loads(Path(entry["metadata_path"]).read_bytes())
-    for replacement, valid in ((legacy, True), (reference.replace('"reused_units":1', '"reused_units":2'), False)):
-        rewritten = native.replace(reference, replacement).encode()
-        digest = fixture_digest(rewritten)
-        changed = deepcopy(metadata)
-        changed["artifact_digest"] = digest
-        changed["evidence"]["raw_result_digest"] = digest
-        changed["normalized_record"]["artifact_digest"] = digest
-        for path, data in ((entry["artifact_path"], rewritten), (entry["metadata_path"], json.dumps(changed).encode())):
-            Path(path).chmod(0o644)
-            Path(path).write_bytes(data)
-        if valid:
-            assert runtime._load_evidence_source(source, require_normalized=True).to_document() == {**record, "artifact_digest": digest}
-        else:
-            with pytest.raises(ValueError, match="Coverage reuse"):
-                runtime._load_evidence_source(source, require_normalized=True)
+    replacement = reference.replace('"reused_units":1', '"reused_units":2')
+    rewritten = native.replace(reference, replacement).encode()
+    digest = fixture_digest(rewritten)
+    changed = deepcopy(metadata)
+    changed["artifact_digest"] = digest
+    changed["evidence"]["raw_result_digest"] = digest
+    changed["normalized_record"]["artifact_digest"] = digest
+    for path, data in ((entry["artifact_path"], rewritten), (entry["metadata_path"], json.dumps(changed).encode())):
+        Path(path).chmod(0o644)
+        Path(path).write_bytes(data)
+    with pytest.raises(ValueError, match="Coverage reuse"):
+        runtime._load_evidence_source(source, require_normalized=True)
 
 
 def test_oversized_payload_and_modified_preflight_fail_before_publication(tmp_path: Path) -> None:

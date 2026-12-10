@@ -53,14 +53,13 @@ bytes to the regular-file identity in its source capture and retains that captur
 for evidence reloads. Reports without retained bytes or a matching capture cannot
 justify readiness; rerun the canonical check to obtain that evidence.
 
-The reader accepts retained row-array reports and compact `doi-report-v2`
-reports, including a legacy original with a compact follow-up. In the compact
-format, each row names its Markdown and applicable CFF capture by digest.
+Use `doi-report-v2` for both the original and the follow-up. Each result names
+its Markdown and applicable CFF capture by digest.
 The reader verifies the capture table and its references before reconciliation
 and checks the Markdown identity against the recorded source snapshot.
 
 Follow the returned continuation paths. Accepted audits and validators remain;
-only the additional check and downstream syntheses run. A legacy `MISMATCH`
+only the additional check and downstream syntheses run. A reported `MISMATCH`
 may justify a recheck, but cannot by itself justify readiness. No readiness
 decision is made during this expansion.
 
@@ -72,12 +71,7 @@ reconciliation below. An exit-zero command alone is insufficient. The journal
 retains the original failed status and binds the follow-up's compiled evidence;
 replay and final proof verify both identities and reports again.
 
-For an older continuation that added a follow-up without this binding, rerun the
-original expansion request with the updated runtime, original lifecycle/journal/
-dispatches, retained Python runner, and a fresh output artifact directory.
-Keep the older continuation intact. Follow the new returned paths; do not edit
-the early-node list, rewrite evidence, consume a repair batch, or rerun unrelated
-accepted validators.
+Start a fresh run when the original failed execution lacks this binding.
 
 ## Synthesis And Final Proof
 

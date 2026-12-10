@@ -120,12 +120,10 @@ the selected source inventory, policy and consumer assertions.
 | Native Windows scanner | `scripts/semgrep_smoke.py`, root dev lock | Windows timing job; requires one expected finding and no scanner errors |
 | Graph publication/final proof | `review-graph/scripts/review_graph_smoke.py` | Linux smoke after CI; `review-environment-smoke` is the local entry point |
 
-Focused aliases preserve these owners: `markdown-lint` delegates to
-`markdown-check`; `python-lint` delegates to `python-check`; `python-ci` composes
-Python checks/tests. `python-baseline-check`, `python-typecheck`,
+`python-ci` runs Python checks and tests. `python-baseline-check`, `python-typecheck`,
 `python-fixture-lint` and `skill-check` expose subsets already covered by CI.
-`security-check` aliases `security`. `tools-check` is the explicit installed-tool
-verification surface; provisioning verifies the installed selections as well.
+`tools-check` verifies installed tools. Provisioning also verifies the installed
+selections.
 
 Additional opt-in checks retain separate ownership: `release-dependency-builds`
 prepares authenticated native Python builds after `python-sync`, then
@@ -133,7 +131,7 @@ prepares authenticated native Python builds after `python-sync`, then
 and `stow-verify` inspect the selected workstation; their implementation fixtures
 run in CI without requiring changes to the user's home. `typesafe-check` /
 `linux-probe`, CodeRabbit reviews, Rust review fixtures, routing experiments and
-workflow/Python benchmarks remain explicitly requested evaluations rather than
+the Python JIT benchmark remain explicitly requested evaluations rather than
 new CI gates. Formatter/update/setup commands are mutation surfaces, not extra
 validators silently omitted from CI.
 

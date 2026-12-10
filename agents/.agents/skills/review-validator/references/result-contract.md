@@ -48,7 +48,7 @@ execution:
 ```text
 node_id: stable graph identifier or standalone-validation-<scope-digest-prefix>
 invocation: graph-dispatched | standalone
-evidence_schema_version: 2
+evidence_schema_version: 3
 execution_profile: standalone | grouped | isolated | isolated-only | mixed
 execution_location: worker | coordinator | none
   (graph-dispatched only uses worker or coordinator; standalone must be none and
@@ -139,7 +139,7 @@ Return every heading, using `none` when a section has no entries.
 - Node ID: <node-id>
 - Skill: review-validator
 - Invocation: <graph-dispatched|standalone>
-- Evidence schema version: 2
+- Evidence schema version: 3
 - Execution profile: <standalone|grouped|isolated|isolated-only|mixed>
 - Execution location: <worker|coordinator|none>
   - graph-dispatched results: worker or coordinator

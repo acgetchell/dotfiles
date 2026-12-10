@@ -71,7 +71,7 @@ def test_registry_binding_preserves_crlf_bytes_and_git_modes(algorithm: str, exe
 def test_repository_registry_matches_the_published_schema() -> None:
     root = Path(__file__).resolve().parents[5]
     registry = json.loads((root / CONTRACT_PATH).read_bytes())
-    require_schema(registry, Path(__file__).resolve().parents[1] / "references" / "schemas" / "check-contracts-v1.schema.json")
+    require_schema(registry, Path(__file__).resolve().parents[1] / "references" / "schemas" / "check-contracts.schema.json")
     assert len(parse_contracts(registry)) == 3
     assert all((root / path).is_file() for contract in parse_contracts(registry) for path in contract.implementation_paths)
 

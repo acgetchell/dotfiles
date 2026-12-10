@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import math
 import ntpath
 import os
 import re
@@ -25,11 +24,19 @@ from review_graph_control import issue_run_control
 from review_graph_coverage import coverage_reference, reused_dependency_paths, reused_paths
 from review_graph_executor import executor_permissions
 from review_graph_frontmatter import frontmatter_text, parse_frontmatter
-from review_graph_git import covers_captured_worktree
-from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, SHA256_DIGEST_RE, canonical_json, digest_bytes, digest_json
+from review_graph_git import covers_captured_worktree, require_complete_change_surface
+from review_graph_integrity import MAX_NATIVE_IDENTIFIER_COUNT, MAX_NATIVE_IDENTIFIER_LENGTH, SHA256_DIGEST_RE, canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_path_inventory import captured_path_inventory, normalize_repository_path
-from review_graph_provenance import audit_input_reference, metadata_transition_reference, review_scope_body
+from review_graph_provenance import (
+    CONTEXT_READS_REFERENCE,
+    INSPECTED_PATHS_POINTER,
+    audit_input_reference,
+    independent_context_line,
+    metadata_transition_reference,
+    review_scope_body,
+    worker_payload_reference,
+)
 from review_graph_results import EvaluationRejection, object_records, parse_json_value, read_json_object
 from review_graph_reuse import (
     AuditInputIdentity,
@@ -42,6 +49,7 @@ from review_graph_reuse import (
     source_snapshot,
     verify_reuse_inputs,
 )
+from review_graph_schema import load_schema, require_schema, valid_elapsed_duration
 from review_graph_scope import CPP_SOURCE_SUFFIXES, excluded_paths, scope_exclusions
 from review_graph_user_instruction import frozen_user_instruction, verified_user_instruction
 from review_graph_validation_contracts import texts
@@ -76,15 +84,14 @@ _CONTEXT_KEYS = frozenset(
 
 DEFAULT_TOTAL_FRESH_WORKER_BUDGET = 24
 DEFAULT_RECOVERY_FINALIZATION_RESERVE = 1
-EVIDENCE_SCHEMA_VERSION = 2
+EVIDENCE_SCHEMA_VERSION = 3
 REPOSITORY_ROUTER_ID = "review-graph"
 FINAL_SYNTHESIS_IDENTITY = ("repository-synthesis", "repository-production-review", "synthesis")
-NATIVE_EVIDENCE_BLOCK_OPEN = "<!-- review-graph-evidence-v2\n"
+NATIVE_EVIDENCE_BLOCK_OPEN = f"<!-- review-graph-evidence-v{EVIDENCE_SCHEMA_VERSION}\n"
 NATIVE_EVIDENCE_BLOCK_CLOSE = "\n-->"
 MAX_NATIVE_RESULT_BYTES = 1_048_576
 MAX_NATIVE_EVIDENCE_BLOCK_BYTES = 65_536
 MAX_NATIVE_SECTION_BYTES = 65_536
-MAX_NATIVE_IDENTIFIER_COUNT = 1_024
 VALIDATION_ARTIFACT_DIGEST_MODES = frozenset(
     {"bounded-directory-metadata-v3", "content-sha256-v1", "recursive-content-sha256-v2", "special-metadata-v1", "symlink-target-v1"}
 )
@@ -160,6 +167,7 @@ ROUTING_LAYERS = frozenset({"repository", "surface", "finalization"})
 _CLASSIFIER_SURFACES = ("tooling", "cpp", "rust", "python", "documentation")
 _SKILL_DOCUMENTATION_PATTERNS = ("**/skills/*/SKILL.md", "**/skills/*/references/**/*.md")
 DEFAULT_SKILL_ROOT = Path(__file__).resolve().parents[2]
+PLANNING_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/planning-input.schema.json"
 DEFAULT_ROUTING_CATALOG = Path(__file__).resolve().parents[1] / "references" / "routing-catalog.json"
 
 
@@ -422,10 +430,26 @@ class ValidationArtifact:
     artifact_digest_mode: str | None = None
     status_rule: str | None = None
 
+    def __post_init__(self) -> None:
+        """Bind ignored outputs to a positive Git rule and isolated outputs to their directory."""
+        match self.repository_status, self.status_source, self.status_rule:
+            case "outside-repository", "isolated-output-directory", None:
+                return
+            case "ignored", "repository-rule", str(rule) if re.fullmatch(r"(?:[^\0]*/)?\.gitignore:[1-9][0-9]*:[^!\0][^\0]*", rule):
+                return
+        msg = f"artifact {self.path} has inconsistent repository-status provenance"
+        raise ValueError(msg)
 
-def _validate_coverage_product_pins(artifacts: tuple[ValidationArtifact, ...]) -> None:
+
+def _validate_coverage_product_pins(artifacts: object) -> None:
     """A declared coverage product can pin only the raw digest of its regular file."""
+    if not isinstance(artifacts, tuple):
+        msg = "allowed artifacts must be an immutable tuple"
+        raise TypeError(msg)
     for artifact in artifacts:
+        if not isinstance(artifact, ValidationArtifact):
+            msg = "allowed artifacts require validation artifact declarations"
+            raise TypeError(msg)
         if artifact.kind == "coverage-product" and artifact.artifact_digest_mode not in {None, "content-sha256-v1"}:
             msg = f"coverage-product {artifact.path} requires content-sha256-v1 for a pinned digest"
             raise ValueError(msg)
@@ -469,8 +493,8 @@ class ValidationRequirement:
     isolation_root: str | None = None
 
     def __post_init__(self) -> None:
-        """Check coverage pins before the requirement can enter a plan."""
-        _validate_coverage_product_pins(self.allowed_artifacts)
+        """Check command bindings, provenance and artifacts on construction and replacement."""
+        _check_requirement(self)
 
 
 def _valid_requirement_plan(plan: object) -> bool:
@@ -772,7 +796,6 @@ class ReviewEvidence:
     handoff_ids: tuple[str, ...]
     raw_result_artifact_id: str
     raw_result_digest: str
-    report_complete: bool
     source_mutated: bool = False
     git_mutated: bool = False
     predecessor_evidence_ids: tuple[str, ...] = ()
@@ -1094,22 +1117,6 @@ class TrustedArtifactVerifier:
 
 
 @dataclass(frozen=True)
-class NodeAcceptanceEvidence:
-    """Legacy strict-isolation fields retained for manifest compatibility."""
-
-    node_id: str
-    worker_created: bool
-    fresh_context: bool
-    expected_skill_path: str
-    loaded_skill_path: str | None
-    required_static_references: tuple[str, ...]
-    loaded_static_references: tuple[str, ...]
-    fingerprints: FingerprintEvidence
-    report_complete: bool
-    timed_out: bool = False
-
-
-@dataclass(frozen=True)
 class ResumeNode:
     """One detailed worker commitment preserved for resumption."""
 
@@ -1156,8 +1163,6 @@ class CompletionEvidence:
 
     required_requirement_ids: tuple[str, ...]
     completed_requirement_ids: tuple[str, ...]
-    # Retain legacy skip records only so older manifests fail closed.
-    meaningful_skip_requirement_ids: tuple[str, ...]
     required_documentation_ids: tuple[str, ...]
     completed_documentation_ids: tuple[str, ...]
     required_validation_node_ids: tuple[str, ...]
@@ -2128,6 +2133,86 @@ def _validate_validation_isolation(item: ValidationRequirement) -> None:
         raise ValueError(msg)
 
 
+def _check_requirement(item: ValidationRequirement) -> None:
+    """Check the individual plan before it can be grouped or dispatched."""
+    if any(type(flag) is not bool for flag in (item.required, item.baseline, item.requires_isolation)):
+        msg = f"validation requirement {item.requirement_id} required, baseline, and requires_isolation flags must be booleans"
+        raise ValueError(msg)
+    for values in (
+        item.commands,
+        item.working_directories,
+        item.source_state,
+        item.features,
+        item.captured_paths,
+        item.meaningful_skips,
+        item.expected_workspace_effects,
+    ):
+        if not isinstance(values, tuple) or any(not _nonempty_text(value) for value in values):
+            msg = f"validation requirement {item.requirement_id} needs immutable nonempty text entries"
+            raise ValueError(msg)
+    _validate_coverage_product_pins(item.allowed_artifacts)
+    executor_permissions(item.features)
+    if len(item.source_state) != 3:
+        msg = f"validation requirement {item.requirement_id} must name three source fingerprints"
+        raise ValueError(msg)
+    if len(item.commands) != len(item.working_directories):
+        msg = f"validation requirement {item.requirement_id} must map every command to a working directory"
+        raise ValueError(msg)
+    optional_plan_values = (item.planning_blocker, item.canonical_recipe, item.evidence_id, item.isolation_root)
+    plan_text = (
+        item.requirement_id,
+        *item.source_state,
+        item.environment,
+        item.toolchain,
+        item.platform,
+        item.artifact_owner,
+        item.mutation_lock,
+        item.request,
+        item.requested_scope,
+        item.capture_command,
+        item.authority,
+        item.selection_reason,
+        item.mutation_classification,
+        item.expected_evidence,
+        item.elapsed_time_budget,
+        item.dependency_policy,
+        item.execution_strategy,
+        item.independence_basis,
+        *(value for value in optional_plan_values if value is not None),
+    )
+    if (
+        any(not _nonempty_text(value) or len(value) > MAX_NATIVE_IDENTIFIER_LENGTH for value in plan_text)
+        or item.requested_scope not in {"branch", "staged", "worktree", "baseline", "release"}
+        or item.dependency_policy not in {"stop-on-failure", "continue-independent"}
+        or item.execution_strategy not in {"sequential", "parallel-independent"}
+    ):
+        msg = f"validation requirement {item.requirement_id} has invalid plan provenance"
+        raise ValueError(msg)
+    normalized_captured_paths = _normalized_repository_paths(item.captured_paths, label=f"validation requirement {item.requirement_id} captured_paths")
+    if normalized_captured_paths != item.captured_paths:
+        msg = f"validation requirement {item.requirement_id} captured_paths must be normalized"
+        raise ValueError(msg)
+    _validate_validation_isolation(item)
+    artifact_paths = tuple(artifact.path for artifact in item.allowed_artifacts)
+    artifact_ids = tuple(artifact.artifact_id for artifact in item.allowed_artifacts if artifact.artifact_id is not None)
+    if (
+        _duplicate_values(artifact_paths)
+        or _duplicate_values(artifact_ids)
+        or any(
+            not _nonempty_text(artifact.path)
+            or len(artifact.path) > MAX_NATIVE_IDENTIFIER_LENGTH
+            or artifact.kind not in {"build", "cache", "coverage", "coverage-product", "log", "other", "report", "test-result"}
+            or (artifact.artifact_id is not None and (not _nonempty_text(artifact.artifact_id) or len(artifact.artifact_id) > MAX_NATIVE_IDENTIFIER_LENGTH))
+            or (artifact.artifact_digest is not None and SHA256_DIGEST_RE.fullmatch(artifact.artifact_digest) is None)
+            or (artifact.artifact_digest_mode is not None and artifact.artifact_digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES)
+            or ((artifact.artifact_digest is None) != (artifact.artifact_digest_mode is None))
+            for artifact in item.allowed_artifacts
+        )
+    ):
+        msg = f"validation requirement {item.requirement_id} has invalid allowed artifacts"
+        raise ValueError(msg)
+
+
 def coalesce_validation_requirements(
     requirements: Sequence[ValidationRequirement], *, reserved_node_ids: Sequence[str] = ()
 ) -> tuple[tuple[ValidationUnit, ...], tuple[ValidationEvidenceMapping, ...]]:
@@ -2135,57 +2220,6 @@ def coalesce_validation_requirements(
     _validate_unique_ids((item.requirement_id for item in requirements), label="validation requirement")
     groups: dict[tuple[object, ...], list[ValidationRequirement]] = {}
     for item in requirements:
-        executor_permissions(item.features)
-        if len(item.source_state) != 3:
-            msg = f"validation requirement {item.requirement_id} must name three source fingerprints"
-            raise ValueError(msg)
-        if len(item.commands) != len(item.working_directories):
-            msg = f"validation requirement {item.requirement_id} must map every command to a working directory"
-            raise ValueError(msg)
-        required_plan_values = (
-            item.request,
-            item.capture_command,
-            item.authority,
-            item.selection_reason,
-            item.mutation_classification,
-            item.expected_evidence,
-            item.elapsed_time_budget,
-            item.independence_basis,
-        )
-        if (
-            any(not _nonempty_text(value) or len(value) > MAX_NATIVE_IDENTIFIER_LENGTH for value in required_plan_values)
-            or item.requested_scope not in {"branch", "staged", "worktree", "baseline", "release"}
-            or item.dependency_policy not in {"stop-on-failure", "continue-independent"}
-            or item.execution_strategy not in {"sequential", "parallel-independent"}
-            or (item.planning_blocker is not None and not _nonempty_text(item.planning_blocker))
-        ):
-            msg = f"validation requirement {item.requirement_id} has invalid plan provenance"
-            raise ValueError(msg)
-        normalized_captured_paths = _normalized_repository_paths(item.captured_paths, label=f"validation requirement {item.requirement_id} captured_paths")
-        if normalized_captured_paths != item.captured_paths:
-            msg = f"validation requirement {item.requirement_id} captured_paths must be normalized"
-            raise ValueError(msg)
-        _validate_validation_isolation(item)
-        artifact_paths = tuple(artifact.path for artifact in item.allowed_artifacts)
-        artifact_ids = tuple(artifact.artifact_id for artifact in item.allowed_artifacts if artifact.artifact_id is not None)
-        if (
-            _duplicate_values(artifact_paths)
-            or _duplicate_values(artifact_ids)
-            or any(
-                not _nonempty_text(artifact.path)
-                or len(artifact.path) > MAX_NATIVE_IDENTIFIER_LENGTH
-                or artifact.kind not in {"build", "cache", "coverage", "coverage-product", "log", "other", "report", "test-result"}
-                or artifact.repository_status not in {"ignored", "outside-repository"}
-                or artifact.status_source not in {"isolated-output-directory", "repository-rule"}
-                or (artifact.artifact_id is not None and (not _nonempty_text(artifact.artifact_id) or len(artifact.artifact_id) > MAX_NATIVE_IDENTIFIER_LENGTH))
-                or (artifact.artifact_digest is not None and SHA256_DIGEST_RE.fullmatch(artifact.artifact_digest) is None)
-                or (artifact.artifact_digest_mode is not None and artifact.artifact_digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES)
-                or ((artifact.artifact_digest is None) != (artifact.artifact_digest_mode is None))
-                for artifact in item.allowed_artifacts
-            )
-        ):
-            msg = f"validation requirement {item.requirement_id} has invalid allowed artifacts"
-            raise ValueError(msg)
         groups.setdefault(_validation_group_key(item), []).append(item)
 
     units: list[ValidationUnit] = []
@@ -2635,27 +2669,6 @@ def _initialize_plan_control(plan: GraphPlan, *, control_root: Path | None, repo
     return replace(plan, review_lifecycle=replace(plan.review_lifecycle, run_control=binding))
 
 
-def assess_node_acceptance(evidence: NodeAcceptanceEvidence) -> Assessment:
-    """Require legacy isolated execution proof for persisted manifests."""
-    blockers: list[str] = []
-    if not evidence.worker_created:
-        blockers.append("worker was not created")
-    if not evidence.fresh_context:
-        blockers.append("fresh no-inherited-turn context was not proved")
-    if evidence.loaded_skill_path != evidence.expected_skill_path:
-        blockers.append("dispatched skill loading was not proved")
-    missing_refs = sorted(set(evidence.required_static_references) - set(evidence.loaded_static_references))
-    if missing_refs:
-        blockers.append("required static references were not loaded: " + ", ".join(missing_refs))
-    if not evidence.report_complete:
-        blockers.append("worker report is structurally incomplete")
-    if evidence.fingerprints.before != evidence.fingerprints.expected:
-        blockers.append("before fingerprints do not match the captured source state")
-    if evidence.fingerprints.after != evidence.fingerprints.expected:
-        blockers.append("after fingerprints do not match the captured source state")
-    return Assessment(not blockers, tuple(blockers))
-
-
 def _nonempty_text(value: object) -> bool:
     """Check whether a value is a string containing at least one non-whitespace character."""
     return isinstance(value, str) and bool(value.strip())
@@ -2769,7 +2782,7 @@ def _native_json_block(text: str) -> tuple[Mapping[str, Any] | None, tuple[str, 
     """Extract the canonical evidence object and return diagnostics for malformed or noncanonical blocks."""
     blockers: list[str] = []
     if text.count(NATIVE_EVIDENCE_BLOCK_OPEN) != 1:
-        return None, ("native result must contain exactly one canonical evidence block",)
+        return None, (f"native result must contain exactly one canonical evidence block for schema {EVIDENCE_SCHEMA_VERSION}",)
     marker_start = text.find(NATIVE_EVIDENCE_BLOCK_OPEN)
     if marker_start < text.rfind("## Machine Evidence"):
         blockers.append("native result evidence block must appear under the Machine Evidence section")
@@ -3103,27 +3116,24 @@ def _fix_change_blockers(state_verification: str, changes: str, expectation: Rev
     if not records:
         blockers.append("native fix result Changes section omits structured change records")
         return tuple(blockers)
-    reported_paths: list[str] = []
+    reported_paths: set[str] = set()
     for ordinal, (change_id, record_body) in enumerate(records, start=1):
         paths, record_blockers = _fix_change_record_blockers(change_id, record_body, expected_id=f"{evidence.node_id}-change-{ordinal}")
-        reported_paths.extend(paths)
+        reported_paths.update(paths)
         blockers.extend(record_blockers)
-    if tuple(dict.fromkeys(reported_paths)) != changed_paths:
+    if reported_paths != set(changed_paths):
         blockers.append("native fix result Changes files do not match its changed repository paths")
     return tuple(blockers)
 
 
 def _native_metadata_transition_blockers(body: str, fingerprints: FingerprintEvidence, *, section: str) -> tuple[str, ...]:
-    """Check exact compact provenance while accepting existing inline evidence."""
-    compact = _native_field_values(body, "External metadata transitions reference")
-    inline = _native_field_values(body, "External metadata transitions")
+    """Require the bound metadata-transition reference in native evidence."""
+    if _native_field_values(body, "External metadata transitions"):
+        return (f"native result {section} contains unsupported inline metadata transitions",)
+    label = "External metadata transitions reference"
     if not fingerprints.metadata_transitions:
-        return (f"native result {section} claims absent metadata transitions",) if compact or inline else ()
-    if compact and inline:
-        return (f"native result {section} has duplicate metadata transition representations",)
-    label = "External metadata transitions reference" if compact else "External metadata transitions"
-    value = metadata_transition_reference(fingerprints.metadata_transitions) if compact else [asdict(item) for item in fingerprints.metadata_transitions]
-    expected = canonical_json(value)
+        return (f"native result {section} claims absent metadata transitions",) if _native_field_values(body, label) else ()
+    expected = canonical_json(metadata_transition_reference(fingerprints.metadata_transitions))
     return _native_values_blockers(body, section=section, label=label, expected=(expected,))
 
 
@@ -3147,16 +3157,14 @@ def _native_state_verification_blockers(body: str, fingerprints: FingerprintEvid
 
 
 def _coverage_reuse_native_blockers(scope: str, context: dict[str, Any] | None) -> tuple[str, ...]:
-    """Verify compact references while accepting previously compiled inline proofs."""
+    """Require the reference emitted for the bound coverage proof."""
     blockers: list[str] = []
     if context is not None:
-        compact = _native_field_values(scope, "Coverage reuse reference")
-        label = "Coverage reuse reference" if compact else "Coverage reuse"
-        proof = coverage_reference(context) if compact else context
-        serialized_reuse = canonical_json(proof)
-        blockers.extend(_native_values_blockers(scope, section="Scope Inspected", label=label, expected=(serialized_reuse,)))
-        if compact and _native_field_values(scope, "Coverage reuse"):
-            blockers.append("native result contains competing coverage reuse representations")
+        blockers.extend(
+            _native_values_blockers(scope, section="Scope Inspected", label="Coverage reuse reference", expected=(canonical_json(coverage_reference(context)),))
+        )
+        if _native_field_values(scope, "Coverage reuse"):
+            blockers.append("native result contains unsupported inline Coverage reuse")
     elif _native_field_values(scope, "Coverage reuse reference") or _native_field_values(scope, "Coverage reuse"):
         blockers.append("native result claims coverage reuse absent from its expectation")
     return tuple(blockers)
@@ -3165,13 +3173,18 @@ def _coverage_reuse_native_blockers(scope: str, context: dict[str, Any] | None) 
 def _scope_provenance_blockers(scope: str, expectation: ReviewEvidenceExpectation) -> tuple[str, ...]:
     """Require compact scope references to match the complete bound metadata."""
     payload = expectation.canonical_worker_payload
-    if payload is None:
+    if payload is None or expectation.mode == "independent-review":
         reference = _native_field_values(scope, "Audit input identity reference")
-        if _native_field_values(scope, "Worker payload reference") or (
+        blockers = list(_coverage_reuse_native_blockers(scope, expectation.coverage_reuse))
+        if expectation.mode != "independent-review" and _native_field_values(scope, "Dependency/context reads reference"):
+            blockers.append("native review context reference requires independent worker context paths")
+        expected_worker_refs = () if payload is None else (canonical_json(worker_payload_reference(payload)),)
+        if _native_field_values(scope, "Worker payload reference") != expected_worker_refs or (
             reference and (expectation.mode != "independent-review" or expectation.audit_input_identity is None)
         ):
             return ("native review provenance reference lacks its bound canonical worker payload",)
-        blockers = list(_coverage_reuse_native_blockers(scope, expectation.coverage_reuse))
+        if expectation.audit_input_identity is None and _native_field_values(scope, "Audit input identity"):
+            blockers.append("native review provenance contains an unbound audit input identity")
         if expectation.audit_input_identity is not None:
             identity = audit_input_reference(expectation.audit_input_identity) if reference else audit_inputs_document(expectation.audit_input_identity)
             serialized = canonical_json(identity)
@@ -3192,7 +3205,7 @@ def _scope_provenance_blockers(scope: str, expectation: ReviewEvidenceExpectatio
         return ("inherited audit paths or dependencies differ from the compiler-bound coverage proof",)
     expected = review_scope_body(payload, mode=expectation.mode, audit_inputs=inputs, coverage_reuse=expectation.coverage_reuse, compact=True)
     prefixes = ("- Coverage reuse:", "- Coverage reuse reference:")
-    # Both historical inline coverage and compact references have their own
+    # Coverage proof fields have their own
     # exact verifier. Compare the rest of the provenance independently.
     actual_lines = [line for line in scope.splitlines() if not line.startswith(prefixes)]
     expected_lines = [line for line in expected.splitlines() if not line.startswith(prefixes)]
@@ -3268,6 +3281,23 @@ def _ordinary_review_native_blockers(  # noqa: C901, PLR0912
     return tuple(blockers)
 
 
+def _independent_context_blockers(scope: str, files: str, expectation: ReviewEvidenceExpectation) -> tuple[str, ...]:
+    """Reconcile the displayed context paths with the worker payload and observed reads."""
+    inputs = expectation.audit_input_identity
+    paths = inputs.nearby_contract_owners if inputs is not None else ()
+    payload = expectation.canonical_worker_payload
+    if payload is not None:
+        observed = payload.get("nearby_contract_owners", [])
+        if not isinstance(observed, list) or not all(isinstance(path, str) for path in observed) or (inputs is not None and observed != list(paths)):
+            return ("native independent context paths differ from their bound input identity",)
+        paths = tuple(observed)
+    expected = independent_context_line(paths, files, section_limit=MAX_NATIVE_SECTION_BYTES)
+    lines = tuple(line for line in scope.splitlines() if line.startswith(("- Dependency/context reads:", "- Dependency/context reads reference:")))
+    if lines != ((expected,) if expected is not None else ()) or (expected == CONTEXT_READS_REFERENCE and payload is None):
+        return ("native independent context paths differ from their bound evidence",)
+    return ()
+
+
 def _independent_review_native_blockers(  # noqa: C901, PLR0912, PLR0915
     sections: Mapping[str, str], expectation: ReviewEvidenceExpectation, evidence: ReviewEvidence
 ) -> tuple[str, ...]:
@@ -3282,11 +3312,28 @@ def _independent_review_native_blockers(  # noqa: C901, PLR0912, PLR0915
     if len(file_values) != 1:
         blockers.append("native result Scope Inspected requires exactly one Files value")
     else:
-        inspected_paths, file_blockers = _native_repository_path_list(file_values[0], label="native result Scope Inspected Files")
+        blockers.extend(_independent_context_blockers(scope, file_values[0], expectation))
+        referenced = file_values == (INSPECTED_PATHS_POINTER,)
+        if referenced:
+            observed = (expectation.canonical_worker_payload or {}).get("files_inspected")
+            if not isinstance(observed, list) or not all(isinstance(path, str) for path in observed):
+                return (*blockers, "native independent Files reference requires a bound worker path list")
+            inspected_paths, file_blockers = tuple(path for path in observed if isinstance(path, str)), ()
+        else:
+            inspected_paths, file_blockers = _native_repository_path_list(file_values[0], label="native result Scope Inspected Files")
         blockers.extend(file_blockers)
-        scope_matches = set(inspected_paths) <= set(expectation.planned_paths) if evidence.status == "blocked" else inspected_paths == expectation.planned_paths
+        scope_matches = (
+            set(inspected_paths) <= set(expectation.planned_paths) if evidence.status == "blocked" else set(inspected_paths) == set(expectation.planned_paths)
+        )
+        scope_matches = scope_matches and len(inspected_paths) == len(set(inspected_paths))
+        if not referenced and evidence.status != "blocked":
+            scope_matches = inspected_paths == expectation.planned_paths
         if not file_blockers and not scope_matches:
             blockers.append("native result Scope Inspected Files values do not match its evidence envelope")
+        if expectation.canonical_worker_payload is not None:
+            observed = expectation.canonical_worker_payload.get("files_inspected")
+            if not isinstance(observed, list) or not all(isinstance(path, str) for path in observed) or sorted(observed) != sorted(inspected_paths):
+                blockers.append("native independent Files differ from the bound worker payload's inspected paths")
     findings = sections["## Findings"]
     if evidence.status == "completed":
         blockers.extend(_independent_finding_blockers(findings, expectation, evidence))
@@ -3331,7 +3378,7 @@ def _independent_review_native_blockers(  # noqa: C901, PLR0912, PLR0915
         ("Repository state fingerprint", evidence.fingerprints.expected[2]),
         ("Skill file", expectation.skill_path),
         ("Change target", expectation.change_target or ""),
-        ("Files inspected", ", ".join(inspected_paths) or "none"),
+        ("Files inspected", file_values[0] if file_values else "none"),
     ):
         blockers.extend(_native_values_blockers(envelope, section="Review Graph Envelope", label=label, expected=(expected,)))
     for ordinal, label in enumerate(("Observed scope fingerprint", "Observed worktree fingerprint", "Observed repository state fingerprint")):
@@ -3422,9 +3469,42 @@ def _validation_reused_evidence_blockers(body: str, expectation: ValidationEvide
     return tuple(blockers)
 
 
-def _validation_artifact_blockers(  # noqa: C901
-    body: str, expectation: ValidationEvidenceExpectation
-) -> tuple[tuple[ValidationArtifact, ...], tuple[str, ...]]:
+def _parse_native_artifact(path: str, record_body: str, approved: ValidationArtifact) -> tuple[ValidationArtifact | None, tuple[str, ...]]:
+    """Return the artifact only when the reported identity and provenance agree with the dispatch."""
+    fields, field_blockers = _native_record_fields(
+        record_body,
+        section=f"Artifact {path}",
+        labels=("Artifact ID", "Artifact digest", "Artifact digest mode", "Kind", "Repository status", "Status source", "Status rule"),
+    )
+    blockers = list(field_blockers)
+    artifact_id = fields.get("Artifact ID")
+    artifact_id = None if artifact_id == "none" else artifact_id
+    artifact_digest = fields.get("Artifact digest")
+    artifact_digest = None if artifact_digest == "none" else artifact_digest
+    artifact_digest_mode = fields.get("Artifact digest mode")
+    artifact_digest_mode = None if artifact_digest_mode == "none" else artifact_digest_mode
+    if artifact_digest is None or SHA256_DIGEST_RE.fullmatch(artifact_digest) is None:
+        blockers.append(f"native validation result artifact {path} requires a lowercase SHA-256 digest")
+    if artifact_digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES | {"absent-v1"}:
+        blockers.append(f"native validation result artifact {path} requires a recognized digest mode")
+    if artifact_digest_mode == "absent-v1" and artifact_digest != digest_bytes(b"absent"):
+        blockers.append(f"native validation result artifact {path} has an invalid absence digest")
+    if artifact_id is not None and (not _nonempty_text(artifact_id) or len(artifact_id) > MAX_NATIVE_IDENTIFIER_LENGTH):
+        blockers.append(f"native validation result artifact {path} has an invalid artifact ID")
+    if fields.get("Kind") != approved.kind or fields.get("Repository status") != approved.repository_status:
+        blockers.append(f"native validation result artifact {path} does not match its approved kind and repository status")
+    if fields.get("Status source") != approved.status_source or fields.get("Status rule") != (approved.status_rule or "none"):
+        blockers.append(f"native validation result artifact {path} does not match its verified repository-status provenance")
+    if approved.artifact_id is not None and artifact_id != approved.artifact_id:
+        blockers.append(f"native validation result artifact {path} does not match its approved artifact ID")
+    if approved.artifact_digest is not None and (artifact_digest, artifact_digest_mode) != (approved.artifact_digest, approved.artifact_digest_mode):
+        blockers.append(f"native validation result artifact {path} does not match its approved digest and mode")
+    if blockers:
+        return None, tuple(blockers)
+    return replace(approved, path=path, artifact_id=artifact_id, artifact_digest=artifact_digest, artifact_digest_mode=artifact_digest_mode), ()
+
+
+def _validation_artifact_blockers(body: str, expectation: ValidationEvidenceExpectation) -> tuple[tuple[ValidationArtifact, ...], tuple[str, ...]]:
     """Parse reported artifacts and return discrepancies from the validation unit's allowed outputs."""
     expected = expectation.validation_unit.allowed_artifacts
     if not expected:
@@ -3436,46 +3516,10 @@ def _validation_artifact_blockers(  # noqa: C901
         blockers.append("native validation result artifact paths do not match its dispatch")
     reported: list[ValidationArtifact] = []
     for (path, record_body), approved in zip(records, expected, strict=False):
-        fields, field_blockers = _native_record_fields(
-            record_body,
-            section=f"Artifact {path}",
-            labels=("Artifact ID", "Artifact digest", "Artifact digest mode", "Kind", "Repository status", "Status source", "Status rule"),
-        )
-        blockers.extend(field_blockers)
-        artifact_id = fields.get("Artifact ID")
-        artifact_id = None if artifact_id == "none" else artifact_id
-        artifact_digest = fields.get("Artifact digest")
-        artifact_digest = None if artifact_digest == "none" else artifact_digest
-        artifact_digest_mode = fields.get("Artifact digest mode")
-        artifact_digest_mode = None if artifact_digest_mode == "none" else artifact_digest_mode
-        if artifact_digest is None or SHA256_DIGEST_RE.fullmatch(artifact_digest) is None:
-            blockers.append(f"native validation result artifact {path} requires a lowercase SHA-256 digest")
-        if artifact_digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES | {"absent-v1"}:
-            blockers.append(f"native validation result artifact {path} requires a recognized digest mode")
-        if artifact_digest_mode == "absent-v1" and artifact_digest != digest_bytes(b"absent"):
-            blockers.append(f"native validation result artifact {path} has an invalid absence digest")
-        if artifact_id is not None and (not _nonempty_text(artifact_id) or len(artifact_id) > MAX_NATIVE_IDENTIFIER_LENGTH):
-            blockers.append(f"native validation result artifact {path} has an invalid artifact ID")
-        if fields.get("Kind") != approved.kind or fields.get("Repository status") != approved.repository_status:
-            blockers.append(f"native validation result artifact {path} does not match its approved kind and repository status")
-        if fields.get("Status source") != approved.status_source or fields.get("Status rule") != (approved.status_rule or "none"):
-            blockers.append(f"native validation result artifact {path} does not match its verified repository-status provenance")
-        if approved.artifact_id is not None and artifact_id != approved.artifact_id:
-            blockers.append(f"native validation result artifact {path} does not match its approved artifact ID")
-        if approved.artifact_digest is not None and (artifact_digest, artifact_digest_mode) != (approved.artifact_digest, approved.artifact_digest_mode):
-            blockers.append(f"native validation result artifact {path} does not match its approved digest and mode")
-        reported.append(
-            ValidationArtifact(
-                path=path,
-                kind=fields.get("Kind", ""),
-                repository_status=fields.get("Repository status", ""),
-                artifact_id=artifact_id,
-                artifact_digest=artifact_digest,
-                artifact_digest_mode=artifact_digest_mode,
-                status_source=fields.get("Status source", ""),
-                status_rule=None if fields.get("Status rule") == "none" else fields.get("Status rule"),
-            )
-        )
+        artifact, record_blockers = _parse_native_artifact(path, record_body, approved)
+        blockers.extend(record_blockers)
+        if artifact is not None:
+            reported.append(artifact)
     reported_ids = tuple(artifact.artifact_id for artifact in reported if artifact.artifact_id is not None)
     if _duplicate_values(reported_ids):
         blockers.append("native validation result artifact IDs must be unique")
@@ -3624,7 +3668,17 @@ def _validation_plan_expected_body(expectation: ValidationEvidenceExpectation) -
             f"- Planning blocker: {unit.planning_blocker or 'none'}",
         )
     )
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    if len(body.encode()) <= MAX_NATIVE_SECTION_BYTES:
+        return body
+    if unit.captured_paths:
+        lines[3] = (
+            f"- Captured paths reference: expectation.validation_unit.captured_paths ({len(unit.captured_paths)} paths, {digest_json(unit.captured_paths)})"
+        )
+        compact = "\n".join(lines)
+        if len(compact.encode()) <= MAX_NATIVE_SECTION_BYTES:
+            return compact
+    return f"- Validation plan reference: expectation.validation_unit ({len(unit.requirement_ids)} requirements, {digest_json(asdict(unit))})"
 
 
 def _validation_requirements_expected_body(expectation: ValidationEvidenceExpectation, evidence: ValidationEvidence) -> str:
@@ -3646,23 +3700,11 @@ def _validation_requirements_expected_body(expectation: ValidationEvidenceExpect
     return "\n".join(records)
 
 
-def _valid_elapsed_duration(value: object) -> bool:
-    """Parse finite, nonnegative seconds or a single duration with explicit units."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return False
-    duration = re.fullmatch(r"\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:([eE][+-]?[0-9]+))?[ \t]*(ms|s|m|h)?", str(value).strip(" \t"))
-    if duration is None:
-        return False
-    magnitude = float(duration[1] + (duration[2] or ""))
-    seconds = magnitude * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[duration[3] or "s"]
-    return math.isfinite(seconds) and seconds >= 0
-
-
 def validation_execution_result_blockers(*, result: str, exit_code: object, elapsed: object, label: str) -> tuple[str, ...]:
     """Apply the same result-dependent fields to compact and native executions."""
     blockers: list[str] = []
     exit_text = "none" if exit_code is None else str(exit_code)
-    elapsed_text = "none" if elapsed is None else str(elapsed).strip(" \t")
+    elapsed_absent = elapsed is None or (isinstance(elapsed, str) and elapsed.strip(" \t") == "none")
     nonzero_exit = re.fullmatch(r"-?0*[1-9][0-9]*", exit_text) is not None
     if result == "passed" and exit_text != "0":
         blockers.append(f"{label}.exit_code: passed execution requires exit code 0")
@@ -3672,9 +3714,9 @@ def validation_execution_result_blockers(*, result: str, exit_code: object, elap
         blockers.append(f"{label}.exit_code: blocked execution requires a nonzero exit code or none")
     if result == "not-run" and exit_text != "none":
         blockers.append(f"{label}.exit_code: not-run execution requires exit code none")
-    if (result in {"passed", "failed"} or (result == "blocked" and elapsed_text != "none")) and not _valid_elapsed_duration(elapsed):
+    if (result in {"passed", "failed"} or (result == "blocked" and not elapsed_absent)) and not valid_elapsed_duration(elapsed):
         blockers.append(f"{label}.elapsed: requires finite, nonnegative seconds or a duration with units ms, s, m, or h")
-    if result == "not-run" and elapsed_text != "none":
+    if result == "not-run" and not elapsed_absent:
         blockers.append(f"{label}.elapsed: not-run execution requires elapsed none")
     return tuple(blockers)
 
@@ -3909,9 +3951,12 @@ def _review_native_result_blockers(content: bytes, expectation: ReviewEvidenceEx
             blockers.append("native independent result must not contain an untyped result header")
     else:
         blockers.extend(_review_native_header_blockers(preamble, expectation, evidence))
-    blockers.extend(
-        _native_payload_shape_blockers(payload, expected_keys=_INDEPENDENT_REVIEW_NATIVE_EVIDENCE_KEYS if independent else _REVIEW_NATIVE_EVIDENCE_KEYS)
-    )
+    inspected_values = _native_field_values(sections["## Scope Inspected"], "Files")
+    referenced = independent and inspected_values == (INSPECTED_PATHS_POINTER,)
+    expected_keys = _INDEPENDENT_REVIEW_NATIVE_EVIDENCE_KEYS if independent else _REVIEW_NATIVE_EVIDENCE_KEYS
+    if referenced:
+        expected_keys = expected_keys - {"inspected_paths"} | {"inspected_paths_reference"}
+    blockers.extend(_native_payload_shape_blockers(payload, expected_keys=expected_keys))
     expected_payload: dict[str, Any] = {
         "after_repository_state_fingerprint": evidence.fingerprints.after[2],
         "after_scope_fingerprint": evidence.fingerprints.after[0],
@@ -3938,11 +3983,12 @@ def _review_native_result_blockers(content: bytes, expectation: ReviewEvidenceEx
         "worktree_fingerprint": evidence.fingerprints.expected[1],
     }
     if independent:
-        inspected_values = _native_field_values(sections["## Scope Inspected"], "Files")
-        inspected_paths, _ = _native_repository_path_list(inspected_values[0], label="independent Files") if len(inspected_values) == 1 else ((), ())
-        expected_payload.update(
-            {"change_target": expectation.change_target, "handoff_ids": list(evidence.handoff_ids), "inspected_paths": list(inspected_paths)}
-        )
+        expected_payload.update(change_target=expectation.change_target, handoff_ids=list(evidence.handoff_ids))
+        if referenced:
+            expected_payload["inspected_paths_reference"] = INSPECTED_PATHS_POINTER
+        else:
+            inspected_paths, _ = _native_repository_path_list(inspected_values[0], label="independent Files") if len(inspected_values) == 1 else ((), ())
+            expected_payload["inspected_paths"] = list(inspected_paths)
     for field_name, expected_value in expected_payload.items():
         if payload.get(field_name) != expected_value:
             blockers.append(f"native review result {field_name} does not match its evidence envelope")
@@ -4181,8 +4227,6 @@ def assess_review_evidence(expectation: ReviewEvidenceExpectation, evidence: Rev
         blockers.append("review evidence mutation fields must be booleans")
     if evidence.status not in {"completed", "no-findings", "blocked"}:
         blockers.append("review evidence status is invalid")
-    if not isinstance(evidence.report_complete, bool):
-        blockers.append("review evidence report-complete compatibility field must be a boolean")
     if evidence.status == "no-findings" and evidence.finding_ids:
         blockers.append("no-findings review evidence cannot contain finding IDs")
     if expectation.mode == "independent-review" and evidence.status == "completed" and not evidence.finding_ids:
@@ -5045,10 +5089,6 @@ def assess_completion(evidence: CompletionEvidence) -> Assessment:  # noqa: C901
             (bool(evidence.unaccepted_node_ids), "unaccepted nodes remain: " + ", ".join(evidence.unaccepted_node_ids)),
             (bool(evidence.undispatched_node_ids), "undispatched nodes remain: " + ", ".join(evidence.undispatched_node_ids)),
             (
-                bool(evidence.meaningful_skip_requirement_ids),
-                "applicable requirements cannot complete through meaningful skips: " + ", ".join(evidence.meaningful_skip_requirement_ids),
-            ),
-            (
                 bool(evidence.completion_blocking_omission_ids),
                 "completion-blocking routing dispositions remain: " + ", ".join(evidence.completion_blocking_omission_ids),
             ),
@@ -5401,8 +5441,8 @@ def select_execution_profile(  # noqa: C901, PLR0912
     )
 
 
-def _validate_nodes(nodes: Sequence[PlanNode]) -> dict[str, PlanNode]:
-    """Index timing nodes after checking their IDs, durations, and predecessor references."""
+def _ordered_timing_nodes(nodes: Sequence[PlanNode]) -> tuple[PlanNode, ...]:
+    """Require unique nodes and closed, acyclic dependencies before estimating time."""
     by_id = {node.node_id: node for node in nodes}
     if len(by_id) != len(nodes):
         msg = "node IDs must be unique"
@@ -5412,33 +5452,22 @@ def _validate_nodes(nodes: Sequence[PlanNode]) -> dict[str, PlanNode]:
         if missing:
             msg = f"node {node.node_id} has missing predecessors: {', '.join(missing)}"
             raise ValueError(msg)
-    return by_id
+    try:
+        return tuple(by_id[key] for key in TopologicalSorter({key: node.predecessors for key, node in by_id.items()}).static_order())
+    except CycleError as error:
+        msg = f"dependency cycle includes {error.args[1][0]}"
+        raise ValueError(msg) from error
 
 
 def critical_path_seconds(nodes: Sequence[PlanNode], *, sequential: bool) -> int:
     """Return the bounded schedule length, rejecting dependency cycles."""
-    by_id = _validate_nodes(nodes)
+    ordered = _ordered_timing_nodes(nodes)
     if sequential:
-        return sum(node.elapsed_seconds for node in nodes)
-
-    visiting: set[str] = set()
+        return sum(node.elapsed_seconds for node in ordered)
     complete: dict[str, int] = {}
-
-    def visit(node_id: str) -> int:
-        """Memoize the longest predecessor path through this node and reject dependency cycles."""
-        if node_id in complete:
-            return complete[node_id]
-        if node_id in visiting:
-            msg = f"dependency cycle includes {node_id}"
-            raise ValueError(msg)
-        visiting.add(node_id)
-        node = by_id[node_id]
-        predecessor_cost = max((visit(item) for item in node.predecessors), default=0)
-        visiting.remove(node_id)
-        complete[node_id] = predecessor_cost + node.elapsed_seconds
-        return complete[node_id]
-
-    return max((visit(node.node_id) for node in nodes), default=0)
+    for node in ordered:
+        complete[node.node_id] = node.elapsed_seconds + max((complete[key] for key in node.predecessors), default=0)
+    return max(complete.values(), default=0)
 
 
 def assess_time_budget(nodes: Sequence[PlanNode], budget: TimeBudget) -> BudgetAssessment:
@@ -6169,7 +6198,6 @@ def validation_requirements_from_document(document: Mapping[str, Any], repositor
         for item in object_records(document, "validation_requirements")
     )
     for item in requirements:
-        _validate_validation_isolation(item)
         if item.requires_isolation and repository_root is not None:
             validate_isolation_root(item.isolation_root or "", repository_root)
     return requirements
@@ -6236,169 +6264,153 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
     routing_decisions: tuple[RoutingDecision, ...] = ()
     path_inventory: dict[str, Any] = {}
     exclusions = scope_exclusions(document.get("review_scope_exclusions", []))
-    if exhaustive_routing:
-        whole_repository = is_whole_repository(document)
-        routing_catalog = load_routing_catalog(catalog_path, skill_roots=skill_roots, whole_repository=whole_repository)
-        if verified_capture is None and captured_paths is not None and repository_root is not None and "capture_mode" in document:
-            verified_capture = _verified_captured_source(document, captured_paths, repository_root, captured_path_line_bounds)
-        python_example_paths = _tuple_field(verified_capture if verified_capture is not None else document, "captured_python_example_paths")
-        consulted_routers = _routers_for_examples(_tuple_field(document, "consulted_routers"), python_example_paths)
-        concrete_change_target = document.get("concrete_change_target")
-        if not isinstance(concrete_change_target, bool):
-            msg = "exhaustive routing requires concrete_change_target=true or false"
+    if unknown := document.keys() - load_schema(PLANNING_SCHEMA)["properties"].keys():
+        msg = f"unsupported planning input fields: {sorted(unknown)}"
+        raise ValueError(msg)
+    if not exhaustive_routing:
+        msg = "graph documents require exhaustive routing_decisions or routing_overrides"
+        raise ValueError(msg)
+    whole_repository = is_whole_repository(document)
+    routing_catalog = load_routing_catalog(catalog_path, skill_roots=skill_roots, whole_repository=whole_repository)
+    if verified_capture is None and captured_paths is not None and repository_root is not None and "capture_mode" in document:
+        verified_capture = _verified_captured_source(document, captured_paths, repository_root, captured_path_line_bounds)
+    python_example_paths = _tuple_field(verified_capture if verified_capture is not None else document, "captured_python_example_paths")
+    consulted_routers = _routers_for_examples(_tuple_field(document, "consulted_routers"), python_example_paths)
+    concrete_change_target = document.get("concrete_change_target")
+    if not isinstance(concrete_change_target, bool):
+        msg = "exhaustive routing requires concrete_change_target=true or false"
+        raise ValueError(msg)  # noqa: TRY004 - invalid planning input.
+    raw_change_target = document.get("change_target")
+    if concrete_change_target is True:
+        if not isinstance(raw_change_target, str) or not raw_change_target.strip() or len(raw_change_target) > MAX_NATIVE_IDENTIFIER_LENGTH:
+            msg = "a concrete independent review requires one bounded non-empty change_target"
             raise ValueError(msg)
-        raw_change_target = document.get("change_target")
-        if concrete_change_target is True:
-            if not isinstance(raw_change_target, str) or not raw_change_target.strip() or len(raw_change_target) > MAX_NATIVE_IDENTIFIER_LENGTH:
-                msg = "a concrete independent review requires one bounded non-empty change_target"
-                raise ValueError(msg)
-            change_target = raw_change_target
-        elif raw_change_target is not None:
-            msg = "change_target is permitted only when concrete_change_target is true"
+        change_target = raw_change_target
+    elif raw_change_target is not None:
+        msg = "change_target is permitted only when concrete_change_target is true"
+        raise ValueError(msg)
+    elif verified_capture is not None:
+        if verified_capture["capture_mode"] == "baseline":
+            has_changes = purpose == "repair-verification" and bool(captured_head_changes("git", Path(verified_capture["repository_root"]), verified_capture))
+        else:
+            has_changes = bool(verified_capture["captured_scope_paths"])
+        if has_changes:
+            msg = "verified changes require concrete_change_target=true and a bounded change_target"
             raise ValueError(msg)
-        if compact_routing:
-            if captured_paths is None:
-                msg = "compact routing requires captured_paths"
-                raise ValueError(msg)
-            global_instruction_paths = _resolved_instruction_tuple(document, "instruction_paths", repository_root, skill_roots)
-            routing_decisions = expand_compact_routing(
-                routing_catalog,
-                consulted_routers=consulted_routers,
-                captured_paths=captured_paths,
-                python_example_paths=python_example_paths,
-                overrides=_compact_routing_overrides_from_document(document, repository_root, skill_roots),
-                instruction_paths=global_instruction_paths,
-                change_target=change_target,
-                release_readiness=release_readiness,
-            )
-        else:
-            routing_decisions = _routing_decisions_from_document(document, repository_root, skill_roots)
-        if captured_paths is not None:
-            routing_decisions, routing_surface_blockers = _constrain_routing_surfaces(routing_catalog, routing_decisions, captured_paths=captured_paths)
-            exclusions = tuple(
-                {**item, "policy_source": str(_resolve_repository_instruction_path(item["policy_source"], repository_root, skill_roots))} for item in exclusions
-            )
-            routing_decisions = _apply_review_scope(routing_decisions, exclusions, captured_paths=captured_paths)
-        else:
-            routing_surface_blockers = ()
-        routing_assessment = validate_routing_ledger(routing_catalog, routing_decisions, consulted_routers=consulted_routers)
-        routing_metadata_blockers: list[str] = list(routing_surface_blockers)
-        if verified_capture is None and any(PurePosixPath(path).suffix.lower() in MARKDOWN_SUFFIXES for path in captured_paths or ()):
-            routing_metadata_blockers.append("Markdown example routing requires an independently verified capture")
-        scope_mode = document.get("scope_mode")
-        if scope_mode not in {"branch", "staged-only", "changed-file-only", "baseline", "release-readiness"}:
-            routing_metadata_blockers.append("exhaustive routing requires a known scope_mode")
-        independent_decision = next((item for item in routing_decisions if item.catalog_id == "repo.independent"), None)
-        if independent_decision is not None and independent_decision.disposition in {"selected", "exact-evidence-reused"}:
-            if captured_paths is None:
-                msg = "independent-review line-bound verification requires captured_paths"
-                raise ValueError(msg)
-            if verified_capture is None:
-                verified_capture = _verified_captured_source(document, captured_paths, repository_root, captured_path_line_bounds)
-            if purpose == "repair-verification":
-                independent_decision = _independent_change_surface(independent_decision, change_target or "", verified_capture, repository_root)
-                routing_decisions = tuple(independent_decision if item.catalog_id == "repo.independent" else item for item in routing_decisions)
-                routing_assessment = validate_routing_ledger(routing_catalog, routing_decisions, consulted_routers=consulted_routers)
-        if change_target is not None:
-            line_bounds = dict(captured_path_line_bounds)
-            routing_assessment = replace(
-                routing_assessment,
-                reused_review_identities=tuple(
-                    replace(
-                        item,
-                        change_target=change_target,
-                        planned_path_line_bounds=tuple((path, line_bounds[path]) for path in item.planned_paths if path in line_bounds),
-                    )
-                    if item.mode == "independent-review"
-                    else item
-                    for item in routing_assessment.reused_review_identities
-                ),
-            )
-        routing_assessment = replace(
-            routing_assessment, reused_review_identities=tuple(_bind_reused_review_provenance(item) for item in routing_assessment.reused_review_identities)
-        )
-        if concrete_change_target is True and (independent_decision is None or independent_decision.disposition not in {"selected", "exact-evidence-reused"}):
-            routing_metadata_blockers.append("a concrete change target requires selected or exactly reused repository-independent-review")
-        if concrete_change_target is False and independent_decision is not None and independent_decision.disposition in {"selected", "exact-evidence-reused"}:
-            routing_metadata_blockers.append("a pure baseline without a concrete change must not select or reuse repository-independent-review")
-        if independent_decision is not None and independent_decision.disposition in {"selected", "exact-evidence-reused"}:
-            missing_line_bounds = tuple(sorted(set(independent_decision.review_surface) - set(dict(captured_path_line_bounds))))
-            if missing_line_bounds:
-                routing_metadata_blockers.append(
-                    "repository-independent-review paths lack trusted captured_path_line_bounds: " + ", ".join(missing_line_bounds)
-                )
-        if captured_paths is not None:
-            classifier = assess_repository_classifier_floor(
-                routing_catalog,
-                routing_decisions,
-                classify_repository_paths(captured_paths, release_readiness=release_readiness, python_example_paths=python_example_paths),
-            )
-            if not classifier.feasible:
-                routing_metadata_blockers.extend(classifier.blockers)
-            if whole_repository:
-                routing_metadata_blockers.extend(_baseline_skill_coverage(routing_catalog, routing_decisions, captured_paths, exclusions))
-                leaf_ids = {entry.catalog_id for entry in routing_catalog if entry.target_kind == "leaf"}
-                path_inventory = captured_path_inventory(
-                    captured_paths,
-                    {
-                        decision.catalog_id: decision.review_surface
-                        for decision in routing_decisions
-                        if decision.catalog_id in leaf_ids and decision.disposition in {"selected", "exact-evidence-reused"}
-                    },
-                    {
-                        decision.catalog_id
-                        for decision in routing_decisions
-                        if decision.catalog_id in leaf_ids and decision.disposition in {"selected", "exact-evidence-reused"}
-                    },
-                    document.get("captured_path_dispositions", []),
-                )
-                if unassessed := path_inventory["unassessed_captured_paths"]:
-                    routing_metadata_blockers.append(
-                        f"whole-repository path assessment required for {len(unassessed)} unassigned captured paths; "
-                        "extend owning leaf review_surface or supply captured_path_dispositions (see captured_path_inventory)"
-                    )
-        else:
-            routing_metadata_blockers.append("exhaustive routing requires captured_paths for classifier comparison")
-        if routing_metadata_blockers:
-            routing_assessment = replace(routing_assessment, feasible=False, blockers=(*routing_assessment.blockers, *routing_metadata_blockers))
-        discovery_assessment = assess_routing_discoveries(routing_decisions, _routing_discoveries_from_document(document))
-        if not discovery_assessment.feasible:
-            routing_assessment = replace(routing_assessment, feasible=False, blockers=(*routing_assessment.blockers, *discovery_assessment.blockers))
-        review_requirements = review_requirements_from_routing(routing_catalog, routing_decisions)
-        routed_additional_nodes = independent_nodes_from_routing(
+    if compact_routing:
+        if captured_paths is None:
+            msg = "compact routing requires captured_paths"
+            raise ValueError(msg)
+        global_instruction_paths = _resolved_instruction_tuple(document, "instruction_paths", repository_root, skill_roots)
+        routing_decisions = expand_compact_routing(
             routing_catalog,
-            routing_decisions,
-            change_target=change_target or "",
-            reserved_node_ids=tuple(_reserved_node_ids(evidence_id for _requirement_id, evidence_id in routing_assessment.exact_reused_review_evidence)),
+            consulted_routers=consulted_routers,
+            captured_paths=captured_paths,
+            python_example_paths=python_example_paths,
+            overrides=_compact_routing_overrides_from_document(document, repository_root, skill_roots),
+            instruction_paths=global_instruction_paths,
+            change_target=change_target,
+            release_readiness=release_readiness,
         )
     else:
-        allow_legacy_fixture = document.get("allow_legacy_fixture", False)
-        if not isinstance(allow_legacy_fixture, bool):
-            msg = "allow_legacy_fixture must be a boolean"
-            raise ValueError(msg)
-        if allow_legacy_fixture is not True:
-            msg = "graph documents require exhaustive routing_decisions; legacy review_requirements are test-fixture-only"
-            raise ValueError(msg)
-        routed_additional_nodes = ()
-        review_requirements = tuple(
-            ReviewRequirement(
-                requirement_id=_text_field(item, "requirement_id"),
-                skill_id=_text_field(item, "skill_id"),
-                skill_path=str(_resolve_checked_skill_path(_text_field(item, "skill_path"), _text_field(item, "skill_id"), skill_roots)),
-                router_id=_text_field(item, "router_id") if "router_id" in item else "legacy-fixture",
-                rule_id=_text_field(item, "rule_id" if "rule_id" in item else "requirement_id"),
-                review_surface=_tuple_field(item, "review_surface"),
-                reason=_text_field(item, "reason"),
-                priority=_text_field(item, "priority"),
-                synthesis_dependency=(_text_field(item, "synthesis_dependency") if item.get("synthesis_dependency") is not None else None),
-                required=True,
-                static_references=_resolved_reference_tuple(item, "static_references", skill_roots),
-                instruction_paths=_resolved_instruction_tuple(item, "instruction_paths", repository_root, skill_roots),
-                validation_requirement_ids=_tuple_field(item, "validation_requirement_ids"),
-                owners=_tuple_field(item, "owners"),
-            )
-            for item in object_records(document, "review_requirements")
+        routing_decisions = _routing_decisions_from_document(document, repository_root, skill_roots)
+    if captured_paths is not None:
+        routing_decisions, routing_surface_blockers = _constrain_routing_surfaces(routing_catalog, routing_decisions, captured_paths=captured_paths)
+        exclusions = tuple(
+            {**item, "policy_source": str(_resolve_repository_instruction_path(item["policy_source"], repository_root, skill_roots))} for item in exclusions
         )
+        routing_decisions = _apply_review_scope(routing_decisions, exclusions, captured_paths=captured_paths)
+    else:
+        routing_surface_blockers = ()
+    routing_assessment = validate_routing_ledger(routing_catalog, routing_decisions, consulted_routers=consulted_routers)
+    routing_metadata_blockers: list[str] = list(routing_surface_blockers)
+    if verified_capture is None and any(PurePosixPath(path).suffix.lower() in MARKDOWN_SUFFIXES for path in captured_paths or ()):
+        routing_metadata_blockers.append("Markdown example routing requires an independently verified capture")
+    scope_mode = document.get("scope_mode")
+    if scope_mode not in {"branch", "staged-only", "changed-file-only", "baseline", "release-readiness"}:
+        routing_metadata_blockers.append("exhaustive routing requires a known scope_mode")
+    independent_decision = next((item for item in routing_decisions if item.catalog_id == "repo.independent"), None)
+    if independent_decision is not None and independent_decision.disposition in {"selected", "exact-evidence-reused"}:
+        if captured_paths is None:
+            msg = "independent-review line-bound verification requires captured_paths"
+            raise ValueError(msg)
+        if verified_capture is None:
+            verified_capture = _verified_captured_source(document, captured_paths, repository_root, captured_path_line_bounds)
+        require_complete_change_surface(change_target or "", verified_capture, independent_decision.review_surface)
+        if purpose == "repair-verification":
+            independent_decision = _independent_change_surface(independent_decision, change_target or "", verified_capture, repository_root)
+            routing_decisions = tuple(independent_decision if item.catalog_id == "repo.independent" else item for item in routing_decisions)
+            routing_assessment = validate_routing_ledger(routing_catalog, routing_decisions, consulted_routers=consulted_routers)
+    if change_target is not None:
+        line_bounds = dict(captured_path_line_bounds)
+        routing_assessment = replace(
+            routing_assessment,
+            reused_review_identities=tuple(
+                replace(
+                    item,
+                    change_target=change_target,
+                    planned_path_line_bounds=tuple((path, line_bounds[path]) for path in item.planned_paths if path in line_bounds),
+                )
+                if item.mode == "independent-review"
+                else item
+                for item in routing_assessment.reused_review_identities
+            ),
+        )
+    routing_assessment = replace(
+        routing_assessment, reused_review_identities=tuple(_bind_reused_review_provenance(item) for item in routing_assessment.reused_review_identities)
+    )
+    if concrete_change_target is True and (independent_decision is None or independent_decision.disposition not in {"selected", "exact-evidence-reused"}):
+        routing_metadata_blockers.append("a concrete change target requires selected or exactly reused repository-independent-review")
+    if concrete_change_target is False and independent_decision is not None and independent_decision.disposition in {"selected", "exact-evidence-reused"}:
+        routing_metadata_blockers.append("a pure baseline without a concrete change must not select or reuse repository-independent-review")
+    if independent_decision is not None and independent_decision.disposition in {"selected", "exact-evidence-reused"}:
+        missing_line_bounds = tuple(sorted(set(independent_decision.review_surface) - set(dict(captured_path_line_bounds))))
+        if missing_line_bounds:
+            routing_metadata_blockers.append("repository-independent-review paths lack trusted captured_path_line_bounds: " + ", ".join(missing_line_bounds))
+    if captured_paths is not None:
+        classifier = assess_repository_classifier_floor(
+            routing_catalog,
+            routing_decisions,
+            classify_repository_paths(captured_paths, release_readiness=release_readiness, python_example_paths=python_example_paths),
+        )
+        if not classifier.feasible:
+            routing_metadata_blockers.extend(classifier.blockers)
+        if whole_repository:
+            routing_metadata_blockers.extend(_baseline_skill_coverage(routing_catalog, routing_decisions, captured_paths, exclusions))
+            leaf_ids = {entry.catalog_id for entry in routing_catalog if entry.target_kind == "leaf"}
+            path_inventory = captured_path_inventory(
+                captured_paths,
+                {
+                    decision.catalog_id: decision.review_surface
+                    for decision in routing_decisions
+                    if decision.catalog_id in leaf_ids and decision.disposition in {"selected", "exact-evidence-reused"}
+                },
+                {
+                    decision.catalog_id
+                    for decision in routing_decisions
+                    if decision.catalog_id in leaf_ids and decision.disposition in {"selected", "exact-evidence-reused"}
+                },
+                document.get("captured_path_dispositions", []),
+            )
+            if unassessed := path_inventory["unassessed_captured_paths"]:
+                routing_metadata_blockers.append(
+                    f"whole-repository path assessment required for {len(unassessed)} unassigned captured paths; "
+                    "extend owning leaf review_surface or supply captured_path_dispositions (see captured_path_inventory)"
+                )
+    else:
+        routing_metadata_blockers.append("exhaustive routing requires captured_paths for classifier comparison")
+    if routing_metadata_blockers:
+        routing_assessment = replace(routing_assessment, feasible=False, blockers=(*routing_assessment.blockers, *routing_metadata_blockers))
+    discovery_assessment = assess_routing_discoveries(routing_decisions, _routing_discoveries_from_document(document))
+    if not discovery_assessment.feasible:
+        routing_assessment = replace(routing_assessment, feasible=False, blockers=(*routing_assessment.blockers, *discovery_assessment.blockers))
+    review_requirements = review_requirements_from_routing(routing_catalog, routing_decisions)
+    routed_additional_nodes = independent_nodes_from_routing(
+        routing_catalog,
+        routing_decisions,
+        change_target=change_target or "",
+        reserved_node_ids=tuple(_reserved_node_ids(evidence_id for _requirement_id, evidence_id in routing_assessment.exact_reused_review_evidence)),
+    )
     validation_requirements = validation_requirements_from_document(document, repository_root)
     synthesis_nodes = (
         synthesis_nodes_from_routing(routing_catalog, routing_decisions)
@@ -6442,16 +6454,25 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
     for item in object_records(document, "additional_nodes"):
         node_id = _text_field(item, "node_id")
         mode = _text_field(item, "mode")
+        node_target = _text_field(item, "change_target") if "change_target" in item else None
         coverage = _tuple_field(item, "coverage")
-        if exhaustive_routing:
-            if captured_paths is None:
-                msg = f"additional node {node_id} coverage requires captured_paths"
+        if captured_paths is None:
+            msg = f"additional node {node_id} coverage requires captured_paths"
+            raise ValueError(msg)
+        coverage = _normalized_repository_paths(coverage, label=f"additional node {node_id} coverage")
+        outside = tuple(sorted(set(coverage) - set(captured_paths)))
+        if outside:
+            msg = f"additional node {node_id} coverage is outside captured_paths: {', '.join(outside)}"
+            raise ValueError(msg)
+        if mode == "independent-review":
+            missing_bounds = sorted(set(coverage) - dict(captured_path_line_bounds).keys())
+            if missing_bounds:
+                msg = f"additional node {node_id} lacks trusted captured_path_line_bounds: {', '.join(missing_bounds)}"
                 raise ValueError(msg)
-            coverage = _normalized_repository_paths(coverage, label=f"additional node {node_id} coverage")
-            outside = tuple(sorted(set(coverage) - set(captured_paths)))
-            if outside:
-                msg = f"additional node {node_id} coverage is outside captured_paths: {', '.join(outside)}"
-                raise ValueError(msg)
+            if verified_capture is None:
+                verified_capture = _verified_captured_source(document, captured_paths, repository_root, captured_path_line_bounds)
+            node_target = node_target or change_target
+            require_complete_change_surface(node_target or "", verified_capture, coverage)
         declared_additional_nodes.append(
             WorkerNode(
                 node_id=node_id,
@@ -6466,7 +6487,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 synthesis_dependency=(_text_field(item, "synthesis_dependency") if item.get("synthesis_dependency") is not None else None),
                 instruction_paths=_resolved_instruction_tuple(item, "instruction_paths", repository_root, skill_roots),
                 static_references=_resolved_reference_tuple(item, "static_references", skill_roots),
-                change_target=(_text_field(item, "change_target") if item.get("change_target") is not None else None),
+                change_target=node_target,
             )
         )
     plan = plan_graph(
@@ -6529,7 +6550,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 msg = "bootstrap bundle plan and stage inputs must contain one identical terminal plan"
                 raise ValueError(msg)
             plan = _graph_plan(plan_document)
+            require_schema(planning_input, PLANNING_SCHEMA)
         else:
+            require_schema(document, PLANNING_SCHEMA)
             plan = plan_from_document(
                 document, catalog_path=args.catalog, skill_roots=tuple(args.skill_root or (DEFAULT_SKILL_ROOT,)), repository_root=args.repository_root
             )

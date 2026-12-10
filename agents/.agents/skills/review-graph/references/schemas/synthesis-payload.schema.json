@@ -1,5 +1,7 @@
 {
-  "$id": "https://openai.com/codex/review-graph/synthesis-payload-v1.schema.json",
+  "$id": "https://openai.com/codex/review-graph/synthesis-payload.schema.json",
+  "title": "Synthesis payload",
+  "x-format-version": 2,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "primarySourceUrl": {
@@ -654,36 +656,6 @@
                           "minLength": 1
                         }
                       }
-                    },
-                    "source_evidence": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "capture_path",
-                        "capture_digest",
-                        "bibliography_path",
-                        "bibliography_digest"
-                      ],
-                      "properties": {
-                        "capture_path": {
-                          "type": "string",
-                          "minLength": 1
-                        },
-                        "capture_digest": {
-                          "type": "string",
-                          "minLength": 1,
-                          "pattern": "^sha256:[0-9a-f]{64}$"
-                        },
-                        "bibliography_path": {
-                          "type": "string",
-                          "minLength": 1
-                        },
-                        "bibliography_digest": {
-                          "type": "string",
-                          "minLength": 1,
-                          "pattern": "^sha256:[0-9a-f]{64}$"
-                        }
-                      }
                     }
                   }
                 }
@@ -727,6 +699,6 @@
     "validation_reconciliation",
     "cross_surface_risks"
   ],
-  "title": "Review Graph SynthesisPayload v1",
+
   "type": "object"
 }

@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import tempfile
+from dataclasses import replace
 from hashlib import sha256
 from http.client import IncompleteRead
 from pathlib import Path
@@ -78,6 +79,67 @@ def test_doi_digits_and_link_destinations_are_not_publication_years(doi: str) ->
     assert result.status == MODULE.AuditStatus.MISMATCH
     assert result.local_years == ("1997",)
     assert result.mismatched_fields == ("year",)
+
+
+def test_pagination_preserves_other_date_candidates() -> None:
+    claims = "A survey of 1955\u20131988. 26.6 (2005): 1955\u20131988. Reprinted 2013, pp. 2000-2012."
+    assert MODULE.publication_years(claims, "10.1234/example") == ("1955", "1988", "2005", "2013")
+
+
+@pytest.mark.parametrize(("resolved", "status"), [(1988, "MISMATCH"), (2005, "OK")])
+def test_title_year_range_cannot_substitute_for_a_separate_publication_year(resolved: int, status: str) -> None:
+    title = "A survey of 1955\u20131988"
+    entry = MODULE.DoiEntry(MODULE.Doi.parse("10.1234/example"), 1, f"Shewchuk. {title}. 26.6 (2005): 1955\u20131988.")
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: metadata(title, year=resolved))
+    assert (result.status, result.local_years) == (status, ("1955", "1988", "2005"))
+    assert result.mismatched_fields == (("year",) if resolved == 1988 else ())
+
+
+@pytest.mark.parametrize(
+    ("title", "publication", "resolved", "status"),
+    [
+        ("A survey of 1955\u20131988", "", 1988, "INSUFFICIENT_CONTEXT"),
+        ("A survey of 1988", "", 1988, "INSUFFICIENT_CONTEXT"),
+        ("A survey of 1988", "(1988).", 1988, "OK"),
+        ("2024", "(2024).", 2024, "OK"),
+        ("Pages 1955\u20131988 and 2005", "(2010).", 2005, "MISMATCH"),
+        ("Pages 1955\u20131988 and 2005", "(2010).", 2010, "OK"),
+        ("Example title", "26: 1955\u20131988.", 1988, "INSUFFICIENT_CONTEXT"),
+        ("Example title", "26(3): 1955\u20131988. 2005.", 2005, "OK"),
+    ],
+)
+def test_publication_evidence_excludes_the_resolved_title_and_pagination(title: str, publication: str, resolved: int, status: str) -> None:
+    entry = MODULE.DoiEntry(MODULE.Doi.parse("10.1234/example"), 1, f"Shewchuk. {title}. {publication}")
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: metadata(title, year=resolved))
+    assert result.status == status
+
+
+def test_doi_constructor_and_edits_preserve_resolver_identity() -> None:
+    doi = MODULE.Doi.parse("https://doi.org/10.1234/a%25b")
+    assert replace(doi, value="10.1234/b%25c").name == "10.1234/b%c"
+    for spelling in ("", "ordinary-page", "10.1234/a b"):
+        with pytest.raises(ValueError, match="DOI label"):
+            MODULE.Doi(spelling)
+        with pytest.raises(ValueError, match="DOI label"):
+            replace(doi, value=spelling)
+    assert doi.name == "10.1234/a%b"
+    assert MODULE.extract_entries("[ordinary page](https://doi.org/about)") == []
+
+
+def test_cff_edits_derive_identity_from_the_retained_document(tmp_path: Path) -> None:
+    content = b"title: Example\ndoi: 10.1234/example\ndate-released: 2005-01-01\nauthors:\n  - name: Research Group\n"
+    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", content)
+    original = citation.to_json_object()
+    edited = replace(citation, content=content.replace(b"2005", b"2006"))
+    assert edited.year == "2006"
+    assert edited.digest == "sha256:" + sha256(edited.content).hexdigest()
+    assert edited.digest != citation.digest
+    with pytest.raises(TypeError, match="init=False"):
+        replace(citation, year="2006")
+    with pytest.raises(ValueError, match="title and root DOI"):
+        replace(citation, content=b"title: Incomplete")
+    assert citation.to_json_object() == original
+    assert citation.content == content
 
 
 @pytest.mark.parametrize("marker", ["-", "+", "*", "1.", "1)"])
@@ -1451,12 +1513,52 @@ def test_resolver_accepts_nonstandard_constants_only_as_strings(software_citatio
     assert token in result.message
 
 
+def test_canonical_software_cannot_turn_a_lookup_failure_into_a_match(software_citation: SoftwareCitation) -> None:
+    def unavailable(*_args: object) -> dict[str, object]:
+        msg = "resolver unavailable"
+        raise OSError(msg)
+
+    entry = MODULE.extract_entries(SOFTWARE_LINKS[0])[0]
+    failed = MODULE.validate_entry(entry, 1.0, 0.45, unavailable)
+    raw = software_metadata()
+    result = MODULE.reconcile_software(failed, MODULE.CslMetadata.parse(raw), raw, software_citation)
+    assert result.status is MODULE.AuditStatus.FAIL
+    assert result.to_json_object() == failed.to_json_object()
+    assert result.resolved_title is None
+    assert "resolver unavailable" in result.message
+
+
 def test_direct_software_reconciliation_uses_the_supplied_doi_claim(software_citation: SoftwareCitation) -> None:
     raw = software_metadata()
     metadata = MODULE.CslMetadata.parse(raw)
     result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, 0.45, lambda *_: raw)
     assert MODULE.reconcile_software(result, metadata, raw, software_citation).status == MODULE.AuditStatus.OK
     assert MODULE.reconcile_software(result, metadata, {**raw, "DOI": "10.1234/other"}, software_citation).status == MODULE.AuditStatus.MISMATCH
+
+
+def test_doi_result_edits_reject_untyped_statuses() -> None:
+    entry = MODULE.extract_entries(SOFTWARE_LINKS[0])[0]
+    failed = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: {})
+    resolved = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: software_metadata())
+    assert failed.status is MODULE.AuditStatus.FAIL
+    assert resolved.metadata is not None
+    for original in (failed, resolved):
+        before = original.to_json_object()
+        with pytest.raises(ValueError, match="AuditStatus"):
+            replace(original, status=original.status.value)
+        with pytest.raises(ValueError, match="AuditStatus"):
+            replace(original, local_status="OK")
+        assert original.to_json_object() == before
+
+
+def test_separately_supplied_software_doi_cannot_fill_missing_resolver_evidence(software_citation: SoftwareCitation) -> None:
+    raw = software_metadata()
+    observed = {key: value for key, value in raw.items() if key != "DOI"}
+    entry = MODULE.extract_entries(SOFTWARE_LINKS[0])[0]
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: observed)
+    assert MODULE.reconcile_software(result, MODULE.CslMetadata.parse(observed), raw, software_citation).status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
+    with pytest.raises(ValueError, match="differs from the resolved DOI observation"):
+        MODULE.reconcile_software(result, MODULE.CslMetadata.parse(raw), raw, software_citation)
 
 
 @pytest.mark.parametrize(

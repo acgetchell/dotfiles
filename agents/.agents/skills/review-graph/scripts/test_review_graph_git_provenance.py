@@ -102,8 +102,6 @@ def _partial_audit(tmp_path: Path, kind: str, *, stage_before_repair: bool = Fal
     if kind == "index":
         payload["git_dependencies"] = [{"kind": "index", "reason": "Implementation staging is part of the reviewed contract."}]
         payload["commands_executed"] = []
-    elif kind == "legacy":
-        payload["git_sensitive"] = True
     elif kind == "unclassified":
         payload.pop("git_dependencies")
     payload["coverage_units"] = [
@@ -159,7 +157,7 @@ def test_staging_before_repair_invalidates_only_metadata_sensitive_coverage(tmp_
         assert all(unit["disposition"] == "recheck" and "index" in unit["reason"] for unit in decision["units"])
 
 
-@pytest.mark.parametrize("kind", ["index", "legacy", "unclassified", "source-discovery"])
+@pytest.mark.parametrize("kind", ["index", "unclassified", "source-discovery"])
 @pytest.mark.parametrize("accepted", [False, True])
 def test_partial_reuse_retains_git_dependencies_at_resume_and_compilation(tmp_path: Path, kind: str, accepted: bool) -> None:
     git, repository, repaired_capture, advanced, delta = _partial_audit(tmp_path, kind)

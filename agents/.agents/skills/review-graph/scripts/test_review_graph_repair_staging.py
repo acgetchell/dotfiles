@@ -280,7 +280,7 @@ def _block_staged_validator(entry: dict[str, Any], result: dict[str, Any]) -> No
     content, metadata = runtime.compile_validation(
         {
             "dispatch": {**entry["dispatch"], "before_state": result["current_source_state"], "after_state": result["current_source_state"]},
-            "payload": {"schema_version": 3, "executions": [], "status": "blocked", "limitations": ["Permission denied before launch."]},
+            "payload": {"schema_version": 4, "executions": [], "status": "blocked", "limitations": ["Permission denied before launch."]},
         }
     )
     Path(entry["artifact_path"]).write_bytes(content)

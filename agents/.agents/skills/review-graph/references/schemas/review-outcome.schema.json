@@ -1,6 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "review-graph-review-outcome-v1",
+  "$id": "https://openai.com/codex/review-graph/review-outcome.schema.json",
+  "title": "Review outcome",
+  "x-format-version": 1,
   "$defs": {
     "rejection": {
       "oneOf": [

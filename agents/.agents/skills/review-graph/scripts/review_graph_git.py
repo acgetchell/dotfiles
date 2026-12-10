@@ -12,7 +12,7 @@ from review_graph_instruction_delta import effective_units
 from review_graph_integrity import GIT_OBJECT_ID_RE, MAX_NATIVE_IDENTIFIER_LENGTH
 from review_graph_read_provenance import verify_runtime_inputs
 from review_graph_reads import bound_read_operands, source_read_operands
-from review_graph_selection import CaptureSelection
+from review_graph_selection import CaptureSelection, branch_sides_command
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -100,8 +100,6 @@ def validate_git_dependencies(payload: dict[str, Any]) -> None:
 def git_dependency_blockers(record: dict[str, Any]) -> list[dict[str, str]]:
     """Explain every metadata-sensitive judgment or unclassified executed command."""
     blockers: list[dict[str, str]] = []
-    if record.get("git_sensitive", False):
-        blockers.append({"reason_code": "legacy-git-sensitive", "dependency": "git_sensitive", "reason": "The audit explicitly depends on Git metadata."})
     declared = {dependency["command"] for dependency in record.get("git_dependencies", []) if "command" in dependency}
     blockers.extend(
         {"reason_code": "semantic-git-dependency", "dependency": dependency["kind"], **dependency}
@@ -118,11 +116,7 @@ def git_dependency_blockers(record: dict[str, Any]) -> list[dict[str, str]]:
 
 def audit_git_context(record: dict[str, Any]) -> dict[str, Any]:
     """Retain audit-wide dependencies; no unit-specific Git attribution exists."""
-    return {
-        key: record[key]
-        for key in ("git_sensitive", "git_dependencies", "commands_executed", "runtime_inputs", "protocol_commands", "artifact_reads")
-        if record.get(key)
-    }
+    return {key: record[key] for key in ("git_dependencies", "commands_executed", "runtime_inputs", "protocol_commands", "artifact_reads") if record.get(key)}
 
 
 def _inherited_metadata_context(record: dict[str, Any], root: PurePosixPath) -> dict[str, Any] | None:
@@ -219,16 +213,29 @@ def _metadata_context_blockers(record: dict[str, Any], transition: MetadataTrans
     return blockers
 
 
-def literal_diff_base(prefix: list[str]) -> str | None:
-    """Recognize a literal worktree diff with one fixed revision and no path operands yet."""
+def _fixed_diff_words(words: list[str], base: str | None, *, staged: bool) -> bool:
+    """Require a plain diff against one fixed commit and exactly the selected Git side."""
+    options = words[: words.index("--")] if "--" in words else words
+    return (
+        base is not None
+        and GIT_OBJECT_ID_RE.fullmatch(base) is not None
+        and options.count(base) == 1
+        and "HEAD" not in options
+        and options.count("--cached") + options.count("--staged") == int(staged)
+        and _source_discovery_command(shlex.join(["HEAD" if word == base else word for word in words]))
+    )
+
+
+def literal_diff_base(prefix: list[str], *, staged: bool = False) -> str | None:
+    """Recognize an immutable-base comparison for exactly the requested Git side."""
     revisions = [arg for arg in prefix if GIT_OBJECT_ID_RE.fullmatch(arg)]
-    if len(revisions) != 1 or "--literal-pathspecs" not in prefix or {"--", "HEAD", "--cached", "--staged"}.intersection(prefix):
+    if len(revisions) != 1 or "--literal-pathspecs" not in prefix or "--" in prefix:
         return None
     base = revisions[0]
-    return base if _source_discovery_command(shlex.join(["HEAD" if arg == base else arg for arg in prefix])) else None
+    return base if _fixed_diff_words(prefix, base, staged=staged) else None
 
 
-def _selected_diff(command: str) -> tuple[str, CaptureSelection] | None:
+def _selected_diff(command: str, *, staged: bool = False) -> tuple[str, CaptureSelection] | None:
     """Recognize the current runtime's exact command for a manifest-backed diff."""
     if "--paths-from-capture" not in command:
         return None
@@ -240,7 +247,7 @@ def _selected_diff(command: str) -> tuple[str, CaptureSelection] | None:
         prefix = shlex.split(words[-5])
     except ValueError:
         return None
-    base = literal_diff_base(prefix)
+    base = literal_diff_base(prefix, staged=staged)
     return (base, selection) if base is not None and command == selection.diff_command(prefix) else None
 
 
@@ -259,61 +266,105 @@ def fixed_branch_comparison(command: str, base: str | None, requested_paths: Seq
         words = literal_command_words(command)
     except ValueError:
         return False
-    options = words[: words.index("--")] if "--" in words else words
-    return (
-        options.count(base) == 1
-        and not {"HEAD", "--cached", "--staged"}.intersection(options)
-        and _source_discovery_command(shlex.join(["HEAD" if word == base else word for word in words]))
-    )
+    return _fixed_diff_words(words, base, staged=False)
 
 
 def refresh_comparison_scope(command: str, previous: dict[str, Any], current: dict[str, Any], *, selection: CaptureSelection | None = None) -> str:
     """Refresh only a new repair dispatch, retaining the original comparison base."""
-    if retained := _selected_diff(command):
+    if previous.get("capture_mode") == "branch" and command in (
+        captured_branch_comparison(previous, selection=selection),
+        captured_branch_comparison(current, selection=selection),
+    ):
+        if (
+            previous["merge_base"] != current["merge_base"]
+            or previous["requested_paths"] != current["requested_paths"]
+            or (selection is not None and selection.read() != current["requested_paths"])
+        ):
+            msg = "repair differs from the original comparison base or retained path selection"
+            raise ValueError(msg)
+        return captured_branch_comparison(current, selection=selection)
+    if retained := _selected_diff(command, staged=previous.get("capture_mode") == "staged"):
         base, reference = retained
-        if base != previous.get("merge_base") or reference.read() != current["requested_paths"] or previous["requested_paths"] != current["requested_paths"]:
+        captured_base = previous["merge_base"] if previous["capture_mode"] == "branch" else previous["head"]
+        if base != captured_base or reference.read() != current["requested_paths"] or previous["requested_paths"] != current["requested_paths"]:
             msg = "repair differs from the original comparison base or retained path selection"
             raise ValueError(msg)
         return command
     if set(previous["captured_scope_paths"]) == set(current["captured_scope_paths"]):
         return command
+    try:
+        words = literal_command_words(command)
+    except ValueError:
+        words = []
     if not (
         _source_discovery_command(command)
         or fixed_branch_comparison(command, previous.get("merge_base"))
         or fixed_branch_comparison(command, previous.get("head"))
+        or (previous.get("capture_mode") == "staged" and _fixed_diff_words(words, previous.get("head"), staged=True))
     ):
         msg = "repair changed comparison scope; provide a plain git diff against the captured immutable base before dispatch"
         raise ValueError(msg)
-    words = literal_command_words(command)
     boundary = words.index("--") if "--" in words else len(words)
     prefix = words[:boundary]
-    if current.get("requested_paths"):
+    if current["requested_paths"] or words[boundary + 1 :] in ([], ["."]):
         return branch_comparison(prefix, current["requested_paths"], selection=selection)
-    if words[boundary + 1 :] == ["."]:
-        return command
-    paths = current["captured_scope_paths"]
-    # Legacy explicit inventories retain their shape unless a name needs Git literal mode.
-    if any(path.startswith(":") or set("*?[\\").intersection(path) for path in paths):
-        expanded = branch_comparison(prefix, paths)
-    else:
-        expanded = shlex.join([*prefix, "--", *paths])
-    # Owned paths remain separately bound by the dispatch. A root diff may
-    # show additional paths, but never drops tracked changes from that scope.
-    # Untracked paths still require the independent review's direct reads.
+    # A caller can supply a Git comparison with an explicit inventory. Refresh its literal paths as a group.
+    expanded = branch_comparison(prefix, current["captured_scope_paths"])
     return expanded if len(expanded) <= MAX_NATIVE_IDENTIFIER_LENGTH else branch_comparison(prefix, [])
+
+
+def captured_branch_comparison(capture: Mapping[str, Any], *, selection: CaptureSelection | None = None) -> str:
+    """Keep intermediate changes visible when a branch capture spans multiple Git sides."""
+    base = capture["merge_base"]
+    paths = capture["requested_paths"]
+    status = capture.get("status", [])
+    staged = any(entry[:1] not in {" ", "?"} for entry in status)
+    working = any(entry[1:2] != " " for entry in status)
+    tracked = any(not entry.startswith("?? ") for entry in status)
+    if (staged and working) or (tracked and capture.get("head") != base):
+        return branch_sides_command(base, paths, selection)
+    return branch_comparison(["git", "diff", base], paths, selection=selection)
+
+
+def generated_change_comparison(capture: Mapping[str, Any], selection: CaptureSelection | None = None) -> str:
+    """Build the full literal comparison for a verified non-baseline capture."""
+    if capture["capture_mode"] == "branch":
+        return captured_branch_comparison(capture, selection=selection)
+    flags = ["--cached"] if capture["capture_mode"] == "staged" else []
+    return branch_comparison(["git", "diff", *flags, capture["head"]], capture["requested_paths"], selection=selection)
+
+
+def require_complete_change_surface(command: str, capture: Mapping[str, Any], surface: Sequence[str]) -> None:
+    """Require the review surface to cover every changed path selected by the generated comparison."""
+    missing = sorted(set(capture["captured_scope_paths"]) - set(surface))
+    if not missing or capture["capture_mode"] == "baseline":
+        return
+    try:
+        words = literal_command_words(command)
+    except ValueError:
+        return
+    selection = CaptureSelection.from_tail(words)
+    if words != shlex.split(generated_change_comparison(capture, selection)):
+        return
+    if selection is not None:
+        selectors = {PurePosixPath(path) for path in selection.read()}
+        missing = [path.as_posix() for path in map(PurePosixPath, missing) if path in selectors or not selectors.isdisjoint(path.parents)]
+    if missing:
+        msg = "independent review surface omits captured changes: " + ", ".join(missing)
+        raise ValueError(msg)
 
 
 def branch_comparison(prefix: list[str], requested_paths: list[str], *, selection: CaptureSelection | None = None) -> str:
     """Keep the immutable comparison and the capture's literal selection independent of inventory size."""
-    if requested_paths and "--literal-pathspecs" not in prefix:
+    if (requested_paths or selection is not None) and "--literal-pathspecs" not in prefix:
         position = prefix.index("diff")
         prefix = [*prefix[:position], "--literal-pathspecs", *prefix[position:]]
-    if selection is not None and literal_diff_base(prefix) is not None:
+    if selection is not None and literal_diff_base(prefix, staged=bool({"--cached", "--staged"}.intersection(prefix))) is not None:
         return selection.diff_command(prefix)
     return shlex.join([*prefix, "--", *(requested_paths or ["."])])
 
 
-def compact_branch_target(command: str, base: str, paths: list[str], selection: CaptureSelection) -> str:
+def compact_branch_target(command: str, base: str, paths: list[str], selection: CaptureSelection, *, staged: bool = False) -> str:
     """Compact an explicit template only when its operands already select these literal paths."""
     try:
         words = literal_command_words(command)
@@ -321,7 +372,7 @@ def compact_branch_target(command: str, base: str, paths: list[str], selection: 
     except ValueError:
         return command
     prefix = words[:boundary]
-    if words[boundary + 1 :] != paths or not fixed_branch_comparison(shlex.join(prefix), base):
+    if words[boundary + 1 :] != paths or not _fixed_diff_words(prefix, base, staged=staged):
         return command
     if "--literal-pathspecs" not in prefix and any(path.startswith(":") or set("*?[\\").intersection(path) for path in paths):
         return command

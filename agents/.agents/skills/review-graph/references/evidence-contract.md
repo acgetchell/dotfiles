@@ -6,8 +6,7 @@ requiring workers to read or reproduce it.
 
 Use this contract for every `review-graph` profile. Execution location may
 change, but coverage, result identity, acceptance, and final reconciliation may
-not. The stable schema version is `2`; `scripts/review_graph_plan.py` is the
-deterministic verifier.
+not. The verifier in `scripts/review_graph_plan.py` accepts evidence schema version `3`.
 
 ## Evidence Invariants
 
@@ -42,7 +41,7 @@ Create one `ReviewEvidence` envelope for each selected leaf, independent review,
 fix, revalidation, or synthesis result:
 
 ```text
-schema_version: 2
+schema_version: 3
 evidence_id: stable unique ID
 node_id: exact graph node
 requirement_ids: every requirement coalesced into this node
@@ -59,7 +58,7 @@ routing_discoveries: typed handoff ID, source node, catalog ID, and observed evi
 predecessor_evidence_ids: exact accepted predecessor evidence for synthesis,
   otherwise empty
 raw_result_artifact_id, raw_result_digest
-report_complete, source_mutated, git_mutated: exact booleans
+source_mutated, git_mutated: exact booleans
 ```
 
 For `independent-review`, the planner-derived `ReviewEvidenceExpectation` also
@@ -86,7 +85,7 @@ Every validation requirement maps to exactly one coalesced
 create one `ValidationEvidence` envelope:
 
 ```text
-schema_version: 2
+schema_version: 3
 evidence_id, node_id, requirement_ids
 skill_digest, reference_digests
 fingerprints: expected, observed before, observed after
@@ -134,8 +133,8 @@ one canonical block. The opening marker, one-line JSON object, and closing
 marker are exact; do not use YAML or frontmatter:
 
 ```text
-<!-- review-graph-evidence-v2
-{"after_repository_state_fingerprint":"<digest>","after_scope_fingerprint":"<digest>","after_worktree_fingerprint":"<digest>","artifact_id":"<artifact-id>","before_repository_state_fingerprint":"<digest>","before_scope_fingerprint":"<digest>","before_worktree_fingerprint":"<digest>","evidence_id":"<evidence-id>","finding_ids":[],"git_mutated":false,"mode":"<audit|independent-review|synthesis|fix|revalidation>","node_id":"<node-id>","predecessor_evidence_ids":[],"repository_state_fingerprint":"<digest>","requirement_ids":[],"result_type":"<review-node-result|independent-review-result>","schema_version":2,"scope_fingerprint":"<digest>","skill_id":"<skill-id>","source_mutated":false,"status":"<completed|no-findings|blocked>","validation_requirement_ids":[],"worktree_fingerprint":"<digest>"}
+<!-- review-graph-evidence-v3
+{"after_repository_state_fingerprint":"<digest>","after_scope_fingerprint":"<digest>","after_worktree_fingerprint":"<digest>","artifact_id":"<artifact-id>","before_repository_state_fingerprint":"<digest>","before_scope_fingerprint":"<digest>","before_worktree_fingerprint":"<digest>","evidence_id":"<evidence-id>","finding_ids":[],"git_mutated":false,"mode":"<audit|independent-review|synthesis|fix|revalidation>","node_id":"<node-id>","predecessor_evidence_ids":[],"repository_state_fingerprint":"<digest>","requirement_ids":[],"result_type":"<review-node-result|independent-review-result>","schema_version":3,"scope_fingerprint":"<digest>","skill_id":"<skill-id>","source_mutated":false,"status":"<completed|no-findings|blocked>","validation_requirement_ids":[],"worktree_fingerprint":"<digest>"}
 -->
 ```
 
@@ -143,8 +142,8 @@ Validation results use the same markers and common identity fields, replacing
 the review-only arrays with the exact validation dispatch identities:
 
 ```text
-<!-- review-graph-evidence-v2
-{"after_repository_state_fingerprint":"<digest>","after_scope_fingerprint":"<digest>","after_worktree_fingerprint":"<digest>","artifact_id":"<artifact-id>","before_repository_state_fingerprint":"<digest>","before_scope_fingerprint":"<digest>","before_worktree_fingerprint":"<digest>","command_identity_digest":"<digest>","environment_digest":"<digest>","evidence_id":"<evidence-id>","git_mutated":false,"mode":"validation","node_id":"<node-id>","repository_state_fingerprint":"<digest>","requirement_ids":[],"result_type":"validation-result","schema_version":2,"scope_fingerprint":"<digest>","skill_id":"review-validator","source_mutated":false,"status":"<passed|failed|blocked|reused|not-applicable>","validation_status":"<same-status>","worktree_fingerprint":"<digest>"}
+<!-- review-graph-evidence-v3
+{"after_repository_state_fingerprint":"<digest>","after_scope_fingerprint":"<digest>","after_worktree_fingerprint":"<digest>","artifact_id":"<artifact-id>","before_repository_state_fingerprint":"<digest>","before_scope_fingerprint":"<digest>","before_worktree_fingerprint":"<digest>","command_identity_digest":"<digest>","environment_digest":"<digest>","evidence_id":"<evidence-id>","git_mutated":false,"mode":"validation","node_id":"<node-id>","repository_state_fingerprint":"<digest>","requirement_ids":[],"result_type":"validation-result","schema_version":3,"scope_fingerprint":"<digest>","skill_id":"review-validator","source_mutated":false,"status":"<passed|failed|blocked|reused|not-applicable>","validation_status":"<same-status>","worktree_fingerprint":"<digest>"}
 -->
 ```
 
@@ -156,8 +155,10 @@ wrong-version blocks before trusting their contents.
 
 An `independent-review-result` adds exactly these sorted-key fields to the
 review block: `"change_target":"<exact dispatch target>"`,
-`"handoff_ids":[]`, and `"inspected_paths":[]`. Ordinary review result modes
-must not add them.
+`"handoff_ids":[]`, and either `"inspected_paths":[]` or
+`"inspected_paths_reference":"/files_inspected"`. The pointer resolves against
+the digest-bound worker payload and preserves its exact list order. Both human
+sections use the same pointer for oversized or ambiguous lists.
 
 The artifact gate requires the exact top heading and every required section
 heading from `node-contract.md` or the validator result contract. For an
@@ -171,7 +172,10 @@ all expected/before/after fingerprints, and source/Git mutation. For an
 ordinary review, it also requires Skill Loading to equal the exact dispatched
 skill path/digest and ordered static-reference path/digest pairs. For a
 validation result, it requires Validation Plan to be the complete canonical
-typed dispatch/coalescing record and Requirements to equal every exact
+typed dispatch/coalescing record. Oversized captured path lists resolve to
+`expectation.validation_unit.captured_paths` by digest and count. If the plan
+still exceeds the section limit, a reference binds the complete
+`expectation.validation_unit` by digest and requirement count. Requirements must equal every exact
 requirement disposition and execution or reuse evidence identity. For an
 independent result, it additionally requires the machine block and exact human
 Scope Inspected/Review Graph Envelope fields to match the trusted change target
@@ -182,8 +186,7 @@ results must state exact `none` limitations; blocked results must state one
 concrete limitation. For synthesis,
 it also derives predecessor evidence IDs from the proof's planner-owned node
 mapping, adds final exact-reuse evidence where applicable, and requires the
-expectation, envelope, and native payload to match exactly. The compatibility
-`report_complete` Boolean is not completeness evidence at this gate.
+expectation, envelope, and native payload to match exactly.
 
 Oversized audit scopes use a compact native view bound to the metadata artifact:
 `Worker payload reference` identifies `expectation.canonical_worker_payload`
@@ -200,7 +203,7 @@ After all routing handoffs close and final synthesis returns accepted review
 evidence, construct one `RepositoryReviewProof`:
 
 ```text
-schema_version: 2
+schema_version: 3
 proof_id, plan_digest, source_state
 planned_node_evidence: planned executable node ID -> accepted evidence ID
 required_review_requirement_ids

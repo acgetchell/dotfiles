@@ -29,7 +29,7 @@ lazy import pytest
 def _block_validator(entry: dict[str, Any], lifecycle: dict[str, Any], journal: Path) -> None:
     """Compile a blocked validation result and retain its limitation in the journal."""
     dispatch = {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]}
-    payload = {"schema_version": 3, "executions": [], "status": "blocked", "limitations": ["uv cache permission denied before checks started"]}
+    payload = {"schema_version": 4, "executions": [], "status": "blocked", "limitations": ["uv cache permission denied before checks started"]}
     content, metadata = compile_validation({"dispatch": dispatch, "payload": payload})
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata))
@@ -206,7 +206,7 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
         else "The modeled executor failed after checks ran; build was not reached."
     )
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "status": status,
         "limitations": [] if permitted else [limitation],
         "executions": [

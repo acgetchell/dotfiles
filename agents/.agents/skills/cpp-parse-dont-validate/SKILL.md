@@ -80,9 +80,10 @@ For new or changed domain constructors, factories, or conversions, read
 
 ### Keep valid objects valid
 
-Check every mutation and exposure path:
+Apply the [edit contract](../review-graph/references/type-driven-design.md#treat-edits-as-construction)
+to each mutation and exposure path:
 
-- setters validate all dependent values before committing any change
+- parse each edit and construct the full candidate through the owning factory, including constraints involving retained fields
 - failed updates preserve the prior valid state
 - mutable references, pointers, spans, iterators, and container access cannot
   bypass the invariant owner

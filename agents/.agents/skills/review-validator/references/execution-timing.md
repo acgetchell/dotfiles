@@ -90,5 +90,5 @@ use an unsigned decimal number (optionally scientific notation) and an optional
 `"250ms"`, and `"1.5m"`. Arbitrary text, negative durations, NaN, infinity, and
 values that overflow when converted to seconds are invalid. Passed and failed
 executions cannot use null, `"none"`, or blank elapsed data. Blocked executions
-may omit timing with null or `"none"`; any supplied duration must still be valid.
+use JSON null for unavailable timing; any supplied duration must still be valid.
 Preflight, persistence, and the compiler enforce the same result-dependent rules.

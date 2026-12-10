@@ -57,3 +57,29 @@ def test_snapshot_rejects_a_replaced_tracked_directory(tmp_path: Path, monkeypat
     with pytest.raises(ValueError, match="crosses a linked directory"):
         docker_rebuild.snapshot(context)
     assert not context.exists()
+
+
+def test_snapshot_rejects_transient_content_copied_between_matching_source_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    selected = checkout / "tracked.txt"
+    original = b"committed contents\r\n"
+    edited = b"temporary editor contents\n"
+    selected.write_bytes(original)
+    commit_fixture(checkout, selected.name, monkeypatch)
+    monkeypatch.setattr(docker_rebuild, "ROOT", checkout)
+    copy = docker_rebuild.shutil.copy2
+
+    def copy_during_edit(source: Path, target: Path) -> None:
+        source.write_bytes(edited)
+        try:
+            copy(source, target)
+        finally:
+            source.write_bytes(original)
+
+    monkeypatch.setattr(docker_rebuild.shutil, "copy2", copy_during_edit)
+    context = tmp_path / "context"
+    with pytest.raises(ValueError, match="changed while preparing"):
+        docker_rebuild.snapshot(context)
+    assert selected.read_bytes() == original
+    assert (context / selected.name).read_bytes() == edited

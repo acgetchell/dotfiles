@@ -294,11 +294,8 @@ PY
 
 Run the printed recipe commands. Replay verifies packet/result/request bindings
 and records zero new requests. The normal runner writes new output directories;
-it does not overwrite these saved responses. Repeat the scripted benchmark with:
-
-```sh
-just review-workflow-benchmark da0e045d420a890d53a1e0993a0ecdfee5057c72 5
-```
+it does not overwrite these saved responses. The saved evidence includes the
+scripted benchmark results used in this evaluation.
 
 The [experiment guide](../agents/.agents/skills/review-graph/references/routing-experiment.md)
 documents explicitly authorized live execution, budget flags, and accounting.

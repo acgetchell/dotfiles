@@ -241,8 +241,8 @@ to compare both policies on the same files and refs. Inspect every suppressed
 or introduced location before adopting a change, then rerun `just security-secrets`.
 
 `just ci` is the local validation tier. `just security` is the explicit
-network/scanner tier, also required inside the hosted `verify` job;
-`just security-check` remains a compatibility alias. Use `just security-osv` and
+network/scanner tier, also required inside the hosted `verify` job.
+Use `just security-osv` and
 `just security-secrets` for individual scans. The dedicated
 zizmor workflow tests authenticated online audits and upload permissions; a local
 offline pass does not establish those hosted results.

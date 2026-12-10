@@ -1,5 +1,7 @@
 {
-  "$id": "https://openai.com/codex/review-graph/planning-input-v1.schema.json",
+  "$id": "https://openai.com/codex/review-graph/planning-input.schema.json",
+  "title": "Review planning input",
+  "x-format-version": 1,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -18,9 +20,6 @@
         "$ref": "#/$defs/node"
       },
       "type": "array"
-    },
-    "allow_legacy_fixture": {
-      "type": "boolean"
     },
     "authorization": {
       "enum": [
@@ -67,12 +66,42 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["paths", "disposition", "reason", "catalog_ids"],
+        "required": [
+          "paths",
+          "disposition",
+          "reason",
+          "catalog_ids"
+        ],
         "properties": {
-          "paths": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
-          "disposition": {"enum": ["dependency", "historical", "archive", "user-excluded"]},
-          "reason": {"type": "string", "minLength": 1},
-          "catalog_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "disposition": {
+            "enum": [
+              "dependency",
+              "historical",
+              "archive",
+              "user-excluded"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "catalog_ids": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -82,12 +111,29 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["catalog_id", "path", "reason", "policy_source"],
+        "required": [
+          "catalog_id",
+          "path",
+          "reason",
+          "policy_source"
+        ],
         "properties": {
-          "catalog_id": {"type": "string", "minLength": 1},
-          "path": {"type": "string", "minLength": 1},
-          "reason": {"type": "string", "minLength": 1},
-          "policy_source": {"type": "string", "minLength": 1}
+          "catalog_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "policy_source": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     },
@@ -147,12 +193,6 @@
     },
     "requested_paths": {
       "$ref": "#/$defs/stringArray"
-    },
-    "review_requirements": {
-      "items": {
-        "$ref": "#/$defs/reviewRequirement"
-      },
-      "type": "array"
     },
     "routing_decisions": {
       "items": {
@@ -249,13 +289,11 @@
     "repository_root",
     "repository_state_fingerprint",
     "requested_paths",
-    "routing_overrides",
     "schema_version",
     "scope_fingerprint",
     "scope_mode",
     "validation_requirements"
   ],
-  "title": "Review Graph Planning Input v1",
   "type": "object",
   "$defs": {
     "controlReference": {
@@ -640,75 +678,6 @@
       ],
       "type": "object"
     },
-    "reviewRequirement": {
-      "additionalProperties": false,
-      "properties": {
-        "instruction_paths": {
-          "$ref": "#/$defs/stringArray"
-        },
-        "owners": {
-          "$ref": "#/$defs/stringArray"
-        },
-        "priority": {
-          "enum": [
-            "required-routing-synthesis",
-            "correctness-invariants",
-            "required-validation",
-            "supporting-quality",
-            "optional-hygiene"
-          ]
-        },
-        "reason": {
-          "type": "string"
-        },
-        "required": {
-          "type": "boolean"
-        },
-        "requirement_id": {
-          "type": "string"
-        },
-        "review_surface": {
-          "$ref": "#/$defs/stringArray"
-        },
-        "router_id": {
-          "type": "string"
-        },
-        "rule_id": {
-          "type": "string"
-        },
-        "skill_id": {
-          "type": "string"
-        },
-        "skill_path": {
-          "type": "string"
-        },
-        "static_references": {
-          "$ref": "#/$defs/stringArray"
-        },
-        "synthesis_dependency": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "validation_requirement_ids": {
-          "$ref": "#/$defs/stringArray"
-        }
-      },
-      "required": [
-        "requirement_id",
-        "skill_id",
-        "skill_path",
-        "review_surface",
-        "reason",
-        "priority",
-        "synthesis_dependency",
-        "static_references",
-        "validation_requirement_ids",
-        "owners"
-      ],
-      "type": "object"
-    },
     "sourceState": {
       "items": {
         "minLength": 1,
@@ -895,5 +864,17 @@
       ],
       "type": "object"
     }
-  }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "routing_decisions"
+      ]
+    },
+    {
+      "required": [
+        "routing_overrides"
+      ]
+    }
+  ]
 }

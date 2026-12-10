@@ -3,7 +3,7 @@
 import re
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from hashlib import sha256
 from html.entities import html5
@@ -48,6 +48,18 @@ class Doi:
 
     value: str
 
+    def __post_init__(self) -> None:
+        """Check the resolver-path representation after parsing or replacement."""
+        if not isinstance(self.value, str) or not self.value:
+            msg = "DOI label was empty"
+            raise ValueError(msg)
+        if any(char.isspace() for char in self.value):
+            msg = f"DOI label contains whitespace: {self.value!r}"
+            raise ValueError(msg)
+        if not self.name.startswith("10."):
+            msg = f"DOI label must start with '10.': {self.value!r}"
+            raise ValueError(msg)
+
     @property
     def name(self) -> str:
         """Return the literal DOI name, decoding the resolver path exactly once."""
@@ -64,17 +76,7 @@ class Doi:
         value = raw.strip()
         resolver = re.match(DOI_RESOLVER, value, flags=re.ASCII | re.IGNORECASE)
         value = value[resolver.end() :].partition("#")[0].partition("?")[0] if resolver else value.replace("%", "%25")
-        if not value:
-            msg = "DOI label was empty"
-            raise ValueError(msg)
-        if any(char.isspace() for char in value):
-            msg = f"DOI label contains whitespace: {raw!r}"
-            raise ValueError(msg)
-        doi = cls(value)
-        if not doi.name.startswith("10."):
-            msg = f"DOI label must start with '10.': {raw!r}"
-            raise ValueError(msg)
-        return doi
+        return cls(value)
 
 
 def identity_text(value: str) -> str:
@@ -122,12 +124,12 @@ class SoftwareCitation:
     """Complete canonical software identity and the exact CFF bytes used."""
 
     path: str
-    digest: str
-    doi: Doi
-    title: str
-    authors: tuple[str, ...]
-    year: str
     content: bytes
+    digest: str = field(init=False)
+    doi: Doi = field(init=False)
+    title: str = field(init=False)
+    authors: tuple[str, ...] = field(init=False)
+    year: str = field(init=False)
 
     @classmethod
     def load(cls, path: Path) -> SoftwareCitation:
@@ -138,7 +140,14 @@ class SoftwareCitation:
     @classmethod
     def from_bytes(cls, path: Path, content: bytes) -> SoftwareCitation:
         """Parse the exact captured document without accessing its source path."""
-        raw = _load_cff(content)
+        return cls(str(path), content)
+
+    def __post_init__(self) -> None:
+        """Derive all identity fields from the retained bytes on every construction."""
+        if not isinstance(self.path, str) or not self.path or not isinstance(self.content, bytes):
+            msg = "CITATION.cff requires a source path and immutable content bytes"
+            raise ValueError(msg)
+        raw = _load_cff(self.content)
         if not isinstance(raw, dict) or raw.get("type", "software") != "software":
             msg = "CITATION.cff must contain root software metadata"
             raise ValueError(msg)
@@ -164,7 +173,11 @@ class SoftwareCitation:
         if any(not isinstance(name, str) or not identity_text(name) for name in names):
             msg = "CITATION.cff authors require family-names or entity names"
             raise ValueError(msg)
-        return cls(str(path), "sha256:" + sha256(content).hexdigest(), root_doi, title, tuple(str(name) for name in names), str(released.year), content)
+        object.__setattr__(self, "digest", "sha256:" + sha256(self.content).hexdigest())
+        object.__setattr__(self, "doi", root_doi)
+        object.__setattr__(self, "title", title)
+        object.__setattr__(self, "authors", tuple(names))
+        object.__setattr__(self, "year", str(released.year))
 
     def matches_authors(self, resolved: Iterable[str]) -> bool:
         """Compare normalized author names in any order, counting each contributor."""
@@ -230,6 +243,8 @@ class InlineLink:
 
 @dataclass(frozen=True, slots=True)
 class _LinkMatch:
+    """A matched bracket span with its visible text and optional reference label."""
+
     start: int
     end: int
     text: str
@@ -239,6 +254,8 @@ class _LinkMatch:
 
 @dataclass(slots=True)
 class _OpenBracket:
+    """An unmatched opener that may still participate in a link or image."""
+
     start: int
     image: bool
     active: bool = True
@@ -442,6 +459,8 @@ def _code_span_end(text: str, start: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class _EmphasisOpener:
+    """An unmatched delimiter run and its position in the output fragments."""
+
     part: int
     marker: str
     length: int
@@ -750,12 +769,23 @@ def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDe
     return text
 
 
-def publication_years(entry: str, doi: str) -> tuple[str, ...]:
-    """Extract stated years while excluding DOI identifiers and URL destinations."""
+def publication_years(entry: str, doi: str, *, exclude_title: str | None = None) -> tuple[str, ...]:
+    """Extract observed candidates, or publication evidence outside a resolved title."""
     text = re.sub(re.escape(doi), "", entry, flags=re.IGNORECASE)
     text = re.sub(r"https?://[^\s<>]+", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\b" + _DOI_PREFIX + r"\S+", "", text, flags=re.IGNORECASE)
-    return tuple(sorted({match.group() for match in re.finditer(r"\b(?:1[0-9]{3}|2[0-9]{3})\b", text)}))
+    if exclude_title is not None:
+        words = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", exclude_title))
+        if words:
+            title = r"(?<!\w)" + r"[\W_]+".join(map(re.escape, words)) + r"(?!\w)"
+            text = re.sub(title, " ", unicodedata.normalize("NFC", text), count=1, flags=re.IGNORECASE)
+    # Only exclude ranges in a pagination slot. A date range in a title or annotation remains ambiguous.
+    pagination = r"(\bpp?\.\s*|\bpages?\s+|\b\d+(?:\.\d+|\(\d+\))?\s*\(\d{4}\)\s*[:,]\s*|\b\d+(?:\(\d+\))?\s*:\s*)"
+    text = re.sub(pagination + r"\d+\s*(?:--?|[\u2013\u2014])\s*\d+\b", r"\1", text, flags=re.IGNORECASE)
+    year = r"\b[12][0-9]{3}\b"
+    if exclude_title is not None:
+        text = re.sub(year + r"\s*(?:--?|[\u2013\u2014])\s*" + year, "", text)
+    return tuple(sorted(set(re.findall(year, text))))
 
 
 def _definition_dois(parsed: tuple[ReferenceDefinition, ...]) -> dict[int, list[str]]:
@@ -773,11 +803,11 @@ def _definition_dois(parsed: tuple[ReferenceDefinition, ...]) -> dict[int, list[
     return definition_content
 
 
-def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple[ReferenceDefinition, ...]) -> list[str]:
+def _label_conflicts(destination: Doi, label: str, text_line: int, parsed: tuple[ReferenceDefinition, ...]) -> list[str]:
     """Keep disagreements attached to their link, including repeated targets on one line."""
     conflicts = []
     visible = visible_label(mask_images(label, parsed))
-    linked = Doi(destination).identity
+    linked = destination.identity
     for match, claim in displayed_dois(visible.text):
         if claim.identity == linked:
             continue
@@ -786,7 +816,7 @@ def _label_conflicts(destination: str, label: str, text_line: int, parsed: tuple
         if candidate.name.partition("/")[2] and candidate.identity != linked:
             displayed = re.sub("^" + DOI_RESOLVER, "", trimmed, count=1)
             referring_line = text_line + visible.lines[match.start()] + 1
-            conflicts.append(f"displayed DOI {displayed} on line {referring_line} differs from linked DOI {destination}")
+            conflicts.append(f"displayed DOI {displayed} on line {referring_line} differs from linked DOI {destination.value}")
 
     return conflicts
 
@@ -801,8 +831,11 @@ def _linked_dois(lines: list[str], parsed: tuple[ReferenceDefinition, ...]) -> t
 
     for link in links:
         if link.visible_label and (match := DOI_URL.fullmatch(link.destination)):
-            destination = match[1]
-            key = (Doi(destination).identity, link.line)
+            try:
+                destination = Doi(match[1])
+            except ValueError:
+                continue
+            key = (destination.identity, link.line)
             conflicts.setdefault(key, []).extend(_label_conflicts(destination, link.text, link.text_line, parsed))
     return inline_content, remainder.split("\n"), conflicts
 
@@ -835,7 +868,7 @@ def _explicit_doi_label(text: str, start: int, label: str, parsed: tuple[Referen
         claim = Doi.parse(visible.text)
     except ValueError:
         return None
-    if destination is not None and claim.identity == Doi(destination).identity:
+    if destination is not None and claim.identity == unquote(destination, errors="surrogateescape").translate(DOI_CASE):
         return None
     first = len(visible.text) - len(visible.text.lstrip())
     return visible.lines[first], visible.text

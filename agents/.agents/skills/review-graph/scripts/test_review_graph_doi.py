@@ -15,7 +15,7 @@ from review_graph_doi_gate import SoftwareDoiRecheck
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_phases import pending_validation_barrier
 from review_graph_plan import GraphPlan, plan_from_document
-from review_graph_reuse import source_snapshot
+from review_graph_reuse import snapshot_fingerprint, source_snapshot
 from review_graph_runtime import (
     JournalEventRequest,
     _graph_plan,
@@ -38,22 +38,15 @@ from review_graph_schema import SchemaValidationError, require_schema, require_s
 from review_graph_synthesis import validate_synthesis
 from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, _json_plan, _prepare_all_fixture_timing, _sparse_plan_document
 from test_support_review_graph_capture import _capture, _commit_all, _init_repo
-from test_support_review_graph_doi import CFF_CONTENT, _fixture, _requirement, _save_report, _source_capture
+from test_support_review_graph_doi import CFF_CONTENT, _fixture, _report_fixture_rows, _requirement, _save_report, _source_capture
 from test_support_review_graph_evidence import _synthesis_payload
 from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
 from test_support_review_graph_recovery import _block_validator
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_synthesis_reconciles_canonical_software_without_rewriting_failure(tmp_path: Path, legacy: bool) -> None:
+def test_synthesis_reconciles_canonical_software_without_rewriting_failure(tmp_path: Path) -> None:
     original, verified, resolution = _fixture(tmp_path)
-    if legacy:
-        path = Path(original["artifacts"][0]["path"])
-        rows = json.loads(path.read_bytes())
-        rows[0]["status"] = "MISMATCH"
-        del rows[0]["source"]
-        original["artifacts"] = [_save_report(path, rows)]
     records = [original, verified]
     bundle = {"records": records, "plan_context": {"routing_catalog_closed": True}}
     payload = {
@@ -87,7 +80,7 @@ def test_resolution_requires_one_captured_cff_digest_across_rows(tmp_path: Path,
     original, verified, resolution = _fixture(tmp_path)
     for record in (original, verified):
         path = Path(record["artifacts"][0]["path"])
-        rows = json.loads(path.read_bytes())
+        rows = _report_fixture_rows(path)
         rows.append({**deepcopy(rows[0]), "line": 5})
         if record is verified and mixed_digests:
             rows[1]["canonical_software"]["digest"] = "sha256:" + "c" * 64
@@ -96,7 +89,7 @@ def test_resolution_requires_one_captured_cff_digest_across_rows(tmp_path: Path,
     (tmp_path / "CITATION.cff").write_text("changed since the captured validation")
     records = {verified["evidence_id"]: verified}
     if mixed_digests:
-        with pytest.raises(ValueError, match="canonical metadata digest"):
+        with pytest.raises(ValueError, match="capture digest mismatch"):
             validate_software_doi_resolution(resolution, original, records)
     else:
         validate_software_doi_resolution(resolution, original, records)
@@ -117,7 +110,7 @@ def test_resolution_rejects_extra_resolver_author_with_the_same_family_name(tmp_
     original, verified, resolution = _fixture(tmp_path)
     for record in (original, verified):
         path = Path(record["artifacts"][0]["path"])
-        rows = json.loads(path.read_bytes())
+        rows = _report_fixture_rows(path)
         rows[0]["resolved_authors"].append("Getchell")
         record["artifacts"] = [_save_report(path, rows)]
     with pytest.raises(ValueError, match="canonical authors do not match"):
@@ -131,7 +124,7 @@ def test_report_compares_resolver_spelling_with_literal_cff_name(tmp_path: Path)
     capture = _source_capture(tmp_path, cff)
     for record, spelling in ((original, "10.1234/A%2562"), (verified, "10.1234/a%2562")):
         path = Path(record["artifacts"][0]["path"])
-        rows = json.loads(path.read_bytes())
+        rows = _report_fixture_rows(path)
         rows[0]["doi"] = spelling
         if record is verified:
             rows[0]["canonical_software"].update(doi=literal, digest=digest_bytes(cff), content_base64=base64.b64encode(cff).decode())
@@ -145,7 +138,7 @@ def test_report_compares_resolver_spelling_with_literal_cff_name(tmp_path: Path)
 def test_report_keys_follow_doi_identity_on_one_line(tmp_path: Path, other: str, duplicate: bool) -> None:
     original, _verified, _resolution = _fixture(tmp_path)
     path = Path(original["artifacts"][0]["path"])
-    (row,) = json.loads(path.read_bytes())
+    (row,) = _report_fixture_rows(path)
     original["artifacts"] = [_save_report(path, [{**row, "doi": f"10.1234/{name}"} for name in ("straße", other)])]
     if duplicate:
         with pytest.raises(ValueError, match="repeats a DOI occurrence"):
@@ -162,7 +155,7 @@ def _validate_recheck_path(path: str) -> None:
             "source_state": ["scope", "worktree", "repository"],
             "software_doi_rechecks": [{"requirement_id": "canonical", "evidence_id": "validation:old", "execution_index": 0, "original_report": path}],
         },
-        SCHEMA_ROOT / "runtime-operation-inputs-v1.schema.json",
+        SCHEMA_ROOT / "runtime-operation-inputs.schema.json",
         "reconcile-validation-requirements",
     )
 
@@ -183,7 +176,7 @@ def test_cff_binding_rejects_missing_or_unproven_captured_bytes(tmp_path: Path, 
     _original, verified, _resolution = _fixture(tmp_path)
     capture = _source_capture(tmp_path)
     path = Path(verified["artifacts"][0]["path"])
-    rows = json.loads(path.read_bytes())
+    rows = _report_fixture_rows(path)
     if defect == "absent":
         capture["repository_path_fingerprints"] = {}
     elif defect == "stale-capture":
@@ -192,9 +185,9 @@ def test_cff_binding_rejects_missing_or_unproven_captured_bytes(tmp_path: Path, 
         del rows[0]["canonical_software"]["content_base64"]
     else:
         rows[0]["canonical_software"]["content_base64"] = "!" if defect == "invalid-base64" else base64.b64encode(b"different bytes").decode("ascii")
-    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
     if defect != "stale-capture":
-        verified["observed_source_state"] = list(source_snapshot(capture).source_state)
+        verified["observed_source_state"] = [capture[key] for key in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")]
     verified["artifacts"] = [_save_report(path, rows)]
     if defect == "stale-capture":
         with pytest.raises(ValueError, match="software DOI reconciliation"):
@@ -208,14 +201,14 @@ def test_one_proven_row_cannot_override_an_unproven_cff_row(tmp_path: Path, unpr
     original, verified, resolution = _fixture(tmp_path)
     for record in (original, verified):
         path = Path(record["artifacts"][0]["path"])
-        rows = json.loads(path.read_bytes())
+        rows = _report_fixture_rows(path)
         rows.append({**deepcopy(rows[0]), "line": 5})
         if record is verified:
-            del rows[0 if unproven_first else 1]["canonical_software"]["content_base64"]
+            rows[0 if unproven_first else 1]["canonical_software"] = {"digest": "unbound"}
         record["artifacts"] = [_save_report(path, rows)]
     verified["captured_software_inputs"] = captured_software_inputs(verified, _source_capture(tmp_path))
     assert verified["captured_software_inputs"] == {}
-    with pytest.raises(ValueError, match="captured CFF bytes"):
+    with pytest.raises(ValueError, match="missing or invalid compact capture reference"):
         validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
 
 
@@ -226,10 +219,10 @@ def test_resolution_requires_the_digest_of_captured_cff_bytes(tmp_path: Path, de
         del verified["captured_software_inputs"]
     else:
         path = Path(verified["artifacts"][0]["path"])
-        rows = json.loads(path.read_bytes())
+        rows = _report_fixture_rows(path)
         rows[0]["canonical_software"]["digest"] = "sha256:" + "f" * 64
         verified["artifacts"] = [_save_report(path, rows)]
-    with pytest.raises(ValueError, match="captured"):
+    with pytest.raises(ValueError, match="captured" if defect == "missing-binding" else "capture digest mismatch"):
         validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
 
 
@@ -382,7 +375,7 @@ def test_resolution_rejects_invalid_execution_provenance(tmp_path: Path, defect:
 def test_resolution_rejects_unverified_or_contradictory_metadata(tmp_path: Path, defect: str) -> None:  # noqa: C901, PLR0912
     original, verified, resolution = _fixture(tmp_path)
     path = Path(verified["artifacts"][0]["path"])
-    rows = json.loads(path.read_bytes())
+    rows = _report_fixture_rows(path)
     row = rows[0]
     if defect == "contradiction":
         row["local_status"] = "MISMATCH"
@@ -410,7 +403,7 @@ def test_resolution_rejects_unverified_or_contradictory_metadata(tmp_path: Path,
         row["canonical_software"]["doi"] = row["doi"].replace(".", "-")
     else:
         old_path = Path(original["artifacts"][0]["path"])
-        old_rows = json.loads(old_path.read_bytes())
+        old_rows = _report_fixture_rows(old_path)
         old_rows[0]["status"] = "FAIL"
         original["artifacts"] = [_save_report(old_path, old_rows)]
     verified["artifacts"] = [_save_report(path, rows)]
@@ -488,7 +481,7 @@ def test_early_doi_gate_requires_complete_canonical_evidence(tmp_path: Path, def
         verified["executions"][0]["artifact_paths"] = []
     elif defect in {"wrong-cff", "contradiction"}:
         report = Path(verified["artifacts"][0]["path"])
-        rows = json.loads(report.read_bytes())
+        rows = _report_fixture_rows(report)
         if defect == "wrong-cff":
             rows[0]["canonical_software"]["digest"] = "sha256:" + "0" * 64
         else:
@@ -567,7 +560,7 @@ def _compile_validator(entry: dict[str, Any], lifecycle: dict[str, Any], journal
         ],
     }
     content, metadata = compile_validation(
-        {"dispatch": dispatch, "payload": {key: record[key] for key in ("status", "executions", "artifacts")} | {"schema_version": 3, "limitations": []}}
+        {"dispatch": dispatch, "payload": {key: record[key] for key in ("status", "executions", "artifacts")} | {"schema_version": 4, "limitations": []}}
     )
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata))
@@ -828,7 +821,7 @@ def test_canonical_followup_expands_only_validation_and_finalizes_with_failed_hi
         bundle = build_synthesis_bundle({**lifecycle, "sources": sources})
         payload = _synthesis_payload(entry["dispatch"], bundle)
         next(item for item in payload["validation_reconciliation"] if item["evidence_id"] == original["evidence_id"])["software_doi_resolution"] = resolution
-        require_schema(payload, SCHEMA_ROOT / "synthesis-payload-v1.schema.json")
+        require_schema(payload, SCHEMA_ROOT / "synthesis-payload.schema.json")
         dispatch = {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"], "synthesis_bundle": bundle}
         content, metadata = compile_review({"dispatch": dispatch, "payload": payload})
         Path(entry["artifact_path"]).write_bytes(content)

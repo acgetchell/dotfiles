@@ -25,6 +25,11 @@ minimum neighboring code needed to establish contracts. Prioritize behavioral
 correctness, security, data loss, public compatibility, cross-file integration,
 and missing durable tests. Avoid style-only findings unless they hide a defect.
 
+Read every `dispatch.planned_paths` entry before accepting the review. Use the
+baseline manifest to verify scope. If a path cannot be read, report blocked.
+List only actual dispatch-owned reads in `files_inspected`, each exactly once.
+Describe the inspection in `branches` and record other context in `nearby_contract_owners`.
+
 Do not run broad validation or treat command failures as findings. Record a
 handoff to the owning catalog skill when specialist diagnosis is required.
 

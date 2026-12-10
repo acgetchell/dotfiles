@@ -1,7 +1,6 @@
 """External reuse proofs, compact execution views, and fixed dispatch measurements."""
 
 import json
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -255,19 +254,12 @@ def test_partial_publication_requires_inherited_obligations(tmp_path: Path, fiel
     assert not Path(partial["worker_payload_path"]).exists()
 
 
-def test_external_proof_requires_preflight_and_legacy_inline_evidence_remains_readable(tmp_path: Path) -> None:
-    _fresh, partial, result, payload = _proof_fixture(tmp_path)
+def test_external_proof_requires_preflight(tmp_path: Path) -> None:
+    _fresh, partial, _result, payload = _proof_fixture(tmp_path)
     contract = json.loads(Path(partial["worker_payload_contract_path"]).read_bytes())
     del contract["compiler_preflight"]
-    with pytest.raises(ValueError, match="requires its bound compiler preflight"):
+    with pytest.raises(ValueError, match="compiler_preflight"):
         runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
-    legacy = deepcopy(partial)
-    legacy["dispatch"]["coverage_reuse"] = runtime._coverage_proof(legacy["dispatch"]["coverage_reuse"])
-    content, metadata = _compile(legacy, result, payload)
-    Path(legacy["artifact_path"]).write_bytes(content)
-    Path(legacy["metadata_path"]).write_text(json.dumps(metadata))
-    Path(partial["dispatch"]["coverage_reuse"]["proof_reference"]["path"]).unlink()
-    assert runtime._load_evidence_source(legacy, require_normalized=True).to_document() == metadata["normalized_record"]
 
 
 @pytest.mark.parametrize("field", ["origin", "target", "artifact_digest", "instruction_digests", "metadata_transitions"])

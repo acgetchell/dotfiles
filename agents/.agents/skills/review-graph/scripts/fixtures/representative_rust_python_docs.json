@@ -1,155 +1,457 @@
 {
-  "allow_legacy_fixture": true,
-  "worker_budget": 12,
-  "recovery_finalization_reserve": 1,
-  "review_requirements": [
+  "captured_paths": [
+    "CITATION.cff",
+    "README.md",
+    "docs/algorithm.md",
+    "docs/usage.md",
+    "pyproject.toml",
+    "python/bindings.py",
+    "python/tests/test_bindings.py",
+    "src/error.rs",
+    "src/matrix.rs",
+    "tests/matrix.rs"
+  ],
+  "scope_mode": "baseline",
+  "concrete_change_target": false,
+  "consulted_routers": [
+    "review-graph",
+    "rust-review-orchestrator",
+    "python-review-orchestrator",
+    "docs-review-orchestrator"
+  ],
+  "routing_overrides": [
     {
-      "requirement_id": "rust-scientific",
-      "skill_id": "rust-scientific-correctness",
-      "skill_path": "$SKILLS_ROOT/rust-scientific-correctness/SKILL.md",
-      "review_surface": ["src/matrix.rs"],
-      "reason": "matrix arithmetic and singularity behavior changed",
-      "priority": "correctness-invariants",
-      "synthesis_dependency": "rust-synthesis",
-      "required": false,
-      "static_references": ["$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"],
-      "validation_requirement_ids": ["current-host-ci"],
-      "owners": ["rust"]
+      "catalog_id": "rust.build",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs, tests/matrix.rs without a separate rust-build-portability change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs, tests/matrix.rs without a separate rust-build-portability change.",
+      "owners": [],
+      "review_surface": []
     },
     {
-      "requirement_id": "rust-invariants",
-      "skill_id": "rust-invariant-state-transitions",
-      "skill_path": "$SKILLS_ROOT/rust-invariant-state-transitions/SKILL.md",
-      "review_surface": ["src/matrix.rs"],
+      "catalog_id": "rust.api-design",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-api-design change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-api-design change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.api-docs",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers README.md, docs/algorithm.md, docs/usage.md, src/error.rs, src/matrix.rs without a separate rust-api-docs change."
+      ],
+      "reason": "The fixture's selected review covers README.md, docs/algorithm.md, docs/usage.md, src/error.rs, src/matrix.rs without a separate rust-api-docs change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.prelude",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-prelude-exports change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-prelude-exports change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.fluent-api",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-fluent-api-design change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-fluent-api-design change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.trait-bounds",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-trait-bounds change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-trait-bounds change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.invariants",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "coordinated matrix state changes"
+      ],
       "reason": "coordinated matrix state changes",
-      "priority": "correctness-invariants",
-      "synthesis_dependency": "rust-synthesis",
-      "required": false,
-      "static_references": ["$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"],
-      "validation_requirement_ids": ["current-host-ci"],
-      "owners": ["rust"]
+      "review_surface": [
+        "src/matrix.rs"
+      ],
+      "owners": [
+        "rust"
+      ],
+      "static_references": [
+        "$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"
+      ],
+      "validation_requirement_ids": [
+        "current-host-ci"
+      ]
     },
     {
-      "requirement_id": "rust-errors",
-      "skill_id": "rust-error-variants",
-      "skill_path": "$SKILLS_ROOT/rust-error-variants/SKILL.md",
-      "review_surface": ["src/error.rs"],
+      "catalog_id": "rust.parse",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-parse-dont-validate change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-parse-dont-validate change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.errors",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "typed singularity errors changed"
+      ],
       "reason": "typed singularity errors changed",
-      "priority": "supporting-quality",
-      "synthesis_dependency": "rust-synthesis",
-      "required": false,
-      "static_references": ["$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"],
-      "validation_requirement_ids": ["current-host-ci"],
-      "owners": ["rust"]
+      "review_surface": [
+        "src/error.rs"
+      ],
+      "owners": [
+        "rust"
+      ],
+      "static_references": [
+        "$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"
+      ],
+      "validation_requirement_ids": [
+        "current-host-ci"
+      ]
     },
     {
-      "requirement_id": "rust-tests",
-      "skill_id": "rust-test-quality",
-      "skill_path": "$SKILLS_ROOT/rust-test-quality/SKILL.md",
-      "review_surface": ["tests/matrix.rs"],
-      "reason": "matrix regression tests changed",
-      "priority": "supporting-quality",
-      "synthesis_dependency": "rust-synthesis",
-      "required": false,
-      "static_references": ["$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"],
-      "validation_requirement_ids": ["current-host-ci"],
-      "owners": ["rust"]
+      "catalog_id": "rust.borrowed-views",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-borrowed-view-audit change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-borrowed-view-audit change.",
+      "owners": [],
+      "review_surface": []
     },
     {
-      "requirement_id": "rust-style",
-      "skill_id": "rust-style-hygiene",
-      "skill_path": "$SKILLS_ROOT/rust-style-hygiene/SKILL.md",
-      "review_surface": ["src/matrix.rs"],
+      "catalog_id": "rust.scientific",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "matrix arithmetic and singularity behavior changed"
+      ],
+      "reason": "matrix arithmetic and singularity behavior changed",
+      "review_surface": [
+        "src/matrix.rs"
+      ],
+      "owners": [
+        "rust"
+      ],
+      "static_references": [
+        "$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"
+      ],
+      "validation_requirement_ids": [
+        "current-host-ci"
+      ]
+    },
+    {
+      "catalog_id": "rust.concurrency",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-concurrency-async change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-concurrency-async change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.style",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "import and naming cleanup is plausible"
+      ],
       "reason": "import and naming cleanup is plausible",
-      "priority": "optional-hygiene",
-      "synthesis_dependency": "rust-synthesis",
-      "required": false,
-      "static_references": ["$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"],
-      "validation_requirement_ids": [],
-      "owners": ["rust"]
+      "review_surface": [
+        "src/error.rs",
+        "src/matrix.rs",
+        "tests/matrix.rs"
+      ],
+      "owners": [
+        "rust"
+      ],
+      "static_references": [
+        "$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"
+      ],
+      "validation_requirement_ids": []
     },
     {
-      "requirement_id": "python-build",
-      "skill_id": "python-build-portability",
-      "skill_path": "$SKILLS_ROOT/python-build-portability/SKILL.md",
-      "review_surface": ["pyproject.toml", "python/bindings.py"],
+      "catalog_id": "rust.iter-control",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-iter-control-flow change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-iter-control-flow change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.simplification",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs, tests/matrix.rs without a separate rust-simplification-review change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs, tests/matrix.rs without a separate rust-simplification-review change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.performance",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-invariant-performance change."
+      ],
+      "reason": "The fixture's selected review covers src/error.rs, src/matrix.rs without a separate rust-invariant-performance change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "rust.tests",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "matrix regression tests changed"
+      ],
+      "reason": "matrix regression tests changed",
+      "review_surface": [
+        "tests/matrix.rs"
+      ],
+      "owners": [
+        "rust"
+      ],
+      "static_references": [
+        "$SKILLS_ROOT/rust-review-orchestrator/references/la-stack.md"
+      ],
+      "validation_requirement_ids": [
+        "current-host-ci"
+      ]
+    },
+    {
+      "catalog_id": "python.build",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "installed Python bindings and package metadata changed"
+      ],
       "reason": "installed Python bindings and package metadata changed",
-      "priority": "supporting-quality",
-      "synthesis_dependency": "python-synthesis",
-      "required": false,
+      "review_surface": [
+        "pyproject.toml",
+        "python/bindings.py"
+      ],
+      "owners": [
+        "python"
+      ],
       "static_references": [],
-      "validation_requirement_ids": ["python-package"],
-      "owners": ["python"]
+      "validation_requirement_ids": [
+        "python-package"
+      ]
     },
     {
-      "requirement_id": "python-parse",
-      "skill_id": "python-parse-dont-validate",
-      "skill_path": "$SKILLS_ROOT/python-parse-dont-validate/SKILL.md",
-      "review_surface": ["python/bindings.py"],
+      "catalog_id": "python.api-design",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers python/bindings.py, python/tests/test_bindings.py without a separate python-api-design change."
+      ],
+      "reason": "The fixture's selected review covers python/bindings.py, python/tests/test_bindings.py without a separate python-api-design change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "python.style",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The representative repository writes the same placeholder text to both Python paths. Neither fixture contains Python imports, callables, or docstrings."
+      ],
+      "reason": "The example models packaging and validation routing without a Python style change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "python.cli",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers pyproject.toml, python/bindings.py, python/tests/test_bindings.py without a separate python-cli-review change."
+      ],
+      "reason": "The fixture's selected review covers pyproject.toml, python/bindings.py, python/tests/test_bindings.py without a separate python-cli-review change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "python.parse",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "raw dimensions enter invariant-bearing bindings"
+      ],
       "reason": "raw dimensions enter invariant-bearing bindings",
-      "priority": "correctness-invariants",
-      "synthesis_dependency": "python-synthesis",
-      "required": false,
+      "review_surface": [
+        "python/bindings.py"
+      ],
+      "owners": [
+        "python"
+      ],
       "static_references": [],
-      "validation_requirement_ids": ["current-host-ci"],
-      "owners": ["python"]
+      "validation_requirement_ids": [
+        "current-host-ci"
+      ]
     },
     {
-      "requirement_id": "python-tests",
-      "skill_id": "python-test-quality",
-      "skill_path": "$SKILLS_ROOT/python-test-quality/SKILL.md",
-      "review_surface": ["python/tests/test_bindings.py"],
+      "catalog_id": "python.scientific",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers python/bindings.py, python/tests/test_bindings.py without a separate python-scientific-review change."
+      ],
+      "reason": "The fixture's selected review covers python/bindings.py, python/tests/test_bindings.py without a separate python-scientific-review change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "python.tests",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "binding tests changed"
+      ],
       "reason": "binding tests changed",
-      "priority": "supporting-quality",
-      "synthesis_dependency": "python-synthesis",
-      "required": false,
+      "review_surface": [
+        "python/tests/test_bindings.py"
+      ],
+      "owners": [
+        "python"
+      ],
       "static_references": [],
-      "validation_requirement_ids": ["current-host-ci"],
-      "owners": ["python"]
+      "validation_requirement_ids": [
+        "current-host-ci"
+      ]
     },
     {
-      "requirement_id": "docs-suite",
-      "skill_id": "repository-docs-review",
-      "skill_path": "$SKILLS_ROOT/repository-docs-review/SKILL.md",
-      "review_surface": ["README.md", "docs/usage.md"],
+      "catalog_id": "python.simplification",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers python/bindings.py, python/tests/test_bindings.py without a separate python-simplification-review change."
+      ],
+      "reason": "The fixture's selected review covers python/bindings.py, python/tests/test_bindings.py without a separate python-simplification-review change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "docs.repository",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "active documentation suite changed"
+      ],
       "reason": "active documentation suite changed",
-      "priority": "required-routing-synthesis",
-      "synthesis_dependency": "repository-synthesis",
-      "required": true,
+      "review_surface": [
+        "README.md",
+        "docs/usage.md"
+      ],
+      "owners": [
+        "documentation"
+      ],
       "static_references": [],
-      "validation_requirement_ids": ["current-host-ci"],
-      "owners": ["documentation"]
+      "validation_requirement_ids": [
+        "current-host-ci"
+      ]
     },
     {
-      "requirement_id": "docs-citations",
-      "skill_id": "scientific-citation-audit",
-      "skill_path": "$SKILLS_ROOT/scientific-citation-audit/SKILL.md",
-      "review_surface": ["CITATION.cff", "docs/algorithm.md"],
+      "catalog_id": "docs.scientific-software",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers README.md, docs/algorithm.md, docs/usage.md without a separate scientific-software-docs-review change."
+      ],
+      "reason": "The fixture's selected review covers README.md, docs/algorithm.md, docs/usage.md without a separate scientific-software-docs-review change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "docs.scientific-crate",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers CITATION.cff, README.md without a separate scientific-crate-docs-review change."
+      ],
+      "reason": "The fixture's selected review covers CITATION.cff, README.md without a separate scientific-crate-docs-review change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "docs.rust-api",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The fixture's selected review covers README.md, docs/algorithm.md, docs/usage.md, src/error.rs, src/matrix.rs without a separate rust-api-docs change."
+      ],
+      "reason": "The fixture's selected review covers README.md, docs/algorithm.md, docs/usage.md, src/error.rs, src/matrix.rs without a separate rust-api-docs change.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
+      "catalog_id": "docs.citations",
+      "disposition": "selected",
+      "applicability_evidence": [
+        "scientific provenance and citation metadata changed"
+      ],
       "reason": "scientific provenance and citation metadata changed",
-      "priority": "required-routing-synthesis",
-      "synthesis_dependency": "repository-synthesis",
-      "required": true,
+      "review_surface": [
+        "CITATION.cff",
+        "docs/algorithm.md"
+      ],
+      "owners": [
+        "documentation"
+      ],
       "static_references": [],
-      "validation_requirement_ids": ["current-host-ci"],
-      "owners": ["documentation"]
+      "validation_requirement_ids": [
+        "current-host-ci"
+      ]
     }
   ],
+  "worker_budget": 12,
+  "recovery_finalization_reserve": 1,
   "validation_requirements": [
     {
       "requirement_id": "current-host-ci",
-      "source_state": ["scope", "worktree", "repository"],
-      "commands": ["just ci"],
-      "working_directories": ["/repo"],
+      "source_state": [
+        "scope",
+        "worktree",
+        "repository"
+      ],
+      "commands": [
+        "just ci"
+      ],
+      "working_directories": [
+        "/repo"
+      ],
       "environment": "macos-arm64; locked dependencies",
       "toolchain": "stable Rust and locked Python",
-      "features": ["default"],
+      "features": [
+        "default"
+      ],
       "platform": "macos-arm64",
       "artifact_owner": "repository-current-host",
       "mutation_lock": "shared-readonly-build-root",
       "request": "run the exact current-host validation gate",
       "requested_scope": "branch",
       "capture_command": "capture_scope.py --mode branch",
-      "captured_paths": ["src/matrix.rs", "src/error.rs", "tests/matrix.rs", "python/bindings.py", "python/tests/test_bindings.py", "README.md", "docs/usage.md", "CITATION.cff", "docs/algorithm.md"],
+      "captured_paths": [
+        "src/matrix.rs",
+        "src/error.rs",
+        "tests/matrix.rs",
+        "python/bindings.py",
+        "python/tests/test_bindings.py",
+        "README.md",
+        "docs/usage.md",
+        "CITATION.cff",
+        "docs/algorithm.md"
+      ],
       "authority": "graph dispatch",
       "selection_reason": "baseline validation for the captured mixed-language scope",
       "mutation_classification": "non-mutating under validation-only",
@@ -166,19 +468,39 @@
     },
     {
       "requirement_id": "rust-current-host-ci",
-      "source_state": ["scope", "worktree", "repository"],
-      "commands": ["just ci"],
-      "working_directories": ["/repo"],
+      "source_state": [
+        "scope",
+        "worktree",
+        "repository"
+      ],
+      "commands": [
+        "just ci"
+      ],
+      "working_directories": [
+        "/repo"
+      ],
       "environment": "macos-arm64; locked dependencies",
       "toolchain": "stable Rust and locked Python",
-      "features": ["default"],
+      "features": [
+        "default"
+      ],
       "platform": "macos-arm64",
       "artifact_owner": "repository-current-host",
       "mutation_lock": "shared-readonly-build-root",
       "request": "run the exact current-host validation gate",
       "requested_scope": "branch",
       "capture_command": "capture_scope.py --mode branch",
-      "captured_paths": ["src/matrix.rs", "src/error.rs", "tests/matrix.rs", "python/bindings.py", "python/tests/test_bindings.py", "README.md", "docs/usage.md", "CITATION.cff", "docs/algorithm.md"],
+      "captured_paths": [
+        "src/matrix.rs",
+        "src/error.rs",
+        "tests/matrix.rs",
+        "python/bindings.py",
+        "python/tests/test_bindings.py",
+        "README.md",
+        "docs/usage.md",
+        "CITATION.cff",
+        "docs/algorithm.md"
+      ],
       "authority": "graph dispatch",
       "selection_reason": "Rust-owned validation for the captured mixed-language scope",
       "mutation_classification": "non-mutating under validation-only",
@@ -195,19 +517,33 @@
     },
     {
       "requirement_id": "python-package",
-      "source_state": ["scope", "worktree", "repository"],
-      "commands": ["uv build"],
-      "working_directories": ["/repo"],
+      "source_state": [
+        "scope",
+        "worktree",
+        "repository"
+      ],
+      "commands": [
+        "uv build"
+      ],
+      "working_directories": [
+        "/repo"
+      ],
       "environment": "macos-arm64; locked dependencies",
       "toolchain": "Python 3.14",
-      "features": ["wheel", "sdist"],
+      "features": [
+        "wheel",
+        "sdist"
+      ],
       "platform": "macos-arm64",
       "artifact_owner": "python-dist",
       "mutation_lock": "isolated-dist-directory",
       "request": "build the exact Python package artifacts",
       "requested_scope": "branch",
       "capture_command": "capture_scope.py --mode branch",
-      "captured_paths": ["pyproject.toml", "python/bindings.py"],
+      "captured_paths": [
+        "pyproject.toml",
+        "python/bindings.py"
+      ],
       "authority": "graph dispatch",
       "selection_reason": "Python package validation for changed packaging surfaces",
       "mutation_classification": "non-mutating source with isolated build artifacts",
@@ -221,32 +557,6 @@
       "canonical_recipe": "uv build",
       "required": true,
       "baseline": false
-    }
-  ],
-  "synthesis_nodes": [
-    {
-      "node_id": "rust-synthesis",
-      "skill_id": "rust-production-review",
-      "skill_path": "$SKILLS_ROOT/rust-production-review/SKILL.md",
-      "requirement_ids": [],
-      "coverage": ["Rust production synthesis"],
-      "predecessors": []
-    },
-    {
-      "node_id": "python-synthesis",
-      "skill_id": "python-production-review",
-      "skill_path": "$SKILLS_ROOT/python-production-review/SKILL.md",
-      "requirement_ids": [],
-      "coverage": ["Python production synthesis"],
-      "predecessors": []
-    },
-    {
-      "node_id": "repository-synthesis",
-      "skill_id": "repository-production-review",
-      "skill_path": "$SKILLS_ROOT/repository-production-review/SKILL.md",
-      "requirement_ids": [],
-      "coverage": ["Cross-language final synthesis"],
-      "predecessors": ["rust-synthesis", "python-synthesis"]
     }
   ]
 }

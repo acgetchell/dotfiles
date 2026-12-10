@@ -14,7 +14,7 @@
   root, and runtime snapshot policy
 - recursive required payload shape and the exact worker payload path
 - dependency policy and elapsed bounds
-- execution-tool `executor_requirements.sandbox_permissions` (legacy: `use_default`)
+- execution-tool `executor_requirements.sandbox_permissions` (default `use_default`)
 
 Missing fields mean `blocked`, not standalone discovery.
 
@@ -59,11 +59,11 @@ measurement and recovery.
 
 ## ValidationPayload
 
-Publish version 3 JSON:
+Publish version 4 JSON:
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "status": "passed | failed | blocked",
   "executions": [
     {
@@ -82,8 +82,7 @@ Publish version 3 JSON:
 ```
 
 `passed` requires exit `0`; `failed` requires a nonzero integer. Both require
-finite, nonnegative elapsed seconds, optionally with units. `not-run` requires `null` or
-`"none"` for both fields. `blocked` allows unavailable timing and a nonzero or
+finite, nonnegative elapsed seconds, optionally with units. `not-run` requires JSON `null` for both fields. `blocked` allows unavailable timing and a nonzero or
 unavailable exit code, with a concrete limitation. `artifact_paths` names exact
 `validation_unit.allowed_artifacts[].path` roots, including external logs.
 Children belong in evidence text; absent outputs use `[]`. Publication names

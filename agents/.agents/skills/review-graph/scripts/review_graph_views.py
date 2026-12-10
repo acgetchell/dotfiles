@@ -52,6 +52,7 @@ _EXECUTION_FIELDS = (
     "timing_prerequisite",
     "validation_observations",
     "audit_observations",
+    "fix_observations",
     "source_discovery",
     "artifact_read_command",
 )
@@ -148,6 +149,11 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Pending/delegated tests are not passed checks. Observe before/after captures; "
             "incomplete inspection or semantic uncertainty requires blocked status."
         )
+    elif mode == "fix":
+        view["instructions"] += (
+            " Run fix_observations.before.capture_command before editing. Address authorized findings within planned_paths. "
+            "Run fix_observations.after.capture_command after editing and report every changed path before publishing."
+        )
     elif mode == "validation":
         view["instructions"] += (
             " Apply executor permissions; report blocked if unavailable. Omit artifacts (runtime owns snapshots/digests). "
@@ -175,12 +181,11 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "After inspection, run audit_observations.after.capture_command. These commands persist complete immutable captures and receipts; "
             "compile-node requires those exact files. Never copy expected fingerprints into a capture or reconstruct a missing before observation."
         )
-    if "execution_view_instructions" in entry:
-        instructions = entry["execution_view_instructions"]
-        if not isinstance(instructions, str) or not instructions:
-            msg = "execution view instructions must be nonempty bound text"
-            raise ValueError(msg)
-        view["instructions"] = instructions
+    instructions = entry.get("execution_view_instructions", view["instructions"])
+    if not isinstance(instructions, str) or not instructions:
+        msg = "execution view instructions must be nonempty bound text"
+        raise ValueError(msg)
+    view["instructions"] = instructions
     return (json.dumps(view, indent=2, sort_keys=True) + "\n").encode()
 
 
@@ -192,7 +197,7 @@ def bind_execution_instructions(entry: dict[str, Any], *, renderer: ExecutionRen
     candidate = {key: value for key, value in entry.items() if key != "execution_view_instructions"}
     canonical_bytes = (json.dumps(candidate, indent=2, sort_keys=True) + "\n").encode()
     if renderer is None:
-        renderer = execution_view_bytes
+        renderer = materialization_renderer(entry["dispatch"].get("runtime_snapshot"))
     view = parse_json_object(renderer(candidate, canonical_bytes))
     instructions = view.get("instructions")
     if not isinstance(instructions, str) or not instructions:
@@ -207,7 +212,7 @@ def _frozen_view(scripts: str, manifest_digest: str, canonical_bytes: bytes) -> 
     code = (
         "import json, sys; sys.path.insert(0, sys.argv[1]); "
         "import review_graph_views as views; raw = sys.stdin.buffer.read(); "
-        "render = getattr(views, '_render_execution_view', views.execution_view_bytes); "
+        "render = views._render_execution_view; "
         "sys.stdout.buffer.write(render(json.loads(raw), raw))"
     )
     try:
@@ -242,20 +247,22 @@ def _historical_renderer(reference: dict[str, str]) -> Path | None:
 
 
 def materialization_renderer(reference: dict[str, str] | None) -> ExecutionRenderer:
-    """Select local rendering or per-use historical verification for a batch."""
+    """Bind guidance with the verified runtime selected for the dispatch."""
     if reference is None or _historical_renderer(reference) is None:
         return _render_execution_view
-    # Historical rendering executes retained code on disk. Reverify it at each use.
-    return execution_view_bytes
+
+    def render(_entry: dict[str, Any], canonical_bytes: bytes) -> bytes:
+        renderer = _historical_renderer(reference)
+        if renderer is None:
+            return _render_execution_view(_entry, canonical_bytes)
+        return _frozen_view(str(renderer.parent), reference["digest"], canonical_bytes)
+
+    return render
 
 
 def execution_view_bytes(entry: dict[str, Any], canonical_bytes: bytes) -> bytes:
-    """Verify historical guidance against its frozen authority, never today's prose."""
-    # Reverify even on cache hits: changed resources must never inherit trust.
-    if (
-        "execution_view_instructions" not in entry
-        and (reference := entry["dispatch"].get("runtime_snapshot"))
-        and (renderer := _historical_renderer(reference))
-    ):
-        return _frozen_view(str(renderer.parent), reference["digest"], canonical_bytes)
+    """Render the saved, digest-bound instructions of a current execution view."""
+    if not entry.get("execution_view_instructions"):
+        msg = "execution view lacks bound instructions; rematerialize the dispatch"
+        raise ValueError(msg)
     return _render_execution_view(entry, canonical_bytes)

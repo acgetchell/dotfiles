@@ -1,6 +1,7 @@
 """The controlled review case distinguishes discarded hooks from its correction."""
 
 import shutil
+from itertools import product
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,16 +12,19 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def _expected_callbacks(warmup_calls: int) -> list[str]:
+    """Expect each accepted/rejected, immediate/delayed, warmup/control case once."""
+    return sorted(
+        f"accepted={accepted} delayed={delayed} warmup={warmup} callbacks={warmup_calls if warmup == 'true' else 0}"
+        for accepted, delayed, warmup in product(("true", "false"), repeat=3)
+    )
+
+
 def test_callback_probe_distinguishes_original_and_corrected_warmup(tmp_path: Path) -> None:
     original = tmp_path / "original"
     original.mkdir()
     before = validate_source(original)
-    warmup = [line for line in before["callbacks"] if "warmup=true" in line]
-    controls = [line for line in before["callbacks"] if "warmup=false" in line]
-    assert len(warmup) == 4
-    assert all(line.endswith("callbacks=100") for line in warmup)
-    assert len(controls) == 4
-    assert all(line.endswith("callbacks=0") for line in controls)
+    assert sorted(before["callbacks"]) == _expected_callbacks(100)
 
     source = tmp_path / "source"
     prepare_repaired_source(source)
@@ -28,8 +32,7 @@ def test_callback_probe_distinguishes_original_and_corrected_warmup(tmp_path: Pa
     corrected.mkdir()
     after = validate_source(corrected, source)
     assert after["source_sha256"] != before["source_sha256"]
-    assert len(after["callbacks"]) == 8
-    assert all(line.endswith("callbacks=0") for line in after["callbacks"])
+    assert sorted(after["callbacks"]) == _expected_callbacks(0)
 
 
 def test_oversized_view_resumes_and_survives_source_only_repair(tmp_path: Path) -> None:
@@ -81,8 +84,7 @@ def test_callback_probe_with_explicit_cargo_target(tmp_path: Path, monkeypatch: 
     library = library_artifact((output / "validation.txt").read_text())
     assert library.is_file()
     assert library.is_relative_to(output / "target" / host / "debug")
-    assert len(report["callbacks"]) == 8
-    assert all(line.endswith("callbacks=100" if "warmup=true" in line else "callbacks=0") for line in report["callbacks"])
+    assert sorted(report["callbacks"]) == _expected_callbacks(100)
 
 
 @pytest.mark.parametrize(

@@ -173,21 +173,6 @@ def test_transition_reference_and_full_history_are_both_verified(tmp_path: Path,
         _load_compiled(tmp_path, "tampered", content, metadata)
 
 
-def test_existing_inline_native_transition_evidence_remains_readable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _request, result, _sources = _handoff(tmp_path, monkeypatch, large=False)
-    entry = next(entry for entry in result["dispatch_set"]["dispatches"] if entry["dispatch"]["mode"] == "audit")
-    content, metadata = runtime.compile_review(
-        {"dispatch": _dispatch(entry, result), "payload": _payload(entry["dispatch"]["owned_paths"], dispatch=entry["dispatch"])}
-    )
-    fingerprints = runtime._fingerprint_evidence(json.loads(json.dumps(metadata["evidence"]["fingerprints"])))
-    reference = canonical_json(metadata_transition_reference(fingerprints.metadata_transitions))
-    inline = canonical_json([asdict(item) for item in fingerprints.metadata_transitions])
-    content = content.replace(("- External metadata transitions reference: " + reference).encode(), ("- External metadata transitions: " + inline).encode())
-    metadata["artifact_digest"] = metadata["evidence"]["raw_result_digest"] = digest_bytes(content)
-    metadata["normalized_record"]["artifact_digest"] = digest_bytes(content)
-    _load_compiled(tmp_path, "inline-existing", content, metadata)
-
-
 def test_saved_failed_validation_payload_compiles_without_republication_or_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     request, result, _sources = _handoff(tmp_path, monkeypatch, large=False)
     entry = next(entry for entry in result["dispatch_set"]["dispatches"] if entry["node_id"] in request["native_ci"])

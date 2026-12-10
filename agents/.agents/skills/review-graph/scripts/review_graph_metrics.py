@@ -3,6 +3,8 @@
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
+from review_graph_scheduling import PARALLEL_MODES
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -22,8 +24,7 @@ def projected_waves(nodes: list[dict[str, Any]], concurrent_worker_limit: int, *
             if set(node["predecessors"]) <= completed
             and set(early_validation[: early_validation.index(node["node_id"])] if node["node_id"] in early_validation else early_validation) <= completed
         ]
-        # Validation/fix work shares the repository mutation boundary.
-        serial = next((node for node in ready if node["mode"] in {"validation", "fix"}), None)
+        serial = next((node for node in ready if node["mode"] not in PARALLEL_MODES), None)
         wave = [serial["node_id"]] if serial is not None else [node["node_id"] for node in ready[:concurrent_worker_limit]]
         if not wave:
             msg = "cannot project waves with missing or cyclic dependencies"

@@ -4,7 +4,7 @@ from typing import Any, cast
 
 from review_graph_plan import WorkerSlots
 
-_PARALLEL_MODES = frozenset({"audit", "independent-review", "synthesis"})
+PARALLEL_MODES = frozenset({"audit", "independent-review", "synthesis"})
 
 
 def _capacity_state(capacity: dict[str, Any] | None, occupied_workers: int) -> tuple[str, int]:
@@ -97,7 +97,7 @@ def select_execution_lanes(  # noqa: C901, PLR0912, PLR0915 - selection preserve
     reserved_workers = sum(entries[node_id]["dispatch"]["execution_location"] == "worker" for node_id in reserved)
     free_workers = max(0, free_workers - reserved_workers)
     coordinator_busy = any(entries[node_id]["dispatch"]["execution_location"] == "coordinator" for node_id in (*in_flight, *reserved))
-    serial_busy = any(modes[node_id] not in _PARALLEL_MODES for node_id in (*in_flight, *reserved))
+    serial_busy = any(modes[node_id] not in PARALLEL_MODES for node_id in (*in_flight, *reserved))
     candidates = [node_id for node_id in ready_ids if node_id not in reserved and node_id not in held_ids]
     fresh_required = required_workers | {
         node_id
@@ -133,7 +133,7 @@ def select_execution_lanes(  # noqa: C901, PLR0912, PLR0915 - selection preserve
         parallel = [
             node_id
             for node_id in candidates
-            if modes[node_id] in _PARALLEL_MODES and entries[node_id]["dispatch"]["execution_location"] == "worker" and node_id != failed_id
+            if modes[node_id] in PARALLEL_MODES and entries[node_id]["dispatch"]["execution_location"] == "worker" and node_id != failed_id
         ]
         workers.extend(parallel[:free_workers])
         if not workers and coordinator_id is None and not in_flight and not reserved:

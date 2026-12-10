@@ -1,6 +1,7 @@
 """Standard typed validation handoffs preserve executions without metadata reruns."""
 
 import json
+import sys
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,19 @@ import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_plan import ValidationRequirementBinding
 from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM, AuthorizedGitContextTransition, source_snapshot
-from review_graph_validation import ValidationPayload, ValidationRecord, ValidationStatus, VerifiedValidationRecord
+from review_graph_schema import SchemaValidationError, require_schema
+from review_graph_validation import (
+    VALIDATION_PAYLOAD_SCHEMA,
+    BlockedExecution,
+    FailedExecution,
+    NotRunExecution,
+    PassedExecution,
+    ValidationExecution,
+    ValidationPayload,
+    ValidationRecord,
+    ValidationStatus,
+    VerifiedValidationRecord,
+)
 from test_support_review_graph import _materialize, _run_test_git
 from test_support_review_graph_evidence import _execution_payload
 from test_support_review_graph_handoffs import _handoff
@@ -30,10 +43,37 @@ def test_authorized_git_context_rejects_either_staged_capture(tmp_path: Path, be
         AuthorizedGitContextTransition(before, after, "Observe the authorized commit.").verify()
 
 
+@pytest.mark.parametrize(
+    ("result", "code", "elapsed", "expected"),
+    [
+        ("passed", 0, "2ms", PassedExecution("2ms")),
+        ("failed", -9, 0.25, FailedExecution(-9, 0.25)),
+        ("blocked", None, None, BlockedExecution(None, None)),
+        ("blocked", 7, "1s", BlockedExecution(7, "1s")),
+        ("not-run", None, None, NotRunExecution()),
+    ],
+)
+def test_execution_fields_parse_to_case_specific_outcomes(result: str, code: object, elapsed: object, expected: object) -> None:
+    row = _source_only_payload("just check")["executions"][0]
+    row.update(result=result, exit_code=code, elapsed=elapsed)
+    assert ValidationExecution.from_raw(row).outcome == expected
+
+
+@pytest.mark.parametrize(
+    ("result", "code", "elapsed", "field"),
+    [("passed", 1, "1s", "exit_code"), ("failed", 1, None, "elapsed"), ("blocked", 0, None, "exit_code"), ("not-run", None, 0, "elapsed")],
+)
+def test_impossible_execution_payloads_are_rejected(result: str, code: object, elapsed: object, field: str) -> None:
+    row = _source_only_payload("just check")["executions"][0]
+    row.update(result=result, exit_code=code, elapsed=elapsed)
+    with pytest.raises(ValueError, match=field):
+        ValidationExecution.from_raw(row)
+
+
 def _source_only_payload(command: str) -> dict[str, Any]:
     """Build a passing command result whose declared dependencies exclude Git metadata."""
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "status": "passed",
         "executions": [
             {
@@ -50,6 +90,50 @@ def _source_only_payload(command: str) -> dict[str, Any]:
         "limitations": [],
         "git_dependencies": [],
     }
+
+
+def test_blocked_execution_rejects_path_that_renders_as_absent_duration() -> None:
+    original = BlockedExecution(None, None)
+    with pytest.raises(TypeError, match="elapsed"):
+        BlockedExecution(None, Path("none"))  # ty: ignore[invalid-argument-type] - direct runtime construction.
+    with pytest.raises(TypeError, match="elapsed"):
+        replace(original, elapsed=Path("none"))
+    assert original.elapsed is None
+
+
+def test_elapsed_units_obey_the_same_finite_range_in_schema_and_execution() -> None:
+    payload = _source_only_payload("just check")
+    row = payload["executions"][0]
+    rounded_max = int(sys.float_info.max) + 1
+    for value in ("1e3h", "1e308s", "1 \t", "1 \tms \t", rounded_max, f"{rounded_max}s"):
+        row["elapsed"] = value
+        require_schema(payload, VALIDATION_PAYLOAD_SCHEMA)
+        assert ValidationPayload.from_raw(payload).executions[0].outcome == PassedExecution(value)
+    for value in ("1e308h", 10**400, f"{10**400}s"):
+        row["elapsed"] = value
+        with pytest.raises(SchemaValidationError) as error:
+            require_schema(payload, VALIDATION_PAYLOAD_SCHEMA)
+        assert [(item.path, item.code) for item in error.value.diagnostics] == [("$.executions[0].elapsed", "format")]
+        with pytest.raises(ValueError, match="elapsed"):
+            ValidationExecution.from_raw(row)
+
+
+@pytest.mark.parametrize("damage", ["missing-exit", "missing-elapsed", "extra-field", "native-ci-shape"])
+def test_validation_payload_checks_nested_wire_fields_before_returning_evidence(damage: str) -> None:
+    payload = _source_only_payload("just check")
+    payload.update(status="blocked", limitations=["Waiting for a worker."])
+    execution = payload["executions"][0]
+    execution.update(result="not-run", elapsed=None, exit_code=None)
+    original = ValidationPayload.from_raw(payload)
+    if damage == "native-ci-shape":
+        payload["native_ci"] = 42
+    elif damage == "extra-field":
+        execution["unknown"] = False
+    else:
+        del execution["exit_code" if damage == "missing-exit" else "elapsed"]
+    with pytest.raises(ValueError, match=r"native_ci|executions"):
+        ValidationPayload.from_raw(payload)
+    assert original.executions[0].outcome == NotRunExecution()
 
 
 @pytest.mark.parametrize(
@@ -322,7 +406,7 @@ def test_another_reviewers_requirement_binds_to_the_existing_exact_execution(tmp
     assert runtime._validation_reconciliation(plan, [audit])["requirements"][0]["resolution"] == "requires-expansion"
 
 
-@pytest.mark.parametrize("reference", ["legacy", "digest"])
+@pytest.mark.parametrize("reference", ["new-obligation", "digest"])
 def test_origin_binding_preserves_exact_validation_identity_and_immutable_requirement(tmp_path: Path, reference: str) -> None:
     lifecycle, entry, _capture, _git, _repository, _metadata = _handoff(tmp_path, dependencies=[])
     plan = runtime._graph_plan(lifecycle["plan"])
@@ -333,7 +417,7 @@ def test_origin_binding_preserves_exact_validation_identity_and_immutable_requir
         "reason": "This origin requests the exact existing execution.",
         "expected_evidence": "Source-bound successful validation.",
     }
-    if reference == "legacy":
+    if reference == "new-obligation":
         requirement.update(
             commands=list(unit.commands), working_directory=unit.working_directories[0], environment=unit.environment, dependency_policy=unit.dependency_policy
         )
@@ -358,7 +442,7 @@ def test_origin_binding_preserves_exact_validation_identity_and_immutable_requir
     changed_unit = replace(unit, environment="A different environment")
     changed_plan = replace(bound_plan, coalesced_validation_units=(changed_unit,))
     assert runtime._validation_reconciliation(changed_plan, [audit])["requirements"][0]["resolution"] == "identity-conflict"
-    if reference == "legacy":
+    if reference == "new-obligation":
         altered = {**requirement, "reason": "Changed authoritative obligation"}
         altered_audit = {**audit, "validation_requirements": [altered]}
         assert runtime._validation_reconciliation(bound_plan, [altered_audit])["requirements"][0]["resolution"] == "requires-expansion"
@@ -467,8 +551,8 @@ def test_historical_gate_never_waives_changed_or_unproven_validation_inputs(tmp_
     assert not _verified(entry).historical_source_gate(source_snapshot(_scope_data(git, repository, "baseline", None, ())))
 
 
-@pytest.mark.parametrize("invalid", ["command", "directory", "executor", "version", "reported-root", "reused"])
-def test_dispatch_mismatch_or_retired_format_never_writes_a_payload(tmp_path: Path, invalid: str) -> None:
+@pytest.mark.parametrize("invalid", ["command", "directory", "executor", "reported-root", "reused"])
+def test_dispatch_mismatch_never_writes_a_payload(tmp_path: Path, invalid: str) -> None:
     _git, _repository, _template, capture, plan = _baseline_mutation_fixture(tmp_path)
     _lifecycle, entries, _dispatches = _materialize(tmp_path, capture, plan)
     entry = next(item for item in entries["dispatches"] if item["result_contract"] == "compact-validation")
@@ -485,8 +569,6 @@ def test_dispatch_mismatch_or_retired_format_never_writes_a_payload(tmp_path: Pa
                 "artifact_digest_mode": "content-sha256-v1",
             }
         ]
-    elif invalid == "version":
-        payload["schema_version"] = 2
     else:
         field = {"command": "command", "directory": "working_directory", "executor": "executor"}[invalid]
         payload["executions"][0][field] = "none" if invalid == "executor" else "incorrect"

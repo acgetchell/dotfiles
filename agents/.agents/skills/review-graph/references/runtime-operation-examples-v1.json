@@ -110,7 +110,11 @@
     ],
     "result_contract": "compact-review",
     "schema_version": 1,
-    "worker_payload_path": "/tmp/review/audit-001.worker-payload.json"
+    "worker_payload_path": "/tmp/review/audit-001.worker-payload.json",
+    "compiler_preflight": {
+      "worker_input_path": "/tmp/review/audit-001.worker-input.json",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
   },
   "resume-after-external-metadata": {
     "artifact_store": "/tmp/review-resume",
@@ -246,7 +250,7 @@
       "executions": [],
       "limitations": [],
       "status": "not-applicable",
-      "schema_version": 3
+      "schema_version": 4
     }
   },
   "fallback-to-coordinator": {
@@ -307,7 +311,11 @@
     ],
     "result_contract": "compact-review",
     "schema_version": 1,
-    "worker_payload_path": "/tmp/review-proof/audit.worker-payload.json"
+    "worker_payload_path": "/tmp/review-proof/audit.worker-payload.json",
+    "compiler_preflight": {
+      "worker_input_path": "/tmp/review-proof/audit.worker-input.json",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
   },
   "review-worker-payload-write": {
     "mode": "audit",
@@ -317,7 +325,11 @@
     ],
     "result_contract": "compact-review",
     "schema_version": 1,
-    "worker_payload_path": "/tmp/review-proof/audit.worker-payload.json"
+    "worker_payload_path": "/tmp/review-proof/audit.worker-payload.json",
+    "compiler_preflight": {
+      "worker_input_path": "/tmp/review-proof/audit.worker-input.json",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
   },
   "report-delivery": {
     "plan": {},
@@ -391,7 +403,11 @@
   "continue-partial-audit": {
     "artifact_store": "/tmp/review-continuation",
     "plan": {},
-    "source_state": ["scope", "worktree", "repository"],
+    "source_state": [
+      "scope",
+      "worktree",
+      "repository"
+    ],
     "node_id": "audit-001",
     "reason": "Finish the omitted applicable paths on unchanged inputs; retain the completed inspection."
   },
@@ -411,7 +427,11 @@
     "dispatches_path": "/tmp/review/dispatches.json",
     "journal_path": "/tmp/review/execution.jsonl",
     "plan": {},
-    "source_state": ["scope", "worktree", "repository"],
+    "source_state": [
+      "scope",
+      "worktree",
+      "repository"
+    ],
     "previous_capture": {},
     "new_capture": {},
     "post_handoff_changes": "After the handoff the maintainer requested two fixes, which were applied before the new capture.",

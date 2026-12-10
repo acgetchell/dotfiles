@@ -15,11 +15,14 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class _TestedTree:
+    """A hosted commit paired with its verified Git tree identity."""
+
     head_sha: str
     git_tree_id: str
 
     @classmethod
     def resolve(cls, git: str, repository: Path, head: str) -> _TestedTree | None:
+        """Look up the commit's tree locally, returning None when its identity cannot be established."""
         if GIT_OBJECT_ID_RE.fullmatch(head) is None:
             return None
         try:

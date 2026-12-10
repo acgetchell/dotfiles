@@ -323,7 +323,7 @@ def test_compile_review_rejects_inherited_worker_context() -> None:
 
 def test_review_payload_schema_reports_all_field_diagnostics() -> None:
     with pytest.raises(SchemaValidationError) as captured:
-        require_schema({"status": "unknown", "unexpected": True}, SCHEMA_ROOT / "review-payload-v1.schema.json")
+        require_schema({"status": "unknown", "unexpected": True}, SCHEMA_ROOT / "review-payload.schema.json")
 
     diagnostics = captured.value.as_dict()["diagnostics"]
     paths = {item["path"] for item in diagnostics}
@@ -355,15 +355,15 @@ def test_review_payload_schema_accepts_only_one_validation_requirement_shape() -
         ],
     }
 
-    require_schema(payload, SCHEMA_ROOT / "review-payload-v1.schema.json")
+    require_schema(payload, SCHEMA_ROOT / "review-payload.schema.json")
     cast("list[dict[str, Any]]", payload["validation_requirements"])[0]["commands"] = ["true"]
     with pytest.raises(SchemaValidationError):
-        require_schema(payload, SCHEMA_ROOT / "review-payload-v1.schema.json")
+        require_schema(payload, SCHEMA_ROOT / "review-payload.schema.json")
 
 
 def test_planning_schema_aggregates_enum_and_required_field_diagnostics() -> None:
     with pytest.raises(SchemaValidationError) as captured:
-        require_schema({"validation_requirements": [{"execution_strategy": "distributed"}]}, SCHEMA_ROOT / "planning-input-v1.schema.json")
+        require_schema({"validation_requirements": [{"execution_strategy": "distributed"}]}, SCHEMA_ROOT / "planning-input.schema.json")
 
     diagnostics = captured.value.as_dict()["diagnostics"]
     paths = {item["path"] for item in diagnostics}
@@ -396,7 +396,7 @@ def test_bootstrap_reports_invalid_requested_scope_at_its_field_path(tmp_path: P
 
 def test_runtime_operations_publish_schema_valid_examples_and_help_links(capsys: pytest.CaptureFixture[str]) -> None:
     examples_path = SCHEMA_ROOT.parent / "runtime-operation-examples-v1.json"
-    schema_path = SCHEMA_ROOT / "runtime-operation-inputs-v1.schema.json"
+    schema_path = SCHEMA_ROOT / "runtime-operation-inputs.schema.json"
     examples = json.loads(examples_path.read_text(encoding="utf-8"))
 
     for operation, example in examples.items():
@@ -415,7 +415,7 @@ def test_runtime_operations_publish_schema_valid_examples_and_help_links(capsys:
 @pytest.mark.parametrize("value", [1, 1.0])
 def test_review_payload_schema_rejects_numeric_true_constants(value: float) -> None:
     with pytest.raises(SchemaValidationError) as captured:
-        require_schema({"command_policy_attested": value}, SCHEMA_ROOT / "review-payload-v1.schema.json")
+        require_schema({"command_policy_attested": value}, SCHEMA_ROOT / "review-payload.schema.json")
 
     diagnostics = captured.value.as_dict()["diagnostics"]
     assert any(item["path"] == "$.command_policy_attested" and item["code"] == "const" for item in diagnostics)
@@ -424,16 +424,16 @@ def test_review_payload_schema_rejects_numeric_true_constants(value: float) -> N
 @pytest.mark.parametrize("value", [True, False])
 def test_planning_schema_rejects_boolean_schema_versions(value: bool) -> None:
     with pytest.raises(SchemaValidationError) as captured:
-        require_schema({"schema_version": value}, SCHEMA_ROOT / "planning-input-v1.schema.json")
+        require_schema({"schema_version": value}, SCHEMA_ROOT / "planning-input.schema.json")
 
     diagnostics = captured.value.as_dict()["diagnostics"]
     assert any(item["path"] == "$.schema_version" for item in diagnostics)
 
 
-@pytest.mark.parametrize("exit_code", ["signal", "1.0", "+ 1", "+12", ""])
-def test_validation_payload_schema_rejects_nonnumeric_exit_code_strings(exit_code: str) -> None:
+@pytest.mark.parametrize("exit_code", ["signal", "1.0", "+ 1", "+12", "", "-9", "0", "none"])
+def test_validation_payload_schema_rejects_exit_code_strings(exit_code: str) -> None:
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "artifacts": [],
         "executions": [
             {
@@ -452,17 +452,17 @@ def test_validation_payload_schema_rejects_nonnumeric_exit_code_strings(exit_cod
     }
 
     with pytest.raises(SchemaValidationError) as captured:
-        require_schema(payload, SCHEMA_ROOT / "validation-payload-v3.schema.json")
+        require_schema(payload, SCHEMA_ROOT / "validation-payload.schema.json")
 
     diagnostics = captured.value.as_dict()["diagnostics"]
-    assert any(item["path"] == "$.executions[0].exit_code" and item["code"] == "pattern" for item in diagnostics)
+    assert any(item["path"] == "$.executions[0].exit_code" and item["code"] == "type" for item in diagnostics)
 
 
-@pytest.mark.parametrize("exit_code", [-9, None, "-9", "0", "none"])
-def test_validation_payload_schema_accepts_supported_exit_codes(exit_code: int | str | None) -> None:
+@pytest.mark.parametrize("exit_code", [-9, 0, None])
+def test_validation_payload_schema_accepts_supported_exit_codes(exit_code: int | None) -> None:
     require_schema(
         {
-            "schema_version": 3,
+            "schema_version": 4,
             "artifacts": [],
             "executions": [
                 {
@@ -479,43 +479,44 @@ def test_validation_payload_schema_accepts_supported_exit_codes(exit_code: int |
             "limitations": [],
             "status": "passed",
         },
-        SCHEMA_ROOT / "validation-payload-v3.schema.json",
+        SCHEMA_ROOT / "validation-payload.schema.json",
     )
 
 
-def test_validation_payload_v3_retires_older_formats() -> None:
-    assert not (SCHEMA_ROOT / "validation-payload-v1.schema.json").exists()
-    assert not (SCHEMA_ROOT / "validation-payload-v2.schema.json").exists()
-    for version in (None, 1, 2):
-        payload = {"status": "blocked", "executions": [], "limitations": ["Unavailable"]}
-        if version is not None:
-            payload["schema_version"] = version
-        with pytest.raises(SchemaValidationError):
-            require_schema(payload, SCHEMA_ROOT / "validation-payload-v3.schema.json")
+@pytest.mark.parametrize("path", sorted(SCHEMA_ROOT.glob("*.schema.json")), ids=lambda path: path.name)
+def test_published_schema_identifies_its_format(path: Path) -> None:
+    schema = json.loads(path.read_bytes())
+    assert schema["$id"].rsplit("/", 1)[-1] == path.name
+    assert schema["title"].strip()
+    version = schema["x-format-version"]
+    assert type(version) is int
+    assert version > 0
+    if field := schema.get("properties", {}).get("schema_version"):
+        assert field["const"] == version
 
 
 def test_schema_reference_reports_canonical_version_and_rejects_filename_mismatch(tmp_path: Path) -> None:
-    review = _schema_reference(SCHEMA_ROOT / "review-payload-v1.schema.json")
-    validation = _schema_reference(SCHEMA_ROOT / "validation-payload-v3.schema.json")
-    mismatched = tmp_path / "validation-payload-v1.schema.json"
+    review = _schema_reference(SCHEMA_ROOT / "review-payload.schema.json")
+    validation = _schema_reference(SCHEMA_ROOT / "validation-payload.schema.json")
+    mismatched = tmp_path / "different.schema.json"
     mismatched.write_text(
-        json.dumps({"$id": "https://openai.com/codex/review-graph/validation-payload-v3.schema.json", "required": [], "type": "object"}), encoding="utf-8"
+        json.dumps({"$id": "https://openai.com/codex/review-graph/validation-payload.schema.json", "required": [], "type": "object"}), encoding="utf-8"
     )
 
     assert review["version"] == 1
-    assert validation["version"] == 3
+    assert validation["version"] == 4
     with pytest.raises(ValueError, match="filename does not match"):
         _schema_reference(mismatched)
 
 
 @pytest.mark.parametrize(
     ("section", "identity_field", "missing_field"),
-    [("routing_decisions", "catalog_id", "router_id"), ("review_requirements", "requirement_id", "skill_id")],
-    ids=["routing-decisions", "review-requirements"],
+    [("routing_decisions", "catalog_id", "router_id"), ("routing_overrides", "catalog_id", "disposition")],
+    ids=["routing-decisions", "routing-overrides"],
 )
 def test_planning_schema_reports_item_diagnostics(section: str, identity_field: str, missing_field: str) -> None:
     with pytest.raises(SchemaValidationError) as captured:
-        require_schema({section: [{identity_field: "rust.errors", "unexpected": True}]}, SCHEMA_ROOT / "planning-input-v1.schema.json")
+        require_schema({section: [{identity_field: "rust.errors", "unexpected": True}]}, SCHEMA_ROOT / "planning-input.schema.json")
 
     diagnostics = captured.value.as_dict()["diagnostics"]
     paths = {item["path"] for item in diagnostics}
@@ -569,7 +570,7 @@ def test_bootstrap_binds_capture_and_validation_fingerprints_without_field_renam
     _git, _repository, template, capture = _baseline_planning_inputs(tmp_path)
 
     document = bootstrap_document(capture, template)
-    require_schema(document, SCHEMA_ROOT / "planning-input-v1.schema.json")
+    require_schema(document, SCHEMA_ROOT / "planning-input.schema.json")
 
     validation = document["validation_requirements"][0]
     assert validation["source_state"] == [capture[field] for field in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")]
@@ -778,16 +779,6 @@ def test_synthesis_reports_missing_current_reuse_snapshot_without_key_error(tmp_
     assert main(["synthesis-bundle", "--input", str(input_path), "--output", str(output_path)]) == 2
     assert "review_graph_runtime: audit reuse lacks a source snapshot for current source_state" in capsys.readouterr().err
     assert not output_path.exists()
-
-
-def test_legacy_unbound_capture_falls_back_to_executable_audit(tmp_path: Path) -> None:
-    request, entry, _source = _mutation_with_audit_source(tmp_path)
-    request["previous_capture"].pop("repository_state_format")
-
-    result = advance_after_mutation(request)
-
-    assert result["reused_evidence_ids"] == []
-    assert any(node["skill_id"] == entry["dispatch"]["skill_id"] and node["coverage"] == ("tool.py",) for node in result["new_plan"]["actual_worker_nodes"])
 
 
 def test_scheduler_verifies_each_reused_audit_once_per_call(tmp_path: Path) -> None:
@@ -1201,7 +1192,7 @@ def test_compile_validation_builds_verified_artifact_from_execution_payload() ->
                 "worker_created": True,
             },
             "payload": {
-                "schema_version": 3,
+                "schema_version": 4,
                 "artifacts": [],
                 "executions": [
                     {
@@ -1250,7 +1241,7 @@ def test_validation_workspace_audit_rejects_successful_run_with_unexpected_outpu
         independence_basis="none",
         planning_blocker=None,
         allowed_artifacts=(
-            ValidationArtifact(path="dist", kind="build", repository_status="ignored", status_source="repository-rule", status_rule=".gitignore:dist/"),
+            ValidationArtifact(path="dist", kind="build", repository_status="ignored", status_source="repository-rule", status_rule=".gitignore:1:dist/"),
         ),
         canonical_recipe="uv build",
         evidence_ids=(),
@@ -1360,7 +1351,7 @@ def test_runtime_snapshots_preserve_validation_artifact_digest_mode(tmp_path: Pa
     dispatch["workspace_before"] = before["records"]
     dispatch["workspace_after"] = after["records"]
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "executions": [
             {
                 "artifact_paths": [str(artifact_path)],
@@ -1844,10 +1835,7 @@ def _assert_materialized_worker_persistence(entry: dict[str, Any]) -> None:
     assert command[1] == str(Path(__file__).resolve().with_name("review_graph_runtime.py"))
     assert command[2:] == ["persist-worker-payload", "--input", entry["worker_payload_contract_path"], "--payload-stdin"]
     assert persistence["input_mode"] == "stdin"
-    assert "candidate_path" not in persistence
-    assert "worker_payload_candidate_path" not in entry
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_text(encoding="utf-8"))
-    assert "candidate_path" not in contract
     assert persistence["review_command"] == [command[0], command[1], "review-worker-payload-write", "--input", entry["worker_payload_contract_path"]]
     assert persistence["publish_command"] == [command[0], command[1], "publish-worker-payload", "--input", entry["worker_payload_contract_path"]]
     assert "worker_payload_persistence.publish_command" in entry["worker_prompt"]
@@ -1880,10 +1868,9 @@ def test_dispatch_materialization_and_ready_nodes_are_plan_derived(tmp_path: Pat
     assert {entry["journal_operation"] for entry in result["dispatches"]} == {"journal-append"}
     audit_dispatch = next(entry["dispatch"] for entry in result["dispatches"] if entry["result_contract"] == "compact-review")
     validation_dispatch = next(entry["dispatch"] for entry in result["dispatches"] if entry["result_contract"] == "compact-validation")
-    assert audit_dispatch["payload_schema"]["id"].endswith("review-payload-v1.schema.json")
-    assert validation_dispatch["payload_schema"]["id"].endswith("validation-payload-v3.schema.json")
-    assert audit_dispatch["payload_schema"]["version"] == 1
-    assert validation_dispatch["payload_schema"]["version"] == 3
+    assert audit_dispatch["payload_schema"]["id"].endswith("review-payload.schema.json")
+    assert validation_dispatch["payload_schema"]["id"].endswith("validation-payload.schema.json")
+    assert validation_dispatch["payload_schema"]["version"] == 4
     _assert_planned_validation_policy(audit_dispatch, validation_dispatch)
     assert str(SKILL_ROOT.parents[2] / "AGENTS.md") in audit_dispatch["instruction_paths"]
     assert all(entry["worker_prompt"] for entry in result["dispatches"])
@@ -2232,7 +2219,7 @@ def test_validator_prompt_exposes_nested_required_shape_and_minimal_response_com
     execution_shape = dispatch["payload_schema"]["required_shape"]["executions"][0]
     unit = dispatch["validation_unit"]
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "executions": [
             {
                 "artifact_paths": [],
@@ -2253,7 +2240,7 @@ def test_validator_prompt_exposes_nested_required_shape_and_minimal_response_com
 
     assert set(execution_shape) == {"artifact_paths", "command", "elapsed", "evidence", "executor", "exit_code", "result", "working_directory"}
     assert "dispatch.payload_schema" in entry["worker_prompt"]
-    require_schema(payload, SCHEMA_ROOT / "validation-payload-v3.schema.json")
+    require_schema(payload, SCHEMA_ROOT / "validation-payload.schema.json")
     content, metadata = compile_validation({"dispatch": dispatch, "payload": payload})
     assert content.startswith(b"# Validation Result\n")
     assert metadata["evidence"]["status"] == "passed"
@@ -2350,6 +2337,7 @@ def test_first_next_ready_accepts_missing_or_zero_byte_journal(tmp_path: Path, c
 
 def test_next_ready_compact_references_worker_inputs_without_embedding_dispatches(tmp_path: Path) -> None:
     document, dispatch_set = _worker_input_fixture(tmp_path)
+    _prepare_all_fixture_timing(dispatch_set)
     lifecycle_path, dispatch_path, capture_path = _compile_cli_paths(tmp_path, document, dispatch_set)
     output_path = tmp_path / "next-ready.json"
 
@@ -2375,13 +2363,16 @@ def test_next_ready_compact_references_worker_inputs_without_embedding_dispatche
     result = json.loads(output_path.read_text(encoding="utf-8"))
 
     assert result["compact"] is True
-    assert result["ready_dispatches"]
-    assert {tuple(entry) for entry in result["ready_dispatches"]} == {
-        ("execution_location", "mode", "node_id", "result_contract", "selection_reason", "skill_id", "worker_execution_path", "worker_input_path")
-    }
+    modes = {entry["dispatch"]["mode"] for entry in result["ready_dispatches"]}
+    assert "validation" in modes
+    assert {tuple(entry) for entry in result["ready_dispatches"]} == {("dispatch", "node_id", "result_contract", "worker_execution_path", "worker_input_path")}
     for entry in result["ready_dispatches"]:
         bound = json.loads(Path(entry["worker_input_path"]).read_text(encoding="utf-8"))
         assert entry["node_id"] == bound["node_id"]
+        expected = {"mode", "skill_id", "skill_path", "execution_location", "selection_reason"}
+        if bound["dispatch"]["mode"] == "validation":
+            expected.update(("executor_requirements", "timing_prerequisite", "validation_observations"))
+        assert entry["dispatch"] == {key: bound["dispatch"][key] for key in expected}
         assert entry["result_contract"] == bound["result_contract"]
 
 
@@ -2446,7 +2437,7 @@ def test_independent_review_dispatch_excludes_coordinator_context(tmp_path: Path
 
     assert entry["result_contract"] == "compact-independent-review"
     assert entry["dispatch"]["adversarial_check_ids"]
-    assert entry["dispatch"]["payload_schema"]["path"].endswith("independent-payload-v1.schema.json")
+    assert entry["dispatch"]["payload_schema"]["path"].endswith("independent-payload.schema.json")
     assert entry["compiler_operation"] == "compile-independent-review"
     assert entry["dispatch"]["planned_path_line_bounds"] == [[STATE_FIXTURE, 3]]
     _assert_compact_dispatches(result["dispatches"])
@@ -2519,7 +2510,7 @@ def _completed_independent_example(entry: dict[str, Any]) -> dict[str, Any]:
     content = Path(example["path"]).read_bytes()
     assert example["digest"] == fixture_digest(content)
     payload = json.loads(content)
-    require_schema(payload, SCHEMA_ROOT / "independent-payload-v1.schema.json")
+    require_schema(payload, SCHEMA_ROOT / "independent-payload.schema.json")
     return payload
 
 
@@ -2655,7 +2646,7 @@ def test_create_once_writers_reject_nonregular_targets(tmp_path: Path, writer: s
 
 
 def test_compile_node_survives_context_compaction_by_reading_bound_worker_payload(tmp_path: Path) -> None:
-    """Replace the worker's mutable payload after publication and verify that compilation uses the sealed copy."""
+    """Compile a saved worker payload, then verify synthesis uses its sealed bytes after a replacement."""
     plan = _sparse_plan()
     source_state = ["scope", "worktree", "repository"]
     artifact_store = tmp_path / "nested" / "artifacts"
@@ -2751,63 +2742,13 @@ def test_compile_node_survives_context_compaction_by_reading_bound_worker_payloa
     build_synthesis_bundle({"source_state": source_state, "sources": [source]})
 
 
-def test_legacy_candidate_persistence_preserves_valid_target_when_validation_or_publication_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    plan = _sparse_plan()
-    dispatch_set = materialize_dispatches(
-        {
-            "artifact_store": str(tmp_path / "artifacts"),
-            "authorization": "review-only",
-            "plan": _json_plan(plan),
-            "repository_root": str(SKILL_ROOT.parents[2]),
-            "source_state": ["scope", "worktree", "repository"],
-            "state_verification_command": "capture_scope.py --mode baseline",
-        }
-    )
-    entry = next(candidate for candidate in dispatch_set["dispatches"] if candidate["result_contract"] == "compact-review")
-    target = Path(entry["worker_payload_path"])
-    candidate = target.with_suffix(".candidate.json")
-    legacy_contract_path = tmp_path / "legacy-contract.json"
-    legacy_contract = json.loads(Path(entry["worker_payload_contract_path"]).read_text(encoding="utf-8"))
-    legacy_contract["candidate_path"] = str(candidate)
-    legacy_contract_path.write_text(json.dumps(legacy_contract), encoding="utf-8")
-    valid_payload = {
-        "changes": [],
-        "command_policy_attested": True,
-        "commands_executed": [],
-        "files_inspected": entry["dispatch"]["owned_paths"],
-        "findings": [],
-        "handoffs": [],
-        "limitations": [],
-        "scope_limitations": [],
-        "nearby_contract_owners": list(entry["dispatch"].get("required_read_paths", [])),
-        "status": "no-findings",
-        "validation_requirements": [],
-    }
-    valid_bytes = (json.dumps(valid_payload, indent=2) + "\n").encode()
-    candidate.write_bytes(valid_bytes)
-    command = ["persist-worker-payload", "--input", str(legacy_contract_path), "--payload", str(candidate)]
-    assert main(command) == 0
-    capsys.readouterr()
-
-    candidate.write_bytes(b"{}\n")
-    assert main(command) == 2
-    assert target.read_bytes() == valid_bytes
-    assert candidate.read_bytes() == b"{}\n"
-    capsys.readouterr()
-
-    replacement = {**valid_payload, "limitations": ["replacement"]}
-    candidate.write_bytes((json.dumps(replacement, indent=2) + "\n").encode())
-
-    def fail_replace(_source: Path, _target: Path) -> Path:
-        msg = "simulated publication failure"
-        raise OSError(msg)
-
-    monkeypatch.setattr(Path, "replace", fail_replace)
-    assert main(command) == 2
-    assert target.read_bytes() == valid_bytes
-    assert candidate.is_file()
+def test_candidate_file_publication_is_rejected(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate.json"
+    candidate.write_bytes(b"retained input")
+    with pytest.raises(SystemExit) as rejected:
+        main(["persist-worker-payload", "--input", str(tmp_path / "contract.json"), "--payload", str(candidate)])
+    assert rejected.value.code == 2
+    assert candidate.read_bytes() == b"retained input"
 
 
 def test_standard_input_persistence_requires_the_reviewed_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -2897,7 +2838,7 @@ def test_stdin_approval_rejects_changed_contract_before_replacing_target(tmp_pat
     assert {path: path.read_bytes() for path in target.parent.iterdir() if path.is_file()} == before
 
 
-def test_stdin_review_binds_canonical_contract_and_rejects_legacy_candidate(tmp_path: Path) -> None:
+def test_stdin_review_binds_canonical_contract(tmp_path: Path) -> None:
     _document, dispatches = _worker_input_fixture(tmp_path)
     entry = next(item for item in dispatches["dispatches"] if item["result_contract"] == "compact-review")
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_text(encoding="utf-8"))
@@ -2909,9 +2850,6 @@ def test_stdin_review_binds_canonical_contract_and_rejects_legacy_candidate(tmp_
     assert receipt["artifact_write_review"] == review
     canonical_contract = json.dumps(contract, sort_keys=True, separators=(",", ":"))
     assert review["contract_digest"] == fixture_digest(canonical_contract.encode())
-    legacy_contract = {**contract, "candidate_path": str(tmp_path / "unused.candidate.json")}
-    with pytest.raises(SchemaValidationError):
-        review_worker_payload_write(legacy_contract, payload_bytes)
 
 
 def test_nearby_audit_context_persists_compiles_and_journals_with_stable_approval_identity(
@@ -3011,29 +2949,15 @@ def test_nearby_audit_context_persists_compiles_and_journals_with_stable_approva
 
 
 def test_baseline_audit_rejects_changed_only_no_findings_before_publication(tmp_path: Path) -> None:
-    target = tmp_path / "audit.worker-payload.json"
     owned_paths = ["README.md", "REFERENCES.md"]
-    contract = {
-        "mode": "audit",
-        "node_id": "audit-docs",
-        "owned_paths": owned_paths,
-        "result_contract": "compact-review",
-        "schema_version": 1,
-        "worker_payload_path": str(target),
-    }
-    payload = {
-        "changes": [],
-        "command_policy_attested": True,
-        "commands_executed": [],
-        "files_inspected": ["README.md"],
-        "findings": [],
-        "handoffs": [],
-        "limitations": [],
-        "scope_limitations": [],
-        "nearby_contract_owners": [],
-        "status": "no-findings",
-        "validation_requirements": [],
-    }
+    plan = _sparse_plan()
+    audit = next(node for node in plan.actual_worker_nodes if node.mode == "audit")
+    nodes = tuple(replace(node, coverage=tuple(owned_paths)) if node == audit else node for node in plan.actual_worker_nodes)
+    materialized = materialize_dispatches(_worker_input_document(tmp_path / "proof", replace(plan, actual_worker_nodes=nodes)))
+    entry = next(entry for entry in materialized["dispatches"] if entry["node_id"] == audit.node_id)
+    target = Path(entry["worker_payload_path"])
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    payload = {**_compact_audit_payload(entry), "files_inspected": ["README.md"]}
     with pytest.raises(ValueError, match="requires inspection of every owned path"):
         review_worker_payload_write(contract, json.dumps(payload).encode())
     assert not target.exists()
@@ -3084,7 +3008,8 @@ _MISSING_ELAPSED = object()
     ("result", "exit_code", "elapsed"),
     [
         ("passed", 0, "0s"),
-        ("passed", "0", 0.125),
+        ("passed", 0, 0.125),
+        ("passed", 0, -0.0),
         ("passed", 0, 1e-7),
         ("passed", 0, "250ms"),
         ("passed", 0, "1.5m"),
@@ -3093,10 +3018,8 @@ _MISSING_ELAPSED = object()
         ("failed", 1, "3s"),
         ("failed", -9, 1),
         ("blocked", None, None),
-        ("blocked", "none", "none"),
         ("blocked", 2, "1s"),
         ("not-run", None, None),
-        ("not-run", "none", "none"),
     ],
 )
 def test_validation_execution_fields_survive_publication_and_compilation(tmp_path: Path, result: str, exit_code: object, elapsed: object) -> None:
@@ -3114,6 +3037,8 @@ def test_validation_execution_fields_survive_publication_and_compilation(tmp_pat
     assert metadata["evidence"]["status"] == payload["status"]
     assert metadata["normalized_record"]["executions"] == payload["executions"]
     assert f"  - Result: {result}".encode() in content
+    if isinstance(elapsed, float) and elapsed == 0:
+        assert b"  - Elapsed: 0\n" in content
 
 
 @pytest.mark.parametrize(
@@ -3124,6 +3049,11 @@ def test_validation_execution_fields_survive_publication_and_compilation(tmp_pat
         ("passed", 0, "", "elapsed"),
         ("passed", 0, "  ", "elapsed"),
         ("passed", 0, "missing-field", "elapsed"),
+        ("passed", "0", 0.125, "exit_code"),
+        ("blocked", "none", "none", "exit_code"),
+        ("blocked", None, "none", "elapsed"),
+        ("not-run", "none", "none", "exit_code"),
+        ("not-run", None, "none", "elapsed"),
         ("passed", 0, _MISSING_ELAPSED, "elapsed"),
         ("passed", 0, -1, "elapsed"),
         ("passed", 0, float("nan"), "elapsed"),
@@ -3230,7 +3160,7 @@ def test_compact_branch_runs_from_bootstrap_through_journal_and_final_proof(tmp_
         if entry["result_contract"] == "compact-validation":
             unit = dispatch["validation_unit"]
             payload = {
-                "schema_version": 3,
+                "schema_version": 4,
                 "artifacts": [],
                 "executions": [
                     {
@@ -3248,7 +3178,7 @@ def test_compact_branch_runs_from_bootstrap_through_journal_and_final_proof(tmp_
                 "limitations": [],
                 "status": validation_status,
             }
-            require_schema(payload, SCHEMA_ROOT / "validation-payload-v3.schema.json")
+            require_schema(payload, SCHEMA_ROOT / "validation-payload.schema.json")
             contract = json.loads(Path(entry["worker_payload_contract_path"]).read_text(encoding="utf-8"))
             payload_bytes = json.dumps(payload).encode()
             approval = review_worker_payload_write(contract, payload_bytes)
@@ -3286,7 +3216,7 @@ def test_compact_branch_runs_from_bootstrap_through_journal_and_final_proof(tmp_
                         "remediation": "Declare the dependency required by the changed code.",
                     }
                 ]
-            require_schema(payload, SCHEMA_ROOT / "review-payload-v1.schema.json")
+            require_schema(payload, SCHEMA_ROOT / "review-payload.schema.json")
             payload = _typed_synthesis_payload(dispatch, payload, plan)
             if dispatch["mode"] == "synthesis" and validation_status == "failed":
                 records = [json.loads(Path(source["metadata_path"]).read_bytes())["normalized_record"] for source in sources_by_node.values()]

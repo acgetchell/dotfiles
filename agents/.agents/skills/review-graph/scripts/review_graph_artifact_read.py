@@ -23,6 +23,7 @@ from research_repo_tools.archives import ArchiveLimits
 from research_repo_tools.evidence import sha256
 from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import validate_semver
+from review_graph_control import open_control_file, read_control_file
 from review_graph_discovery import reader_state
 from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import literal_command_words
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from lzma import LZMADecompressor
     from typing import IO, ClassVar, Literal
 
-    from review_graph_reuse import ReviewSourceSnapshot
+    from review_graph_reuse import ReviewSourceSnapshot, StagedIndexSnapshot
 
 ARCHIVE_LIMITS = ArchiveLimits()
 REMOVED_DISPLAY_BYTES = 64 * 1024
@@ -87,6 +88,7 @@ class _ExpandedTarInput:
         self.source = source
 
     def read(self, size: int = -1) -> bytes:
+        """Read within the remaining expanded-byte budget and reject oversized input."""
         remaining = ARCHIVE_LIMITS.content_bytes - self.tell()
         amount = remaining + 1 if size < 0 else min(size, remaining + 1)
         data = self.source.read(amount)
@@ -96,6 +98,7 @@ class _ExpandedTarInput:
         return data
 
     def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        """Seek from the start or current position within the expanded-byte budget."""
         if whence == os.SEEK_CUR:
             offset += self.tell()
         elif whence != os.SEEK_SET:
@@ -285,7 +288,9 @@ def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str, 
     if path not in paths or (operation != "cargo-manifest" and path not in snapshot.captured_scope_paths):
         msg = "artifact read requires a captured path in scope"
         raise ValueError(msg)
-    if snapshot.capture_mode == "staged":
+    from review_graph_reuse import StagedIndexSnapshot  # noqa: PLC0415 - staged snapshots carry artifact reads.
+
+    if isinstance(snapshot, StagedIndexSnapshot):
         return _staged_path_identity(snapshot, path, live_index=live_index)
     if path in snapshot.repository_symlink_paths:
         msg = "artifact read requires a captured path without symlink traversal"
@@ -293,10 +298,9 @@ def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str, 
     return paths[path]
 
 
-def _staged_path_identity(snapshot: ReviewSourceSnapshot, path: str, *, live_index: bool) -> str:
-    """Use the retained capture for replay and verify any live fallback against its digest."""
-    index = None if live_index else snapshot.retained_index()
-    if index is None:
+def _staged_path_identity(snapshot: StagedIndexSnapshot, path: str, *, live_index: bool) -> str:
+    """Replay the retained index or verify the live index for a new read."""
+    if live_index:
         try:
             index = _git_bytes(Path(snapshot.repository_root), "ls-files", "--stage", "-z")
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -305,6 +309,8 @@ def _staged_path_identity(snapshot: ReviewSourceSnapshot, path: str, *, live_ind
         if sha256(index) != snapshot.index_fingerprint:
             msg = "index no longer matches the staged capture"
             raise ValueError(msg)
+    else:
+        index = snapshot.retained_index()
     for record in index.split(b"\0"):
         metadata, _, filename = record.partition(b"\t")
         if filename == os.fsencode(path):
@@ -316,14 +322,8 @@ def _staged_path_identity(snapshot: ReviewSourceSnapshot, path: str, *, live_ind
     return "absent"
 
 
-def _regular_bytes(path: Path) -> bytes:
-    """Read only regular files at canonical absolute paths."""
-    from review_graph_control import read_control_file  # noqa: PLC0415 - use the runtime's descriptor-based regular-file reader.
-
-    return read_control_file(path)
-
-
 def _check_archive_size(size: int) -> None:
+    """Reject an archive whose stored size exceeds the input byte budget."""
     if size > ARCHIVE_LIMITS.archive_bytes:
         msg = f"archive exceeds the stored byte limit of {ARCHIVE_LIMITS.archive_bytes}"
         raise ValueError(msg)
@@ -343,7 +343,7 @@ def _captured_bytes(snapshot: ReviewSourceSnapshot, operation: str, path: str) -
     """Check the same bytes used by the reader against the captured Git object."""
     proof, entry = _regular_artifact(snapshot, operation, path)
     root = Path(snapshot.repository_root)
-    data = _git_bytes(root, "cat-file", "blob", entry.object_id) if snapshot.capture_mode == "staged" else _regular_bytes(root / path)
+    data = _git_bytes(root, "cat-file", "blob", entry.object_id) if snapshot.capture_mode == "staged" else read_control_file(root / path)
     if git_object_id("blob", data, entry.algorithm) != entry.object_id:
         msg = "artifact bytes differ from captured regular file"
         raise ValueError(msg)
@@ -383,8 +383,6 @@ def _verify_blob(spool: IO[bytes], entry: GitPathIdentity, size: int) -> None:
 
 def _archive_listing(snapshot: ReviewSourceSnapshot, path: str, *, live_index: bool) -> tuple[ArtifactRead, list[str]]:
     """Verify the compressed input on disk before reading any archive metadata."""
-    from review_graph_control import open_control_file  # noqa: PLC0415 - use the runtime's regular-file boundary.
-
     root = Path(snapshot.repository_root)
     proof, entry = _regular_artifact(snapshot, "archive-list", path, live_index=live_index)
     with tempfile.TemporaryFile() as spool:
@@ -409,12 +407,10 @@ def _archive_listing(snapshot: ReviewSourceSnapshot, path: str, *, live_index: b
 
 def _cargo_manifest(lock: bytes, path: Path) -> tuple[bytes, dict[str, str]]:
     """Match the installed manifest byte-for-byte with its checksum-verified crate member."""
-    from review_graph_control import open_control_file  # noqa: PLC0415 - use the runtime's regular-file boundary.
-
     if path.name != "Cargo.toml" or path.parents[2].name != "src":
         msg = "expected a Cargo registry src manifest"
         raise ValueError(msg)
-    manifest = _regular_bytes(path)
+    manifest = read_control_file(path)
     package = tomllib.loads(manifest.decode())["package"]
     match package:
         case {"name": str() as name, "version": str() as version} if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
@@ -511,7 +507,7 @@ def inspect_artifact(
     """Use a verified capture for both display and compiler-side reconstruction."""
     from review_graph_reuse import source_snapshot  # noqa: PLC0415 - source identities carry these proofs.
 
-    data = _regular_bytes(Path(capture))
+    data = read_control_file(Path(capture))
     snapshot = source_snapshot(parse_json_object(data))
     snapshot.verify()
     if ",".join(snapshot.source_state) != state:

@@ -14,17 +14,16 @@ def artifact_reference(path: Path) -> dict[str, str]:
 
 def dispatch_summary(entry: dict[str, Any]) -> dict[str, Any]:
     """Expose the worker handoff without copying its inspection context."""
-    dispatch = entry.get("dispatch", entry)
+    dispatch = entry["dispatch"]
     return {
         "node_id": entry["node_id"],
         "skill_id": dispatch["skill_id"],
         "mode": dispatch["mode"],
         "selection_reason": dispatch["selection_reason"][:240],
         "result_contract": entry["result_contract"],
-        "execution_location": entry.get("dispatch", entry)["execution_location"],
-        **({"executor_requirements": entry["dispatch"]["executor_requirements"]} if "executor_requirements" in entry.get("dispatch", {}) else {}),
-        **({"timing_prerequisite": entry["dispatch"]["timing_prerequisite"]} if "timing_prerequisite" in entry.get("dispatch", {}) else {}),
-        "worker_input": artifact_reference(Path(entry.get("worker_execution_path", entry["worker_input_path"]))),
+        "execution_location": dispatch["execution_location"],
+        **{key: dispatch[key] for key in ("executor_requirements", "timing_prerequisite") if key in dispatch},
+        "worker_input": artifact_reference(Path(entry["worker_execution_path"])),
     }
 
 
@@ -64,10 +63,8 @@ def launch_manifest(output: dict[str, Any]) -> dict[str, Any]:
 
 
 def _launch_node(entry: dict[str, Any], requirements: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Read canonical identity lazily for legacy flattened compact ready entries."""
-    dispatch = entry.get("dispatch")
-    if dispatch is None:
-        dispatch = json.loads(Path(entry["worker_input_path"]).read_bytes())["dispatch"]
+    """Project a current dispatch into its worker launch receipt."""
+    dispatch = entry["dispatch"]
     return {
         "node_id": entry["node_id"],
         "skill_id": dispatch["skill_id"],
@@ -75,7 +72,7 @@ def _launch_node(entry: dict[str, Any], requirements: dict[str, dict[str, Any]])
         "mode": dispatch["mode"],
         "result_contract": entry["result_contract"],
         "execution_location": dispatch["execution_location"],
-        "execution_view": artifact_reference(Path(entry.get("worker_execution_path", entry["worker_input_path"]))),
+        "execution_view": artifact_reference(Path(entry["worker_execution_path"])),
         **{key: dispatch[key] for key in ("executor_requirements", "timing_prerequisite") if key in dispatch},
         **({"worker_requirement": requirements[entry["node_id"]]} if entry["node_id"] in requirements else {}),
     }

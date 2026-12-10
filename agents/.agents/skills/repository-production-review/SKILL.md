@@ -59,7 +59,7 @@ an unresolved applicability handoff. Never infer that omitted work passed.
 ## Result Contract
 
 Return the dispatched
-[SynthesisPayload](../review-graph/references/schemas/synthesis-payload-v1.schema.json),
+[SynthesisPayload](../review-graph/references/schemas/synthesis-payload.schema.json),
 using these dedicated fields:
 
 - `predecessor_coverage`: every accepted evidence ID, requirement, and disposition

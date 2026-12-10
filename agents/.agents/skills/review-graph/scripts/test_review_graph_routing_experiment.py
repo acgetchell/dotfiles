@@ -38,6 +38,23 @@ def _bound_result(packet: dict[str, Any], probabilities: dict[str, float]) -> di
     return {"status": "succeeded", "request_digest": packet["request_digest"], "response_model": experiment.MODEL, "probabilities": probabilities}
 
 
+@pytest.mark.parametrize("scope_level", ["request", "file"])
+def test_replay_rejects_digest_bound_nonboolean_completeness(tmp_path: Path, packet: dict[str, Any], scope_level: str) -> None:
+    scope = packet["request"]["state"]
+    owner = scope if scope_level == "request" else scope["files"][0]
+    owner["complete"] = "false"
+    packet["source_digest"] = experiment.digest(scope)
+    packet["request_digest"] = experiment.digest(packet["request"])
+    del packet["packet_digest"]
+    packet["packet_digest"] = experiment.digest(packet)
+    result = _bound_result(packet, dict.fromkeys(packet["request"]["questions"], 0.0))
+    result["result_digest"] = experiment.digest(result)
+    experiment.write_json(tmp_path / "packet.json", packet)
+    experiment.write_json(tmp_path / "result.json", result)
+    with pytest.raises(ValueError, match="complete flag"):
+        experiment.replay_case(tmp_path)
+
+
 def test_packet_owns_its_source_and_baseline(case: dict[str, Any], packet: dict[str, Any]) -> None:
     original = copy.deepcopy(packet)
     case["scope"]["files"][0]["content"] += "changed"

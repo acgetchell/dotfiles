@@ -250,6 +250,7 @@ def test_declared_cache_policy_preserves_symlink_identity_without_following_cont
 
 
 def _declare_ignored_coverage_products(dispatch: dict[str, Any], repository: Path, products: tuple[str, ...]) -> ValidationUnit:
+    """Bind products to verified ignore rules and replace the fixture dispatch's validation unit."""
     artifacts = []
     for path in products:
         source, rule = _verified_artifact_status(path, "ignored", repository)

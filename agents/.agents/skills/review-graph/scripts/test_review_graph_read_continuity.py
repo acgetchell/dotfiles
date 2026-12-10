@@ -22,10 +22,10 @@ from test_support_review_graph_lifecycle import _baseline_planning_inputs, _muta
 @pytest.mark.parametrize("paths", [["tool.py", "added.txt"], ["tool.py"]])
 def test_repair_refreshes_added_and_removed_paths_without_changing_fixed_base(paths: list[str]) -> None:
     base = "a" * 40
-    previous = {"head": base, "merge_base": None, "captured_scope_paths": ["tool.py", "old.txt"]}
+    previous = {"head": base, "merge_base": None, "requested_paths": [], "captured_scope_paths": ["tool.py", "old.txt"]}
     command = f"git diff {base} -- tool.py old.txt"
-    updated = refresh_comparison_scope(command, previous, {"captured_scope_paths": paths})
-    assert shlex.split(updated) == ["git", "diff", base, "--", *paths]
+    updated = refresh_comparison_scope(command, previous, {"requested_paths": [], "captured_scope_paths": paths})
+    assert shlex.split(updated) == ["git", "--literal-pathspecs", "diff", base, "--", *paths]
     assert previous["captured_scope_paths"] == ["tool.py", "old.txt"]
 
 
@@ -37,8 +37,8 @@ def test_unsupported_repair_comparison_requests_correction_before_dispatch() -> 
 def test_large_repair_comparison_retains_base_with_bounded_root_scope() -> None:
     base = "a" * 40
     paths = [f"source/long_module_name_{index:04d}.py" for index in range(200)]
-    previous = {"head": base, "captured_scope_paths": paths}
-    current = {"captured_scope_paths": [*paths, "new.py"]}
+    previous = {"head": base, "requested_paths": [], "captured_scope_paths": paths}
+    current = {"requested_paths": [], "captured_scope_paths": [*paths, "new.py"]}
     command = f"git --no-pager diff --no-ext-diff --no-textconv {base} --"
     updated = refresh_comparison_scope(command, previous, current)
     assert len(updated) <= 4096

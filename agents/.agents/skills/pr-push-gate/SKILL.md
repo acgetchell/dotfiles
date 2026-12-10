@@ -25,23 +25,31 @@ permissions. Paid reviews require the separate consent described below.
   staged and unstaged changes, and non-ignored untracked files. Preserve user work.
 - For an existing PR, confirm its base and remote head SHA. Before a corrective
   push, [reconcile the reports and review threads for that head](#reconcile-each-hosted-head).
-- Finish formatting and all intended edits before final validation and review.
+- While edits or formatting are pending, defer all three push gates. Run a
+  focused check during editing when its result will guide the next change.
+- If another edit becomes necessary during local validation, cancel any
+  running full CI or security gate and collect the fixes into one batch.
+  Cancel an in-flight CodeRabbit review too, unless it is already reviewing a
+  fixed snapshot and its remaining findings can guide that batch. In that
+  case, use the findings as feedback and verify them against the edited code.
 
 ## Complete all three local gates
 
-1. Run `just security` and require a successful exit.
-2. Run `just ci` and require a successful exit. Focused tests and `just check`
-   support iteration but never replace this gate, even for one-line CI fixes.
-3. Complete a local CodeRabbit CLI review through the repository's `just review`
+1. Complete a local CodeRabbit CLI review through the repository's `just review`
    recipe against the actual PR base. Include the outgoing branch changes and
    any intended uncommitted changes. `just review-uncommitted` alone is
    insufficient when outgoing committed changes have not been reviewed.
+2. Run `just security` and require a successful exit.
+3. Run `just ci` and require a successful exit. Focused tests and `just check`
+   support iteration but never replace this gate, even for one-line CI fixes.
 
 Use the existing [research-repo-tools](https://pypi.org/project/research-repo-tools/)
 recipes where available to preserve their full orchestration and check coverage.
 If a required recipe or tool is missing, report the limitation and hold the push.
-Independent validation commands may overlap when they do not interfere. Keep
-reviewed source and configuration stable while CodeRabbit runs.
+When review findings are likely to require edits, run CodeRabbit first and
+settle its findings before starting full CI and security. Otherwise,
+independent gates may overlap on a stable diff when they do not interfere. Keep the inputs
+to each gate stable for its run.
 
 When consumer policy explicitly adopted RRT offline preflight for this
 acquisition before collection, follow [verified benchmark payload review](references/benchmark-review.md)
@@ -74,7 +82,8 @@ Start without `--use-credits`. Stop on `action_required` or
 Do not add `--fresh` or `--gate` merely to bypass reuse or missing evidence.
 Report the provider's actual scope and quote, including unknown terms, and
 leave paid execution to the maintainer as required by the shared policy.
-Complete independent CI and security work while review is blocked, but do not push.
+While review is blocked, complete independent CI and security work if the
+outgoing diff is stable and no edits are pending. Hold the push until review completes.
 
 ## Publish once the gates are satisfied
 

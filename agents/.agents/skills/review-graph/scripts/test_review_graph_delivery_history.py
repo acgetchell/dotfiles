@@ -15,6 +15,7 @@ from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _bas
 
 
 def _continuation(result: dict[str, Any], store: Path) -> dict[str, Any]:
+    """Load the saved capture and carry the prior journal and dispatches into the next store."""
     return {
         **result["lifecycle_input"],
         "previous_capture": json.loads(Path(result["capture_path"]).read_bytes()),
@@ -25,6 +26,7 @@ def _continuation(result: dict[str, Any], store: Path) -> dict[str, Any]:
 
 
 def _stage_and_report(result: dict[str, Any], store: Path, git: str, path: str) -> dict[str, Any]:
+    """Stage the fixture path, recapture the repository, and read its delivery report."""
     request = _continuation(result, store)
     repository = Path(request["previous_capture"]["repository_root"])
     _run_test_git(git, "-C", str(repository), "add", path)
@@ -33,6 +35,7 @@ def _stage_and_report(result: dict[str, Any], store: Path, git: str, path: str) 
 
 
 def _assert_rechecked_audit(report: dict[str, Any], original: dict[str, Any], owner: dict[str, Any]) -> None:
+    """Check that the original findings survive and point to their current reviewer's evidence."""
     (historical,) = report["source_history"]
     for field in ("findings", "evidence_source", "observed_source_state"):
         assert historical[field] == original[field]
@@ -109,15 +112,16 @@ def test_delivery_of_a_finding_without_a_current_specialist(tmp_path: Path, rout
         assert any(history["evidence_id"] in blocker for blocker in report["blockers"])
 
 
-def _assert_legacy_dependency_paths(repair: dict[str, Any], node_id: str, repository: Path) -> None:
-    """Recompute older caches from the immutable audit that recorded the dependency reads."""
+def _assert_bound_finding_paths(repair: dict[str, Any], node_id: str) -> None:
+    """Require delivery history to retain the inspected repository paths for its findings."""
     history_file = Path(repair["lifecycle_input"]["plan"]["delivery_history"][-1]["path"])
     original = next(item for item in json.loads(history_file.read_bytes())["observations"] if item["node_id"] == node_id)
     paths = ["state.rs", "build_helper.rs", "tool.py", "LICENSE", "cliff.toml", ".codecov.yml"]
-    assert original.pop("repository_finding_paths") == paths
-    original["finding_read_paths"] = [(repository / "state.rs").as_posix(), *paths[1:3], "LICENSE:1:3", (repository / "cliff.toml").as_posix(), paths[5]]
-    original["finding_source_paths"] = [*paths[:3], "LICENSE:1:3", "cliff.toml:1:3", ".codecov.yml:1:3"]
-    assert set(runtime._history_finding_groups(original, repository_root=repository)) == set(paths)
+    assert original["repository_finding_paths"] == paths
+    assert set(runtime._history_finding_groups(original)) == set(paths)
+    del original["repository_finding_paths"]
+    with pytest.raises(ValueError, match="requires repository_finding_paths"):
+        runtime._history_finding_groups(original)
 
 
 def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path: Path) -> None:
@@ -183,7 +187,7 @@ def test_narrowed_specialist_rechecks_only_findings_on_inspected_paths(tmp_path:
             assert "cliff.toml" in reads["nearby_contract_owners"]
         elif dispatch["mode"] != "synthesis":
             _compile_repair_fixture_entry(entry, repair["lifecycle_input"], Path(repair["journal_path"]))
-    _assert_legacy_dependency_paths(repair, audit["node_id"], repository)
+    _assert_bound_finding_paths(repair, audit["node_id"])
     report = _delivery_report(repair, tmp_path / "report.json")
     assert not report["pending_semantic_node_ids"]
     assert report["repository_readiness"] == "blocked"
@@ -215,6 +219,7 @@ def test_literal_paths_and_inherited_coverage_retain_the_prior_finding(inherited
         "files_inspected": [str(root / "name:1"), "name"],
         "findings": [{"location": "`name:1`", "summary": "Literal filename"}],
     }
+    original["repository_finding_paths"] = runtime._historical_finding_paths(original, root)
     owner = {"node_id": "new", "evidence_id": "new-evidence", "artifact_digest": "new-digest", "status": "completed", "files_inspected": ["name"]}
     (pending,) = runtime._history_finding_resolutions(original, {contract: owner}, {}, {}, repository_root=root)
     assert pending["current_disposition"] == "awaiting-verification"
@@ -241,6 +246,7 @@ def test_unbound_dependency_paths_cannot_recheck_a_repository_file(other: str) -
         "files_inspected": [str(root / "src/a.rs")],
         "findings": [{"location": "src/a.rs:1", "summary": "Unchecked target."}],
     }
+    original["repository_finding_paths"] = runtime._historical_finding_paths(original, root)
     (same,) = runtime._history_finding_resolutions(original, {contract: original}, {}, {}, repository_root=root)
     assert same["current_disposition"] == "retained"
     owner = {**original, "artifact_digest": "new-digest", "files_inspected": [], "nearby_contract_owners": [other], "findings": []}
@@ -250,6 +256,7 @@ def test_unbound_dependency_paths_cannot_recheck_a_repository_file(other: str) -
 
     # A later audit reading a literal filename cannot bind a diagnostic the original audit never located.
     unread = {**original, "files_inspected": []}
+    unread["repository_finding_paths"] = runtime._historical_finding_paths(unread, root)
     literal = {**owner, "files_inspected": ["src/a.rs:1"]}
     (pending,) = runtime._history_finding_resolutions(unread, {contract: literal}, {}, {}, repository_root=root)
     assert pending["current_disposition"] == "awaiting-verification"
@@ -448,6 +455,7 @@ def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rech
         "observed_source_state": state,
         "findings": [{"summary": "Original finding", "location": "src/a.rs:1-2"}, {"summary": "Second finding", "location": "src/a.rs:3"}],
     }
+    original["repository_finding_paths"] = runtime._historical_finding_paths(original, tmp_path)
     first = {
         **original,
         "node_id": "epoch-a",

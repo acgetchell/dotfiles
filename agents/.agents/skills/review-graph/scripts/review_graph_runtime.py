@@ -81,7 +81,7 @@ from review_graph_git import (
     validate_git_dependencies,
 )
 from review_graph_git_objects import GitPathIdentity, git_object_id
-from review_graph_handoffs import audit_observations, validation_observations
+from review_graph_handoffs import audit_observations, source_observations, validation_observations
 from review_graph_hosted import hosted_coverage
 from review_graph_independent import CHECK_LABELS, SCHEMA as _INDEPENDENT_PAYLOAD_SCHEMA, render_independent_payload
 from review_graph_instruction_delta import reconcile_instructions, resolved_unit, retained_input_texts
@@ -103,6 +103,7 @@ from review_graph_plan import (
     MAX_NATIVE_SECTION_BYTES,
     NATIVE_EVIDENCE_BLOCK_CLOSE,
     NATIVE_EVIDENCE_BLOCK_OPEN,
+    PLANNING_SCHEMA,
     ROUTING_DISPOSITIONS,
     VALIDATION_ARTIFACT_DIGEST_MODES,
     ArtifactPayload,
@@ -172,7 +173,7 @@ from review_graph_plan import (
     validation_requirements_from_document,
 )
 from review_graph_preflight import inspect_executor_executables
-from review_graph_provenance import independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
+from review_graph_provenance import INSPECTED_PATHS_POINTER, independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
 from review_graph_read_provenance import MissingReadProvenanceError, bind_runtime_reads, normalized_read_provenance
 from review_graph_reads import bound_read_operands
 from review_graph_receipts import artifact_reference, stage_receipt
@@ -188,7 +189,6 @@ from review_graph_results import (
     read_json_object,
 )
 from review_graph_reuse import (
-    SNAPSHOT_FORMAT,
     AuditInputIdentity,
     AuditReuseTransition,
     AuthorizedGitContextTransition,
@@ -211,7 +211,7 @@ from review_graph_reuse import (
 from review_graph_scheduling import select_execution_lanes
 from review_graph_schema import SchemaDiagnostic, SchemaValidationError, require_schema, require_schema_definition, resolve_schema_ref
 from review_graph_scope import capture_summary, excluded_paths, partial_coverage_units, scope_exclusions, specialist_inspections, validate_partial_obligations
-from review_graph_session import current_execution_context, runtime_command, verify_current_snapshot, verify_snapshot
+from review_graph_session import RuntimeReference, current_execution_context, runtime_command, verify_current_snapshot, verify_snapshot
 from review_graph_source_change import verify_live_source
 from review_graph_source_index import navigation_bytes, source_excerpt
 from review_graph_synthesis import synthesis_fields, validate_synthesis
@@ -219,8 +219,10 @@ from review_graph_timing import timing_blocker, timing_documents, timing_prerequ
 from review_graph_usage import digest as usage_digest, measure_call
 from review_graph_user_instruction import frozen_user_instruction, user_read_identity, verified_user_instruction
 from review_graph_validation import (
+    VALIDATION_PAYLOAD_SCHEMA,
     ArtifactIdentity,
-    ExecutionResult,
+    FailedExecution,
+    PassedExecution,
     ValidationPayload,
     ValidationRecord,
     ValidationStatus,
@@ -242,11 +244,9 @@ _REVIEW_STATUSES = frozenset({"blocked", "completed", "no-findings"})
 _SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
 _JOURNAL_STATUSES = frozenset({"accepted", "awaiting-replan", "blocked", "in-flight", "invalidated"})
 _SCHEMA_ROOT = Path(__file__).resolve().parents[1] / "references" / "schemas"
-_PLANNING_INPUT_SCHEMA = _SCHEMA_ROOT / "planning-input-v1.schema.json"
-_REVIEW_PAYLOAD_SCHEMA = _SCHEMA_ROOT / "review-payload-v1.schema.json"
-_SYNTHESIS_PAYLOAD_SCHEMA = _SCHEMA_ROOT / "synthesis-payload-v1.schema.json"
-_VALIDATION_PAYLOAD_SCHEMA = _SCHEMA_ROOT / "validation-payload-v3.schema.json"
-_RUNTIME_OPERATION_INPUT_SCHEMA = _SCHEMA_ROOT / "runtime-operation-inputs-v1.schema.json"
+_REVIEW_PAYLOAD_SCHEMA = _SCHEMA_ROOT / "review-payload.schema.json"
+_SYNTHESIS_PAYLOAD_SCHEMA = _SCHEMA_ROOT / "synthesis-payload.schema.json"
+_RUNTIME_OPERATION_INPUT_SCHEMA = _SCHEMA_ROOT / "runtime-operation-inputs.schema.json"
 _RUNTIME_OPERATION_EXAMPLES = Path(__file__).resolve().parents[1] / "references" / "runtime-operation-examples-v1.json"
 _INITIAL_JOURNAL_HELP = (
     "execution JSONL path; a missing or zero-byte file is an empty journal, while any nonempty file must contain canonical records without blank lines"
@@ -283,7 +283,6 @@ _BOUNDED_WORKSPACE_ENTRY_LIMIT = 256
 _BOUNDED_WORKSPACE_POLICY = "bounded-directory-metadata-v3"
 _RECURSIVE_WORKSPACE_POLICY = "recursive-content-sha256-v2"
 _RETAINED_WORKSPACE_POLICY = "retained-tree-metadata-v1"
-_SCHEMA_ID_VERSION_RE = re.compile(r"(?P<name>[^/]+)-v(?P<version>[1-9][0-9]*)\.schema\.json\Z")
 _PLANNED_VALIDATION_IDENTITY_KEYS = frozenset(
     {
         "allowed_artifacts",
@@ -312,7 +311,7 @@ _PLANNED_VALIDATION_IDENTITY_KEYS = frozenset(
     }
 )
 _PLANNED_VALIDATION_REFERENCE_KEYS = frozenset({"expected_evidence", "owner", "planned_validation_digest", "reason", "requirement_id"})
-_LEGACY_VALIDATION_REQUIREMENT_KEYS = frozenset(
+_PROPOSED_VALIDATION_REQUIREMENT_KEYS = frozenset(
     {"commands", "dependency_policy", "environment", "expected_evidence", "owner", "reason", "requirement_id", "working_directory"}
 )
 
@@ -532,8 +531,8 @@ def _validation_records(payload: dict[str, Any]) -> tuple[tuple[str, dict[str, A
                 raise ValueError(msg)
             parse_sha256_digest(_required_text(requirement, "planned_validation_digest"), "planned validation digest")
         else:
-            if frozenset(requirement) != _LEGACY_VALIDATION_REQUIREMENT_KEYS:
-                msg = f"validation requirement {requirement_id} must contain the complete legacy execution identity"
+            if frozenset(requirement) != _PROPOSED_VALIDATION_REQUIREMENT_KEYS:
+                msg = f"validation requirement {requirement_id} must contain the complete proposed execution identity"
                 raise ValueError(msg)
             for field_name in ("working_directory", "environment", "dependency_policy"):
                 _required_text(requirement, field_name)
@@ -674,7 +673,7 @@ def _handoffs_body(records: tuple[tuple[str, dict[str, Any]], ...]) -> str:
 
 
 def _changes_body(payload: dict[str, Any], evidence: ReviewEvidence, changed_paths: tuple[str, ...]) -> str:
-    """Render source changes and require their files to match the declared changed paths in first-seen order."""
+    """Render changes in finding order and reconcile their combined paths with the capture."""
     changes = _records(payload, "changes")
     if not evidence.source_mutated:
         if changes:
@@ -684,14 +683,14 @@ def _changes_body(payload: dict[str, Any], evidence: ReviewEvidence, changed_pat
     if not changes:
         msg = "source-mutating payload requires change records"
         raise TypeError(msg)
-    reported_paths: list[str] = []
+    reported_paths: set[str] = set()
     bodies: list[str] = []
     for ordinal, change in enumerate(changes, start=1):
         finding_ids = _text_list(change, "finding_ids", required=True)
         files = _text_list(change, "files", required=True)
         for field_name in ("what_changed", "why", "contract_preserved"):
             _required_text(change, field_name)
-        reported_paths.extend(files)
+        reported_paths.update(files)
         bodies.append(
             "\n".join(
                 (
@@ -704,8 +703,8 @@ def _changes_body(payload: dict[str, Any], evidence: ReviewEvidence, changed_pat
                 )
             )
         )
-    if tuple(dict.fromkeys(reported_paths)) != changed_paths:
-        msg = "change record files must equal changed_paths in first-seen order"
+    if reported_paths != set(changed_paths):
+        msg = "change record files must equal changed_paths"
         raise TypeError(msg)
     return "\n".join(bodies)
 
@@ -742,6 +741,7 @@ class _ReviewContributions:
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any], node_id: str, coverage_reuse: dict[str, Any] | None) -> _ReviewContributions:
+        """Combine fresh and reused findings and assign node-scoped identifiers to each contribution."""
         return cls(
             _finding_records({**payload, "findings": combined_findings(payload, coverage_reuse)}, node_id),
             _validation_records(payload),
@@ -770,7 +770,6 @@ def _review_normalized_record(
         "artifact_id": evidence.raw_result_artifact_id,
         "changes": list(changes),
         "command_policy_attested": payload.get("command_policy_attested", False),
-        **({"git_sensitive": payload["git_sensitive"]} if "git_sensitive" in payload else {}),
         **({"git_dependencies": payload["git_dependencies"]} if "git_dependencies" in payload else {}),
         "commands_executed": list(_text_list(payload, "commands_executed")),
         "evidence_id": evidence.evidence_id,
@@ -1062,14 +1061,14 @@ def _reconciled_coverage(dispatch: dict[str, Any], payload: dict[str, Any]) -> d
     if has_reconciliation:
         require_schema(payload, _REVIEW_PAYLOAD_SCHEMA)
     bound = _publication_dispatch(dispatch) if has_reconciliation and "compiler_preflight" in dispatch else dispatch
-    fresh = bound is not None and _required_bool(bound, "fresh_context", default=False)
+    fresh = _required_bool(bound, "fresh_context", default=False)
     context = reconcile_instructions(dispatch.get("coverage_reuse"), payload, fresh=fresh)
     context = reconcile_requirements(context, payload, fresh=fresh)
     validate_partial_obligations(context, payload)
     return context
 
 
-def _validate_review_coverage_partitions(dispatch: dict[str, Any], payload: dict[str, Any], *, retained: bool = False) -> None:
+def _validate_review_coverage_partitions(dispatch: dict[str, Any], payload: dict[str, Any]) -> None:
     """Apply the same partition contract before publication and compilation."""
     if not payload.get("coverage_units"):
         return
@@ -1078,7 +1077,7 @@ def _validate_review_coverage_partitions(dispatch: dict[str, Any], payload: dict
         raise ValueError(msg)
     owned = _text_list(dispatch, "owned_paths")
     try:
-        require_schema(payload, _REVIEW_PAYLOAD_SCHEMA, allow_legacy_duplicates=retained)
+        require_schema(payload, _REVIEW_PAYLOAD_SCHEMA)
     except SchemaValidationError as error:
         diagnostics = tuple(
             SchemaDiagnostic("$.coverage_units", "coverage", message, "complete coverage partition") for message in coverage_diagnostics(payload, owned)
@@ -1087,14 +1086,14 @@ def _validate_review_coverage_partitions(dispatch: dict[str, Any], payload: dict
     validate_coverage_units(payload, owned)
 
 
-def _validate_audit_caveats(dispatch: dict[str, Any], payload: dict[str, Any], *, retained: bool = False) -> None:
+def _validate_audit_caveats(dispatch: dict[str, Any], payload: dict[str, Any]) -> None:
     """Retain typed attestations and reject contradictions with dispatch facts."""
     if not any(key in payload for key in ("execution_facts", "validation_limits", "unresolved_uncertainties", "git_dependencies")):
         return
     if dispatch.get("mode") != "audit":
         msg = "typed audit caveats apply only to audit payloads"
         raise ValueError(msg)
-    require_schema(payload, _REVIEW_PAYLOAD_SCHEMA, allow_legacy_duplicates=retained)
+    require_schema(payload, _REVIEW_PAYLOAD_SCHEMA)
     validate_git_dependencies(payload)
     facts = payload.get("execution_facts", [])
     policy = dispatch.get("command_policy")
@@ -1144,7 +1143,7 @@ def compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  #
         validate_synthesis(payload, _text_list(dispatch, "predecessor_evidence_ids"), dispatch.get("synthesis_bundle"))
     coverage_reuse = _reconciled_coverage(dispatch, payload)
     if coverage_reuse is not None:
-        _verify_delta_context(coverage_reuse, dispatch)
+        _verify_delta_context(_coverage_proof(coverage_reuse), dispatch)
         old_requirements = {item["requirement_id"] for item in coverage_reuse["original_validation_requirements"]}
         old_handoffs = {item["catalog_id"] for item in coverage_reuse["original_handoffs"]}
         if not old_requirements <= {item["requirement_id"] for item in payload["validation_requirements"]} or not old_handoffs <= {
@@ -1255,7 +1254,6 @@ def compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  #
         handoff_ids=tuple(handoff_id for handoff_id, _ in contributions.handoffs),
         raw_result_artifact_id=artifact_id,
         raw_result_digest="pending",
-        report_complete=True,
         source_mutated=source_mutated,
         git_mutated=git_mutated,
         predecessor_evidence_ids=predecessor_evidence_ids,
@@ -1412,7 +1410,7 @@ def _independent_scope_blockers(body: str, dispatch: dict[str, Any]) -> tuple[st
             blockers.append(f"independent Scope Inspected requires exactly one non-empty {label} field")
     if values["Change target"] and values["Change target"][0] != expected_target:
         blockers.append("independent Scope Inspected change target differs from its dispatch")
-    if values["Files"]:
+    if values["Files"] and values["Files"] != (INSPECTED_PATHS_POINTER,):
         paths, path_blockers = _native_repository_path_list(values["Files"][0], label="independent Scope Inspected Files")
         blockers.extend(path_blockers)
         if not path_blockers and paths != expected_paths:
@@ -1462,20 +1460,16 @@ def _independent_findings_body(findings: tuple[tuple[str, dict[str, str]], ...],
     return "\n".join("\n".join((f"- ID: {finding_id}", *(f"  - {label}: {fields[label]}" for label in labels))) for finding_id, fields in findings)
 
 
-def _compile_independent_native(document: dict[str, Any], native_content: bytes) -> tuple[bytes, dict[str, Any]]:  # noqa: C901, PLR0912, PLR0915
+def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any], native_content: bytes) -> tuple[bytes, dict[str, Any]]:  # noqa: C901, PLR0912, PLR0915
     """Verify and envelope generated independent-review sections."""
-    dispatch = document.get("dispatch")
-    if not isinstance(dispatch, dict):
-        msg = "compile-independent-review input requires a dispatch object"
-        raise TypeError(msg)
     if _required_text(dispatch, "mode") != "independent-review" or _required_text(dispatch, "skill_id") != "repository-independent-review":
         msg = "compile-independent-review requires the planned repository-independent-review node"
         raise ValueError(msg)
-    status = _required_text(document, "status")
+    status = _required_text(payload, "status")
     if status not in _REVIEW_STATUSES:
         msg = f"invalid independent review status {status}"
         raise ValueError(msg)
-    limitations = _text_list(document, "limitations")
+    limitations = _text_list(payload, "limitations")
     if status == "blocked" and not limitations:
         msg = "blocked independent review requires one concrete limitation"
         raise ValueError(msg)
@@ -1539,7 +1533,12 @@ def _compile_independent_native(document: dict[str, Any], native_content: bytes)
         raise ValueError(msg)
     planned_paths = _text_list(dispatch, "planned_paths", required=True)
     inspected_values = _native_field_values(sections["## Scope Inspected"], "Files")
-    inspected_paths, _ = _native_repository_path_list(inspected_values[0], label="independent Files") if len(inspected_values) == 1 else ((), ())
+    files = inspected_values[0]
+    if files == INSPECTED_PATHS_POINTER:
+        machine_files = {"inspected_paths_reference": INSPECTED_PATHS_POINTER}
+    else:
+        inspected_paths, _ = _native_repository_path_list(files, label="independent Files")
+        machine_files = {"inspected_paths": list(inspected_paths)}
     change_target = _required_text(dispatch, "change_target")
     execution_profile = _required_text(dispatch, "execution_profile")
     execution_location = _required_text(dispatch, "execution_location")
@@ -1552,7 +1551,8 @@ def _compile_independent_native(document: dict[str, Any], native_content: bytes)
     artifact_id = _required_text(dispatch, "artifact_id")
     reference_digests = tuple((str(path), _file_identity_digest(str(path))) for path in reference_paths)
     fingerprints = observed_fingerprints
-    audit_inputs = _compiled_audit_inputs(dispatch, _canonical_worker_payload(native_content))
+    audit_inputs = _compiled_audit_inputs(dispatch, payload)
+    referenced = bool(_native_field_values(sections["## Scope Inspected"], "Worker payload reference"))
     if audit_inputs is not None:
         sections["## Scope Inspected"] = independent_scope_body(sections["## Scope Inspected"], audit_inputs, section_limit=MAX_NATIVE_SECTION_BYTES)
     expectation = ReviewEvidenceExpectation(
@@ -1571,6 +1571,7 @@ def _compile_independent_native(document: dict[str, Any], native_content: bytes)
         planned_paths=planned_paths,
         planned_path_line_bounds=_path_line_bounds(dispatch, "planned_path_line_bounds"),
         audit_input_identity=audit_inputs,
+        canonical_worker_payload=payload if referenced else None,
     )
     evidence = ReviewEvidence(
         schema_version=EVIDENCE_SCHEMA_VERSION,
@@ -1593,7 +1594,6 @@ def _compile_independent_native(document: dict[str, Any], native_content: bytes)
         handoff_ids=tuple(handoff_id for handoff_id, _record in handoffs),
         raw_result_artifact_id=artifact_id,
         raw_result_digest="pending",
-        report_complete=True,
         routing_discoveries=tuple(
             RoutingDiscovery(
                 handoff_id=handoff_id,
@@ -1616,7 +1616,7 @@ def _compile_independent_native(document: dict[str, Any], native_content: bytes)
             f"- Repository state fingerprint: {expected[2]}",
             f"- Skill file: {skill_path}",
             f"- Change target: {change_target}",
-            f"- Files inspected: {', '.join(inspected_paths) or 'none'}",
+            f"- Files inspected: {files}",
             "- State verification before:",
             f"  - Observed scope fingerprint: {before[0]}",
             f"  - Observed worktree fingerprint: {before[1]}",
@@ -1650,7 +1650,7 @@ def _compile_independent_native(document: dict[str, Any], native_content: bytes)
         "finding_ids": list(evidence.finding_ids),
         "git_mutated": False,
         "handoff_ids": list(evidence.handoff_ids),
-        "inspected_paths": list(inspected_paths),
+        **machine_files,
         "mode": "independent-review",
         "node_id": node_id,
         "predecessor_evidence_ids": [],
@@ -1697,11 +1697,11 @@ def compile_independent_payload(document: dict[str, Any]) -> tuple[bytes, dict[s
     if not isinstance(dispatch, dict) or not isinstance(payload, dict):
         msg = "compile-independent-review input requires dispatch and payload objects"
         raise TypeError(msg)
-    native = render_independent_payload(payload, dispatch)
+    native = render_independent_payload(payload, dispatch, section_limit=MAX_NATIVE_SECTION_BYTES)
     blockers = _review_command_policy_blockers(dispatch, payload)
     if blockers:
         raise ValueError("; ".join(blockers))
-    content, metadata = _compile_independent_native({"dispatch": dispatch, "status": payload["status"], "limitations": payload["limitations"]}, native)
+    content, metadata = _compile_independent_native(dispatch, payload, native)
     metadata["payload_digest"] = digest_json(payload)
     return content, metadata
 
@@ -1758,15 +1758,27 @@ def _independent_normalized_record(content: bytes, expectation: ReviewEvidenceEx
             }
         )
     limitations = _native_field_values(sections["## Review Graph Envelope"], "Limitations")
-    context = _canonical_worker_payload(content) if b"- Canonical worker payload: " in content else {}
+    context = (
+        _canonical_worker_payload(content, expectation=expectation)
+        if expectation.canonical_worker_payload is not None or b"- Canonical worker payload: " in content
+        else {}
+    )
+    if context:
+        files_inspected = context["files_inspected"]
+    else:
+        files = _native_field_values(sections["## Scope Inspected"], "Files")[0]
+        paths, errors = _native_repository_path_list(files, label="independent Files")
+        if errors:
+            raise ValueError("; ".join(errors))
+        files_inspected = list(paths)
     return {
-        **{key: context[key] for key in ("commands_executed", "git_dependencies", "git_sensitive", "nearby_contract_owners") if key in context},
+        **{key: context[key] for key in ("commands_executed", "git_dependencies", "nearby_contract_owners") if key in context},
         **normalized_read_provenance(expectation.audit_input_identity),
         "artifact_digest": evidence.raw_result_digest,
         "artifact_id": evidence.raw_result_artifact_id,
         "changes": [],
         "evidence_id": evidence.evidence_id,
-        "files_inspected": list(expectation.planned_paths),
+        "files_inspected": files_inspected,
         "observed_source_state": list(evidence.fingerprints.after),
         "findings": findings,
         "handoffs": handoffs,
@@ -1935,7 +1947,10 @@ def _review_expectation(raw: dict[str, Any]) -> ReviewEvidenceExpectation:
     expected_after = _state(raw, "expected_after_state") if raw.get("expected_after_state") is not None else None
     payload = raw.get("canonical_worker_payload")
     if payload is not None:
-        require_schema(payload, _REVIEW_PAYLOAD_SCHEMA, allow_legacy_duplicates=True)
+        if raw.get("mode") == "independent-review":
+            require_schema(payload, _INDEPENDENT_PAYLOAD_SCHEMA)
+        else:
+            require_schema(payload, _REVIEW_PAYLOAD_SCHEMA)
     coverage = raw.get("coverage_reuse")
     if coverage is not None and not isinstance(coverage, dict):
         msg = "coverage_reuse must be an object or null"
@@ -1987,6 +2002,10 @@ class _EvidenceFields(TypedDict):
 
 def _evidence_fields(raw: dict[str, Any], kind: str) -> _EvidenceFields:
     """Read the execution identity, observed state and raw artifact from either envelope."""
+    envelope = ReviewEvidence if kind == "review" else ValidationEvidence
+    if unknown := raw.keys() - envelope.__dataclass_fields__.keys():
+        msg = f"{kind} evidence contains unsupported fields: {sorted(unknown)}"
+        raise ValueError(msg)
     fingerprints = raw.get("fingerprints")
     if not isinstance(fingerprints, dict):
         msg = f"{kind} evidence fingerprints must be an object"
@@ -2025,7 +2044,6 @@ def _review_evidence(raw: dict[str, Any]) -> ReviewEvidence:
         finding_ids=_string_tuple(raw, "finding_ids"),
         validation_requirement_ids=_string_tuple(raw, "validation_requirement_ids"),
         handoff_ids=_string_tuple(raw, "handoff_ids"),
-        report_complete=_required_bool(raw, "report_complete"),
         predecessor_evidence_ids=_string_tuple(raw, "predecessor_evidence_ids"),
         routing_discoveries=tuple(
             RoutingDiscovery(
@@ -2216,7 +2234,9 @@ def _validation_executions_body(
         exit_code = raw.get("exit_code")
         exit_code_text = "none" if exit_code is None or exit_code == "none" else str(exit_code)
         elapsed = raw.get("elapsed")
-        elapsed_text = "none" if elapsed is None or elapsed == "none" else str(elapsed)
+        elapsed_text = "none" if elapsed is None else str(elapsed)
+        if isinstance(elapsed, float) and elapsed == 0:
+            elapsed_text = "0"
         bodies.append(
             "\n".join(
                 (
@@ -2258,7 +2278,7 @@ def _validation_normalized_record(
 ) -> dict[str, Any]:
     """Build the retained validator record, binding contract and citation inputs when available."""
     record = {
-        "schema_version": 3,
+        "schema_version": 4,
         **({"failure_kind": payload["failure_kind"]} if "failure_kind" in payload else {}),
         **({"git_dependencies": payload["git_dependencies"]} if "git_dependencies" in payload else {}),
         **({"native_ci": payload["native_ci"]} if "native_ci" in payload else {}),
@@ -2284,7 +2304,7 @@ def _validation_normalized_record(
             {"evidence_id": evidence.evidence_id, "requirement_id": requirement_id, "status": evidence.status} for requirement_id in evidence.requirement_ids
         ],
     }
-    if capture is not None and capture.get("repository_state_format") == SNAPSHOT_FORMAT:
+    if capture is not None and "repository_state_format" in capture:
         inputs = source_snapshot(capture)
         inputs.verify()
         if inputs.source_state != evidence.fingerprints.after:
@@ -2292,7 +2312,7 @@ def _validation_normalized_record(
             raise ValueError(msg)
         record["source_inputs"] = json.loads(canonical_json(asdict(inputs)))
         selections = [
-            {"command": item["command"], "algorithm": item["selection_algorithm"], "paths": list(inputs.repository_selection_paths or ())}
+            {"command": item["command"], "algorithm": item["selection_algorithm"], "paths": list(inputs.repository_selection_paths)}
             for item in payload.get("git_dependencies", [])
             if item["kind"] == "input-selection"
         ]
@@ -2703,7 +2723,6 @@ def compile_validation(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]
         msg = "compile-validation input requires dispatch and payload objects"
         raise TypeError(msg)
     try:
-        require_schema(payload, _VALIDATION_PAYLOAD_SCHEMA)
         parsed_payload = ValidationPayload.from_raw(payload)
     except (ValueError, TypeError) as error:
         msg = "compiled validation artifact failed verification: " + str(error)
@@ -2880,7 +2899,7 @@ def compile_validation(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]
     capture = dispatch.get("source_capture")
     binding = (
         load_contract_binding(source_snapshot(capture), unit.commands, unit.working_directories)
-        if isinstance(capture, dict) and capture.get("repository_state_format") == SNAPSHOT_FORMAT
+        if isinstance(capture, dict) and "repository_state_format" in capture
         else None
     )
     normalized = _validation_normalized_record(payload, evidence, capture, contract_binding=binding)
@@ -3237,6 +3256,7 @@ def _verify_independent_payload_binding(
             "after_state": list(evidence.fingerprints.after),
             "adversarial_checks": list(_independent_adversarial_checks(expectation.planned_paths)),
         },
+        section_limit=MAX_NATIVE_SECTION_BYTES if expectation.canonical_worker_payload is not None else None,
     )
     if digest_bytes(native) != metadata.get("native_input_digest") or payload["status"] != evidence.status:
         msg = "independent rendered payload differs from its bound native input"
@@ -3360,7 +3380,7 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
         evidence = _review_evidence(evidence_raw)
         if expectation.coverage_reuse is not None:
             _verify_delta_context(
-                expectation.coverage_reuse,
+                _coverage_proof(expectation.coverage_reuse),
                 {**expectation_raw, "owned_paths": list(expectation.audit_input_identity.owned_paths) if expectation.audit_input_identity else []},
             )
         assessment = assess_review_evidence(expectation, evidence)
@@ -3379,11 +3399,9 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
         if payload_bytes is not None and digest_json(parse_json_object(payload_bytes)) != payload_digest:
             msg = f"{expectation.mode} canonical payload differs from sealed worker bytes"
             raise ValueError(msg)
-        if expectation.canonical_worker_payload is not None:
+        if expectation.mode == "audit" and expectation.canonical_worker_payload is not None:
             _validate_review_coverage_partitions(
-                {**expectation_raw, "owned_paths": list(expectation.audit_input_identity.owned_paths) if expectation.audit_input_identity else []},
-                payload,
-                retained=True,
+                {**expectation_raw, "owned_paths": list(expectation.audit_input_identity.owned_paths) if expectation.audit_input_identity else []}, payload
             )
 
         if expectation.mode == "independent-review":
@@ -3403,7 +3421,6 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
                         "git_mutated": evidence.git_mutated,
                     },
                     payload,
-                    retained=True,
                 )
                 _verify_audit_metadata(
                     {**payload, **normalized_read_provenance(expectation.audit_input_identity)}, evidence.fingerprints, expectation.coverage_reuse
@@ -3422,10 +3439,9 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
     expectation = _validation_expectation(expectation_raw)
     evidence = _validation_evidence(evidence_raw)
     payload = _canonical_worker_payload(content)
-    require_schema(payload, _VALIDATION_PAYLOAD_SCHEMA)
+    require_schema(payload, VALIDATION_PAYLOAD_SCHEMA)
     if payload_bytes is not None:
         submitted = parse_json_object(payload_bytes)
-        require_schema(submitted, _VALIDATION_PAYLOAD_SCHEMA)
         submitted_payload = ValidationPayload.from_raw(submitted)
         bind_validation_payload(submitted_payload, expectation.validation_unit)
         if {**submitted, "artifacts": payload.get("artifacts", [])} != payload:
@@ -3465,7 +3481,7 @@ def load_validation_record(*, metadata_path: Path, artifact_path: Path) -> Verif
     """Load one standard handoff through the complete provenance trust boundary."""
     record = _load_evidence_source({"metadata_path": str(metadata_path), "artifact_path": str(artifact_path)}, require_normalized=True)
     if not isinstance(record, VerifiedValidationRecord):
-        msg = "validation handoff paths must identify verified version 3 validation evidence"
+        msg = "validation handoff paths must identify verified version 4 validation evidence"
         raise TypeError(msg)
     return record
 
@@ -3925,20 +3941,16 @@ def _schema_reference(path: Path) -> dict[str, Any]:
         msg = f"payload schema has no canonical required field list: {path}"
         raise ValueError(msg)
     schema_id = _required_text(raw, "$id")
-    match = _SCHEMA_ID_VERSION_RE.search(schema_id)
-    if match is None:
-        msg = f"payload schema $id has no canonical version suffix: {schema_id}"
-        raise ValueError(msg)
-    if path.name != match.group(0):
-        msg = f"payload schema filename does not match its canonical $id: {path.name} != {match.group(0)}"
+    if schema_id.rsplit("/", 1)[-1] != path.name:
+        msg = f"payload schema filename does not match its canonical $id: {path.name} != {schema_id}"
         raise ValueError(msg)
     reference: dict[str, object] = {
         "digest": _file_identity_digest(str(path)),
         "id": schema_id,
+        "version": _required_int(raw, "x-format-version"),
         "path": str(path),
         "required_fields": required,
         "required_shape": _required_schema_shape(raw, raw),
-        "version": int(match.group("version")),
     }
     if path == _REVIEW_PAYLOAD_SCHEMA:
         shapes = ("coverage_units", "instruction_reconciliations", "validation_reassessments")
@@ -4214,49 +4226,14 @@ def _worker_prompt(contract: str, dispatch: dict[str, Any]) -> str:
     if not isinstance(persistence, dict) or persistence.get("operation") != "persist-worker-payload":
         msg = "worker dispatch lacks its runtime-owned payload persistence contract"
         raise ValueError(msg)
-    persistence_input = _required_text(persistence, "input_path")
-    persistence_command = _text_list(persistence, "command", required=True)
-    review_command = _text_list(persistence, "review_command")
-    if persistence.get("publish_command"):
-        persistence_text = (
-            " Serialize result bytes once. Stream them to dispatch.worker_payload_persistence.publish_command; "
-            "it validates, reviews, and atomically publishes the identical bytes. "
-            "Return only its receipt, not a second copy of the payload. Keep the bytes for any approved retry with --approval-identity; "
-            "do not rewrite evidence to obtain approval. "
-            "For payload publication, only the bound worker_payload_path is a write target; paths within evidence are read provenance."
-        )
-    elif persistence.get("input_mode") == "stdin" and review_command:
-        persistence_text = (
-            " Before returning, hold the exact result bytes in memory. Stream them on standard input to the runtime-owned "
-            f"safety-review command unchanged: {shlex.join(review_command)}. It validates the bound contract at {persistence_input} before any artifact write "
-            "and returns an approval_identity. Then stream the identical bytes to the persistence command "
-            f"{shlex.join(persistence_command)} with --approval-identity <reviewed identity>. "
-            f"For payload publication, only {worker_payload_path} is an artifact write target; path strings "
-            "inside the payload are evidence. If publication is blocked and the user approves that identity, retry identical bytes and the same command; never "
-            f"rewrite evidence to obtain approval. Only after the runtime atomically publishes {worker_payload_path} may you return those same bytes. "
-            "Serialize payload_bytes once and retain them for both calls and any retry. Python example (dispatch is the supplied dispatch object):\n"
-            "```python\n"
-            "import json\n"
-            "import subprocess\n"
-            "p = dispatch['worker_payload_persistence']\n"
-            "review = subprocess.run(p['review_command'], input=payload_bytes, capture_output=True, check=True)\n"
-            "identity = json.loads(review.stdout)['approval_identity']\n"
-            "subprocess.run([*p['command'], '--approval-identity', identity], input=payload_bytes, capture_output=True, check=True)\n"
-            "```\n"
-        )
-    else:
-        persistence_candidate = _required_text(persistence, "candidate_path")
-        persistence_text = (
-            f" Before returning, write the exact result bytes to temporary sibling {persistence_candidate}, then invoke the runtime-owned "
-            f"persistence command unchanged: {shlex.join(persistence_command)}. "
-            f"Its bound input is {persistence_input} and candidate is {persistence_candidate}. "
-            f"For payload publication, only {persistence_candidate} and {worker_payload_path} are write targets; path strings inside the payload are evidence. "
-            "The persistence receipt or a publication-block diagnostic supplies an approval_identity bound to the exact bytes and both paths. "
-            "If publication is blocked and the user approves that identity, preserve the candidate bytes and retry the same command with "
-            "--approval-identity <approved identity>; "
-            "never rewrite evidence to obtain approval. "
-            f"Only after it atomically publishes {worker_payload_path} may you return those same bytes."
-        )
+    _text_list(persistence, "publish_command", required=True)
+    persistence_text = (
+        " Serialize result bytes once. Stream them to dispatch.worker_payload_persistence.publish_command; "
+        "it validates, reviews, and atomically publishes the identical bytes. "
+        "Return only its receipt, not a second copy of the payload. Keep the bytes for any approved retry with --approval-identity; "
+        "do not rewrite evidence to obtain approval. "
+        "For payload publication, only the bound worker_payload_path is a write target; paths within evidence are read provenance."
+    )
     persistence_text += (
         " Source captures and other graph proof artifacts still belong under the workflow's authorized external temporary store; "
         "this payload restriction does not prohibit those writes."
@@ -4310,7 +4287,6 @@ def _worker_prompt(contract: str, dispatch: dict[str, Any]) -> str:
         "files_inspected and runtime-proved reused paths. Unbound external reads remain reuse blockers. "
         "Source-discovery judgments must come from the captured "
         "files_inspected/nearby_contract_owners reads, independent of the staging split; undeclared commands remain conservative. "
-        "Legacy git_sensitive=true always requires rechecking. "
         'Put validator-owned nonexecution in execution_facts=["validators-not-executed"]; use source-captures-match and git-not-mutated only when true. '
         "Put platform/evidence caveats in validation_limits bound to an explicit validation_requirements entry: delegated means the validator still owes "
         "that evidence, unavailable blocks readiness and failed reopens its owning contract. "
@@ -4357,15 +4333,12 @@ def _review_payload_schema(dispatch: dict[str, Any]) -> Path:
     return _SYNTHESIS_PAYLOAD_SCHEMA if dispatch.get("mode") == "synthesis" else _REVIEW_PAYLOAD_SCHEMA
 
 
-def _publication_dispatch(contract: dict[str, Any]) -> dict[str, Any] | None:
+def _publication_dispatch(contract: dict[str, Any]) -> dict[str, Any]:
     """Reload the immutable dispatch bound to publication, never worker-authored context."""
     reference = contract.get("compiler_preflight")
     if reference is None:
-        if "proof_reference" in contract.get("coverage_reuse", {}):
-            msg = "external coverage proof requires its bound compiler preflight before publication"
-            raise ValueError(msg)
-        # Saved contracts remain usable; compile-node applies the current verifier.
-        return None
+        msg = "worker publication requires its bound compiler preflight"
+        raise ValueError(msg)
     content = Path(reference["worker_input_path"]).read_bytes()
     if digest_bytes(content) != reference["digest"]:
         msg = "compiler preflight worker input digest differs from its publication contract"
@@ -4404,13 +4377,23 @@ def _continuation_synthesis_sources(entries: dict[str, dict[str, Any]]) -> list[
     return list(sources.values())
 
 
+def _missing_fix_observations(dispatch: dict[str, Any]) -> list[str]:
+    """Identify absent captures or receipts for a blocked fix, verifying every available observation."""
+    missing = []
+    for phase in ("before", "after"):
+        observation = dispatch["fix_observations"][phase]
+        try:
+            _read_source_observation(dispatch, phase, Path(observation["capture_path"]))
+        except ValueError as error:
+            if not isinstance(error.__cause__, FileNotFoundError):
+                raise
+            missing.append(phase)
+    return missing
+
+
 def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
     """Preflight references or dry-compile before authorizing payload publication."""
     dispatch = _publication_dispatch(contract)
-    if dispatch is None:
-        if contract.get("mode") == "synthesis":
-            validate_synthesis(payload, tuple(item["evidence_id"] for item in payload["predecessor_coverage"]))
-        return None
     if contract.get("mode") == "validation":
         unit = _validation_unit(dispatch["validation_unit"])
         bind_validation_payload(ValidationPayload.from_raw(payload), unit)
@@ -4429,12 +4412,18 @@ def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) 
         bundle = _synthesis_publication_bundle(dispatch)
         validate_synthesis(payload, _text_list(dispatch, "predecessor_evidence_ids"), bundle)
         dispatch = {**dispatch, "synthesis_bundle": bundle}
-    # These are hypothetical equal captures, never published as evidence. The
-    # actual compile still requires independently supplied before/after captures.
+    missing: list[str] = []
     try:
         compiler = compile_independent_payload if contract.get("mode") == "independent-review" else compile_review
-        current_state = list(_current_metadata_state(dispatch))
-        native, metadata = compiler({"dispatch": {**dispatch, "before_state": current_state, "after_state": current_state}, "payload": payload})
+        if dispatch["mode"] == "fix" and payload["status"] == "blocked" and not payload["changes"]:
+            missing = _missing_fix_observations(dispatch)
+        if dispatch["mode"] == "fix" and not missing:
+            dispatch = _observed_fix_dispatch(dispatch)
+        else:
+            # Check presentation against expected state only. compile-node always requires the real observations.
+            current_state = list(_current_metadata_state(dispatch))
+            dispatch = {**dispatch, "before_state": current_state, "after_state": current_state}
+        native, metadata = compiler({"dispatch": dispatch, "payload": payload})
     except (ValueError, TypeError) as error:
         if isinstance(error, (MissingReadProvenanceError, EvaluationBoundaryError)):
             raise
@@ -4443,8 +4432,9 @@ def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) 
     headings = NativeHeadings(native.decode())
     sections, _blockers = headings.section_bodies(tuple(headings.positions))
     return {
+        **({"compilation_status": "blocked", "missing_observations": missing} if missing else {}),
         "result_byte_count": len(native),
-        **({"reuse_eligibility": metadata["reuse_eligibility"]} if "reuse_eligibility" in metadata else {}),
+        **({"reuse_eligibility": metadata["reuse_eligibility"]} if not missing and "reuse_eligibility" in metadata else {}),
         "result_limit": MAX_NATIVE_RESULT_BYTES,
         "section_byte_counts": {heading.removeprefix("## "): len(body.encode()) for heading, body in (sections or {}).items()},
         "section_limit": MAX_NATIVE_SECTION_BYTES,
@@ -4452,7 +4442,7 @@ def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) 
     }
 
 
-def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_bytes: bytes) -> dict[str, Any] | None:
+def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_bytes: bytes) -> dict[str, Any]:
     """Reject incomplete worker output before it can replace a persisted payload."""
     contract = _required_text(contract_document, "result_contract")
     if contract in {"compact-review", "compact-validation", "compact-independent-review"}:
@@ -4460,7 +4450,7 @@ def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_by
         schema = (
             _INDEPENDENT_PAYLOAD_SCHEMA
             if contract == "compact-independent-review"
-            else (_review_payload_schema(contract_document) if contract == "compact-review" else _VALIDATION_PAYLOAD_SCHEMA)
+            else (_review_payload_schema(contract_document) if contract == "compact-review" else VALIDATION_PAYLOAD_SCHEMA)
         )
         if contract == "compact-review":
             # This boundary parses its schema before domain use and aggregates
@@ -4468,19 +4458,15 @@ def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_by
             _validate_review_coverage_partitions(contract_document, payload)
         require_schema(payload, schema)
         bound = _publication_dispatch(contract_document)
-        if bound is not None and (violations := isolation_violations(bound, payload)):
+        if violations := isolation_violations(bound, payload):
             raise IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
-        if contract == "compact-independent-review":
-            if "compiler_preflight" not in contract_document:
-                msg = "structured independent publication requires its bound compiler preflight"
-                raise EvaluationBoundaryError(RejectionKind.MISSING_EVIDENCE, msg)
-        elif contract == "compact-review":
+        if contract == "compact-review":
             _validate_audit_caveats(contract_document, payload)
             blockers = _review_scope_coverage_blockers(contract_document, payload, status=_required_text(payload, "status"))
             if blockers:
                 msg = "worker payload failed owned-scope validation: " + "; ".join(blockers)
                 raise EvaluationBoundaryError(RejectionKind.MISSING_EVIDENCE, msg)
-        else:
+        elif contract == "compact-validation":
             blockers = tuple(
                 blocker
                 for index, execution in enumerate(payload["executions"])
@@ -4497,45 +4483,35 @@ def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_by
     raise ValueError(msg)
 
 
-def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes: bytes, *, candidate_is_write_target: bool = False) -> dict[str, Any]:
+def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes: bytes) -> dict[str, Any]:
     """Validate bytes and bind their publication to the complete persistence contract."""
-    definition = "legacyWorkerPayloadContract" if candidate_is_write_target else "stdinWorkerPayloadContract"
-    require_schema_definition(contract_document, _RUNTIME_OPERATION_INPUT_SCHEMA, definition)
+    require_schema_definition(contract_document, _RUNTIME_OPERATION_INPUT_SCHEMA, "stdinWorkerPayloadContract")
     node_id = _required_text(contract_document, "node_id")
     result_contract = _required_text(contract_document, "result_contract")
     target = Path(_required_text(contract_document, "worker_payload_path")).resolve()
     target_path = str(target)
     payload = _validate_worker_payload_bytes(contract_document, payload_bytes)
-    preflight = _preflight_audit_payload(contract_document, payload) if payload is not None else None
+    preflight = _preflight_audit_payload(contract_document, payload)
     payload_digest = digest_bytes(payload_bytes)
     identity_record: dict[str, object] = {
         "contract_digest": digest_json(contract_document),
         "node_id": node_id,
         "payload_byte_count": len(payload_bytes),
         "payload_digest": payload_digest,
-        "payload_input": "candidate-path" if candidate_is_write_target else "stdin",
+        "payload_input": "stdin",
         "result_contract": result_contract,
         "worker_payload_path": target_path,
     }
-    write_targets = [target_path]
-    if candidate_is_write_target:
-        candidate = Path(_required_text(contract_document, "candidate_path")).resolve()
-        if candidate == target or candidate.parent != target.parent:
-            msg = "worker payload candidate binding must be a distinct sibling of the materialized target"
-            raise ValueError(msg)
-        candidate_path = str(candidate)
-        identity_record["candidate_path"] = candidate_path
-        write_targets.insert(0, candidate_path)
     eligibility = preflight.pop("reuse_eligibility", None) if preflight is not None else None
     review: dict[str, Any] = {
         "approval_identity": digest_json(identity_record),
-        "artifact_write_targets": write_targets,
+        "artifact_write_targets": [target_path],
         "decision": "valid-bound-artifact-write",
         **identity_record,
         **({"native_size_preflight": preflight} if preflight is not None else {}),
         **({"reuse_eligibility": eligibility} if eligibility is not None else {}),
     }
-    if result_contract == "compact-review" and contract_document.get("mode") == "audit" and payload is not None:
+    if result_contract == "compact-review" and contract_document.get("mode") == "audit":
         owned_paths = _text_list(contract_document, "owned_paths", required=True)
         inspected_paths = _text_list(payload, "files_inspected")
         inspected = set(inspected_paths)
@@ -4556,22 +4532,19 @@ def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes
             "nearby_contract_owners": "inspected-context-only",
             "scope_limitations": "omitted-dispatch-owned-only",
         }
-        review["coverage_reuse_policy"] = (
-            "existing-delta-proof"
-            if contract_document.get("coverage_reuse")
-            else "explicit-partition"
-            if payload.get("coverage_units")
-            else "derived-whole-audit"
-        )
+        if contract_document.get("coverage_reuse"):
+            review["coverage_reuse_policy"] = "existing-delta-proof"
+        elif payload.get("coverage_units"):
+            review["coverage_reuse_policy"] = "explicit-partition"
+        else:
+            review["coverage_reuse_policy"] = "derived-whole-audit"
     return review
 
 
-def _approved_worker_payload_write(
-    contract_document: dict[str, Any], payload_bytes: bytes, approval_identity: str | None, *, candidate_is_write_target: bool = True
-) -> dict[str, Any]:
+def _approved_worker_payload_write(contract_document: dict[str, Any], payload_bytes: bytes, approval_identity: str | None) -> dict[str, Any]:
     """Assess the candidate write, retain isolation violations, and check any explicit approval identity."""
     try:
-        artifact_write_review = review_worker_payload_write(contract_document, payload_bytes, candidate_is_write_target=candidate_is_write_target)
+        artifact_write_review = review_worker_payload_write(contract_document, payload_bytes)
     except IsolationViolationError as error:
         raise IsolationPublicationError(_retain_isolation_rejection(contract_document, payload_bytes, error)) from error
     except MissingReadProvenanceError as error:
@@ -4626,7 +4599,7 @@ def persist_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
     if not target_path.parent.is_dir():
         msg = f"worker payload target directory does not exist: {target_path.parent}"
         raise ValueError(msg)
-    artifact_write_review = _approved_worker_payload_write(contract_document, payload_bytes, approval_identity, candidate_is_write_target=False)
+    artifact_write_review = _approved_worker_payload_write(contract_document, payload_bytes, approval_identity)
     try:
         review_reference = _persist_worker_write_review(artifact_write_review)
     except OSError as error:
@@ -4650,45 +4623,6 @@ def persist_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
     except OSError as error:
         msg = f"worker payload artifact publication failed: {error}"
         raise WorkerPayloadWriteError(msg, artifact_write_review, review_reference) from error
-    return _worker_payload_receipt(contract_document, payload_bytes, artifact_write_review, review_reference)
-
-
-def persist_worker_payload(contract_document: dict[str, Any], candidate_path: Path, *, approval_identity: str | None = None) -> dict[str, Any]:
-    """Validate and atomically publish one dispatch-bound worker payload."""
-    target_path = Path(_required_text(contract_document, "worker_payload_path")).resolve()
-    expected_candidate = Path(_required_text(contract_document, "candidate_path")).resolve()
-    candidate = candidate_path.resolve()
-    if candidate != expected_candidate:
-        msg = f"worker payload candidate differs from its materialized contract: {candidate}"
-        raise ValueError(msg)
-    if candidate == target_path or candidate.parent != target_path.parent:
-        msg = "worker payload candidate must be a distinct sibling of the materialized target"
-        raise ValueError(msg)
-    if candidate_path.is_symlink() or not candidate.is_file():
-        msg = f"worker payload candidate must be a regular non-symlink file: {candidate}"
-        raise ValueError(msg)
-    if not target_path.parent.is_dir():
-        msg = f"worker payload target directory does not exist: {target_path.parent}"
-        raise ValueError(msg)
-
-    with candidate.open("rb+") as stream:
-        payload_bytes = stream.read()
-        artifact_write_review = _approved_worker_payload_write(contract_document, payload_bytes, approval_identity)
-        stream.flush()
-        os.fsync(stream.fileno())
-    try:
-        review_reference = _persist_worker_write_review(artifact_write_review)
-    except OSError as error:
-        msg = f"worker payload write-review persistence failed: {error}"
-        raise WorkerPayloadWriteError(msg, artifact_write_review) from error
-    try:
-        candidate.replace(target_path)
-    except OSError as error:
-        msg = f"worker payload artifact publication failed: {error}"
-        raise WorkerPayloadWriteError(msg, artifact_write_review, review_reference) from error
-    if target_path.read_bytes() != payload_bytes:
-        msg = f"atomically published worker payload bytes differ from the validated candidate: {target_path}"
-        raise ValueError(msg)
     return _worker_payload_receipt(contract_document, payload_bytes, artifact_write_review, review_reference)
 
 
@@ -4757,7 +4691,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         raise ValueError(msg)
     review_schema = _schema_reference(_REVIEW_PAYLOAD_SCHEMA)
     synthesis_schema = _schema_reference(_SYNTHESIS_PAYLOAD_SCHEMA)
-    validation_schema = _schema_reference(_VALIDATION_PAYLOAD_SCHEMA)
+    validation_schema = _schema_reference(VALIDATION_PAYLOAD_SCHEMA)
     independent_schema = _schema_reference(_INDEPENDENT_PAYLOAD_SCHEMA)
     template_path = _SCHEMA_ROOT.parent / "independent-payload-template.json"
     independent_schema["template"] = {"path": str(template_path), "digest": _file_identity_digest(str(template_path))}
@@ -4958,6 +4892,8 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             common["runtime_snapshot"] = snapshot_reference
         if node.mode == "synthesis" and path_inventory_reference is not None:
             common["captured_path_inventory_reference"] = path_inventory_reference
+        if node.mode == "fix":
+            common["fix_observations"] = source_observations(common, worker_payload_contract_path)
         if node.mode in {"audit", "independent-review"}:
             if observations := audit_observations(common, worker_payload_contract_path):
                 common["audit_observations"] = observations
@@ -5130,8 +5066,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         }
         bind_execution_instructions(entry, renderer=renderer)
         worker_input_bytes = (json.dumps(entry, indent=2, sort_keys=True) + "\n").encode()
-        if node.mode in {"audit", "synthesis", "validation"} or contract == "compact-independent-review":
-            persistence_contract["compiler_preflight"] = {"worker_input_path": str(worker_input_path), "digest": digest_bytes(worker_input_bytes)}
+        persistence_contract["compiler_preflight"] = {"worker_input_path": str(worker_input_path), "digest": digest_bytes(worker_input_bytes)}
         _queue_materialized_write(
             pending_writes, worker_payload_contract_path, (json.dumps(persistence_contract, indent=2, sort_keys=True) + "\n").encode(), mode=0o444
         )
@@ -5235,37 +5170,17 @@ def _epoch_scoped_plan(plan: GraphPlan, epoch: int, *, suffix: str = "") -> Grap
     )
 
 
-def _capture_path_fingerprints(capture: dict[str, Any], *, label: str) -> dict[str, str]:
-    """Recover per-path identities and check that the captured scope is represented by the fingerprint map."""
-    if capture.get("repository_state_format") == SNAPSHOT_FORMAT:
-        parsed = source_snapshot(capture)
-        parsed.verify()
-        return dict(parsed.repository_path_fingerprints)
-    raw = capture.get("repository_path_fingerprints")
-    if not isinstance(raw, dict) or any(not isinstance(path, str) for path in raw):
-        msg = f"{label} requires repository_path_fingerprints; capture before repairing with the current capture_scope.py"
-        raise ValueError(msg)
-    paths = _normalized_repository_paths(tuple(raw), label=f"{label}.repository_path_fingerprints")
-    if tuple(raw) != paths:
-        msg = f"{label}.repository_path_fingerprints requires canonical repository paths"
-        raise ValueError(msg)
-    for value in raw.values():
-        if not isinstance(value, str):
-            msg = f"{label}.repository_path_fingerprints must contain source identities"
-            raise TypeError(msg)
-        if value == "absent" or re.fullmatch(r"(?:submodule:)?[0-9a-f]{64}", value):
-            continue
-        GitPathIdentity.parse(value)
-    if not set(_text_list(capture, "captured_scope_paths")) <= set(paths):
-        msg = f"{label} path fingerprints do not cover captured_scope_paths"
-        raise ValueError(msg)
-    return {path: value for path, value in raw.items() if isinstance(value, str)}
+def _capture_path_fingerprints(capture: dict[str, Any]) -> dict[str, str]:
+    """Verify a current capture before using its per-path identities for a repair."""
+    parsed = source_snapshot(capture)
+    parsed.verify()
+    return dict(parsed.repository_path_fingerprints)
 
 
-def _mutation_path_delta(
+def _observed_mutation_paths(
     document: dict[str, Any], previous: dict[str, Any], current: dict[str, Any], interleaved: InterleavedRepairTransition | None = None
 ) -> tuple[str, ...]:
-    """Compare captures and reconcile the changed paths with the declared mutation or interleaved repair."""
+    """Derive the changed source paths from verified captures at the same Git boundary."""
     previous_state = _capture_fingerprints(previous)
     if previous_state != _current_metadata_state(document):
         msg = "previous_capture must match the immediately prior plan source_state"
@@ -5282,16 +5197,24 @@ def _mutation_path_delta(
     if old_index != new_index and interleaved is None:
         msg = "repair epoch mutated the Git index; for attributed interleaved maintainer staging, supply interleaved_staging with the two actual captures"
         raise ValueError(msg)
-    before = _capture_path_fingerprints(previous, label="previous_capture")
-    after = _capture_path_fingerprints(current, label="new_capture")
+    before = _capture_path_fingerprints(previous)
+    after = _capture_path_fingerprints(current)
     changed = tuple(sorted(changed_identity_keys(before, after)))
-    declared = _normalized_repository_paths(_text_list(document, "changed_paths", required=True), label="changed_paths")
-    if set(declared) != set(changed):
-        msg = "changed_paths differs from the immediately prior capture delta: " + ", ".join(changed)
-        raise ValueError(msg)
     captured = set(_text_list(previous, "captured_scope_paths")) | set(_text_list(current, "captured_scope_paths"))
     if not set(changed) <= captured:
         msg = "repair changed paths outside both captured scopes: " + ", ".join(sorted(set(changed) - captured))
+        raise ValueError(msg)
+    return changed
+
+
+def _mutation_path_delta(
+    document: dict[str, Any], previous: dict[str, Any], current: dict[str, Any], interleaved: InterleavedRepairTransition | None = None
+) -> tuple[str, ...]:
+    """Reconcile paths declared for a repair epoch with the observed changes."""
+    changed = _observed_mutation_paths(document, previous, current, interleaved)
+    declared = _normalized_repository_paths(_text_list(document, "changed_paths", required=True), label="changed_paths")
+    if set(declared) != set(changed):
+        msg = "changed_paths differs from the immediately prior capture delta: " + ", ".join(changed)
         raise ValueError(msg)
     return changed
 
@@ -5466,20 +5389,15 @@ def _carry_forward_audits(  # noqa: C901, PLR0912, PLR0913, PLR0915 - preserve p
         decisions[node_id] = {"node_id": node_id, "disposition": "reused" if code == "verified" else "not-reused", "reason_code": code, "reason": reason}
 
     previous, current = document["previous_capture"], document["new_capture"]
-    if current.get("repository_state_format") != SNAPSHOT_FORMAT:
-        for node_id in sources:
-            decision(node_id, "unsupported-snapshot", "The current capture lacks content-bound path identities.")
-        return candidate_plan, list(decisions.values())
     target = source_snapshot(current)
     target.verify()
     snapshots = {item.source_state: item for item in old_plan.reuse_source_snapshots}
     for item in _records(document, "external_metadata_transitions"):
         transition = metadata_transition(item)
         snapshots.update({transition.before.source_state: transition.before, transition.after.source_state: transition.after})
-    if previous.get("repository_state_format") == SNAPSHOT_FORMAT:
-        origin = source_snapshot(previous)
-        origin.verify()
-        snapshots[origin.source_state] = origin
+    origin = source_snapshot(previous)
+    origin.verify()
+    snapshots[origin.source_state] = origin
     snapshots[target.source_state] = target
     root = Path(target.repository_root)
     transitions: list[AuditReuseTransition] = []
@@ -5558,7 +5476,7 @@ def _carry_forward_audits(  # noqa: C901, PLR0912, PLR0913, PLR0915 - preserve p
         return candidate_plan, list(decisions.values())
     planning_input.pop("routing_decisions", None)
     planning_input["routing_overrides"] = _compact_reuse_overrides(candidate_plan, reused_requirements)
-    require_schema(planning_input, _PLANNING_INPUT_SCHEMA)
+    require_schema(planning_input, PLANNING_SCHEMA)
     routed = plan_from_document(
         planning_input,
         catalog_path=Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)),
@@ -5612,8 +5530,12 @@ def _check_coverage_proof(proof: dict[str, Any]) -> None:
     for field in ("evidence_id", "artifact_path", "metadata_path"):
         _required_text(proof, field)
     parse_sha256_digest(proof["artifact_digest"], "artifact_digest")
-    source_snapshot(proof["origin"])
-    source_snapshot(proof["target"])
+    try:
+        source_snapshot(proof["origin"])
+        source_snapshot(proof["target"])
+    except ValueError as error:
+        msg = f"coverage proof snapshots cannot support verified unit decisions: {error}"
+        raise ValueError(msg) from error
     _string_pairs(proof, "instruction_digests")
     for transition in _records(proof, "metadata_transitions"):
         metadata_transition(transition)
@@ -5673,10 +5595,7 @@ def _check_delta_unit(unit: dict[str, Any]) -> None:
 
 def _coverage_proof(context: dict[str, Any]) -> dict[str, Any]:
     """Load a digest-bound full proof and reject a divergent worker projection."""
-    if "proof_reference" not in context:
-        # Saved inline dispatches and evidence retain their original representation.
-        return context
-    reference = context["proof_reference"]
+    reference = context.get("proof_reference")
     if not isinstance(reference, dict) or set(reference) != {"path", "digest"}:
         msg = "coverage proof reference requires only path and digest"
         raise ValueError(msg)
@@ -5728,7 +5647,6 @@ def _verify_delta_requirements(context: dict[str, Any], dispatch: dict[str, Any]
 
 def _verify_delta_context(context: dict[str, Any], dispatch: dict[str, Any]) -> None:
     """Replay the original immutable partition proof at materialization and acceptance."""
-    context = _coverage_proof(context)
     if dispatch.get("mode") != "audit":
         msg = "delta coverage applies only to audit mode"
         raise ValueError(msg)
@@ -5820,8 +5738,6 @@ def _plan_delta_audits(  # noqa: C901 - keep source and validation eligibility g
     document: dict[str, Any], previous: GraphPlan, candidate: GraphPlan, sources: dict[str, tuple[dict[str, Any], dict[str, Any]]]
 ) -> tuple[GraphPlan, list[dict[str, Any]]]:
     """Retain full specialist ownership while dispatching only stale partitions for reads."""
-    if any(document[field].get("repository_state_format") != SNAPSHOT_FORMAT for field in ("previous_capture", "new_capture")):
-        return candidate, []
     origin, target = (source_snapshot(document[field]) for field in ("previous_capture", "new_capture"))
     snapshots = {item.source_state: item for item in previous.reuse_source_snapshots}
     snapshots[origin.source_state] = origin
@@ -6038,7 +5954,7 @@ def _metadata_node_reasons(mode: str, predecessors: tuple[str, ...], record: Evi
             reasons.append({"reason_code": "native-exact-commit", "reason": "Hosted CI must attest to the new exact commit."})
         return reasons
     if mode == "validation":
-        return [{"reason_code": "validation-unverified", "reason": "Validation applicability requires a verified version 3 record from the evidence loader."}]
+        return [{"reason_code": "validation-unverified", "reason": "Validation applicability requires a verified version 4 record from the evidence loader."}]
     if isinstance(transition, (ExternalSourceTransition, PostHandoffVerification)):
         return _external_source_node_reasons(mode, predecessors, record, transition)
     if isinstance(transition, CommitHandoffTransition):
@@ -6791,18 +6707,12 @@ def _historical_finding_paths(record: dict[str, Any], repository_root: PurePath 
     return [_finding_source_path(_required_text(finding, "location"), known, repository_root) for finding in record["findings"]]
 
 
-def _history_finding_groups(observation: dict[str, Any], repository_root: PurePath | None = None) -> dict[str | None, list[dict[str, Any]]]:
-    """Recover locations from the original evidence for history that omitted dependency reads."""
+def _history_finding_groups(observation: dict[str, Any]) -> dict[str | None, list[dict[str, Any]]]:
+    """Group findings by the inspected paths recorded when the history was written."""
     paths = observation.get("repository_finding_paths")
-    if paths is None:
-        origin = observation
-        if source := observation.get("evidence_source"):
-            record = _loaded_record(_load_evidence_source(source, require_normalized=True))
-            if not isinstance(record, dict) or record["artifact_digest"] != observation["artifact_digest"]:
-                msg = "historical finding paths require the original verified review"
-                raise ValueError(msg)
-            origin = record
-        paths = _historical_finding_paths(origin, repository_root)
+    if not isinstance(paths, list) or any(path is not None and not isinstance(path, str) for path in paths):
+        msg = "delivery history requires repository_finding_paths for audit findings"
+        raise ValueError(msg)
     grouped: dict[str | None, list[dict[str, Any]]] = {}
     for path, finding in zip(paths, observation["findings"], strict=True):
         grouped.setdefault(path, []).append(finding)
@@ -6821,7 +6731,7 @@ def _history_finding_resolutions(
     if observation["mode"] not in {"audit", "independent-review"} or not observation["findings"]:
         yield {**_history_resolution(observation, contracts, current, excluded), "findings": observation["findings"]}
         return
-    groups = _history_finding_groups(observation, repository_root)
+    groups = _history_finding_groups(observation)
     reads = {contract: _finding_read_paths(current[contract], repository_root) for contract in contracts if contract in current}
     for path, findings in groups.items():
         owners = {}
@@ -7675,7 +7585,6 @@ def _retain_interleaved_repair(result: dict[str, Any], history: bytes) -> dict[s
         "current_source_state": result["new_source_state"],
         "repair_transition_path": str(history_path),
         "next_action": asdict(action),
-        "next_command": action.command,
     }
 
 
@@ -7746,7 +7655,7 @@ def advance_after_mutation(document: dict[str, Any]) -> dict[str, Any]:  # noqa:
     planning_input["planning_purpose"] = "repair-verification"
     planning_input["authorization"] = authorization_after
     _expire_mutation_reuse(planning_input)
-    require_schema(planning_input, _PLANNING_INPUT_SCHEMA)
+    require_schema(planning_input, PLANNING_SCHEMA)
     repository_root = Path(_required_text(planning_input, "repository_root")).resolve()
     catalog_path = Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)).resolve()
     new_plan = plan_from_document(
@@ -8395,6 +8304,18 @@ def append_journal_event(path: Path, document: dict[str, Any], request: JournalE
         return event
 
 
+def _verify_materialized_view(entry: dict[str, Any], node_id: str) -> None:
+    """Verify the current worker input and its bound execution instructions."""
+    worker_input = Path(_required_text(entry, "worker_input_path"))
+    expected_input = (json.dumps(entry, indent=2, sort_keys=True) + "\n").encode()
+    if _read_regular_file_no_follow(worker_input) != expected_input:
+        msg = f"worker input differs from its materialized dispatch: {node_id} ({worker_input})"
+        raise ValueError(msg)
+    if _read_regular_file_no_follow(Path(_required_text(entry, "worker_execution_path"))) != execution_view_bytes(entry, expected_input):
+        msg = f"worker execution view differs from its canonical dispatch: {node_id}"
+        raise ValueError(msg)
+
+
 def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source_state: tuple[str, str, str]) -> dict[str, dict[str, Any]]:  # noqa: C901
     """Verify the dispatch set against the plan and source state, then index every planned node by ID."""
     _verify_validation_recoveries(plan)
@@ -8411,23 +8332,19 @@ def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source
         msg = "dispatch set digest does not match its content"
         raise ValueError(msg)
     entries: dict[str, dict[str, Any]] = {}
+    verified_snapshots: set[RuntimeReference] = set()
     for entry in _records(dispatch_set, "dispatches"):
         node_id = _required_text(entry, "node_id")
         dispatch = entry.get("dispatch")
         if node_id in entries or not isinstance(dispatch, dict) or dispatch.get("node_id") != node_id:
             msg = f"dispatch set has an invalid or duplicate node entry: {node_id}"
             raise ValueError(msg)
-        if "worker_input_path" in entry:
-            worker_input = Path(_required_text(entry, "worker_input_path"))
-            expected_input = (json.dumps(entry, indent=2, sort_keys=True) + "\n").encode()
-            if _read_regular_file_no_follow(worker_input) != expected_input:
-                msg = f"worker input differs from its materialized dispatch: {node_id} ({worker_input})"
-                raise ValueError(msg)
-            if "worker_execution_path" in entry and _read_regular_file_no_follow(Path(entry["worker_execution_path"])) != execution_view_bytes(
-                entry, expected_input
-            ):
-                msg = f"worker execution view differs from its canonical dispatch: {node_id}"
-                raise ValueError(msg)
+        if (snapshot := dispatch.get("runtime_snapshot")) is not None:
+            reference = RuntimeReference.parse(snapshot)
+            if reference not in verified_snapshots:
+                verify_snapshot(reference)
+                verified_snapshots.add(reference)
+        _verify_materialized_view(entry, node_id)
         planned_coverage = next((context for context in plan.audit_delta_reviews if context["node_id"] == node_id), None)
         coverage = dispatch.get("coverage_reuse")
         if (None if coverage is None else _coverage_proof(coverage)) != planned_coverage:
@@ -8493,6 +8410,7 @@ class _JournalEvidence:
     sources: dict[str, dict[str, Any]]
     records: list[EvidenceRecord]
     reused_sources: list[dict[str, str]]
+    mutating_fix_ids: frozenset[str]
 
 
 def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input checks are independent choices.
@@ -8507,19 +8425,28 @@ def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input
     """Recover verified source paths and records for accepted nodes and optionally include blocked nodes."""
     state, head = _fold_execution_journal(plan, source_state, events)
     latest = {str(event["node_id"]): event for event in events}
+    last_evidence = {str(event["node_id"]): event["evidence"] for event in events if event["evidence"] is not None}
     sources: dict[str, dict[str, Any]] = {}
     records: list[EvidenceRecord] = []
+    mutating_fixes: set[str] = set()
     for node in plan.actual_worker_nodes:
         status = state.get(node.node_id)
-        if status != "accepted" and not (include_blocked and status == "blocked" and latest[node.node_id]["evidence"] is not None):
+        blocked_evidence = status == "blocked" and latest[node.node_id]["evidence"] is not None
+        include_record = status == "accepted" or (blocked_evidence and include_blocked)
+        # Invalidating an immutable fix report revokes its conclusions but cannot undo the source edit.
+        if not include_record and not (node.mode == "fix" and node.node_id in last_evidence):
             continue
         entry = entries[node.node_id]
         source = {"artifact_path": entry["artifact_path"], "metadata_path": entry["metadata_path"]}
         loaded = _load_evidence_source(source, require_normalized=True)
         verified, _limitations = _verified_journal_evidence(source, plan=plan, node=node, source_state=source_state, loaded=loaded)
-        if verified != latest[node.node_id]["evidence"]:
+        if verified != last_evidence[node.node_id]:
             msg = f"{status} artifact differs from journal: {node.node_id}"
             raise ValueError(msg)
+        if node.mode == "fix" and loaded.evidence.source_mutated:
+            mutating_fixes.add(node.node_id)
+        if not include_record:
+            continue
         record = _loaded_record(loaded)
         if record is not None:
             records.append(record)
@@ -8530,7 +8457,7 @@ def _accepted_journal_sources(  # noqa: PLR0913 - blocked records and live input
     for source, record in _explicit_synthesis_reuse_sources(plan, source_state, entries, verified_transitions=verified_transitions):
         sources[record["node_id"]] = source
         records.append(record)
-    return _JournalEvidence(state, head, sources, records, [source for source, _record in reused])
+    return _JournalEvidence(state, head, sources, records, [source for source, _record in reused], frozenset(mutating_fixes))
 
 
 def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str, Any], ...], dispatch_set: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
@@ -8573,11 +8500,12 @@ def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str
     pending_validation = sorted(
         {item["validation_unit_id"] for item in validation_reconciliation["requirements"] if item["resolution"] == "planned"} - accepted
     )
-    if awaiting_replan:
-        blockers.append("source mutation requires a fresh plan: " + ", ".join(sorted(awaiting_replan)))
+    needs_replan = awaiting_replan | journal.mutating_fix_ids
+    if needs_replan:
+        blockers.append("source mutation requires a fresh plan: " + ", ".join(sorted(needs_replan)))
     ready: list[str] = []
     waiting: list[dict[str, Any]] = []
-    for node in () if stop_reason is not None else plan.actual_worker_nodes:
+    for node in () if stop_reason is not None or needs_replan else plan.actual_worker_nodes:
         if node.node_id in accepted | awaiting_replan | blocked | in_flight:
             continue
         if plan.independent_review_after_audits and node.mode == "independent-review":
@@ -8631,26 +8559,19 @@ def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str
 
 def _coordinator_lane_entry(original: dict[str, Any], store: Path, pending: dict[Path, tuple[bytes, int]]) -> dict[str, Any]:
     """Rebind an unstarted adaptive node and its preflight, preserving outputs."""
-    if any(
-        Path(original[field]).exists(follow_symlinks=False)
-        for field in ("artifact_path", "metadata_path", "worker_payload_path", "worker_payload_candidate_path")
-        if field in original
-    ):
+    if any(Path(original[field]).exists(follow_symlinks=False) for field in ("artifact_path", "metadata_path", "worker_payload_path") if field in original):
         msg = f"coordinator lane node already has execution output: {original['node_id']}"
         raise ValueError(msg)
     entry = json.loads(canonical_json(original))
     node_id = entry["node_id"]
     entry["worker_input_path"] = str(store / f"{node_id}.worker-input.json")
-    if "worker_execution_path" in entry:
-        entry["worker_execution_path"] = str(store / f"{node_id}.execution.json")
+    entry["worker_execution_path"] = str(store / f"{node_id}.execution.json")
     contract_path = store / f"{node_id}.worker-payload-contract.json"
     entry["worker_payload_contract_path"] = str(contract_path)
     dispatch = entry["dispatch"]
     dispatch.update({"execution_location": "coordinator", "worker_created": False, "fresh_context": False})
     if "protocol_input_paths" in dispatch:
-        dispatch["protocol_input_paths"] = [
-            entry[field] for field in ("worker_input_path", "worker_execution_path", "worker_payload_contract_path") if field in entry
-        ]
+        dispatch["protocol_input_paths"] = [entry[field] for field in ("worker_input_path", "worker_execution_path", "worker_payload_contract_path")]
     persistence = dispatch["worker_payload_persistence"]
     persistence["input_path"] = str(contract_path)
     for field in ("command", "review_command", "publish_command"):
@@ -8660,11 +8581,9 @@ def _coordinator_lane_entry(original: dict[str, Any], store: Path, pending: dict
     bind_execution_instructions(entry)
     entry_bytes = (json.dumps(entry, indent=2, sort_keys=True) + "\n").encode()
     contract = read_json_object(Path(original["worker_payload_contract_path"]))
-    if "compiler_preflight" in contract:
-        contract["compiler_preflight"] = {"worker_input_path": entry["worker_input_path"], "digest": digest_bytes(entry_bytes)}
+    contract["compiler_preflight"] = {"worker_input_path": entry["worker_input_path"], "digest": digest_bytes(entry_bytes)}
     _queue_materialized_write(pending, Path(entry["worker_input_path"]), entry_bytes, mode=0o444)
-    if "worker_execution_path" in entry:
-        _queue_materialized_write(pending, Path(entry["worker_execution_path"]), execution_view_bytes(entry, entry_bytes), mode=0o444)
+    _queue_materialized_write(pending, Path(entry["worker_execution_path"]), execution_view_bytes(entry, entry_bytes), mode=0o444)
     _queue_materialized_write(pending, contract_path, (json.dumps(contract, indent=2, sort_keys=True) + "\n").encode(), mode=0o444)
     return entry
 
@@ -8880,7 +8799,7 @@ def _software_doi_recheck_ids(document: dict[str, Any], records: list[dict[str, 
         evidence_id = _required_text(recheck, "evidence_id")
         original = next((record for record in records if record["evidence_id"] == evidence_id), None)
         addition = next((item for item in additions if item.requirement_id == requirement_id), None)
-        if original is None or addition is None or requirement_id in recheck_ids or len(addition.commands) != 1 or len(addition.working_directories) != 1:
+        if original is None or addition is None or requirement_id in recheck_ids:
             msg = "software DOI recheck requires accepted original evidence and one new canonical command"
             raise ValueError(msg)
         inspect_canonical_recheck(original, recheck, addition.commands[0], addition.working_directories[0])
@@ -8943,16 +8862,25 @@ def _software_doi_recheck_bindings(
     return tuple(bindings)
 
 
+def _parse_validation_additions(document: dict[str, Any], repository_root: Path) -> tuple[ValidationRequirement, ...]:
+    """Require a single invocation for each canonical DOI recheck before constructing the plan."""
+    raw_requirements = _records(document, "validation_requirements")
+    doi_requirement_ids = {_required_text(item, "requirement_id") for item in _records(document, "software_doi_rechecks")}
+    for raw in raw_requirements:
+        require_schema_definition(raw, PLANNING_SCHEMA, "validationRequirement")
+        if raw["requirement_id"] in doi_requirement_ids and (len(raw["commands"]) != 1 or len(raw["working_directories"]) != 1):
+            msg = "software DOI recheck requires one new canonical command and one working directory"
+            raise ValueError(msg)
+    return validation_requirements_from_document({"validation_requirements": list(raw_requirements)}, repository_root)
+
+
 def _expanded_validation_plan(
     document: dict[str, Any], plan: GraphPlan, records: Sequence[EvidenceRecord], repository_root: Path, *, authorization: str
 ) -> GraphPlan:
     """Plan newly requested validations and reject an expansion that leaves unresolved requirement identities."""
     reconciliation = _validation_reconciliation(plan, records)
     pending = {item["requirement_id"] for item in reconciliation["requirements"] if item["resolution"] != "planned"}
-    raw_requirements = _records(document, "validation_requirements")
-    for raw in raw_requirements:
-        require_schema_definition(raw, _PLANNING_INPUT_SCHEMA, "validationRequirement")
-    additions = validation_requirements_from_document({"validation_requirements": list(raw_requirements)}, repository_root)
+    additions = _parse_validation_additions(document, repository_root)
     pending.update(_software_doi_recheck_ids(document, [_record_document(record) for record in records], additions))
     existing = {requirement for unit in plan.coalesced_validation_units for requirement in unit.requirement_ids}
     discoveries = {(item["originating_evidence_id"], item["requirement_id"], item["requirement_digest"]): item for item in reconciliation["requirements"]}
@@ -9629,7 +9557,7 @@ def _execution_failure_snapshots(
     if (
         len(unit.commands) != 1
         or len(executions) != 1
-        or executions[0].result is not ExecutionResult.FAILED
+        or not isinstance(executions[0].outcome, FailedExecution)
         or verified.record.status is not ValidationStatus.FAILED
     ):
         msg = "execution recovery requires one failed command; never replay separately passed commands"
@@ -9758,7 +9686,7 @@ def _recover_validation(document: dict[str, Any], args: argparse.Namespace, *, c
     if checks_started:
         execution_snapshots = _execution_failure_snapshots(document, entries[node_id], metadata, bound_source)
     elif bound_source.record.status is not ValidationStatus.BLOCKED or any(
-        item.result in {ExecutionResult.PASSED, ExecutionResult.FAILED} for item in bound_source.record.executions
+        isinstance(item.outcome, (PassedExecution, FailedExecution)) for item in bound_source.record.executions
     ):
         msg = "checks already started; preserve their results as owner evidence"
         raise ValueError(msg)
@@ -10341,9 +10269,7 @@ def _argument_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     )
     persist_parser = _runtime_subparser(subparsers, "persist-worker-payload", "validate and atomically publish one materialized worker payload")
     persist_parser.add_argument("--input", type=Path, required=True)
-    payload_source = persist_parser.add_mutually_exclusive_group(required=True)
-    payload_source.add_argument("--payload", type=Path, help="legacy materialized candidate path")
-    payload_source.add_argument("--payload-stdin", action="store_true", help="read candidate bytes from standard input before any artifact write")
+    persist_parser.add_argument("--payload-stdin", action="store_true", required=True, help="read payload bytes from standard input")
     persist_parser.add_argument(
         "--approval-identity", help="bind an explicitly approved retry to the exact validated payload bytes, input mode, and materialized target"
     )
@@ -10514,13 +10440,24 @@ def _next_ready_from_files(document: dict[str, Any], args: argparse.Namespace) -
     compact["compact"] = True
     compact["ready_dispatches"] = [
         {
-            "execution_location": entry["dispatch"]["execution_location"],
-            **{key: entry["dispatch"][key] for key in ("skill_id", "mode", "selection_reason")},
-            **({"validation_observations": entry["dispatch"]["validation_observations"]} if "validation_observations" in entry["dispatch"] else {}),
+            "dispatch": {
+                key: entry["dispatch"][key]
+                for key in (
+                    "skill_id",
+                    "skill_path",
+                    "mode",
+                    "selection_reason",
+                    "execution_location",
+                    "executor_requirements",
+                    "timing_prerequisite",
+                    "validation_observations",
+                )
+                if key in entry["dispatch"]
+            },
             "node_id": entry["node_id"],
             "result_contract": entry["result_contract"],
             "worker_input_path": entry["worker_input_path"],
-            **({"worker_execution_path": entry["worker_execution_path"]} if "worker_execution_path" in entry else {}),
+            "worker_execution_path": entry["worker_execution_path"],
         }
         for entry in result["ready_dispatches"]
     ]
@@ -10592,20 +10529,20 @@ def _lifecycle_dispatch(document: dict[str, Any], dispatches_path: Path, node_id
     source_state = _state(document, "source_state")
     entries = _dispatches_by_node(read_json_object(dispatches_path), plan=plan, source_state=source_state)
     try:
-        selected = json.loads(canonical_json(entries[node_id]))
+        entry = entries[node_id]
     except KeyError:
         msg = f"dispatch set has no planned node {node_id}"
         raise ValueError(msg) from None
     # Current peer locations constrain acceptance without amending the immutable
     # dispatch used to bind this worker's publication and protocol reads.
-    return plan, selected, forbidden_artifacts(node_id, entries)
+    return plan, json.loads(canonical_json(entry)), forbidden_artifacts(node_id, entries)
 
 
 def _snapshot_workspace_from_files(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     """Capture the validator's workspace under its bound dispatch and record the observed source state."""
     if "compiler_preflight" in document:
         dispatch = _publication_dispatch(document)
-        if dispatch is None or dispatch.get("mode") != "validation" or args.dispatches is not None or args.node_id is not None:
+        if dispatch.get("mode") != "validation" or args.dispatches is not None or args.node_id is not None:
             msg = "contract workspace snapshots require a bound validator identity without caller node overrides"
             raise ValueError(msg)
         expected = _current_metadata_state(dispatch)
@@ -10670,18 +10607,21 @@ def _remove_attempt_created_files(paths: list[Path]) -> None:
         _fsync_directory(parent)
 
 
-def _verify_audit_captures(dispatch: dict[str, Any], before: Path, after: Path) -> None:
-    """Bind each complete capture and compact receipt to its dispatched path."""
-    for phase, path in (("before", before), ("after", after)):
-        observation = dispatch.get("audit_observations", {}).get(phase)
-        if observation is None:
-            continue
-        if str(path.absolute()) != observation["capture_path"]:
-            msg = f"audit {phase} capture must use its dispatched artifact path"
-            raise ValueError(msg)
-        content = _read_regular_file_no_follow(path)
-        snapshot = source_snapshot(parse_json_object(content))
-        snapshot.verify()
+def _read_source_observation(dispatch: dict[str, Any], phase: str, path: Path) -> dict[str, Any]:
+    """Verify one complete capture against its dispatch and its durable receipt when supplied."""
+    mode = dispatch.get("mode", "audit")
+    observation = dispatch["fix_observations" if mode == "fix" else "audit_observations"][phase]
+    if str(path.absolute()) != observation["capture_path"]:
+        msg = f"{mode} {phase} capture must use its dispatched artifact path"
+        raise ValueError(msg)
+    content = _read_regular_file_no_follow(path)
+    capture = parse_json_object(content)
+    snapshot = source_snapshot(capture)
+    snapshot.verify()
+    if snapshot.repository_root != dispatch["repository_root"]:
+        msg = f"{mode} {phase} capture repository differs from its dispatch"
+        raise ValueError(msg)
+    if mode != "fix" or "receipt_path" in observation:
         expected = {
             "schema_version": 1,
             "capture_path": str(path.absolute()),
@@ -10690,12 +10630,42 @@ def _verify_audit_captures(dispatch: dict[str, Any], before: Path, after: Path) 
             "captured_worktree_fingerprint": snapshot.captured_worktree_fingerprint,
             "repository_state_fingerprint": snapshot.repository_state_fingerprint,
         }
-        if (
-            snapshot.repository_root != dispatch["repository_root"]
-            or parse_json_object(_read_regular_file_no_follow(Path(observation["receipt_path"]))) != expected
-        ):
-            msg = f"audit {phase} capture receipt does not match its durable observation"
+        if parse_json_object(_read_regular_file_no_follow(Path(observation["receipt_path"]))) != expected:
+            msg = f"{mode} {phase} capture receipt does not match its durable observation"
             raise ValueError(msg)
+    return capture
+
+
+def _verify_audit_captures(dispatch: dict[str, Any], before: Path, after: Path) -> tuple[tuple[str, str, str], tuple[str, str, str]]:
+    """Read the fingerprint triples from the same bytes used to verify bound receipts."""
+
+    def observed_state(phase: str, path: Path) -> tuple[str, str, str]:
+        if phase in dispatch.get("audit_observations", {}):
+            return _capture_fingerprints(_read_source_observation(dispatch, phase, path))
+        return _capture_source_state(path)
+
+    return observed_state("before", before), observed_state("after", after)
+
+
+def _observed_fix_dispatch(dispatch: dict[str, Any], paths: tuple[Path, Path] | None = None) -> dict[str, Any]:
+    """Bind a fix to the observed source delta within its authorized scope."""
+    observations = dispatch["fix_observations"]
+    before_path, after_path = paths or (Path(observations["before"]["capture_path"]), Path(observations["after"]["capture_path"]))
+    before = _read_source_observation(dispatch, "before", before_path)
+    after = _read_source_observation(dispatch, "after", after_path)
+    changes = _observed_mutation_paths(dispatch, before, after)
+    if unauthorized := sorted(set(changes) - set(_text_list(dispatch, "planned_paths"))):
+        msg = "fix capture contains changed paths outside planner authorization: " + ", ".join(unauthorized)
+        raise ValueError(msg)
+    after_state = list(_capture_fingerprints(after))
+    return {
+        **dispatch,
+        "before_state": list(_capture_fingerprints(before)),
+        "after_state": after_state,
+        "expected_after_state": after_state,
+        "source_mutated": bool(changes),
+        "changed_paths": list(changes),
+    }
 
 
 def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
@@ -10706,28 +10676,25 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
     journal = args.journal.resolve()
     plan, entry, current_artifacts = _lifecycle_dispatch(document, args.dispatches, args.node_id)
     source_state = _state(document, "source_state")
-    before_state = _capture_source_state(args.before_capture)
-    after_state = _capture_source_state(args.after_capture)
     states = metadata_states(source_state, tuple(metadata_transition(item) for item in _records(document, "external_metadata_transitions")))
     raw_dispatch = entry.get("dispatch")
     if not isinstance(raw_dispatch, dict):
         msg = f"materialized node has no dispatch object: {args.node_id}"
         raise TypeError(msg)
-    _verify_audit_captures(raw_dispatch, args.before_capture, args.after_capture)
-    if (
-        before_state not in states
-        or after_state not in states
-        or states.index(before_state) > max(ordinal for ordinal, state in enumerate(states) if state == after_state)
-        or (raw_dispatch.get("mode") != "audit" and after_state != states[-1])
-    ):
-        msg = "compile-node capture differs from the plan-bound source state"
-        raise ValueError(msg)
-    dispatch = {
-        **raw_dispatch,
-        "after_state": list(after_state),
-        "before_state": list(before_state),
-        "external_metadata_transitions": document.get("external_metadata_transitions", []),
-    }
+    dispatch = {**raw_dispatch, "external_metadata_transitions": document.get("external_metadata_transitions", [])}
+    if raw_dispatch.get("mode") == "fix":
+        dispatch = _observed_fix_dispatch(dispatch, (args.before_capture, args.after_capture))
+    else:
+        before_state, after_state = _verify_audit_captures(raw_dispatch, args.before_capture, args.after_capture)
+        if (
+            before_state not in states
+            or after_state not in states
+            or states.index(before_state) > max(ordinal for ordinal, state in enumerate(states) if state == after_state)
+            or (raw_dispatch.get("mode") != "audit" and after_state != states[-1])
+        ):
+            msg = "compile-node capture differs from the plan-bound source state"
+            raise ValueError(msg)
+        dispatch.update({"after_state": list(after_state), "before_state": list(before_state)})
     contract = _required_text(entry, "result_contract")
     payload_path = Path(_required_text(entry, "worker_payload_path")).resolve()
     if _required_text(raw_dispatch, "worker_payload_path") != str(payload_path):
@@ -10746,10 +10713,10 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
             msg = "validation compile-node requires --workspace-before and --workspace-after"
             raise ValueError(msg)
         dispatch["workspace_before"] = _workspace_records(
-            args.workspace_before, node_id=args.node_id, source_state=source_state, observed_state=before_state if len(states) > 1 else None
+            args.workspace_before, node_id=args.node_id, source_state=source_state, observed_state=_state(dispatch, "before_state") if len(states) > 1 else None
         )
         dispatch["workspace_after"] = _workspace_records(
-            args.workspace_after, node_id=args.node_id, source_state=source_state, observed_state=after_state if len(states) > 1 else None
+            args.workspace_after, node_id=args.node_id, source_state=source_state, observed_state=_state(dispatch, "after_state") if len(states) > 1 else None
         )
     elif args.workspace_before is not None or args.workspace_after is not None:
         msg = "workspace snapshots apply only to validation compile-node operations"
@@ -10757,7 +10724,7 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
 
     if contract in {"compact-review", "compact-validation"}:
         payload = parse_json_object(payload_bytes)
-        require_schema(payload, _review_payload_schema(dispatch) if contract == "compact-review" else _VALIDATION_PAYLOAD_SCHEMA)
+        require_schema(payload, _review_payload_schema(dispatch) if contract == "compact-review" else VALIDATION_PAYLOAD_SCHEMA)
         if dispatch.get("mode") == "synthesis":
             events, _lifecycle, _head = read_execution_journal(journal, plan=plan, source_state=source_state)
             entries = _dispatches_by_node(read_json_object(args.dispatches), plan=plan, source_state=source_state)
@@ -10986,7 +10953,7 @@ def _retain_isolation_rejection(document: dict[str, Any], payload_bytes: bytes, 
 def _validation_owner_warnings(contract: dict[str, Any], payload_bytes: bytes) -> list[str]:
     """Flag exact alternate specialist names without policing shared owner labels."""
     dispatch = _publication_dispatch(contract)
-    if dispatch is None or dispatch.get("mode") != "audit":
+    if dispatch.get("mode") != "audit":
         return []
     skill_root = Path(dispatch["skill_path"]).parent.parent
     return [
@@ -11000,7 +10967,7 @@ def _validation_owner_warnings(contract: dict[str, Any], payload_bytes: bytes) -
 
 def publish_worker_payload_bytes(document: dict[str, Any], payload_bytes: bytes, *, approval_identity: str | None = None) -> dict[str, Any]:
     """Review and publish identical bound bytes in one supported transaction."""
-    review = _approved_worker_payload_write(document, payload_bytes, approval_identity, candidate_is_write_target=False)
+    review = _approved_worker_payload_write(document, payload_bytes, approval_identity)
     return persist_worker_payload_bytes(document, payload_bytes, approval_identity=approval_identity or review["approval_identity"])
 
 
@@ -11033,17 +11000,12 @@ def _run_worker_payload_operation(document: dict[str, Any], args: argparse.Names
         return 0
     if args.operation == "review-worker-payload-write":
         payload_bytes = sys.stdin.buffer.read()
-        print(canonical_json(review_worker_payload_write(document, payload_bytes, candidate_is_write_target=False)))
+        print(canonical_json(review_worker_payload_write(document, payload_bytes)))
         return 0
-    if args.payload_stdin:
-        if args.approval_identity is None:
-            msg = "persist-worker-payload --payload-stdin requires the artifact-write review approval identity"
-            raise ValueError(msg)
-        payload_bytes = sys.stdin.buffer.read()
-        receipt = persist_worker_payload_bytes(document, payload_bytes, approval_identity=args.approval_identity)
-        print(canonical_json(_worker_payload_cli_output(receipt, full_output=args.full_output)))
-        return 0
-    receipt = persist_worker_payload(document, args.payload, approval_identity=args.approval_identity)
+    if args.approval_identity is None:
+        msg = "persist-worker-payload --payload-stdin requires the artifact-write review approval identity"
+        raise ValueError(msg)
+    receipt = persist_worker_payload_bytes(document, sys.stdin.buffer.read(), approval_identity=args.approval_identity)
     print(canonical_json(_worker_payload_cli_output(receipt, full_output=args.full_output)))
     return 0
 
@@ -11119,9 +11081,6 @@ def _print_operation_result(args: argparse.Namespace, output_path: Path, output:
 def _prepare_validation_timing(document: dict[str, Any], args: argparse.Namespace) -> int:
     """Bind the timing manifest to the validator dispatch and print the authorized launches."""
     dispatch = _publication_dispatch(document)
-    if dispatch is None:
-        msg = "timing preparation requires a bound validator publication contract"
-        raise ValueError(msg)
     writes, manifest = timing_documents(dispatch, read_json_object(args.shell_policy))
     for path, content in writes.items():
         _write_bytes_atomically_once(path, content, mode=0o444)
@@ -11163,7 +11122,7 @@ def _run_operation(document: dict[str, Any], args: argparse.Namespace) -> int:  
     if args.operation in {"compile-independent-review", "compile-review", "compile-validation"}:
         if args.operation in {"compile-review", "compile-validation"}:
             payload = document.get("payload")
-            schema_path = _review_payload_schema(document["dispatch"]) if args.operation == "compile-review" else _VALIDATION_PAYLOAD_SCHEMA
+            schema_path = _review_payload_schema(document["dispatch"]) if args.operation == "compile-review" else VALIDATION_PAYLOAD_SCHEMA
             require_schema(payload, schema_path)
         if args.operation == "compile-review":
             content, metadata = compile_review(document)

@@ -12,7 +12,7 @@ from review_graph_schema import SchemaValidationError, require_schema_definition
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-OUTCOME_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "review-outcome-v1.schema.json"
+OUTCOME_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "review-outcome.schema.json"
 
 
 class RejectionKind(StrEnum):
@@ -136,7 +136,7 @@ def _reject_nonfinite(value: object) -> None:
 
 
 def parse_json_value(content: str | bytes) -> object:
-    """Decode transport strictly, including legacy reports that have an array root."""
+    """Decode a JSON value with strict number and duplicate-key handling."""
     nonfinite = False
 
     def number(raw: str) -> float:

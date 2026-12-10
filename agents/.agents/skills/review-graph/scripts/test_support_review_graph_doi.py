@@ -7,7 +7,7 @@ from typing import Any
 lazy from pathlib import Path
 
 from review_graph_doi import captured_software_inputs
-from review_graph_reuse import SNAPSHOT_FORMAT, regular_file_fingerprint, source_snapshot
+from review_graph_reuse import SNAPSHOT_FORMAT, regular_file_fingerprint, snapshot_fingerprint, source_snapshot
 from test_support_review_graph import _sparse_plan_document
 from test_support_review_graph_integrity import fixture_digest
 
@@ -17,6 +17,9 @@ date-released: 2026-01-01
 authors:
   - family-names: Getchell
 """
+
+
+README_CONTENT = b"Project documentation\n\nDOI: https://doi.org/10.5281/zenodo.123\n"
 
 
 def _source_capture(root: Path, cff: bytes = CFF_CONTENT) -> dict[str, Any]:
@@ -35,15 +38,39 @@ def _source_capture(root: Path, cff: bytes = CFF_CONTENT) -> dict[str, Any]:
         "captured_worktree_fingerprint": "b" * 64,
         "repository_state_fingerprint": "pending",
         "index_fingerprint": "c" * 64,
-        "repository_path_fingerprints": {"CITATION.cff": regular_file_fingerprint("CITATION.cff", cff)},
+        "repository_path_fingerprints": {
+            "CITATION.cff": regular_file_fingerprint("CITATION.cff", cff),
+            "README.md": regular_file_fingerprint("README.md", README_CONTENT),
+        },
         "repository_symlink_paths": [],
+        "repository_selection_paths": ["CITATION.cff", "README.md"],
     }
-    capture["repository_state_fingerprint"] = source_snapshot(capture).computed_fingerprint()
+    capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
     return capture
+
+
+def _report_fixture_rows(path: Path) -> list[dict[str, Any]]:
+    """Unpack the current report so tests can vary one observed occurrence."""
+    document = json.loads(path.read_bytes())
+    for row in document["results"]:
+        for name in ("source", "canonical_software"):
+            ref = row.get(name)
+            if isinstance(ref, dict) and ref.get("digest") in document["captures"]:
+                ref["content_base64"] = document["captures"][ref["digest"]]
+    return document["results"]
 
 
 def _save_report(path: Path, document: list[dict[str, Any]] | dict[str, Any]) -> dict[str, Any]:
     """Write the DOI report and return an artifact declaration bound to its exact bytes."""
+    if isinstance(document, list):
+        captures = {}
+        rows = deepcopy(document)
+        for row in rows:
+            for name in ("source", "canonical_software"):
+                ref = row.get(name)
+                if isinstance(ref, dict) and "content_base64" in ref and "digest" in ref:
+                    captures[ref["digest"]] = ref.pop("content_base64")
+        document = {"format": "doi-report-v2", "captures": captures, "results": rows}
     content = json.dumps(document).encode()
     path.write_bytes(content)
     return {
@@ -57,7 +84,8 @@ def _save_report(path: Path, document: list[dict[str, Any]] | dict[str, Any]) ->
 
 def _fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Create the original and verification records plus the resolution that links their reports."""
-    source = {"path": str(tmp_path / "README.md"), "digest": "sha256:" + "a" * 64}
+    content = README_CONTENT
+    source = {"path": str(tmp_path / "README.md"), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode("ascii")}
     row = {
         "doi": "10.5281/zenodo.123",
         "line": 3,
@@ -94,6 +122,7 @@ def _fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, 
                 "status": status,
                 "requirement_ids": [name],
                 "observed_source_state": list(source_snapshot(_source_capture(tmp_path)).source_state),
+                "captured_doi_inputs": {source["path"]: source["digest"]},
                 "artifacts": [artifact],
                 "executions": [
                     {

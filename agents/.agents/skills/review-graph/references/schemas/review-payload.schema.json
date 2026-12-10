@@ -1,5 +1,7 @@
 {
-  "$id": "https://openai.com/codex/review-graph/review-payload-v1.schema.json",
+  "$id": "https://openai.com/codex/review-graph/review-payload.schema.json",
+  "title": "Review payload",
+  "x-format-version": 1,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -330,10 +332,6 @@
         "required": ["kind", "reason"]
       }
     },
-    "git_sensitive": {
-      "description": "Legacy conservative override: true always requires metadata revalidation, even with source-discovery declarations.",
-      "type": "boolean"
-    },
     "changes": {
       "items": {
         "additionalProperties": false,
@@ -457,6 +455,6 @@
     "commands_executed",
     "command_policy_attested"
   ],
-  "title": "Review Graph ReviewPayload v1",
+
   "type": "object"
 }

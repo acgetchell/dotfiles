@@ -16,7 +16,7 @@ are results to preserve, not malformed responses to retry away.
 
 Runtime diagnostics include a typed `rejection` with `accepted: false`, a stable
 `kind`, and one `recovery` action scoped to `affected-evaluation`. The
-[wire schema](schemas/review-outcome-v1.schema.json) closes these variants and
+[wire schema](schemas/review-outcome.schema.json) closes these variants and
 the executable `next-ready` action. Existing approval and isolation receipts
 retain their specialized contracts.
 

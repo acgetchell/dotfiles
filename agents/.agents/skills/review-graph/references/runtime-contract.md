@@ -6,13 +6,13 @@ Use the [Python environment](python-environment.md). Runtime owns identities and
 
 Public contracts:
 
-- `schemas/planning-input-v1.schema.json`
-- `schemas/review-payload-v1.schema.json`
-- `schemas/independent-payload-v1.schema.json`
-- `schemas/synthesis-payload-v1.schema.json`
-- `schemas/validation-payload-v3.schema.json`
-- `schemas/check-contracts-v1.schema.json`
-- `schemas/runtime-operation-inputs-v1.schema.json`
+- `schemas/planning-input.schema.json`
+- `schemas/review-payload.schema.json`
+- `schemas/independent-payload.schema.json`
+- `schemas/synthesis-payload.schema.json` (v2)
+- `schemas/validation-payload.schema.json`
+- `schemas/check-contracts.schema.json`
+- `schemas/runtime-operation-inputs.schema.json`
 - `runtime-operation-examples-v1.json`
 
 See `--help`, examples, and [safety](runtime-safety.md).
@@ -88,9 +88,7 @@ uv run --locked python scripts/review_graph_runtime.py next-ready \
   --output-dir <proof-store>
 ```
 
-Journal, dispatch, and current-source identities are verified. Both legacy
-empty-reuse-field digests remain valid without rewriting records; changed
-nonempty fields/instruction digests do not. Freeze the runtime/skill checkout.
+Journal and dispatch digests bind to the complete serialized plan. Freeze the runtime/skill checkout.
 `--output-dir` reports `output.path`, `output.digest`, and `output_generation`;
 generation and content-digest filenames remain immutable. `--compact` additionally
 compacts the saved ready-list artifact for existing callers; it is no longer
@@ -138,10 +136,10 @@ name owners, dispositions, and existing `source_findings` IDs. `compile-node`
 reconciles predecessors; remaining findings or failed/unexecuted
 validation forbid `ready`, except
 [verified DOI reconciliation](software-doi-reconciliation.md).
-Validator-owned commands and non-catalog handoffs
-are rejected. A schema mismatch permits one diagnostic-guided retry; another
-blocks the node. Authorized changes name finding IDs, files, changes, reasons,
-and preserved contracts; trusted dispatches record mutation facts.
+Validator-owned commands and non-catalog handoffs are rejected. One schema retry
+is permitted. A second mismatch blocks the node. Fix workers report finding IDs,
+files, changes, reasons, and preserved contracts. Run `fix_observations` around
+edits. Read-only workers verify unchanged state. Supply both captures to `compile-node`.
 
 `compile-node` takes node ID, signed dispatches, captures, and journal; reads only
 the bound payload, preserves bytes, assigns identities, renders/verifies native

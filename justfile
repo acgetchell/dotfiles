@@ -9,7 +9,7 @@ semgrep_bin := semgrep_environment / (if os() == "windows" { "Scripts" } else { 
 export PATH := semgrep_bin + (if os() == "windows" { ";" } else { ":" }) + env_var("PATH")
 
 python_fixture_paths := "tests/semgrep"
-python_primary_paths := "agents/.agents/skills scripts"
+python_primary_paths := "agents/.agents/skills scripts conftest.py"
 review_contract_tests := "agents/.agents/skills/review-graph/scripts/test_review_graph_contracts.py"
 # Match Dependabot's workflow-only inventory; no local composite actions exist.
 actions_inputs := quote(".github/workflows")
@@ -165,8 +165,6 @@ markdown-check: _ensure-rumdl _ensure-uv
 markdown-fix: _ensure-rumdl _ensure-uv
     uv run --locked --group dev research-repo-tools files run --include '*.md' -- rumdl check --fix --deny-config-warnings --
 
-markdown-lint: markdown-check
-
 [confirm("Apply captured macOS defaults (Dock, Finder, keyboard, trackpad) while leaving native window tiling unchanged, then restart Dock/Finder?")]
 macos-defaults:
     bin/macos-defaults.sh
@@ -191,8 +189,6 @@ python-fix: _ensure-uv
 
 python-fixture-lint: _ensure-uv
     uv run --locked ruff check {{ python_fixture_paths }}
-
-python-lint: python-check
 
 python-sync: _ensure-uv
     uv sync --locked --group dev
@@ -224,13 +220,9 @@ review base="origin/main": _ensure-uv
 review-uncommitted: _ensure-uv
     uv run --locked --only-group tooling --inexact research-repo-tools review uncommitted
 
-# Paired protocol benchmark; artifacts go to a unique temporary directory.
-review-workflow-benchmark baseline="eeead7c646a45ca8227bc7fc057e6f2e1bdf52bf" repeats="5": _ensure-uv
-    uv run --locked python agents/.agents/skills/review-graph/scripts/review_graph_benchmark.py --baseline-ref {{ quote(baseline) }} --repeats {{ quote(repeats) }}
-
 # Sequential Rust review instruction accounting and deterministic callback evidence.
-rust-review-fixture baseline="fa7231d431db9d6207bed98be0e719d085a700bf": _ensure-uv
-    uv run --locked python agents/.agents/skills/rust-review-orchestrator/scripts/review_fixture.py --baseline {{ quote(baseline) }}
+rust-review-fixture: _ensure-uv
+    uv run --locked python agents/.agents/skills/rust-review-orchestrator/scripts/review_fixture.py
 
 # Shared inventory and fixture semantics; retain local TLS and reviewed suppressions.
 semgrep: _ensure-uv _ensure-semgrep
@@ -333,8 +325,6 @@ release-dependency-builds: python-sync
 # Verify the shared tooling and scanner environment against its registry lock.
 release-dependencies:
     uv run --locked --no-sync research-repo-tools release dependencies
-
-alias security-check := security
 
 setup profile="auto":
     bash bin/setup-profile.sh {{ quote(profile) }} setup
@@ -476,9 +466,6 @@ stow-adopt package:
     fi
     stow "${stow_options[@]}" --adopt -v -R "$package"
     just stow-check "$package"
-
-stow-all:
-    just stow-apply-all
 
 stow-apply package:
     #!/usr/bin/env bash

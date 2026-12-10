@@ -2,7 +2,7 @@
 
 import base64
 import re
-from dataclasses import asdict, dataclass, field as dataclass_field
+from dataclasses import InitVar, asdict, dataclass, field as dataclass_field, fields
 from pathlib import PurePath, PurePosixPath
 from typing import Any, Literal, override
 
@@ -56,6 +56,11 @@ def repository_relative_read_path(path: str, root: PurePath | None) -> str:
     return path
 
 
+def _text_tuple(value: object) -> bool:
+    """Recognize immutable text inventories, including the empty tuple."""
+    return isinstance(value, tuple) and all(isinstance(entry, str) for entry in value)
+
+
 @dataclass(frozen=True)
 class ReviewSourceSnapshot:
     """A capture whose repository fingerprint commits to its path identities."""
@@ -71,23 +76,48 @@ class ReviewSourceSnapshot:
     captured_scope_paths: tuple[str, ...]
     scope_fingerprint: str
     captured_worktree_fingerprint: str
-    repository_state_fingerprint: str
+    repository_state_fingerprint: str = dataclass_field(init=False)
     index_fingerprint: str
     repository_path_fingerprints: tuple[tuple[str, str], ...]
     repository_symlink_paths: tuple[str, ...]
+    repository_selection_paths: tuple[str, ...]
+    expected_fingerprint: InitVar[str | None] = dataclass_field(default=None, kw_only=True)
 
-    def __post_init__(self) -> None:
-        """Restore the closed capture mode from its existing JSON spelling."""
+    def __post_init__(self, expected_fingerprint: str | None) -> None:
+        """Admit immutable capture facts and derive their fingerprint together."""
         object.__setattr__(self, "capture_mode", CaptureMode(self.capture_mode))
+        if self.repository_state_format != SNAPSHOT_FORMAT:
+            msg = "audit reuse requires a content-bound v4 source snapshot; recapture required"
+            raise ValueError(msg)
 
-    @property
-    def repository_selection_paths(self) -> tuple[str, ...] | None:
-        """Historical v4 captures do not prove tracked/nonignored selection."""
-        return None
-
-    def retained_index(self) -> bytes | None:
-        """Only staged captures with a retained inventory can prove historical index reads."""
-        return None
+        if self.capture_mode is CaptureMode.STAGED and not isinstance(self, StagedIndexSnapshot):
+            msg = "staged source snapshot requires retained index bytes"
+            raise ValueError(msg)
+        text_fields = (
+            self.repository_state_format,
+            self.repository_root,
+            self.head,
+            self.scope_fingerprint,
+            self.captured_worktree_fingerprint,
+            self.index_fingerprint,
+        )
+        if not _text_tuple(text_fields + tuple(value for value in (self.branch, self.base_ref, self.merge_base) if value is not None)):
+            msg = "source snapshot identities require text fields"
+            raise ValueError(msg)
+        for inventory in (self.requested_paths, self.captured_scope_paths, self.repository_selection_paths, self.repository_symlink_paths):
+            if not _text_tuple(inventory):
+                msg = "source snapshot requires immutable path inventories"
+                raise ValueError(msg)
+        if not isinstance(self.repository_path_fingerprints, tuple) or any(
+            not _text_tuple(pair) or len(pair) != 2 for pair in self.repository_path_fingerprints
+        ):
+            msg = "source snapshot requires immutable repository path/digest pairs"
+            raise ValueError(msg)
+        object.__setattr__(self, "repository_state_fingerprint", snapshot_fingerprint({f.name: getattr(self, f.name) for f in fields(self) if f.init}))
+        if expected_fingerprint is not None and expected_fingerprint != self.repository_state_fingerprint:
+            msg = "source snapshot path identities do not match its repository fingerprint"
+            raise ValueError(msg)
+        self.verify()
 
     @property
     def source_state(self) -> tuple[str, str, str]:
@@ -99,14 +129,6 @@ class ReviewSourceSnapshot:
         """Return identities that a source-only repair must preserve."""
         return self.repository_root, self.capture_mode, self.head, self.branch, self.base_ref, self.merge_base, self.requested_paths, self.index_fingerprint
 
-    def computed_fingerprint(self) -> str:
-        """Bind capture context and the complete repository path map."""
-        fields = asdict(self)
-        fields.pop("repository_state_fingerprint")
-        if self.repository_selection_paths is None:
-            fields.pop("repository_selection_paths", None)  # Preserve historical v4 identities.
-        return sha256(canonical_json(fields).encode("utf-8"))
-
     @property
     def git_tree_id(self) -> str | None:
         """Identify captured current source independently of branch/index metadata."""
@@ -116,9 +138,6 @@ class ReviewSourceSnapshot:
 
     def verify(self) -> None:
         """Reject unsupported or internally inconsistent capture identities."""
-        if self.repository_state_format != SNAPSHOT_FORMAT:
-            msg = "audit reuse requires a content-bound v4 source snapshot; recapture required"
-            raise ValueError(msg)
         paths = tuple(path for path, _ in self.repository_path_fingerprints)
         path_set = set(paths)
         if paths != tuple(sorted(path_set)) or any(not _repository_path(path) for path in paths):
@@ -127,9 +146,6 @@ class ReviewSourceSnapshot:
         hashes = (*self.source_state, self.index_fingerprint)
         if any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for digest in hashes):
             msg = "source snapshot requires SHA-256 identities"
-            raise ValueError(msg)
-        if self.repository_state_fingerprint != self.computed_fingerprint():
-            msg = "source snapshot path identities do not match its repository fingerprint"
             raise ValueError(msg)
         self._verify_inventories(path_set)
         for _path, identity in self.repository_path_fingerprints:
@@ -145,8 +161,6 @@ class ReviewSourceSnapshot:
         """Distinguish missing scope evidence from invalid inventory declarations."""
         inventories = (("scope", self.captured_scope_paths), ("selection", self.repository_selection_paths), ("symlinks", self.repository_symlink_paths))
         for label, inventory in inventories:
-            if inventory is None:
-                continue
             msg = f"source snapshot {label} requires unique sorted captured repository paths"
             if inventory != tuple(sorted(set(inventory))) or any(not _repository_path(path) for path in inventory):
                 raise ValueError(msg)
@@ -157,28 +171,21 @@ class ReviewSourceSnapshot:
 
 
 @dataclass(frozen=True)
-class WorktreeSelectionSnapshot(ReviewSourceSnapshot):
-    """Add captured selection without changing historical snapshot serialization."""
-
-    repository_selection_paths: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class StagedIndexSnapshot(WorktreeSelectionSnapshot):
+class StagedIndexSnapshot(ReviewSourceSnapshot):
     """Retain the exact stage records already bound by the capture's index digest."""
 
     staged_index_base64: str = ""
 
     @override
-    def __post_init__(self) -> None:
+    def __post_init__(self, expected_fingerprint: str | None) -> None:
         """Keep retained index records bound to a staged selection across replacements."""
-        super().__post_init__()
-        if self.capture_mode is not CaptureMode.STAGED or not isinstance(self.staged_index_base64, str):
+        if self.capture_mode != CaptureMode.STAGED or not isinstance(self.staged_index_base64, str):
             msg = "retained index requires a staged selection and base64-encoded stage records"
             raise ValueError(msg)
+        super().__post_init__(expected_fingerprint)
 
-    @override
     def retained_index(self) -> bytes:
+        """Return the captured index bytes after verifying their digest."""
         entries = base64.b64decode(self.staged_index_base64, validate=True)
         if sha256(entries) != self.index_fingerprint:
             msg = "retained index differs from the staged capture"
@@ -187,53 +194,65 @@ class StagedIndexSnapshot(WorktreeSelectionSnapshot):
 
     @override
     def verify(self) -> None:
+        """Verify the source snapshot and the digest of the retained stage records."""
         super().verify()
         self.retained_index()
 
 
+def snapshot_fingerprint(raw: dict[str, Any]) -> str:
+    """Hash the capture identity fields, independent of additional manifest metadata."""
+    cls = StagedIndexSnapshot if "staged_index_base64" in raw else ReviewSourceSnapshot
+    identity = {f.name: raw.get(f.name) for f in fields(cls) if f.init}
+    pairs = raw["repository_path_fingerprints"]
+    identity["repository_path_fingerprints"] = sorted(pairs.items() if isinstance(pairs, dict) else pairs)
+    return sha256(canonical_json(identity).encode("utf-8"))
+
+
 def source_snapshot(raw: dict[str, Any]) -> ReviewSourceSnapshot:
     """Parse a capture manifest or serialized snapshot without coercing values."""
-    fields = dict(raw)
-    for field in ("requested_paths", "captured_scope_paths", "repository_symlink_paths"):
-        value = fields.get(field)
+    fingerprint = raw.get("repository_state_fingerprint")
+    if not isinstance(fingerprint, str):
+        msg = "source snapshot repository_state_fingerprint must be a string"
+        raise ValueError(msg)  # noqa: TRY004 - malformed retained captures use the snapshot parser's error contract.
+    return snapshot_from_observations(raw, expected_fingerprint=fingerprint)
+
+
+def snapshot_from_observations(raw: dict[str, Any], *, expected_fingerprint: str | None = None) -> ReviewSourceSnapshot:
+    """Build a fresh observation, reconciling the retained digest when restoring one."""
+    values = dict(raw)
+    for field in ("requested_paths", "captured_scope_paths", "repository_symlink_paths", "repository_selection_paths"):
+        value = values.get(field)
         if not isinstance(value, (list, tuple)) or any(not isinstance(path, str) for path in value):
             msg = f"source snapshot {field} must contain strings; recapture required"
             raise ValueError(msg)
-        fields[field] = tuple(value)
-    identities = fields.get("repository_path_fingerprints")
+        values[field] = tuple(value)
+    identities = values.get("repository_path_fingerprints")
     pairs = tuple(identities.items()) if isinstance(identities, dict) else identities
     if not isinstance(pairs, (list, tuple)) or any(
         not isinstance(pair, (list, tuple)) or len(pair) != 2 or any(not isinstance(value, str) for value in pair) for pair in pairs
     ):
         msg = "source snapshot repository_path_fingerprints requires path/digest pairs"
         raise ValueError(msg)
-    fields["repository_path_fingerprints"] = tuple(sorted(tuple(pair) for pair in pairs))
-    for field in ReviewSourceSnapshot.__dataclass_fields__:
-        if field in {"requested_paths", "captured_scope_paths", "repository_path_fingerprints", "repository_symlink_paths", "repository_selection_paths"}:
+    values["repository_path_fingerprints"] = tuple(sorted(tuple(pair) for pair in pairs))
+    for f in fields(ReviewSourceSnapshot):
+        if not f.init or f.name in {
+            "requested_paths",
+            "captured_scope_paths",
+            "repository_path_fingerprints",
+            "repository_symlink_paths",
+            "repository_selection_paths",
+        }:
             continue
-        value = fields.get(field)
-        if not isinstance(value, str) and not (field in {"base_ref", "merge_base", "branch"} and value is None):
-            msg = f"source snapshot {field} must be a string"
+        value = values.get(f.name)
+        if not isinstance(value, str) and not (f.name in {"base_ref", "merge_base", "branch"} and value is None):
+            msg = f"source snapshot {f.name} must be a string"
             raise ValueError(msg)
-        fields[field] = value
-    return _snapshot_with_selection(fields)
-
-
-def _snapshot_with_selection(fields: dict[str, Any]) -> ReviewSourceSnapshot:
-    """Preserve historical formats while binding any retained selection or index."""
-    selected = fields.get("repository_selection_paths")
-    if selected is not None and (not isinstance(selected, (list, tuple)) or any(not isinstance(path, str) for path in selected)):
-        msg = "source snapshot repository_selection_paths must contain strings"
+        values[f.name] = value
+    if values["capture_mode"] == "staged" and "staged_index_base64" not in values:
+        msg = "staged source snapshot requires retained index bytes; recapture required"
         raise ValueError(msg)
-    constructor = WorktreeSelectionSnapshot if selected is not None else ReviewSourceSnapshot
-    if selected is not None:
-        fields["repository_selection_paths"] = tuple(selected)
-    if "staged_index_base64" in fields:
-        if selected is None:
-            msg = "retained index requires a staged selection and base64-encoded stage records"
-            raise ValueError(msg)
-        constructor = StagedIndexSnapshot
-    return constructor(**{field: fields[field] for field in constructor.__dataclass_fields__})
+    constructor = StagedIndexSnapshot if "staged_index_base64" in values else ReviewSourceSnapshot
+    return constructor(expected_fingerprint=expected_fingerprint, **{f.name: values[f.name] for f in fields(constructor) if f.init})
 
 
 @dataclass(frozen=True)
@@ -263,7 +282,7 @@ class AuditInputIdentity:
 
 
 def audit_inputs_document(inputs: AuditInputIdentity) -> dict[str, Any]:
-    """Keep legacy evidence serialization unchanged when no text was retained."""
+    """Include retained text dependencies only when present."""
     document = asdict(inputs)
     if not inputs.retained_inputs:
         document.pop("retained_inputs")
@@ -304,7 +323,7 @@ class ExternalMetadataTransition(_TransitionEndpoints):
         # These retained bytes are an observation of index_fingerprint itself.
         before.pop("staged_index_base64", None)
         after.pop("staged_index_base64", None)
-        if self.before.capture_mode == "branch" and self.before.repository_selection_paths is not None and self.after.repository_selection_paths is not None:
+        if self.before.capture_mode == "branch":
             removed = set(self.before.repository_selection_paths) - set(self.after.repository_selection_paths)
             missing = {path for path, identity in self.before.repository_path_fingerprints if identity == "absent"}
             if (
@@ -346,7 +365,6 @@ class ScopedSourceChange(_TransitionEndpoints):
         before, after = dict(self.before.repository_path_fingerprints), dict(self.after.repository_path_fingerprints)
         if (
             self.before.capture_mode not in {"baseline", "worktree", "branch"}
-            or self.before.repository_selection_paths is None
             or before.keys() != after.keys()
             or self.before.repository_symlink_paths != self.after.repository_symlink_paths
         ):
@@ -442,7 +460,6 @@ class ObservedSourceTransition(_TransitionEndpoints):
             self.before.capture_mode not in {"baseline", "worktree", "branch"}
             or self.before.boundary != self.after.boundary
             or self.before.captured_scope_paths != self.after.captured_scope_paths
-            or self.before.repository_selection_paths is None
             or self.before.repository_selection_paths != self.after.repository_selection_paths
         ):
             msg = "observed source bridge requires unchanged Git, scope and proven selection"
@@ -477,7 +494,6 @@ class InterleavedRepairTransition(_TransitionEndpoints):
             self.before.capture_mode not in {"baseline", "worktree", "branch"}
             or any(getattr(self.before, field) != getattr(self.after, field) for field in stable)
             or self.before.repository_selection_paths != self.after.repository_selection_paths
-            or self.before.repository_selection_paths is None
         ):
             msg = "interleaved repair requires unchanged HEAD, base, branch, capture mode, scope and proven selection"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)

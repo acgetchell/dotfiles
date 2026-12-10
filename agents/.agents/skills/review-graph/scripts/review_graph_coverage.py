@@ -203,20 +203,28 @@ def _continued_coverage_units(payload: dict[str, Any], inputs: AuditInputIdentit
 
 
 class _Verified(TypedDict):
+    """A coverage unit whose original inputs still justify reuse."""
+
     disposition: Literal["reused"]
     reason: str
 
 
 class _Rejected(TypedDict):
+    """The reason a unit needs inspection and any inputs that failed verification."""
+
     reason: str
     rejected_inputs: NotRequired[list[dict[str, str]]]
 
 
 class _Recheck(_Rejected):
+    """A unit that requires fresh source inspection."""
+
     disposition: Literal["recheck"]
 
 
 class _InstructionReview(_Rejected):
+    """A unit with retained instruction changes for a reviewer to assess."""
+
     disposition: Literal["instruction-review"]
     input_deltas: list[dict[str, Any]]
 
@@ -230,6 +238,7 @@ def _verify_unit(  # noqa: PLR0913 - bind the selected partition and retained by
     *,
     retained_after: dict[str, str] | None,
 ) -> _Verified | _Recheck | _InstructionReview:
+    """Reuse a verified unit, request instruction review for a retained delta, or require fresh inspection."""
     try:
         verify_reuse_inputs(origin, target, inputs, transition)
     except ValueError as error:

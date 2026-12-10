@@ -89,7 +89,7 @@ def timing_blocker(dispatch: dict[str, Any]) -> dict[str, Any] | None:
     """Hold an unstarted validator until its exact timing transport is available."""
     prerequisite = dispatch.get("timing_prerequisite")
     if prerequisite is None:
-        return None  # Legacy saved dispatches retain their original protocol.
+        return {"reason": "validator dispatch lacks its timing prerequisite; rematerialize the dispatch"}
     path = Path(prerequisite["manifest_path"])
     try:
         if path.resolve() != path:

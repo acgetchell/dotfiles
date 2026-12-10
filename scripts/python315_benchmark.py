@@ -1,7 +1,6 @@
 """Measure JIT costs on the canonical planner and publication fixture."""
 
 import argparse
-import importlib
 import importlib.metadata
 import json
 import math
@@ -23,10 +22,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agents/.agents/skills/review-graph/scripts"))
-from review_graph_benchmark_evidence import SEED_SUMMARIES, seeded_findings_identity
 from review_graph_results import parse_json_object
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+SEED_SUMMARIES = frozenset(f"Seeded regression {index}" for index in range(4))
 type Metric = Literal["planner", "cold_replay", "warm_replay", "whole_process"]
 _METRICS: Final[tuple[Metric, ...]] = ("planner", "cold_replay", "warm_replay", "whole_process")
 
@@ -70,6 +69,29 @@ def source_identity() -> str:
     return fingerprint_files(REPOSITORY, [Path(name) for name in select_files(REPOSITORY)])
 
 
+def seeded_findings_identity(raw: object) -> str:
+    """Retain one immutable JSON identity for all fields of the four compiled findings."""
+    if not isinstance(raw, list) or len(raw) != len(SEED_SUMMARIES):
+        msg = "benchmark must report all four seeded findings"
+        raise ValueError(msg)
+    ids: set[str] = set()
+    summaries: set[str] = set()
+    for finding in raw:
+        if (
+            not isinstance(finding, dict)
+            or finding.get("severity") != "P2"
+            or not all(isinstance(finding.get(key), str) and finding[key].strip() for key in ("finding_id", "summary", "location", "evidence", "remediation"))
+        ):
+            msg = "benchmark must report complete compiled records for its seeded findings"
+            raise ValueError(msg)
+        ids.add(finding["finding_id"])
+        summaries.add(finding["summary"])
+    if summaries != SEED_SUMMARIES or len(ids) != len(raw):
+        msg = "benchmark must report each seeded finding exactly once"
+        raise ValueError(msg)
+    return json.dumps(raw, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
 def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     """Prepare outside timing, then measure cold and warm real domain operations."""
     if scale < 1:
@@ -81,9 +103,9 @@ def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     # Fresh private subtrees keep fixture and sidecar writes away from existing links.
     root = Path(tempfile.mkdtemp(prefix="fixture-", dir=root))
     output = Path(tempfile.mkdtemp(prefix="replays-", dir=output))
-    benchmark = importlib.import_module("review_graph_benchmark")
-    runtime = importlib.import_module("review_graph_runtime")
-    document, build_plan = benchmark.prepare_benchmark_fixture(root / "repository", scale=scale)
+    from review_graph_replay import prepare_benchmark_fixture, replay_trial  # noqa: PLC0415 - load the planner only in the worker.
+
+    document, build_plan = prepare_benchmark_fixture(root / "repository", scale=scale)
     plan_samples = []
     for index in range(21):
         started = time.perf_counter()
@@ -94,7 +116,7 @@ def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     replay_samples = []
     expected_findings = None
     for index in range(4):
-        trial = benchmark._trial(runtime, document, output / f"trial-{index}")  # noqa: SLF001 - canonical owned benchmark boundary.
+        trial = replay_trial(document, output / f"trial-{index}")
         findings = seeded_findings_identity(trial["findings"])
         if expected_findings is not None and findings != expected_findings:
             msg = "protocol replay changed the seeded findings"

@@ -99,7 +99,7 @@ def command_output(argv: list[str]) -> str:
     return result.stdout.strip() if result.returncode == 0 else "unavailable"
 
 
-def _gitlinks(git: str, repository: Path) -> dict[bytes, bytes]:
+def gitlinks(git: str, repository: Path) -> dict[bytes, bytes]:
     """Retain the parent's recorded submodule commits, including index stages."""
     listing = subprocess.run(  # noqa: S603 - fixed read-only index metadata; preserve raw path bytes.
         [git, "ls-files", "--stage", "-z"], check=True, capture_output=True, timeout=10, cwd=repository
@@ -205,7 +205,7 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
         head = subprocess.run(  # noqa: S603 - read HEAD from the same checkout as the file enumeration.
             [git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10, cwd=repository
         )
-        gitlinks = _gitlinks(git, repository)
+        links = gitlinks(git, repository)
     except OSError, subprocess.SubprocessError:
         msg = "Source identity unavailable; Git file enumeration or HEAD read failed."
         raise ValueError(msg) from None
@@ -213,13 +213,18 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
     if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) is None:
         msg = "Source identity unavailable; Git HEAD could not be read."
         raise ValueError(msg)
+    return {"commit": commit, "content_digest": selected_content_digest(repository, entries, links, include_untracked=include_untracked)}
+
+
+def selected_content_digest(root: Path, entries: list[GitSourcePath], links: dict[bytes, bytes], *, include_untracked: bool) -> str:
+    """Hash the selected names, file kinds, executable bits, and contents under one root."""
     digest = hashlib.sha256(b"dotfiles/linux-source/v2\0")
     for entry in entries:
-        path = entry.in_checkout(repository)
+        path = entry.in_checkout(root)
         digest.update(entry.name + b"\0")
-        kind, content = _source_content(path, gitlink=gitlinks.get(entry.name), include_untracked=include_untracked)
+        kind, content = _source_content(path, gitlink=links.get(entry.name), include_untracked=include_untracked)
         digest.update(kind + b"\0" + str(len(content)).encode() + b"\0" + content)
-    return {"commit": commit, "content_digest": f"sha256:{digest.hexdigest()}"}
+    return f"sha256:{digest.hexdigest()}"
 
 
 def scanner_inventory() -> ScannerIdentity:

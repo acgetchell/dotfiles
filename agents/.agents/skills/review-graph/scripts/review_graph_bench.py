@@ -102,6 +102,8 @@ def _has_recipe_attributes(lines: list[str], index: int) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class _VariadicParameter:
+    """A Just rest parameter and whether it requires at least one argument."""
+
     name: str
     required: bool
 

@@ -1,15 +1,22 @@
 """Validate substantive independent-review evidence and render the native contract."""
 
-__lazy_modules__ = ("review_graph_git", "review_graph_schema")
+__lazy_modules__ = ("review_graph_git", "review_graph_provenance", "review_graph_schema")
 
 from pathlib import Path
 from typing import Any
 
 from review_graph_git import validate_git_dependencies
-from review_graph_integrity import canonical_json
+from review_graph_integrity import MAX_NATIVE_IDENTIFIER_COUNT, canonical_json
+from review_graph_provenance import (
+    CONTEXT_READS_REFERENCE,
+    INSPECTED_PATHS_POINTER,
+    independent_context_line,
+    needs_native_path_reference,
+    worker_payload_reference,
+)
 from review_graph_schema import require_schema, require_schema_definition
 
-SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/independent-payload-v1.schema.json"
+SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/independent-payload.schema.json"
 CHECK_LABELS = frozendict(
     {
         "fallback": "fallback absence and failure",
@@ -61,7 +68,7 @@ def _evidence_blockers(payload: dict[str, Any], dispatch: dict[str, Any]) -> lis
     return blockers
 
 
-def render_independent_payload(payload: dict[str, Any], dispatch: dict[str, Any]) -> bytes:
+def render_independent_payload(payload: dict[str, Any], dispatch: dict[str, Any], *, section_limit: int | None = None) -> bytes:
     """Render supplied judgments only; neither infer missing checks nor repair evidence."""
     require_schema(payload, SCHEMA)
     validate_git_dependencies(payload)
@@ -71,11 +78,21 @@ def render_independent_payload(payload: dict[str, Any], dispatch: dict[str, Any]
 
     inspected = set(payload["files_inspected"])
     rendered_paths = [path for path in dispatch["planned_paths"] if path in inspected]
+    files = ", ".join(rendered_paths) or "none"
+    ambiguous = rendered_paths == ["none"] or any(map(needs_native_path_reference, rendered_paths))
+    # Leave room for the other fields in both native sections and the machine evidence.
+    compact_files = (
+        ambiguous
+        or len(rendered_paths) > MAX_NATIVE_IDENTIFIER_COUNT
+        or (section_limit is not None and len(canonical_json(rendered_paths).encode()) > section_limit // 2)
+    )
+    files_value = INSPECTED_PATHS_POINTER if compact_files else files
+    context_line = independent_context_line(payload.get("nearby_contract_owners", []), files_value, section_limit=section_limit)
     scope = "\n".join(
         (
             f"- Change target: {dispatch['change_target']}",
-            f"- Files: {', '.join(rendered_paths) or 'none'}",
-            *((f"- Dependency/context reads: {', '.join(payload['nearby_contract_owners'])}",) if payload.get("nearby_contract_owners") else ()),
+            f"- Files: {files_value}",
+            *((context_line,) if context_line is not None else ()),
             *(f"- {label}: {payload[key]}" for label, key in (("Branches", "branches"), ("Boundary cases", "boundary_cases"), ("Tests", "tests"))),
         )
     )
@@ -96,6 +113,12 @@ def render_independent_payload(payload: dict[str, Any], dispatch: dict[str, Any]
         key = check["check_id"]
         evidence.extend((f"- Inspected: {CHECK_LABELS[key]}", f"  - Evidence: {check['evidence']}", f"  - Files: {', '.join(check['inspected_paths'])}"))
     evidence.append("- Canonical worker payload: " + canonical_json(payload))
+    if compact_files or context_line == CONTEXT_READS_REFERENCE or (section_limit is not None and len("\n".join(evidence).encode()) > section_limit):
+        scope += "\n- Worker payload reference: " + canonical_json(worker_payload_reference(payload))
+        evidence.pop()
+        # Per-check path inventories can exceed the limit even without the canonical JSON.
+        if compact_files or (section_limit is not None and len("\n".join(evidence).encode()) > section_limit):
+            evidence = [line for line in evidence if not line.startswith("  - Files: ")]
     handoffs = (
         "\n".join(
             "\n".join(

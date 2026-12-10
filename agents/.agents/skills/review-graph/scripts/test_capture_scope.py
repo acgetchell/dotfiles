@@ -129,10 +129,8 @@ def test_selection_capture_preserves_union_across_staging_and_detects_ignore_cha
     historical.pop("repository_selection_paths")
     historical.pop("repository_state_fingerprint")
     historical["repository_state_fingerprint"] = digest_json(historical).removeprefix("sha256:")
-    legacy = source_snapshot(historical)
-    legacy.verify()
-    assert legacy.repository_selection_paths is None
-    assert asdict(legacy) == historical
+    with pytest.raises(ValueError, match="repository_selection_paths"):
+        source_snapshot(historical)
 
 
 @pytest.mark.parametrize("algorithm", ["sha1", "sha256"])

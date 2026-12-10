@@ -10,7 +10,7 @@ PERMISSIONS = frozenset({"use_default", "require_escalated"})
 
 
 def executor_permissions(features: Sequence[str]) -> str:
-    """Parse the reserved feature once; legacy units use the default executor."""
+    """Parse the reserved feature once; use the default when the plan specifies no executor."""
     declarations = [feature.removeprefix(PERMISSION_FEATURE) for feature in features if feature.startswith(PERMISSION_FEATURE)]
     if len(declarations) > 1 or any(value not in PERMISSIONS for value in declarations):
         msg = "validation features require at most one executor-permissions=use_default|require_escalated declaration"

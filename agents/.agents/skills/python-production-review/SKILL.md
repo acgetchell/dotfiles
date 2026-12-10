@@ -138,7 +138,7 @@ and current native evidence is reconciled.
 In orchestrated mode, synthesize specialist outcomes, remove duplicate findings, identify cross-cutting blockers, and name residual risk. In standalone mode, lead with findings ordered by severity and list focused skills or checklist sections used. Always report validation performed, reused ledger evidence, and meaningful limitations.
 
 In a `review-graph` synthesis node, use the dispatched
-[SynthesisPayload schema](../review-graph/references/schemas/synthesis-payload-v1.schema.json).
+[SynthesisPayload schema](../review-graph/references/schemas/synthesis-payload.schema.json).
 Return `readiness_verdict`: `ready` when required evidence reconciles and no
 actionable finding remains, `not-ready` when findings remain, or `blocked` when
 required evidence or routing is incomplete. Put exact reasons in

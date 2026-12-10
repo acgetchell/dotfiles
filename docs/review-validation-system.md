@@ -37,7 +37,7 @@ also separate from success: reusing a failed check keeps it failed.
 ```mermaid
 flowchart TD
     A[Exact planned validation unit] --> B[Execute with source and workspace observations]
-    B --> C[ValidationPayload version 3]
+    B --> C[ValidationPayload version 4]
     C --> D[Parse and bind available dispatch constraints]
     D --> E[Atomic worker payload publication]
     E --> F[Verify actual source and workspace observations]
@@ -51,7 +51,7 @@ flowchart TD
 | Artifact | Purpose | Owner |
 | --- | --- | --- |
 | Validation unit | Exact commands, directories, environment, features, platform and output policy | Planner/coordinator |
-| `ValidationPayload` v3 | Outcomes, timing, evidence, limitations and additional dependency observations | Validator |
+| `ValidationPayload` v4 | Outcomes, timing, evidence, limitations and additional dependency observations | Validator |
 | Source captures and workspace snapshots | Observe source/Git state and permitted outputs | Runtime/coordinator |
 | Sealed payload | Retain exact worker bytes | Runtime |
 | Native result and ledger export | Standard readable result and execution identities | Compiler |
@@ -78,13 +78,13 @@ valid failed record; rejection of an invalid submission produces diagnostics.
 ## One Supported Validation Format
 
 The canonical schema is
-[ValidationPayload v3](../agents/.agents/skills/review-graph/references/schemas/validation-payload-v3.schema.json).
+[ValidationPayload v4](../agents/.agents/skills/review-graph/references/schemas/validation-payload.schema.json).
 Both worker payloads and compiler-derived normalized validation records identify
-version 3 explicitly.
+version 4 explicitly.
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "status": "passed",
   "executions": [
     {
@@ -113,12 +113,16 @@ Executed failures retain concrete exit codes, elapsed time and evidence. Workers
 cannot publish a self-declared `reused` result; reuse retains verified original
 evidence through an applicability binding. Unneeded checks belong in planning.
 
-Payload schemas v1/v2 and their compatibility tests have been removed. The
-current reader rejects unversioned and older validation payloads; it does not
-silently migrate them or invent missing provenance. The old handwritten
-`local_validation` commit-handoff declaration has also been removed from the
-request schema. Superseded bounded-directory v1/v2 and recursive-content v1
-output identity modes are also retired. Reuse is derived from verified records and repository contracts.
+The schemas in `references/schemas/` have stable filenames. Each declares its
+canonical `$id`, format name in `title`, and integer `x-format-version`. Worker
+dispatches bind the schema ID, version and digest. A temporary migration can
+use the recorded version to select a converter before current-schema validation.
+
+The validation payload schema requires `schema_version: 4`. Start a fresh
+validation run when saved evidence fails the current schema. Commit handoff
+derives validation from verified records and repository contracts.
+Superseded bounded-directory v1/v2 and recursive-content v1
+output identity modes are also retired.
 
 This change does not rewrite historical evidence or frozen runtime snapshots.
 An older record cannot be admitted by the current reader. Obtain current-format
@@ -162,7 +166,7 @@ construction and `dataclasses.replace`, as well as document parsing.
 
 The repository registry is
 [review-validation-contracts.json](../review-validation-contracts.json), with the
-[check-contracts v1 schema](../agents/.agents/skills/review-graph/references/schemas/check-contracts-v1.schema.json).
+[check-contracts v1 schema](../agents/.agents/skills/review-graph/references/schemas/check-contracts.schema.json).
 The parser rejects unsupported versions, unknown fields, duplicate IDs or
 ambiguous execution selections, unsafe paths and inconsistent input scopes.
 

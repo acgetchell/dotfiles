@@ -48,7 +48,7 @@ def _staged_repair(tmp_path: Path, dependency: str = "source") -> tuple[str, Pat
         {
             "dispatch": {**validator["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]},
             "payload": {
-                "schema_version": 3,
+                "schema_version": 4,
                 "artifacts": [],
                 "limitations": [],
                 "status": "failed",

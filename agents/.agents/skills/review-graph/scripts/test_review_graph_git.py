@@ -2,15 +2,26 @@
 
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 
 import pytest
 from capture_scope import _scope_data
 from review_graph_commit import _unchanged_comparison
-from review_graph_git import branch_comparison, covers_captured_worktree, fixed_branch_comparison, git_dependency_blockers, refresh_comparison_scope
+from review_graph_git import (
+    branch_comparison,
+    captured_branch_comparison,
+    covers_captured_worktree,
+    fixed_branch_comparison,
+    git_dependency_blockers,
+    refresh_comparison_scope,
+    require_complete_change_surface,
+)
+from review_graph_integrity import digest_json
 from review_graph_receipts import stage_receipt
 from review_graph_runtime import _load_evidence_source, _metadata_evidence_blockers, compile_review, main, resume_after_external_metadata
+from review_graph_selection import CaptureSelection
 from test_support_review_graph import _run_test_git
 from test_support_review_graph_capture import _commit_all, _git, _init_repo
 from test_support_review_graph_evidence import _accept, _discovery_payload, _publish_worker_bytes
@@ -60,7 +71,51 @@ def test_documented_branch_discovery_preserves_index_and_exposes_staged_reversal
     assert inspect("git ls-files --others --exclude-standard") == "new.txt\n"
 
 
-@pytest.mark.parametrize("scope", ["restricted", "root", "legacy-explicit"])
+@pytest.mark.parametrize("restriction", [(), ("group", "other.txt")])
+def test_retained_comparison_checks_only_changes_selected_by_literal_path(tmp_path: Path, restriction: tuple[str, ...]) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "group").mkdir()
+    changed = ("group/a.txt", "group/b.txt", "other.txt")
+    for path in changed:
+        (repo / path).write_text("original\n")
+    _commit_all(repo)
+    for path in changed:
+        (repo / path).write_text("changed\n")
+    _git(repo, "add", ".")
+    capture = _scope_data("git", repo, "staged", None, restriction)
+    manifest = tmp_path / "selection.json"
+    prefix = ["git", "--literal-pathspecs", "diff", "--cached", _git(repo, "rev-parse", "HEAD").strip()]
+    for requested, selected in ((["group/a.txt"], changed[:1]), (["group"], changed[:2]), (["."], changed)):
+        manifest.write_text(json.dumps({"requested_paths": requested}))
+        target = CaptureSelection(manifest, digest_json(requested)).diff_command(prefix)
+        require_complete_change_surface(target, capture, selected)
+        with pytest.raises(ValueError, match=f"omits captured changes: {re.escape(selected[-1])}$"):
+            require_complete_change_surface(target, capture, selected[:-1])
+
+
+def test_repair_accepts_regenerated_target_after_first_unstaged_change(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    for name in ("first.txt", "second.txt"):
+        (repo / name).write_text("original\n")
+    _commit_all(repo)
+    (repo / "first.txt").write_text("staged\n")
+    _git(repo, "add", "first.txt")
+    previous = _scope_data("git", repo, "branch", "HEAD", ())
+    (repo / "second.txt").write_text("repair\n")
+    current = _scope_data("git", repo, "branch", "HEAD", ())
+    target = captured_branch_comparison(current)
+    assert "--branch-sides" in target
+    assert "--branch-sides" not in captured_branch_comparison(previous)
+    assert refresh_comparison_scope(target, previous, current) == target
+    for changed in ({"merge_base": "f" * 40}, {"requested_paths": ["first.txt"]}):
+        incompatible = {**current, **changed}
+        with pytest.raises(ValueError, match="original comparison base or retained path selection"):
+            refresh_comparison_scope(captured_branch_comparison(incompatible), previous, incompatible)
+
+
+@pytest.mark.parametrize("scope", ["restricted", "root"])
 def test_repaired_comparison_selects_literal_files_in_git(tmp_path: Path, scope: str) -> None:
     repo = tmp_path / "repository"
     _init_repo(repo)
@@ -78,8 +133,6 @@ def test_repaired_comparison_selects_literal_files_in_git(tmp_path: Path, scope:
     previous = _scope_data("git", repo, "branch", base, requested)
     prefix = ["git", "diff", "--name-only", "-z", base]
     target = branch_comparison(prefix, requested)
-    if scope == "legacy-explicit":
-        target = shlex.join([*prefix, "--", initial.relative_to(repo).as_posix()])
     added.write_bytes(b"repair\n")
     current = _scope_data("git", repo, "branch", base, requested)
     updated = refresh_comparison_scope(target, previous, current)
@@ -218,14 +271,12 @@ def test_inflight_discovery_compiles_through_real_cli(tmp_path: Path, timing: st
     assert not _metadata_evidence_blockers(result["lifecycle_input"], [metadata["normalized_record"]])
 
 
-@pytest.mark.parametrize("kind", ["index", "head", "history", "legacy", "unclassified"])
+@pytest.mark.parametrize("kind", ["index", "head", "history", "unclassified"])
 def test_semantic_dependencies_recheck_with_exact_reasons_and_current_state_acceptance(tmp_path: Path, kind: str) -> None:
     _git, _repository, request, audit, _entries = _staging_fixture(tmp_path)
     command = "git --no-pager diff --cached --stat"
     payload = _discovery_payload(audit, command)
-    if kind == "legacy":
-        payload["git_sensitive"] = True
-    elif kind == "unclassified":
+    if kind == "unclassified":
         payload.pop("git_dependencies")
     else:
         payload["git_dependencies"][0].update(kind=kind, reason="The judgment depends on this Git metadata.")

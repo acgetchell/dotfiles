@@ -39,7 +39,10 @@ is visible without elision, repeat the command with `--ack TOKEN` using the
 token from the trailer. Check for elision even when the trailer is visible.
 This advances to the next chunk or returns
 `complete: true`. Begin the pass after receiving that completion receipt.
-The ledger records each file as loaded after its final chunk is acknowledged.
+The version 3 ledger stores an outstanding offer with its token and byte range.
+A completed pass stores only its receipt and state. Start a fresh ledger for
+runs created with an older version. Each file becomes loaded after its final
+chunk is acknowledged.
 
 If a response is interrupted or truncated, call again without `--ack` using the
 same scope, context, pass, and paths. The helper resumes at the first
