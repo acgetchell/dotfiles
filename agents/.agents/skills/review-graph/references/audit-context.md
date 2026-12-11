@@ -10,6 +10,14 @@ explicitly inherited coverage references are permitted. Predecessor IDs grant
 no broader reading permission. The compact view and worker prompt carry this
 boundary; publication and compilation check truthful read/command ledgers.
 
+The execution view supplies two literal `jq` commands for its digest-bound
+source packet. Use the completeness query to see which files need direct
+reads, and the excerpt query to inspect the supplied text and navigation.
+Record the exact command executed. For each finding, put one inspected path
+in `location`, optionally with a line or range such as `src/parser.py:12-18`.
+Put additional affected callers in `evidence` so a later audit can reconcile
+the finding against its primary path.
+
 Classify audit context explicitly; never suppress a truthful caveat to gain reuse:
 
 | Field | Meaning | Reuse effect |

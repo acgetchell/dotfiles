@@ -19,6 +19,7 @@ from review_graph_session import freeze_runtime
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git
 from test_support_review_graph_evidence import _payload
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
+from test_support_review_graph_sessions import _frozen_run
 
 
 def _execute_reads(repository: Path, commands: list[str]) -> None:
@@ -62,6 +63,33 @@ def test_compact_diagnostic_points_to_exact_entries_without_rewriting_them(tmp_p
     assert diagnostic["blockers"][0]["command"] == commands[0]
     assert diagnostic["blockers"][0]["command_entries"] == [1]
     assert record["commands_executed"] == commands
+
+
+def test_dispatched_skill_read_is_independent_of_the_installed_copy(tmp_path: Path) -> None:
+    _git, repo, _bundle, entries, _runtime, _path = _frozen_run(tmp_path, early=False)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    dispatch = entry["dispatch"]
+    skill = Path(dispatch["skill_path"])
+    assert skill.is_relative_to(Path(dispatch["runtime_snapshot"]["path"]).parent)
+    installed = tmp_path / "installed" / dispatch["skill_id"] / "SKILL.md"
+    installed.parent.mkdir(parents=True)
+    command = shlex.join(["cat", "--", str(skill)])
+    assert command in json.loads(Path(entry["worker_execution_path"]).read_bytes())["instructions"]
+    payload = _payload(dispatch["owned_paths"], dispatch=dispatch)
+    for content in (skill.read_bytes(), b"Different instructions\n"):
+        installed.write_bytes(content)
+        payload["commands_executed"] = [command]
+        _execute_reads(repo, [command])
+        inputs = bind_runtime_reads(dispatch, payload).inputs
+        assert str(skill) in dict(inputs)
+        assert reuse_eligibility({**payload, "runtime_inputs": inputs}, str(repo))["blockers"] == []
+        extra = shlex.join(["cat", "--", str(installed)])
+        _execute_reads(repo, [extra])
+        payload["commands_executed"].append(extra)
+        inputs = bind_runtime_reads(dispatch, payload).inputs
+        assert reuse_eligibility({**payload, "runtime_inputs": inputs}, str(repo))["blockers"] == [
+            {"reason_code": "unbound-external-read", "path": str(installed)}
+        ]
 
 
 def test_compact_external_read_truncates_only_the_diagnostic(tmp_path: Path) -> None:
@@ -114,8 +142,13 @@ def test_baseline_reports_blockers_before_accepting_and_preserves_only_proved_au
             "sed -n '260,277p;501,513p;542,617p' tool.py\nsed -n '1441,$p' state.rs",
             shlex.join(["jq", "keys", shared["source_packet_path"]]),
             shlex.join(["jq", ".budget, (.excerpts | length), (.excerpts[0]|keys)", shared["source_packet_path"]]),
+            shlex.join(["jq", ".excerpts[] | {path, complete}", shared["source_packet_path"]]),
+            shlex.join(["jq", ".excerpts[]", shared["source_packet_path"]]),
             "\n".join(shlex.join(["cat", "--", path]) for path in [*payload["files_inspected"], *payload["nearby_contract_owners"], *framework]),
         ]
+        instructions = json.loads(Path(entry["worker_execution_path"]).read_bytes())["instructions"]
+        assert commands[-3] in instructions
+        assert commands[-2] in instructions
         target = dispatch["skill_id"] == "python-cli-review"
         if target:
             target_id = entry["node_id"]

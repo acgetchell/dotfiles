@@ -14,9 +14,11 @@ import yaml
 from research_repo_tools.process import ExecutableNotFoundError
 from research_repo_tools.selection import select_files
 
+from review_graph_imports import review_graph_imports
+
 # The shared YAML reader ships with the standalone and frozen graph runtimes.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agents/.agents/skills/review-graph/scripts"))
-import review_graph_frontmatter as frontmatter_yaml
+with review_graph_imports():
+    import review_graph_frontmatter as frontmatter_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

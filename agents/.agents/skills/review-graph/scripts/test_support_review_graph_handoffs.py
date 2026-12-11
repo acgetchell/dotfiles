@@ -99,7 +99,7 @@ def _commit_audit_payload(dispatch: dict[str, Any], *, mode: str, change_target:
 
 
 def _commit_fixture(  # noqa: PLR0915 - complete real-Git execution and handoff fixture.
-    tmp_path: Path, *, mode: str = "baseline", git_sensitive_review: bool = False
+    tmp_path: Path, *, mode: str = "baseline", git_sensitive_review: bool = False, delivery_base: bool = False
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
     """Build a commit handoff from a real Git change and its earlier review evidence."""
     git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
@@ -137,7 +137,7 @@ def _commit_fixture(  # noqa: PLR0915 - complete real-Git execution and handoff 
     )
     template["validation_requirements"].append(native)
     template["pre_review_validation_requirement_ids"] = [local["requirement_id"]]
-    base_ref = _run_git(git, repository, ("rev-parse", "HEAD^")).decode().strip() if mode == "branch" else None
+    base_ref = _run_git(git, repository, ("rev-parse", "HEAD^")).decode().strip() if mode == "branch" or delivery_base else None
     capture = _scope_data(git, repository, mode, base_ref, ())
     if mode == "branch":
         template["change_target"] = f"git diff {capture['merge_base']} -- tool.py state.rs"
@@ -199,7 +199,7 @@ def _commit_fixture(  # noqa: PLR0915 - complete real-Git execution and handoff 
         "independent_reviews": {
             entry["node_id"]: {
                 "change_target": entry["dispatch"]["change_target"],
-                "comparison_commit": capture["merge_base"] if mode == "branch" else capture["head"],
+                "comparison_commit": capture["merge_base"] or capture["head"],
                 "reason": "Same captured worktree compared with the same immutable HEAD.",
             }
             for entry in entries.values()

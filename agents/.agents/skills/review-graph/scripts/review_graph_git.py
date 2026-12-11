@@ -252,7 +252,10 @@ def _selected_diff(command: str, *, staged: bool = False) -> tuple[str, CaptureS
 
 
 def fixed_branch_comparison(command: str, base: str | None, requested_paths: Sequence[str] | None = None) -> bool:
-    """Prove a plain worktree diff against a captured immutable branch base."""
+    """Check the immutable base and, for a manifest-backed diff, its retained path selection.
+
+    Inline diffs may select a subset of files. Use covers_captured_worktree to check their coverage.
+    """
     if base is None or GIT_OBJECT_ID_RE.fullmatch(base) is None:
         return False
     if retained := _selected_diff(command):
@@ -269,11 +272,28 @@ def fixed_branch_comparison(command: str, base: str | None, requested_paths: Seq
     return _fixed_diff_words(words, base, staged=False)
 
 
+def matches_branch_sides(command: str, base: str, paths: Sequence[str]) -> bool:
+    """Match the runtime's three-sided diff and its literal or digest-bound paths."""
+    if "--branch-sides" not in command or GIT_OBJECT_ID_RE.fullmatch(base) is None:
+        return False
+    try:
+        selection = CaptureSelection.from_tail(literal_command_words(command))
+    except ValueError:
+        return False
+    if command != branch_sides_command(base, paths, selection):
+        return False
+    try:
+        return selection is None or selection.read() == list(paths)
+    except OSError, ValueError:
+        return False
+
+
 def refresh_comparison_scope(command: str, previous: dict[str, Any], current: dict[str, Any], *, selection: CaptureSelection | None = None) -> str:
     """Refresh only a new repair dispatch, retaining the original comparison base."""
-    if previous.get("capture_mode") == "branch" and command in (
-        captured_branch_comparison(previous, selection=selection),
-        captured_branch_comparison(current, selection=selection),
+    if (
+        previous.get("capture_mode") in {"branch", "baseline"}
+        and previous.get("merge_base")
+        and command in (generated_change_comparison(previous, selection), generated_change_comparison(current, selection))
     ):
         if (
             previous["merge_base"] != current["merge_base"]
@@ -282,7 +302,7 @@ def refresh_comparison_scope(command: str, previous: dict[str, Any], current: di
         ):
             msg = "repair differs from the original comparison base or retained path selection"
             raise ValueError(msg)
-        return captured_branch_comparison(current, selection=selection)
+        return generated_change_comparison(current, selection)
     if retained := _selected_diff(command, staged=previous.get("capture_mode") == "staged"):
         base, reference = retained
         captured_base = previous["merge_base"] if previous["capture_mode"] == "branch" else previous["head"]
@@ -327,7 +347,9 @@ def captured_branch_comparison(capture: Mapping[str, Any], *, selection: Capture
 
 
 def generated_change_comparison(capture: Mapping[str, Any], selection: CaptureSelection | None = None) -> str:
-    """Build the full literal comparison for a verified non-baseline capture."""
+    """Build the full literal comparison for a capture with a concrete target."""
+    if capture["capture_mode"] == "baseline" and capture.get("merge_base"):
+        return branch_sides_command(capture["merge_base"], capture["requested_paths"], selection)
     if capture["capture_mode"] == "branch":
         return captured_branch_comparison(capture, selection=selection)
     flags = ["--cached"] if capture["capture_mode"] == "staged" else []

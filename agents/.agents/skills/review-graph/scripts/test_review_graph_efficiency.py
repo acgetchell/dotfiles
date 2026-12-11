@@ -23,7 +23,7 @@ from test_support_review_graph_scheduling import _preflight_request
 def test_wave_projection_serializes_revalidation_alongside_ready_audits() -> None:
     modes = {"R": "revalidation", "A": "audit", "B": "audit"}
     nodes = [{"node_id": key, "mode": mode, "predecessors": []} for key, mode in modes.items()]
-    waves = projected_waves(nodes, 3)
+    waves = projected_waves(iter(nodes), 3)
     assert sorted(waves) == [["A", "B"], ["R"]]
 
 
@@ -129,6 +129,18 @@ def test_source_demand_counts_files_under_symlinked_root_without_following_escap
 def test_wave_projection_rejects_invalid_capacity(limit: Any) -> None:
     with pytest.raises(ValueError, match="positive integer"):
         projected_waves([], limit)
+
+
+def test_wave_projection_rejects_duplicate_node_ids() -> None:
+    node = {"node_id": "A", "mode": "audit", "predecessors": []}
+    with pytest.raises(ValueError, match=r"duplicate node_id.*A"):
+        projected_waves([node, {**node, "mode": "validation"}], 2)
+
+
+@pytest.mark.parametrize("early", [["missing"], ["A", "A"]])
+def test_wave_projection_requires_distinct_existing_early_nodes(early: list[str]) -> None:
+    with pytest.raises(ValueError, match="early_validation"):
+        projected_waves([{"node_id": "A", "mode": "validation", "predecessors": []}], 1, early_validation=early)
 
 
 @pytest.mark.parametrize("defect", ["executable", "empty-executables", "native", "directory", "uninspected"])

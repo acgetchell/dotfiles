@@ -71,6 +71,31 @@ def _assert_write_review_reference(receipt: dict[str, Any], entry: dict[str, Any
     return review
 
 
+def test_audit_publication_requires_one_reconcilable_finding_location(tmp_path: Path) -> None:
+    _lifecycle, dispatches = _worker_input_fixture(tmp_path)
+    entry = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "audit")
+    dispatch = entry["dispatch"]
+    source = dispatch["owned_paths"][0]
+    finding = {
+        "location": f"{source}:1; tool.py:2",
+        "severity": "P2",
+        "summary": "Shared defect",
+        "evidence": "Also affects tool.py:2",
+        "remediation": "Fix both",
+    }
+    payload = {**_compact_audit_payload(entry), "status": "completed", "findings": [finding]}
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    with pytest.raises(ValueError, match="one inspected primary path"):
+        runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
+    assert not Path(entry["worker_payload_path"]).exists()
+    finding["location"] = f"{source}:1"
+    assert runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())["status"] == "published"
+    _content, metadata = runtime.compile_review(
+        {"dispatch": {**dispatch, "before_state": dispatch["source_state"], "after_state": dispatch["source_state"]}, "payload": payload}
+    )
+    assert runtime._historical_finding_paths(metadata["normalized_record"], Path(dispatch["repository_root"])) == [source]
+
+
 def test_worker_publication_rejects_duplicate_execution_facts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     _lifecycle, dispatches = _worker_input_fixture(tmp_path)
     audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "audit")

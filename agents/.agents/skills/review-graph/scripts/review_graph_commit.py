@@ -8,16 +8,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from capture_scope import _run_git, _scope_data, _status, committed_tree_entries
-from review_graph_git import _source_discovery_command, fixed_branch_comparison, metadata_audit_blockers
+from review_graph_git import _source_discovery_command, fixed_branch_comparison, matches_branch_sides, metadata_audit_blockers
 from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_results import parse_json_object, parse_json_value
 from review_graph_reuse import CommitHandoffTransition, source_snapshot
 from review_graph_schema import require_schema_definition
-from review_graph_selection import CaptureSelection, branch_sides_command
 from review_graph_validation import VerifiedValidationRecord
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from review_graph_plan import GraphPlan
     from review_graph_reuse import MetadataTransition
 
@@ -251,13 +252,13 @@ def _unchanged_comparison(target: str, head: str) -> bool:
 
 def comparison_commit(transition: MetadataTransition) -> str:
     """Branch repairs keep their original merge base even as HEAD advances."""
-    return transition.before.merge_base if transition.before.capture_mode == "branch" and transition.before.merge_base is not None else transition.before.head
+    return transition.before.merge_base or transition.before.head
 
 
 def _handoff_comparison(target: str, transition: MetadataTransition) -> bool:
     """Accept branch comparisons only against an immutable captured base SHA."""
     comparison = comparison_commit(transition)
-    if transition.before.capture_mode != "branch":
+    if transition.before.merge_base is None:
         return _unchanged_comparison(target, comparison)
     return fixed_branch_comparison(target, comparison, transition.before.requested_paths)
 
@@ -269,14 +270,10 @@ def pin_independent_rechecks(plan: GraphPlan, transition: CommitHandoffTransitio
     for node in plan.actual_worker_nodes:
         if node.mode == "independent-review" and node.node_id not in preserved:
             target = node.change_target or ""
-            if "--branch-sides" in target and transition.before.capture_mode == "branch":
-                words = literal_command_words(target)
-                selection = CaptureSelection.from_tail(words)
-                paths = transition.before.requested_paths
-                if target == branch_sides_command(comparison_commit(transition), paths, selection) and (selection is None or selection.read() == list(paths)):
-                    # A fresh worker can re-run all three sides at the new HEAD over the original base.
-                    nodes.append(node)
-                    continue
+            if transition.before.merge_base is not None and matches_branch_sides(target, transition.before.merge_base, transition.before.requested_paths):
+                # A fresh worker can re-run all three sides at the new HEAD over the original base.
+                nodes.append(node)
+                continue
             if not _handoff_comparison(target, transition):
                 msg = "commit handoff cannot pin the independent comparison target; replan required"
                 raise ValueError(msg)
@@ -336,7 +333,7 @@ def replacement_native_units(document: dict[str, Any], plan: GraphPlan, lifecycl
     return replace(plan, coalesced_validation_units=tuple(units.values()))
 
 
-def history_files(document: dict[str, Any], sources: dict[str, dict[str, Any]]) -> dict[str, bytes]:
+def history_files(document: dict[str, Any], sources: Mapping[str, dict[str, Any]]) -> dict[str, bytes]:
     """Retain both raw captures and the original lifecycle/journal/dispatch history."""
     result = {name + ".json": canonical_json(document[name]).encode() for name in ("previous_capture", "new_capture", "plan")}
     for field in ("journal_path", "dispatches_path"):

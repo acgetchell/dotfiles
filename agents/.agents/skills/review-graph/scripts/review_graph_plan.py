@@ -24,7 +24,7 @@ from review_graph_control import issue_run_control
 from review_graph_coverage import coverage_reference, reused_dependency_paths, reused_paths
 from review_graph_executor import executor_permissions
 from review_graph_frontmatter import frontmatter_text, parse_frontmatter
-from review_graph_git import covers_captured_worktree, require_complete_change_surface
+from review_graph_git import covers_captured_worktree, matches_branch_sides, require_complete_change_surface
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_COUNT, MAX_NATIVE_IDENTIFIER_LENGTH, SHA256_DIGEST_RE, canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_path_inventory import captured_path_inventory, normalize_repository_path
@@ -5889,6 +5889,7 @@ def _verified_captured_source(
         raise ValueError(msg) from error
     expected_manifest = {
         "base_ref": base_ref,
+        **({"branch": document.get("branch")} if capture_mode == "baseline" and base_ref is not None else {}),
         "capture_mode": capture_mode,
         "captured_scope_paths": list(captured_paths),
         "captured_worktree_fingerprint": document.get("captured_worktree_fingerprint"),
@@ -5921,19 +5922,27 @@ def _verified_captured_source(
 
 
 def _independent_change_surface(decision: RoutingDecision, command: str, capture: Mapping[str, Any], repository_root: Path | None) -> RoutingDecision:
-    """Keep baseline audits exhaustive while requiring the complete concrete repair."""
-    if capture["capture_mode"] != "baseline" or not covers_captured_worktree(command, capture):
+    """Limit the independent review to the complete delivery or repair within a baseline."""
+    if capture["capture_mode"] != "baseline":
+        return decision
+    base = capture.get("merge_base")
+    if base and not matches_branch_sides(command, base, capture["requested_paths"]):
+        msg = "independent delivery comparison differs from the captured merge base and paths"
+        raise ValueError(msg)
+    if not base and not covers_captured_worktree(command, capture):
         return decision
     git = shutil.which("git")
     if git is None or repository_root is None:
-        msg = "independent repair coverage requires Git and a trusted repository_root"
+        msg = "independent review coverage requires Git and a trusted repository_root"
         raise ValueError(msg)
     paths = captured_head_changes(git, repository_root, capture)
+    if base:
+        paths = tuple(sorted(set(paths).union(capture["delivery_change_paths"])))
     if not paths:
-        msg = "independent repair comparison contains no changed or untracked paths"
+        msg = "independent review comparison contains no changed or untracked paths"
         raise ValueError(msg)
     if missing := sorted(set(paths) - set(decision.review_surface)):
-        msg = "independent repair coverage omits changed or untracked paths: " + ", ".join(missing)
+        msg = "independent review coverage omits changed or untracked paths: " + ", ".join(missing)
         raise ValueError(msg)
     return replace(decision, review_surface=paths)
 
@@ -6291,7 +6300,9 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         raise ValueError(msg)
     elif verified_capture is not None:
         if verified_capture["capture_mode"] == "baseline":
-            has_changes = purpose == "repair-verification" and bool(captured_head_changes("git", Path(verified_capture["repository_root"]), verified_capture))
+            has_changes = bool(verified_capture.get("merge_base")) or (
+                purpose == "repair-verification" and bool(captured_head_changes("git", Path(verified_capture["repository_root"]), verified_capture))
+            )
         else:
             has_changes = bool(verified_capture["captured_scope_paths"])
         if has_changes:
@@ -6337,7 +6348,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         if verified_capture is None:
             verified_capture = _verified_captured_source(document, captured_paths, repository_root, captured_path_line_bounds)
         require_complete_change_surface(change_target or "", verified_capture, independent_decision.review_surface)
-        if purpose == "repair-verification":
+        if purpose == "repair-verification" or (verified_capture["capture_mode"] == "baseline" and verified_capture.get("merge_base")):
             independent_decision = _independent_change_surface(independent_decision, change_target or "", verified_capture, repository_root)
             routing_decisions = tuple(independent_decision if item.catalog_id == "repo.independent" else item for item in routing_decisions)
             routing_assessment = validate_routing_ledger(routing_catalog, routing_decisions, consulted_routers=consulted_routers)

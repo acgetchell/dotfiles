@@ -12,9 +12,12 @@ import sys
 import tempfile
 import tomllib
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from skill_validate import validate_skill
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "agents/.agents/skills"
@@ -118,7 +121,7 @@ def uv_pin(path: Path, name: str) -> str:
 
 
 def locked_versions(project: Path, *names: str) -> tuple[str, ...]:
-    """Read one unambiguous version per requested dependency from the repository lock."""
+    """Read one unambiguous version per distribution in request order, using normalized package names."""
     packages = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8")).get("package")
     if not isinstance(packages, list):
         msg = "uv.lock must contain a package list"
@@ -127,8 +130,10 @@ def locked_versions(project: Path, *names: str) -> tuple[str, ...]:
     def pinned_version(name: str) -> str:
         """Require one unambiguous, path-safe version for each helper dependency."""
         versions: set[str] = set()
+        normalized = re.sub(r"[-_.]+", "-", name).lower()
         for package in packages:
-            if isinstance(package, dict) and package.get("name") == name:
+            package_name = package.get("name") if isinstance(package, dict) else None
+            if isinstance(package_name, str) and re.sub(r"[-_.]+", "-", package_name).lower() == normalized:
                 value = package.get("version")
                 if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.!+_-]*", value):
                     raise ValueError(f"uv.lock must pin a valid version of {name}")
@@ -225,7 +230,7 @@ def prepare_helper(directory: Path) -> None:
         staged.rename(directory)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Keep installation, helper preparation, and read-only checking explicit."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("install", "check", "helper-setup"))

@@ -556,14 +556,36 @@ def test_bootstrap_plan_edits_are_local_to_each_field() -> None:
     first, second = plan["validation_requirements"]
     first["captured_paths"].append("b.py")
     first["commands"].clear()
+    first["allowed_artifacts"].append({"path": "output.txt"})
     plan["captured_paths"].clear()
     plan["captured_path_line_bounds"].clear()
     plan["routing_overrides"].append({"reason": "edited"})
 
     assert first["captured_paths"] == ["a.py", "b.py"]
     assert second["captured_paths"] == plan["captured_scope_paths"] == ["a.py"]
+    assert second["allowed_artifacts"] == []
+    assert bootstrap_document(capture, template)["validation_requirements"][0]["allowed_artifacts"] == []
     assert capture == {"captured_scope_paths": ["a.py"], "captured_path_line_bounds": {"a.py": 1}}
     assert template == {"routing_overrides": [], "validation_requirements": [{"commands": ["just ci"]}, {}]}
+
+
+def test_bootstrap_capture_overrides_template_and_defaults_fill_missing_fields() -> None:
+    capture = {"capture_mode": "baseline", "captured_scope_paths": ["current.py"]}
+    template = {
+        "captured_paths": ["stale.py"],
+        "release_readiness": True,
+        "routing_decisions": [],
+        "validation_requirements": [{"captured_paths": ["stale.py"], "required": False}, {}],
+    }
+    plan = bootstrap_document(capture, template)
+    first, second = plan["validation_requirements"]
+
+    assert plan["captured_paths"] == first["captured_paths"] == ["current.py"]
+    assert first["required"] is False
+    assert second["required"] is True
+    assert plan["release_readiness"] is True
+    assert plan["scope_mode"] == "baseline"
+    assert "routing_overrides" not in plan
 
 
 def test_bootstrap_binds_capture_and_validation_fingerprints_without_field_renaming(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

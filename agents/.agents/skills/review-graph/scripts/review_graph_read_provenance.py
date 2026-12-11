@@ -9,7 +9,7 @@ from review_graph_artifact_read import ArtifactRead, bind_artifact_read
 from review_graph_discovery import SourceDiscovery, bind_discovery
 from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes
-from review_graph_reads import ledger_commands, shell_words, source_read_operands
+from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, ledger_commands, shell_words, source_read_operands
 from review_graph_results import parse_json_object, read_json_object
 from review_graph_selection import CaptureSelection
 from review_graph_user_instruction import user_read_identity
@@ -202,7 +202,7 @@ def _packet_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | Non
     if (
         len(words) == 3
         and words[0] == "jq"
-        and words[1] in {"keys", ".budget, (.excerpts | length), (.excerpts[0]|keys)"}
+        and words[1] in {"keys", ".budget, (.excerpts | length), (.excerpts[0]|keys)", PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY}
         and words[2] == packet.get("source_packet_path")
         and file_identity(words[2]) == packet["source_packet_digest"]
     ):

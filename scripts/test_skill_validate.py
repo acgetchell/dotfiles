@@ -30,7 +30,9 @@ def test_import_falls_back_without_libyaml() -> None:
     program = (
         "import sys, yaml\n"
         "if hasattr(yaml, 'CSafeLoader'): del yaml.CSafeLoader\n"
+        "before = sys.path.copy()\n"
         "import skill_validate\n"
+        "assert sys.path == before\n"
         "assert skill_validate.frontmatter_yaml.SAFE_YAML_LOADER is skill_validate.frontmatter_yaml.PythonSkillLoader\n"
         "assert issubclass(skill_validate.frontmatter_yaml.SAFE_YAML_LOADER, yaml.SafeLoader)\n"
         "assert skill_validate.parse_frontmatter('name: example\\ndescription: Example.')[0] == {'name': 'example', 'description': 'Example.'}\n"

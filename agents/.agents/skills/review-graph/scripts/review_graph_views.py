@@ -1,6 +1,7 @@
 """Small worker execution views; canonical provenance stays in immutable sidecars."""
 
 import json
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from typing import Any
 
 from review_graph_integrity import digest_bytes
 from review_graph_isolation import ISOLATION_INSTRUCTIONS
+from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY
 from review_graph_results import parse_json_object
 
 _EXECUTION_FIELDS = (
@@ -81,6 +83,23 @@ def audit_coverage_guidance(context: dict[str, Any] | None) -> str:
     return guidance
 
 
+def _dispatch_read_instructions(dispatch: dict[str, Any]) -> str:
+    """Give workers literal reads of the skill and packet selected for this node."""
+    skill_command = shlex.join(["cat", "--", dispatch["skill_path"]])
+    instructions = (
+        f" Load the dispatched skill by running {skill_command}. This read satisfies skill loading. "
+        "Resolve conditional references relative to this copy and record this exact path when reporting the read. "
+        "A separate catalog lookup is unnecessary."
+    )
+    if packet := dispatch.get("shared_inspection_evidence"):
+        path = packet["source_packet_path"]
+        instructions += (
+            f" For excerpt completeness run {shlex.join(['jq', PACKET_COMPLETENESS_QUERY, path])}. "
+            f"To read the supplied excerpts run {shlex.join(['jq', PACKET_EXCERPTS_QUERY, path])}."
+        )
+    return instructions
+
+
 def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> bytes:
     """Preserve semantic tasks and commands without duplicating compiler identities."""
     dispatch = entry["dispatch"]
@@ -105,7 +124,6 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Publish semantic JSON through publish_command (stdin); the runtime assembles provenance, canonical evidence and receipts. "
             "Record exact text for each actual shell execution in commands_executed, including newlines; prose is not command provenance. "
             "Independent bounded cat/sed/rg reads run together may occupy one newline-separated entry; never split or infer past executions. "
-            "For a supplied packet, use jq 'keys' with its literal source_packet_path. "
             "Exact generated instruction, capture, discovery and publication operations may share newline-separated entries with bounded reads. "
             "Publication may use stdin or '<' with an external file containing exactly this node's submitted payload. "
             "Inspect publication reuse_eligibility diagnostics before acceptance; unknown commands and unbound external reads prevent reuse. "
@@ -117,6 +135,7 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Full provenance and recovery commands are available through canonical_input when needed."
         ),
     }
+    view["instructions"] += _dispatch_read_instructions(dispatch)
     if dispatch.get("artifact_read_command"):
         view["instructions"] += (
             " After the before capture, use source_discovery for path selection. Append an operation and literal path to artifact_read_command: "
@@ -138,6 +157,8 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             view["instructions"] += " " + ISOLATION_INSTRUCTIONS
         view["instructions"] += audit_coverage_guidance(dispatch.get("coverage_reuse"))
         view["instructions"] += (
+            " Give each finding one inspected primary path in location, optionally with a line or range (src/module.py:12-18). "
+            "Put other affected paths in evidence."
             " Put source gaps in scope_limitations, uncertainty in unresolved_uncertainties, platform caveats in requirement-bound validation_limits. "
             "Unavailable checks block readiness independently of source judgments; failed checks reopen their owning contract. "
             "Record exact Git commands with semantic git_dependencies; unknown dependencies remain conservative."

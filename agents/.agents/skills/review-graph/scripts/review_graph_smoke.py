@@ -11,7 +11,7 @@ import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from review_graph_files import require_coordinator_host
 from review_graph_integrity import digest_bytes
@@ -25,6 +25,9 @@ from review_graph_runtime import (
     materialize_dispatches,
     publish_worker_payload_bytes,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 LIMIT = "Scripted protocol smoke only; no model review, repository readiness assessment, live routing, or cluster support claim."
 CONTENT = "pub fn state() -> bool { true }\n"
@@ -272,7 +275,7 @@ def run_smoke(output: Path) -> dict[str, Any]:
     return final
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Run a bounded, offline smoke fixture without changing repository Git state."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New artifact directory")

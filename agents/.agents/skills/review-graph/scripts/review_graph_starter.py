@@ -5,9 +5,9 @@ import json
 import shlex
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from review_graph_git import captured_branch_comparison
+from review_graph_git import generated_change_comparison
 from review_graph_plan import (
     DEFAULT_ROUTING_CATALOG,
     DEFAULT_SKILL_ROOT,
@@ -21,6 +21,9 @@ from review_graph_receipts import artifact_reference
 from review_graph_results import read_json_object
 from review_graph_schema import require_schema, require_schema_definition
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 REFERENCE_ROOT = Path(__file__).resolve().parents[1] / "references"
 STARTER_SCHEMA = REFERENCE_ROOT / "schemas" / "bootstrap-starter.schema.json"
 STARTER_EXAMPLE = REFERENCE_ROOT / "bootstrap-starter-v1.json"
@@ -28,11 +31,9 @@ RELEASE_EXAMPLE = REFERENCE_ROOT / "baseline-release-starter-v1.json"
 RUNTIME_SCHEMA = REFERENCE_ROOT / "schemas" / "runtime-operation-inputs.schema.json"
 
 
-def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[str, Any]:
-    """Expand choices without inferring authorization, environment, or output policy."""
-    require_schema(choices, STARTER_SCHEMA)
+def _starter_mode(capture: dict[str, Any], choices: dict[str, Any]) -> str:
+    """Match the operator's scope and delivery branch to the capture."""
     preset = choices.get("preset", "branch")
-    release = preset == "baseline-release"
     mode = "branch" if preset == "branch" else "baseline"
     if capture.get("capture_mode") != mode or not capture.get("captured_scope_paths"):
         if mode == "baseline":
@@ -43,6 +44,17 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
     if mode == "baseline" and capture.get("requested_paths"):
         msg = f"{preset} requires whole-repository capture; remove --path restrictions and recapture with --mode baseline"
         raise ValueError(msg)
+    if "delivery_branch" in choices and (mode != "baseline" or not capture.get("merge_base") or choices["delivery_branch"] != capture.get("branch")):
+        msg = "delivery_branch requires a baseline capture of that checked-out branch with --base <delivery base>"
+        raise ValueError(msg)
+    return mode
+
+
+def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[str, Any]:
+    """Expand choices without inferring authorization, environment, or output policy."""
+    require_schema(choices, STARTER_SCHEMA)
+    mode = _starter_mode(capture, choices)
+    release = choices.get("preset") == "baseline-release"
     repository = Path(capture["repository_root"])
     root = Path(choices["artifact_root"])
     if not root.is_absolute() or not root.is_dir():
@@ -75,7 +87,8 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
         "consulted_routers": choices["consulted_routers"],
         "instruction_paths": sorted(instructions),
         "execution_profile": choices["execution_profile"],
-        **({"release_readiness": release} if mode == "baseline" else {"change_target": captured_branch_comparison(capture)}),
+        **({"release_readiness": release} if mode == "baseline" else {}),
+        **({"change_target": generated_change_comparison(capture)} if capture.get("merge_base") else {}),
         "routing_overrides": choices.get("routing_overrides", []),
         "captured_path_dispositions": choices.get("captured_path_dispositions", []),
         "review_scope_exclusions": choices.get("review_scope_exclusions", []),
@@ -186,7 +199,7 @@ def prepare_release(capture: dict[str, Any], artifact_root: Path) -> tuple[dict[
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Save reviewable baseline-release operator choices and a bounded discovery view."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("preset", choices=("baseline-release",))

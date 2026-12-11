@@ -15,7 +15,7 @@ import tempfile
 import time
 import tomllib
 import unicodedata
-from collections import Counter
+from collections import ChainMap, Counter
 from contextlib import suppress
 from contextvars import ContextVar
 from copy import deepcopy
@@ -234,7 +234,7 @@ from review_graph_validation_outputs import obligation_identity
 from review_graph_views import audit_coverage_guidance, bind_execution_instructions, execution_view_bytes, materialization_renderer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from review_graph_reuse import ReviewSourceSnapshot
 
@@ -1202,6 +1202,13 @@ def compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  #
     _text_list(payload, "files_inspected", required=status != "blocked" and mode != "synthesis" and not reused_paths(coverage_reuse))
     _text_list(payload, "nearby_contract_owners")
     audit_inputs = _compiled_audit_inputs(dispatch, payload)
+    if mode == "audit" and payload.get("findings"):
+        reads = {**payload, **normalized_read_provenance(audit_inputs), "coverage_reuse": coverage_reuse}
+        root = PurePosixPath(dispatch["repository_root"]) if dispatch.get("repository_root") else None
+        for index, path in enumerate(_historical_finding_paths(reads, root)):
+            if path is None:
+                msg = f"$.findings[{index}].location requires one inspected primary path (e.g. src/module.py:12-18). Put other paths in evidence."
+                raise ValueError(msg)
     scope_body = review_scope_body(payload, mode=mode, audit_inputs=audit_inputs, coverage_reuse=coverage_reuse)
     compact_scope = mode == "audit" and (bool(audit_inputs and audit_inputs.inherited_paths) or len(scope_body.encode()) > MAX_NATIVE_SECTION_BYTES)
     if compact_scope:
@@ -1665,13 +1672,15 @@ def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any
         "validation_requirement_ids": [],
         "worktree_fingerprint": expected[1],
     }
-    output_sections = {
-        **sections,
-        "## Findings": _independent_findings_body(findings, status),
-        "## Routing Handoffs": _handoffs_body(handoffs),
-        "## Review Graph Envelope": envelope,
-        "## Machine Evidence": f"{NATIVE_EVIDENCE_BLOCK_OPEN}{canonical_json(machine_payload)}{NATIVE_EVIDENCE_BLOCK_CLOSE}",
-    }
+    output_sections = ChainMap(
+        {
+            "## Findings": _independent_findings_body(findings, status),
+            "## Routing Handoffs": _handoffs_body(handoffs),
+            "## Review Graph Envelope": envelope,
+            "## Machine Evidence": f"{NATIVE_EVIDENCE_BLOCK_OPEN}{canonical_json(machine_payload)}{NATIVE_EVIDENCE_BLOCK_CLOSE}",
+        },
+        sections,
+    )
     ordered = (*_INDEPENDENT_NATIVE_SECTIONS, "## Review Graph Envelope", "## Machine Evidence")
     content = ("# Repository Independent Review\n\n" + "\n\n".join(f"{section}\n\n{output_sections[section]}" for section in ordered) + "\n").encode()
     evidence = replace(evidence, raw_result_digest=digest_bytes(content))
@@ -4318,7 +4327,7 @@ def _worker_prompt(contract: str, dispatch: dict[str, Any]) -> str:
         else ""
     )
     return (ISOLATION_INSTRUCTIONS + " " if dispatch.get("fresh_context") and dispatch.get("mode") == "audit" else "") + (
-        "Read dispatch.skill_path and the dispatched instruction/reference files before performing this node; "
+        "Load the skill from dispatch.skill_path alone and read the dispatched instruction/reference files before performing this node; "
         "follow the skill's conditional reference requirements. For review nodes, record actual skill/reference reads in nearby_contract_owners. "
         "Routing selection and captured skill digests do not attest that instructions were read. "
         f"Publish the canonical {contract} payload using field names from {schema_text}. "
@@ -5992,9 +6001,9 @@ def _metadata_resume_decisions(
 ) -> list[dict[str, Any]]:
     """Explain both preserved evidence and work awaiting a current-state execution."""
     decisions = []
-    inherited = {context["node_id"]: {"coverage_reuse": context} for context in plan.audit_delta_reviews}
+    records_by_node = ChainMap(records, {context["node_id"]: {"coverage_reuse": context} for context in plan.audit_delta_reviews})
     for node in plan.actual_worker_nodes:
-        trusted = records.get(node.node_id, inherited.get(node.node_id, {}))
+        trusted = records_by_node.get(node.node_id, {})
         reasons = _metadata_node_reasons(node.mode, node.predecessors, trusted, transition)
         record = _record_document(trusted)
         status = lifecycle.get(node.node_id, "pending")
@@ -6385,16 +6394,13 @@ def _prepare_commit_handoff(  # noqa: PLR0913 - the continuation binds the compl
         raise ValueError(msg)
     history.mkdir(parents=True, exist_ok=True)
     retained = []
-    history_sources = dict(sources)
-    for source, _record in _verified_reused_sources(plan, _state(document, "source_state")):
-        key = "reused-" + digest_json(source)[7:23]
-        history_sources[key] = source
+    reused_sources = {"reused-" + digest_json(source)[7:23]: source for source, _record in _verified_reused_sources(plan, _state(document, "source_state"))}
     for name, content in history_files(
         {
             **document,
             "validation_records": {item["node_id"]: item["policy"] for item in proof["preserved_evidence"].values() if item["kind"] == "validation_records"},
         },
-        history_sources,
+        ChainMap(reused_sources, sources),
     ).items():
         path = history / name
         _write_bytes_atomically_once(path, content, mode=0o444)
@@ -6584,7 +6590,7 @@ def _delivery_history_artifact(root: Path, entry: dict[str, Any]) -> tuple[Contr
 
 
 def _delivery_history_record(
-    records: dict[str, EvidenceRecord], decisions: list[dict[str, Any]], sources: dict[str, dict[str, Any]], transition: MetadataTransition
+    records: dict[str, EvidenceRecord], decisions: list[dict[str, Any]], sources: Mapping[str, dict[str, Any]], transition: MetadataTransition
 ) -> dict[str, Any]:
     """Retain the outcomes actually observed before this transition, including negative results."""
     observations = []
@@ -6847,8 +6853,10 @@ def _resume_metadata(document: dict[str, Any], transition: MetadataTransition, *
     sources, records = journal_evidence.sources, journal_evidence.records
     by_node = {_record_document(record)["node_id"]: record for record in records}
     # Exact reuse can supply a record without an executable node or journal event.
-    history_sources = {item.evidence_id: {"artifact_path": item.artifact_path, "metadata_path": item.metadata_path} for item in plan.audit_reuse_transitions}
-    history_sources.update({_record_document(by_node[node_id])["evidence_id"]: source for node_id, source in sources.items()})
+    history_sources = ChainMap(
+        {_record_document(by_node[node_id])["evidence_id"]: source for node_id, source in sources.items()},
+        {item.evidence_id: {"artifact_path": item.artifact_path, "metadata_path": item.metadata_path} for item in plan.audit_reuse_transitions},
+    )
     for context in plan.audit_delta_reviews:
         _verify_delta_context(context, entries[context["node_id"]]["dispatch"])
     _verify_continuation_instructions(plan, entries, transition)
@@ -11205,7 +11213,7 @@ def _usage_repository_root(document: dict[str, Any]) -> Path | None:
     return Path(root) if root else None
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Run one deterministic review-graph compiler operation."""
     args = _argument_parser().parse_args(argv)
     document: object = None

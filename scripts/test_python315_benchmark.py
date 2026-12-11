@@ -28,6 +28,13 @@ def _worker_evidence() -> dict[str, Any]:
     return {"seeded_findings": len(findings), "findings": findings}
 
 
+def test_summary_keeps_the_observations_used_to_compute_its_statistics() -> None:
+    samples = [1.0, 3.0]
+    report = benchmark.summary(samples)
+    samples.clear()
+    assert report == {"samples_seconds": [1.0, 3.0], "median_seconds": 2.0, "mad_seconds": 1.0}
+
+
 def test_source_identity_frames_inventory_and_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(benchmark, "REPOSITORY", tmp_path)
     names = ["a"]

@@ -6,6 +6,10 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPLIER = Path("dependency-sources.toml")
@@ -128,7 +132,7 @@ def sync(root: Path, *, version: str | None = None, check: bool = False) -> None
             print(f"Updated {path.relative_to(root)}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Expose the repository's offline drift check and maintainer update commands."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)

@@ -212,6 +212,14 @@ def stage_receipt(operation: str, output_path: Path, output: dict[str, Any]) -> 
         if key in output:
             receipt[key] = output[key]
     plan = output.get("plan", {})
+    if operation == "bootstrap":
+        independent = next((item for item in plan.get("routing_decisions", []) if item["catalog_id"] == "repo.independent"), None)
+        if independent is not None:
+            receipt["independent_review"] = {
+                "disposition": independent["disposition"],
+                "change_target": output["planning_input"].get("change_target"),
+                "path_count": len(independent["review_surface"]),
+            }
     receipt.update(_validation_reconciliation_receipt(output))
     if plan:
         receipt["dispatch_allowed"] = plan["dispatch_allowed"]

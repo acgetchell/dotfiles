@@ -86,6 +86,15 @@ def mixed_inventory(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     return inventory, second, prefix / "uv/0.13.7/uv"
 
 
+def test_command_receipt_keeps_the_arguments_that_were_executed(checkout: Path, tmp_path: Path) -> None:
+    uv = tmp_path / "bin/uv"
+    arguments = [str(uv), "--version"]
+    results: list[dict[str, object]] = []
+    cloud_profile.execute(arguments, cloud_profile.RepositoryProfile("fixture", checkout), "startup", results, uv=uv)
+    arguments.clear()
+    assert results[0]["argv"] == [str(uv), "--version"]
+
+
 def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pin = "1.99.1"
     (checkout / "rust-toolchain.toml").write_text(

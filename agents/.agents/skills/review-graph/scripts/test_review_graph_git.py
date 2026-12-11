@@ -15,13 +15,14 @@ from review_graph_git import (
     covers_captured_worktree,
     fixed_branch_comparison,
     git_dependency_blockers,
+    matches_branch_sides,
     refresh_comparison_scope,
     require_complete_change_surface,
 )
 from review_graph_integrity import digest_json
 from review_graph_receipts import stage_receipt
 from review_graph_runtime import _load_evidence_source, _metadata_evidence_blockers, compile_review, main, resume_after_external_metadata
-from review_graph_selection import CaptureSelection
+from review_graph_selection import CaptureSelection, branch_sides_command
 from test_support_review_graph import _run_test_git
 from test_support_review_graph_capture import _commit_all, _git, _init_repo
 from test_support_review_graph_evidence import _accept, _discovery_payload, _publish_worker_bytes
@@ -69,6 +70,20 @@ def test_documented_branch_discovery_preserves_index_and_exposes_staged_reversal
     assert "-original\n+edited\n" in inspect("git --no-pager -c diff.autoRefreshIndex=false diff")
     assert inspect("git --no-pager --no-optional-locks status --short").splitlines() == ["M  source.txt", " M unstaged.txt", "?? new.txt"]
     assert inspect("git ls-files --others --exclude-standard") == "new.txt\n"
+
+
+def test_branch_sides_predicate_handles_unverifiable_commands(tmp_path: Path) -> None:
+    base, paths = "a" * 40, ("scope",)
+    assert matches_branch_sides(branch_sides_command(base, paths, None), base, paths)
+    assert not matches_branch_sides("helper --branch-sides '", base, paths)
+    assert not matches_branch_sides(branch_sides_command("HEAD", paths, None), "HEAD", paths)
+    manifest = tmp_path / "capture.json"
+    target = branch_sides_command(base, paths, CaptureSelection(manifest, digest_json(list(paths))))
+    assert not matches_branch_sides(target, base, paths)
+    manifest.write_text(json.dumps({"requested_paths": list(paths)}))
+    assert matches_branch_sides(target, base, paths)
+    manifest.write_text(json.dumps({"requested_paths": ["other"]}))
+    assert not matches_branch_sides(target, base, paths)
 
 
 @pytest.mark.parametrize("restriction", [(), ("group", "other.txt")])

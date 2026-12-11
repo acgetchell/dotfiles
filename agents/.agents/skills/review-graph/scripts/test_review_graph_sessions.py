@@ -35,6 +35,17 @@ from test_support_review_graph_reuse import _audit_request
 from test_support_review_graph_sessions import _cli, _fixture as _starter_fixture
 
 
+def test_retained_script_returns_its_status_without_changing_the_caller(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    freeze_runtime(SKILL_ROOT, tmp_path / "frozen", repository=SKILL_ROOT.parents[2])
+    prefix = ("--reference", str(tmp_path / "frozen/runtime-reference.json"), "--script", "run_timed.py", "--")
+    original = (sys.argv.copy(), sys.path.copy(), sys.dont_write_bytecode)
+    assert session.main((*prefix, "--help")) == 0
+    assert "--receipt" in capfd.readouterr().out
+    assert session.main((*prefix, "--input", str(tmp_path / "missing"), "--receipt", str(tmp_path / "receipt"))) == 2
+    assert "invalid or unreadable launch specification" in capfd.readouterr().err
+    assert (sys.argv, sys.path, sys.dont_write_bytecode) == original
+
+
 def test_runtime_reference_rejects_ambiguous_manifest_path(tmp_path: Path) -> None:
     path = tmp_path / "runtime-reference.json"
     path.write_text('{"path":"/first","path":"/second","digest":"sha256:' + "a" * 64 + '"}')
