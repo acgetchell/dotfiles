@@ -509,13 +509,14 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
     if not paths:
         return {}, []
     python_examples: set[str] = set()
+    pure_baseline = mode == "baseline" and len(revisions) == 1
     git_bounds = []
     for revision in dict.fromkeys(revisions):
         inventory = _run_git(git, repo, ("ls-tree", "-r", "-z", revision))
-        git_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(inventory, staged=False), paths, None if mode == "baseline" else python_examples))
+        git_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(inventory, staged=False), paths, None if pure_baseline else python_examples))
     # A baseline normally measures HEAD and the worktree. A staged addition
     # missing from both can only be inspected in the captured index.
-    index_paths = [path for path in paths if scope_identities[path] == "absent" and path not in git_bounds[0]] if mode == "baseline" else paths
+    index_paths = [path for path in paths if scope_identities[path] == "absent" and path not in git_bounds[0]] if pure_baseline else paths
     if staged_index is not None and index_paths:
         git_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(staged_index, staged=True), index_paths, python_examples))
     bounds: dict[str, int] = {}
@@ -604,19 +605,20 @@ def _worktree_paths(git: str, repo: Path, head: str, pathspecs: Sequence[str]) -
 
 def _scope_members(  # noqa: PLR0913 - the committed sides, selection mode and literal path restriction are independent.
     git: str, repo: Path, mode: CaptureMode, head: str, merge_base: str | None, *, pathspecs: Sequence[str], untracked: Sequence[str]
-) -> list[str]:
-    """Enumerate the complete selection against fixed commits at either end of capture."""
-    if merge_base is not None:
-        paths = _branch_paths(git, repo, head, merge_base, pathspecs)
-    elif mode == "staged":
-        return sorted(set(_diff_paths(repo, pathspecs, base=head, cached=True)))
-    elif mode == "worktree":
+) -> tuple[list[str], list[str]]:
+    """Return the full audit scope and any delivery subset within a baseline capture."""
+    branch_paths = sorted(set(_branch_paths(git, repo, head, merge_base, pathspecs)).union(untracked)) if merge_base is not None else []
+    if mode == "branch":
+        return branch_paths, []
+    if mode == "staged":
+        return sorted(set(_diff_paths(repo, pathspecs, base=head, cached=True))), []
+    if mode == "worktree":
         paths = _diff_paths(repo, pathspecs, base=head)
     else:
         paths = _decode_zlist(_run_git(git, repo, _with_paths(("ls-files", "-z"), pathspecs)))
         # Staged deletions disappear from ls-files but remain part of a repair.
         paths.extend(_decode_zlist(_run_git(git, repo, _with_paths(("ls-tree", "--name-only", "-r", "-z", head), pathspecs))))
-    return sorted(set(paths).union(untracked))
+    return sorted(set(paths).union(untracked, branch_paths)), branch_paths
 
 
 def _verify_snapshot_paths(scope: dict[str, str], worktree: dict[str, str], repository: dict[str, str]) -> None:
@@ -628,14 +630,14 @@ def _verify_snapshot_paths(scope: dict[str, str], worktree: dict[str, str], repo
 
 
 def _capture_mode(value: str, base: str | None) -> CaptureMode:
-    """Parse the capture mode and reject a base outside branch mode."""
+    """Parse the capture mode and validate whether it supports a comparison base."""
     try:
         mode = CaptureMode(value)
     except ValueError as error:
         message = f"unsupported capture mode: {value}"
         raise RuntimeError(message) from error
-    if base is not None and mode is not CaptureMode.BRANCH:
-        message = "--base is valid only with --mode branch"
+    if base is not None and mode not in {CaptureMode.BRANCH, CaptureMode.BASELINE}:
+        message = "--base is valid only with --mode branch or --mode baseline"
         raise RuntimeError(message)
     return mode
 
@@ -653,10 +655,15 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     merge_base: str | None = None
     initial_index = _run_git(git, repo, ("ls-files", "--stage", "-z"))
 
-    if mode == "branch":
+    if mode == "branch" or base is not None:
+        if base is not None and (not base or base.startswith("-")):
+            message = "--base requires a Git revision"
+            raise ValueError(message)
         base_ref = _resolve_base(git, repo, base)
         merge_base = _decode(_run_git(git, repo, ("merge-base", head, base_ref)))
-    captured_scope_paths = _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=selected_untracked)
+        if mode == "baseline":
+            base_ref = merge_base  # Recaptures and repair epochs use this same delivery boundary.
+    captured_scope_paths, delivery_paths = _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=selected_untracked)
     scope_identities: dict[str, str] = {}
     scope_identity = (("head", head.encode()), ("mode", mode.encode()), ("base-ref", (base_ref or "").encode()), ("merge-base", (merge_base or "").encode()))
     if mode == "staged":
@@ -687,7 +694,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     )
     _verify_index(initial_index, index_entries)
     _verify_snapshot_paths(scope_identities, worktree_identities, repository_path_fingerprints)
-    if _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=worktree_untracked) != captured_scope_paths:
+    if _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=worktree_untracked) != (captured_scope_paths, delivery_paths):
         message = "staged index changed during scope capture" if mode == "staged" else "scope path membership changed during capture"
         raise RuntimeError(message)
     identity, paths, fingerprint = (
@@ -709,6 +716,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         "base_ref": base_ref,
         "branch": branch or None,
         "capture_mode": mode,
+        **({"delivery_change_paths": delivery_paths} if mode == "baseline" and merge_base is not None else {}),
         "captured_path_line_bounds": captured_path_line_bounds,
         **({"captured_python_example_paths": python_examples} if python_examples else {}),
         "captured_scope_paths": captured_scope_paths,
@@ -805,7 +813,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=".", help="Path inside the Git repository")
     parser.add_argument("--mode", choices=tuple(CaptureMode), default=CaptureMode.BRANCH, help="Review scope to fingerprint")
-    parser.add_argument("--base", help="Explicit base ref for branch mode")
+    parser.add_argument("--base", help="Comparison base for a branch review or an optional delivery comparison within a baseline")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--path", action="append", default=[], help="Repository-relative or absolute path boundary; repeat for multiple paths")
     selection.add_argument("--paths-from-capture", type=Path, help="Original capture containing a retained list of requested paths")

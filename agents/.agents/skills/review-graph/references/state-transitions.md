@@ -547,14 +547,15 @@ Reconciliation is explicit and defaults to rechecking uncertain evidence:
   complete path identities remain unchanged. Moving refs remain uncertain.
 - To retain an independent review, provide an `independent_reviews` entry keyed
   by node ID with its original `change_target`, immutable `comparison_commit`
-  (the captured pre-commit HEAD for baseline/worktree or the original merge base
-  SHA for branch scope), and `reason`. Supported comparison targets are
+  (the original merge base when supplied, otherwise the captured pre-commit
+  HEAD), and `reason`. Supported comparison targets are
   plain local worktree diffs naming `HEAD` or its explicit SHA; branch scope
   requires the fixed merge base SHA with an unchanged captured path scope.
   Staged comparisons and unresolved moving refs require a fresh review. The
   original target remains attributed to its original evidence.
-  Fresh independent reviews use the captured pre-commit SHA for baseline/worktree
-  scope and the original merge base SHA for branch scope. They must not compare
+  Fresh independent reviews use the original merge base SHA for branch scope
+  and baselines with a delivery comparison. Other baselines and worktree
+  scopes use the captured pre-commit SHA. They must not compare
   against the new `HEAD` and silently inspect an empty diff. An unprovable
   comparison target requires replanning.
 - Local validation reuse is derived from verified version 4 records and the

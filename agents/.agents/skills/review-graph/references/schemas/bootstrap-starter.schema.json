@@ -14,6 +14,7 @@
   ],
   "properties": {
     "preset": {"enum": ["branch", "baseline", "baseline-release"], "default": "branch"},
+    "delivery_branch": {"type": "string", "minLength": 1, "description": "Expected checked-out delivery branch for a whole-repository baseline captured with --base."},
     "schema_version": {"const": 1, "type": "integer"},
     "authorization": {"enum": ["review-only", "review-and-fix"]},
     "consulted_routers": {"$ref": "#/$defs/stringArray"},

@@ -15,11 +15,18 @@ from review_graph_handoffs import audit_observations
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, plan_from_document
 from review_graph_read_provenance import _capture_output
 from review_graph_reuse import source_snapshot
-from review_graph_runtime import main as runtime_main, materialize_dispatches, publish_worker_payload_bytes, resume_after_external_metadata
+from review_graph_runtime import (
+    advance_after_mutation,
+    main as runtime_main,
+    materialize_dispatches,
+    publish_worker_payload_bytes,
+    resume_after_external_metadata,
+)
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
 from review_graph_starter import STARTER_EXAMPLE, STARTER_SCHEMA, starter_template
 from test_support_review_graph import _run_test_git
 from test_support_review_graph_evidence import _accept, _compact_audit_payload
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_sessions import _fixture, _invoke
 
 
@@ -58,6 +65,64 @@ def test_whole_repository_routine_starter(tmp_path: Path) -> None:
     assert template["release_readiness"] is False
     assert "change_target" not in template
     assert bootstrap_document(capture, template)["capture_mode"] == "baseline"
+
+
+@pytest.mark.parametrize("delivery", [False, True])
+def test_whole_repository_bootstrap_reports_and_retains_delivery_scope(tmp_path: Path, capsys: pytest.CaptureFixture[str], *, delivery: bool) -> None:
+    git, repo, template, initial = _baseline_planning_inputs(tmp_path)
+    _run_test_git(git, "-C", str(repo), "branch", "delivery-base")
+    _run_test_git(git, "-C", str(repo), "switch", "-c", "delivery")
+    (repo / "state.rs").write_text("fn delivered() {}\n")
+    _run_test_git(git, "-C", str(repo), "commit", "-am", "Delivery")
+    capture = _scope_data(git, repo, "baseline", "delivery-base" if delivery else None, ())
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    choices = json.loads(STARTER_EXAMPLE.read_bytes())
+    choices.update(
+        preset="baseline",
+        artifact_root=str(validation),
+        ignored_outputs=[],
+        instruction_paths=[],
+        command_policy={"disposition": "allowed", "reason": "Local fixture"},
+        execution_prerequisites={"executables": ["env"], "native_available": True, "reason": "Local fixture"},
+        **{key: template[key] for key in ("consulted_routers", "routing_overrides", "captured_path_dispositions")},
+    )
+    if delivery:
+        choices["delivery_branch"] = "delivery"
+    status, path = _invoke(tmp_path, capture, choices)
+    receipt = json.loads(capsys.readouterr().out)
+    assert status == 0, receipt
+    bundle = json.loads(path.read_bytes())
+    assert bundle["planning_input"]["captured_scope_paths"] == initial["captured_scope_paths"]
+    if not delivery:
+        assert receipt["independent_review"] == {"disposition": "not-applicable", "change_target": None, "path_count": 0}
+        return
+    target = bundle["planning_input"]["change_target"]
+    assert starter_template(capture, choices)["change_target"] == target
+    assert initial["head"] in shlex.split(target)
+    assert receipt["independent_review"] == {"disposition": "selected", "change_target": target, "path_count": 1}
+    assert next(node["coverage"] for node in bundle["plan"]["actual_worker_nodes"] if node["mode"] == "independent-review") == ["state.rs"]
+    with pytest.raises(ValueError, match="delivery_branch"):
+        starter_template(capture, {**choices, "delivery_branch": "other"})
+    _run_test_git(git, "-C", str(repo), "branch", "-f", "delivery-base", "HEAD")
+    (repo / "tool.py").write_text("value = 2\n")
+    result = advance_after_mutation(
+        {
+            **bundle["lifecycle_input"],
+            "authorization_before": "review-only",
+            "authorization_after": "review-and-fix",
+            "artifact_store": str(tmp_path / "repairs"),
+            "changed_paths": ["tool.py"],
+            "repair_epoch": 1,
+            "planning_template": bundle["planning_input"],
+            "previous_capture": capture,
+            "new_capture": _scope_data(git, repo, "baseline", str(capture["base_ref"]), ()),
+            "state_verification_command": bundle["materialization_input"]["state_verification_command"],
+        }
+    )
+    independent = next(node for node in result["new_plan"]["actual_worker_nodes"] if node["mode"] == "independent-review")
+    assert independent["change_target"] == target
+    assert independent["coverage"] == ("state.rs", "tool.py")
 
 
 def test_worker_recaptures_literal_dash_prefixed_paths(tmp_path: Path) -> None:

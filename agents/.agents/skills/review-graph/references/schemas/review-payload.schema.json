@@ -359,7 +359,7 @@
         "additionalProperties": false,
         "properties": {
           "evidence": {"type": "string"},
-          "location": {"type": "string"},
+          "location": {"type": "string", "description": "Use one inspected primary path, optionally followed by a line or range, such as src/module.py:12-18. Put additional affected paths in evidence."},
           "remediation": {"type": "string"},
           "severity": {"enum": ["P0", "P1", "P2", "P3"]},
           "summary": {"type": "string"}

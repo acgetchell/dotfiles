@@ -18,11 +18,13 @@ from typing import TYPE_CHECKING, Any, Final, Literal, ReadOnly, TypedDict
 from research_repo_tools.evidence import fingerprint_files
 from research_repo_tools.selection import select_files
 
+from review_graph_imports import review_graph_imports
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agents/.agents/skills/review-graph/scripts"))
-from review_graph_results import parse_json_object
+with review_graph_imports():
+    from review_graph_results import parse_json_object
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SEED_SUMMARIES = frozenset(f"Seeded regression {index}" for index in range(4))
@@ -92,6 +94,7 @@ def seeded_findings_identity(raw: object) -> str:
     return json.dumps(raw, sort_keys=True, allow_nan=False, separators=(",", ":"))
 
 
+@review_graph_imports()
 def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     """Prepare outside timing, then measure cold and warm real domain operations."""
     if scale < 1:
@@ -161,10 +164,11 @@ def _median_and_mad(samples: list[float]) -> tuple[float, float]:
     return median, _median(abs(sample - median) for sample in samples)
 
 
-def summary(samples: list[float]) -> dict[str, object]:
-    """Retain raw samples plus median and robust dispersion."""
-    median, mad = _median_and_mad(samples)
-    return {"samples_seconds": samples, "median_seconds": median, "mad_seconds": mad}
+def summary(samples: Iterable[float]) -> dict[str, object]:
+    """Snapshot the samples and report their median and median absolute deviation."""
+    observations = list(samples)
+    median, mad = _median_and_mad(observations)
+    return {"samples_seconds": observations, "median_seconds": median, "mad_seconds": mad}
 
 
 def trial_metrics(trial: Mapping[str, object]) -> TrialMeasurements:
@@ -195,7 +199,7 @@ def _positive_durations(raw: object) -> tuple[float, ...]:
     return values
 
 
-def paired_effects(off: list[dict[str, Any]], on: list[dict[str, Any]]) -> dict[str, object]:
+def paired_effects(off: Iterable[Mapping[str, object]], on: Iterable[Mapping[str, object]]) -> dict[str, object]:
     """Compare JIT-on and JIT-off trials paired by position.
 
     Return on-minus-off differences in seconds and on/off ratios for each metric.

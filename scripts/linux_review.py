@@ -15,10 +15,13 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from profile_rust import pinned_rust_version
 from skills_install import inspect_links, link_skills, locked_versions, uv_pin
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SKILLS = REPOSITORY / "agents/.agents/skills"
@@ -365,16 +368,23 @@ def probe() -> ProbeResult:
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Keep provisioning, offline checks, protocol smoke, and live authentication separate."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("setup", "check", "smoke", "probe"))
-    args = parser.parse_args(argv)
+def _configure_tools() -> None:
+    """Prefer the pinned tools and disable implicit Rust installs for the process."""
     os.environ["RUSTUP_AUTO_INSTALL"] = "0"
     # uv prepends the Python environment, whose transitive tools can shadow our pins.
     if prefix := os.environ.get("DOTFILES_REVIEW_PREFIX", ""):
         existing_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = str(Path(prefix) / "bin") + (os.pathsep + existing_path if existing_path else "")
+        binaries = str(Path(prefix) / "bin")
+        if existing_path.partition(os.pathsep)[0] != binaries:
+            os.environ["PATH"] = binaries + (os.pathsep + existing_path if existing_path else "")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Configure the process for pinned tools without Rust auto-install, then run the selected mode."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("setup", "check", "smoke", "probe"))
+    args = parser.parse_args(argv)
+    _configure_tools()
     root = Path(os.environ.get("DOTFILES_REVIEW_ARTIFACTS", REPOSITORY / "target/linux-review")).resolve()
     root.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix=f"{args.mode}-", dir=root))

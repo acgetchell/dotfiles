@@ -313,6 +313,8 @@ def test_missing_path_does_not_add_current_directory(tmp_path: Path, monkeypatch
     assert linux_review.main(["check"]) == 2
     assert os.environ["PATH"] == str(prefix / "bin")
     assert shutil.which("untrusted-tool") is None
+    assert linux_review.main(["check"]) == 2
+    assert os.environ["PATH"] == str(prefix / "bin")
 
 
 @pytest.mark.parametrize("caller_limit_kib", [None, 32768])

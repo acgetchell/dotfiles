@@ -319,22 +319,36 @@ class _ResolvedDoi(_DoiReport):
 type DoiResult = _ResolutionFailure | _ResolvedDoi
 
 
+def _positive_timeout(value: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
+        msg = f"timeout must be a positive finite number, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _unit_interval(value: float) -> float:
+    if isinstance(value, bool) or not 0.0 <= value <= 1.0:
+        msg = f"threshold must be a finite value in [0, 1], got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
 def parse_positive_timeout(raw: str) -> float:
     """Parse a positive finite request timeout."""
     value = float(raw)
-    if not math.isfinite(value) or value <= 0.0:
-        msg = f"timeout must be a positive finite number, got {raw!r}"
-        raise argparse.ArgumentTypeError(msg)
-    return value
+    try:
+        return _positive_timeout(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def parse_unit_interval(raw: str) -> float:
     """Parse a finite threshold in the closed unit interval."""
     value = float(raw)
-    if not math.isfinite(value) or value < 0.0 or value > 1.0:
-        msg = f"threshold must be a finite value in [0, 1], got {raw!r}"
-        raise argparse.ArgumentTypeError(msg)
-    return value
+    try:
+        return _unit_interval(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def extract_entries(markdown: str) -> list[DoiEntry]:
@@ -361,6 +375,7 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
 
 def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:
     """Fetch a CSL JSON object from doi.org using a socket timeout in seconds."""
+    _positive_timeout(timeout)
     request = urllib.request.Request(
         f"https://doi.org/{quote(doi.name, safe='/', errors='surrogateescape')}",
         headers={"Accept": "application/vnd.citationstyles.csl+json", "User-Agent": "scientific-citation-audit/1.0"},
@@ -491,7 +506,16 @@ def validate_entry(
     *,
     citation: SoftwareCitation | None = None,
 ) -> DoiResult:
-    """Validate one DOI and compare metadata with the bibliography entry."""
+    """Audit one entry. Invalid timeouts or title thresholds raise ValueError before fetching."""
+    _positive_timeout(timeout)
+    _unit_interval(min_title_score)
+    return _audit_entry(entry, timeout, min_title_score, fetcher, citation)
+
+
+def _audit_entry(
+    entry: DoiEntry, timeout: float, min_title_score: float, fetcher: Callable[[Doi, float], dict[str, Any]], citation: SoftwareCitation | None
+) -> DoiResult:
+    """Include any disagreement between a DOI link and its label in the result."""
     result = _validate_destination(entry, timeout, min_title_score, fetcher, citation)
     if not entry.label_conflicts:
         return result
@@ -625,7 +649,10 @@ def validate_entries(
     By default, resolve metadata at doi.org with a request timeout in seconds.
     Reuse a fetcher's returned metadata for the same DOI spelling within this
     call. A fetch that raises leaves the next occurrence free to try again.
+    Invalid timeouts or title thresholds raise ValueError before consuming entries.
     """
+    _positive_timeout(timeout)
+    _unit_interval(min_title_score)
     cache: dict[str, dict[str, Any]] = {}
 
     def cached_fetcher(doi: Doi, request_timeout: float) -> dict[str, Any]:
@@ -634,7 +661,7 @@ def validate_entries(
             cache[doi.value] = fetcher(doi, request_timeout)
         return cache[doi.value]
 
-    return [validate_entry(entry, timeout, min_title_score, cached_fetcher, citation=citation) for entry in entries]
+    return [_audit_entry(entry, timeout, min_title_score, cached_fetcher, citation) for entry in entries]
 
 
 def print_text_report(results: Sequence[DoiResult]) -> None:
@@ -661,7 +688,7 @@ def json_report(markdown: Path, content: bytes, citation: SoftwareCitation | Non
     return {
         "format": "doi-report-v2",
         "captures": {key: base64.b64encode(data).decode("ascii") for key, data in inputs.items()},
-        "results": [{**result.to_json_object(), "source": source} for result in results],
+        "results": [{**result.to_json_object(), "source": source.copy()} for result in results],
     }
 
 

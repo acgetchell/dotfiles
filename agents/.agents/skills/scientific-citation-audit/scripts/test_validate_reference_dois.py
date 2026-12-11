@@ -785,6 +785,31 @@ def test_bare_link_retains_a_contradictory_resolver_identity() -> None:
     assert result.mismatched_fields == ("doi",)
 
 
+@pytest.mark.parametrize(
+    ("timeout", "score", "field"),
+    [(0, 1, "timeout"), (float("inf"), 0, "timeout"), (1, float("nan"), "threshold"), (1, -0.1, "threshold"), (1, 1.1, "threshold")],
+)
+def test_audit_rejects_invalid_options_before_input_or_resolution(timeout: float, score: float, field: str) -> None:
+    entry = MODULE.extract_entries("DOI: https://doi.org/10.1234/test")[0]
+    entries = iter([entry])
+    with pytest.raises(ValueError, match=field):
+        MODULE.validate_entries(entries, timeout, score, lambda *_: pytest.fail("unexpected DOI request"))
+    assert next(entries) is entry
+    with pytest.raises(ValueError, match=field):
+        MODULE.validate_entry(entry, timeout, score, lambda *_: pytest.fail("unexpected DOI request"))
+
+
+def test_report_occurrences_own_their_source_metadata(tmp_path: Path) -> None:
+    entry = MODULE.extract_entries("DOI: https://doi.org/10.1234/test")[0]
+    rows = MODULE.validate_entries([entry, entry], 1.0, 0.45, lambda *_: metadata("Project"))
+    report = MODULE.json_report(tmp_path / "refs.md", b"references", None, rows)
+    results = report["results"]
+    assert isinstance(results, list)
+    first, second = results
+    first["source"]["path"] = "changed"
+    assert second["source"]["path"] == str(tmp_path.resolve() / "refs.md")
+
+
 def test_truncated_response_fails_one_occurrence_and_allows_a_retry() -> None:
     entries = [
         MODULE.DoiEntry(MODULE.Doi.parse(doi), line, "Shewchuk. (1997). Robust predicates.")

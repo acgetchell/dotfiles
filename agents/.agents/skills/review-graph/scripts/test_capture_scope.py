@@ -106,6 +106,28 @@ def test_capture_ignores_diff_drivers_that_hide_source_changes(tmp_path: Path, m
     assert (repo / ".git/index").read_bytes() == index
 
 
+def test_baseline_delivery_includes_removed_staged_and_untracked_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "unchanged.txt").write_text("stable\n")
+    removed = repo / "removed.txt"
+    removed.write_text("first\nsecond\n")
+    _commit_all(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    removed.unlink()
+    _commit_all(repo)
+    staged = repo / "staged.md"
+    staged.write_text("```python\nvalue = 1\n```\n")
+    _git(repo, "add", staged.name)
+    staged.unlink()
+    (repo / "new.txt").write_text("new\n")
+
+    capture = _capture(repo, "baseline", "--base", base)
+    assert capture["delivery_change_paths"] == ["new.txt", "removed.txt", "staged.md"]
+    assert capture["captured_path_line_bounds"] == {"unchanged.txt": 1, "new.txt": 1, "removed.txt": 2, "staged.md": 3}
+    assert capture["captured_python_example_paths"] == ["staged.md"]
+
+
 def test_selection_capture_preserves_union_across_staging_and_detects_ignore_changes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
@@ -503,7 +525,7 @@ def test_capture_detects_changes_after_final_membership_queries(tmp_path: Path, 
     select = capture_scope._scope_members
     calls = 0
 
-    def change_selection(*args: Any, **kwargs: Any) -> list[str]:
+    def change_selection(*args: Any, **kwargs: Any) -> tuple[list[str], list[str]]:
         nonlocal calls
         paths = select(*args, **kwargs)
         calls += 1

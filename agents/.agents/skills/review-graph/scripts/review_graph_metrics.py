@@ -6,15 +6,25 @@ from typing import TYPE_CHECKING, Any
 from review_graph_scheduling import PARALLEL_MODES
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
 
-def projected_waves(nodes: list[dict[str, Any]], concurrent_worker_limit: int, *, early_validation: tuple[str, ...] = ()) -> list[list[str]]:
+def projected_waves(nodes: Iterable[Mapping[str, Any]], concurrent_worker_limit: int, *, early_validation: Sequence[str] = ()) -> list[list[str]]:
     """Schedule unit-duration waves without dropping dependencies or serial validators."""
     if isinstance(concurrent_worker_limit, bool) or not isinstance(concurrent_worker_limit, int) or concurrent_worker_limit < 1:
         msg = "concurrent_worker_limit must be a positive integer"
         raise ValueError(msg)
-    remaining = {node["node_id"]: node for node in nodes}
+    remaining = {}
+    for node in nodes:
+        node_id = node["node_id"]
+        if node_id in remaining:
+            msg = f"duplicate node_id in wave projection: {node_id}"
+            raise ValueError(msg)
+        remaining[node_id] = node
+    if len(set(early_validation)) != len(early_validation) or set(early_validation).difference(remaining):
+        msg = "early_validation must contain distinct node IDs present in the projection"
+        raise ValueError(msg)
     completed: set[str] = set()
     waves: list[list[str]] = []
     while remaining:
@@ -36,15 +46,15 @@ def projected_waves(nodes: list[dict[str, Any]], concurrent_worker_limit: int, *
     return waves
 
 
-def source_demand(nodes: list[dict[str, Any]], repository_root: Path) -> dict[str, Any]:
+def source_demand(nodes: Iterable[Mapping[str, Any]], repository_root: Path) -> dict[str, Any]:
     """Count planned audit/independent reads; never describe them as observed reads."""
     repository_root = repository_root.resolve()
     counts = Counter(path for node in nodes if node["mode"] in {"audit", "independent-review"} for path in node["coverage"])
     sizes: dict[str, int] = {}
     unavailable: list[str] = []
     for path in counts:
-        candidate = (repository_root / path).resolve()
         try:
+            candidate = (repository_root / path).resolve()
             if not candidate.is_relative_to(repository_root) or not candidate.is_file():
                 unavailable.append(path)
                 continue

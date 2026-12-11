@@ -45,6 +45,12 @@ boundaries, including files with exceptionally long lines. Read all chunks;
 increase the tool output budget or use a smaller direct read if output truncates.
 Read the dispatched skill and applicable references as well.
 
+When launching a worker, pass the execution view and its literal `skill_path`.
+The view supplies a quoted `cat --` command for the frozen skill. Reading it
+fulfills skill loading even when the client catalog also lists that skill.
+Resolve relative references from the frozen directory and record the paths
+actually read. An extra read of an installed copy has its own provenance.
+
 After compaction, lost guidance, or creation of a fresh worker, reload every
 required file before continuing. A saved manifest, receipt, digest, previous
 worker's declaration, or summary does not establish current model availability

@@ -378,11 +378,12 @@ def test_packet_queries_require_the_original_dispatch_owned_input(tmp_path: Path
         "repository_root": str(tmp_path / "repo"),
         "shared_inspection_evidence": {"source_packet_path": str(packet), "source_packet_digest": digest_bytes(packet.read_bytes())},
     }
-    for path, query in ((other, "keys"), (packet, "input"), (packet, 'include "external"; keys')):
+    for path, query in ((other, "keys"), (other, ".excerpts[] | {path, complete}"), (packet, "input"), (packet, 'include "external"; keys')):
         command = shlex.join(["jq", query, str(path)])
         assert not bind_runtime_reads(dispatch, {"commands_executed": [command]}).commands
     packet.write_bytes(b"{}")
-    assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(["jq", "keys", str(packet)])]}).commands
+    for query in ("keys", ".excerpts[] | {path, complete}", ".excerpts[]"):
+        assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(["jq", query, str(packet)])]}).commands
 
 
 def test_staged_archive_cli_and_replay_read_only_the_captured_index(tmp_path: Path) -> None:

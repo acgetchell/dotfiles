@@ -19,7 +19,7 @@ from review_graph_files import UnsupportedCoordinatorHostError, locked_file
 from review_graph_integrity import digest_json
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from typing import TextIO
 
 
@@ -502,7 +502,7 @@ def _read_usage(path: Path) -> _Measurements:
         raise AccountingInputError(msg) from error
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Expose accounting for routing, specialists, validation, synthesis, and proof stages."""
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)

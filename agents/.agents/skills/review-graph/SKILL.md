@@ -32,14 +32,13 @@ instructions/references, and lazy schema/provenance access. Coordinator executio
 ## Capture And Authorization
 
 - Honor repository instructions, scope, base and exclusions. Default to branch.
-  When the repository itself is the review target (“review this repo”), capture
-  baseline. Enable release readiness when requested. Report bootstrap
-  `review_scope` before dispatch and specialist source coverage and scope at delivery.
+  “Review this repo” selects baseline. For a delivery branch add `--base <PR-base>`.
+  Report `review_scope` and `independent_review` before dispatch, specialist
+  coverage and scope at delivery. Enable release readiness when requested.
 - Run `capture_scope.py` before routing and after each authorized repair batch.
-- Bootstrap capture and template with
-  `review_graph_bootstrap.py`; follow its compact receipt and `next_command`.
+- Bootstrap with `review_graph_bootstrap.py` and follow its receipt's `next_command`.
   Starters: [branch just ci](references/bootstrap-starter.md), [baseline-release](references/baseline-release.md).
-  Keep full proof artifacts on disk; use `--full-output` only for diagnosis.
+  Reserve `--full-output` for diagnosis.
 - Fix only when authorized and never mutate Git state.
 - Keep all proof artifacts outside the reviewed repository.
 
@@ -69,7 +68,7 @@ requested. Freeze ordinary routing first; preserve its decisions and proof gates
 
 ## Execute Review Nodes
 
-Dispatch selected leaves with exact skills and owned paths. Workers publish
+Dispatch leaves with their frozen `dispatch.skill_path` and owned paths. Workers publish
 `ReviewPayload` audits or `SynthesisPayload` syntheses through dispatch-bound
 commands. The runtime validates, binds approval retries, and atomically persists
 their bytes. Return publication receipts; `compile-node` reads persisted payloads.

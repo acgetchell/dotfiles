@@ -23,7 +23,7 @@ from profile_rust import RustToolchain, checkout_toolchain
 from skills_install import SELECTORS, review_prefix, uv_pin
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Sequence
     from types import FrameType
     from typing import NoReturn
 
@@ -222,13 +222,14 @@ def environment_lock(environment: Path) -> Generator[None]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], *, uv: Path) -> bytes:
+def execute(argv: Sequence[str], profile: RepositoryProfile, mode: Mode, results: list[dict[str, object]], *, uv: Path) -> bytes:
     """Retain command outcomes without leaking child output or credentials into receipts."""
     if os.name != "posix":
         msg = "Cloud lifecycle requires macOS or Linux"
         raise ValueError(msg)
+    arguments = list(argv)
     with subprocess.Popen(  # noqa: S603 - fixed uv operations or explicitly selected repository recipes.
-        argv,
+        arguments,
         cwd=profile.path,
         env=environment_for(profile, uv, offline=mode != "provision"),
         stdout=subprocess.PIPE,
@@ -242,10 +243,15 @@ def execute(argv: list[str], profile: RepositoryProfile, mode: Mode, results: li
             with suppress(ProcessLookupError):
                 os.killpg(child.pid, signal.SIGKILL)
             child.communicate()
-            results.append({"argv": argv, "exit_code": child.returncode, "interrupted": True})
+            results.append({"argv": arguments, "exit_code": child.returncode, "interrupted": True})
             raise
     results.append(
-        {"argv": argv, "exit_code": child.returncode, "stdout_sha256": hashlib.sha256(stdout).hexdigest(), "stderr_sha256": hashlib.sha256(stderr).hexdigest()}
+        {
+            "argv": arguments,
+            "exit_code": child.returncode,
+            "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+            "stderr_sha256": hashlib.sha256(stderr).hexdigest(),
+        }
     )
     if child.returncode:
         diagnostic = stderr.decode("utf-8", errors="replace").casefold()
@@ -424,7 +430,7 @@ def cancel_lifecycle(signum: int, _frame: FrameType | None) -> NoReturn:
     raise SystemExit(128 + signum)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Run the selected profile mode and attempt to write a private receipt even on failure or interruption.
 
     Report receipt directory creation and write failures on stderr.

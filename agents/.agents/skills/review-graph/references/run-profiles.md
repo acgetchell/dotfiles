@@ -48,6 +48,16 @@ use `"preset": "baseline"` in the starter config with `--delivery-profile routin
 For a change or PR, use branch mode and its comparison base. The bootstrap
 receipt reports the selected paths and source files outside that scope.
 
+To audit the whole repository and independently review a delivery branch, check
+out that branch, capture with `--mode baseline --base origin/main` (substitute
+the PR's base), and set `"preset": "baseline"` and
+`"delivery_branch": "feature/example"` in the starter config. The branch name
+must match the capture. The baseline includes the repository and paths removed
+since the merge base. The independent worker receives the committed, staged,
+working-tree and untracked changes. Repair recaptures use the merge-base commit
+in the emitted capture command. Check `independent_review.disposition`,
+`change_target` and `path_count` in the bootstrap receipt before dispatch.
+
 Bootstrap records `--delivery-profile routine` by default. Keep exhaustive
 applicable specialist/scientific coverage and the existing bounded repair
 budget. In review-and-fix work, complete initial specialists, batch authorized

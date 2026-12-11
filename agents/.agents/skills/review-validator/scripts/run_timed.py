@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, assert_never
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import TextIO
 
 
@@ -149,7 +150,7 @@ def execute(launch: Launch, stream: TextIO) -> int:
     return status
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Create a new private JSONL receipt and run one command.
 
     Return 74 on receipt I/O failure. Inspect the receipt before retrying because

@@ -5,7 +5,10 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 def classify_failure(log: bytes, *, tool: str, platform: str, sandbox: str, exit_code: int) -> dict[str, Any]:
@@ -38,7 +41,7 @@ def classify_failure(log: bytes, *, tool: str, platform: str, sandbox: str, exit
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Print a diagnostic receipt for an existing log; never launch a retry."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path, required=True)

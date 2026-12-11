@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import re
-import runpy
+import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
@@ -18,7 +18,7 @@ from review_graph_files import require_coordinator_host
 from review_graph_results import parse_json_object, read_json_object
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
 _MANIFEST = "runtime-manifest.json"
 BINDING_FILE = "user-instruction.json"
@@ -385,7 +385,13 @@ def _check_retained_instruction(destination: Path, proposed: Path | None) -> Non
     raise ValueError(msg)
 
 
-def bootstrap_frozen(args: argparse.Namespace, argv: list[str]) -> None:
+def _frozen_command(script: Path, arguments: Sequence[str]) -> list[str]:
+    """Preserve the helper environment's isolation flags and keep the snapshot read-only."""
+    flags = [flag for enabled, flag in ((sys.flags.ignore_environment, "-E"), (sys.flags.no_user_site, "-s")) if enabled]
+    return [sys.executable, *flags, "-B", str(script), *arguments]
+
+
+def bootstrap_frozen(args: argparse.Namespace, argv: Sequence[str]) -> None:
     """Re-execute startup under the retained version; identical retries recover it."""
     require_coordinator_host()
     if verify_current_snapshot() is not None:
@@ -420,8 +426,7 @@ def bootstrap_frozen(args: argparse.Namespace, argv: list[str]) -> None:
     catalog_path = saved["materialization_input"]["routing_catalog_path"] if saved.get("runtime_snapshot") is not None else str(frozen / catalog)
     remapped.extend(("--skill-root", str(frozen), "--catalog", catalog_path))
     script = frozen / "review-graph/scripts/review_graph_bootstrap.py"
-    flags = [flag for enabled, flag in ((sys.flags.ignore_environment, "-E"), (sys.flags.no_user_site, "-s")) if enabled]
-    os.execv(sys.executable, [sys.executable, *flags, "-B", str(script), *remapped])  # noqa: S606 - pinned interpreter and verified snapshot script.
+    os.execv(sys.executable, _frozen_command(script, remapped))  # noqa: S606 - pinned interpreter and verified snapshot script.
 
 
 def _check_absolute_reference(raw: str, skill_root: Path) -> None:
@@ -460,8 +465,8 @@ def _check_portable_references(input_path: Path, skill_root: Path) -> None:
     inspect(read_json_object(input_path))
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run a retained script using only verified snapshot resources."""
+def _launch(argv: Sequence[str] | None, *, replace_process: bool) -> int:
+    """Verify a retained target and enter it with a fresh Python module cache."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True, help="retained runtime-reference.json")
     parser.add_argument(
@@ -477,17 +482,21 @@ def main(argv: list[str] | None = None) -> int:
             msg = "run frozen helpers from the retained Python runner working_directory"
             raise ValueError(msg)
         scripts = reference.path.parent / "skills/review-graph/scripts"
-        sys.path.insert(0, str(scripts))
-        sys.dont_write_bytecode = True
         arguments = args.args[1:] if args.args[:1] == ["--"] else args.args
         script = scripts.parents[1] / "review-validator/scripts/run_timed.py" if args.script == "run_timed.py" else scripts / args.script
-        sys.argv = [str(script), *arguments]
-        runpy.run_path(sys.argv[0], run_name="__main__")
+        command = _frozen_command(script, arguments)
+        if replace_process:
+            os.execv(sys.executable, command)  # noqa: S606 - keep the verified CLI target in the same process for signal delivery.
+        return subprocess.run(command, check=False).returncode  # noqa: S603 - verified snapshot and pinned interpreter.
     except (OSError, ValueError, TypeError) as error:
         print(json.dumps({"status": "blocked", "error": str(error)}), file=sys.stderr)
         return 2
-    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the verified script in a child interpreter and return its exit status."""
+    return _launch(argv, replace_process=False)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_launch(None, replace_process=os.name == "posix"))

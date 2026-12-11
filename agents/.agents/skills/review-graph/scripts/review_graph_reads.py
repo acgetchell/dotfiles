@@ -6,6 +6,9 @@ from pathlib import Path
 
 from review_graph_handoffs import literal_command_words
 
+PACKET_COMPLETENESS_QUERY = ".excerpts[] | {path, complete}"
+PACKET_EXCERPTS_QUERY = ".excerpts[]"
+
 _RG_FLAGS = frozenset(
     {
         "-n",

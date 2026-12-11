@@ -401,6 +401,17 @@ def test_committed_symlink_identity_and_executable_mode(tmp_path: Path) -> None:
     assert before["repository_path_fingerprints"] == after["repository_path_fingerprints"]
 
 
+def test_delivery_baseline_rechecks_the_original_comparison_after_commit(tmp_path: Path) -> None:
+    request, entries, _sources = _commit_fixture(tmp_path, delivery_base=True, git_sensitive_review=True)
+    before = next(entry["dispatch"] for entry in entries.values() if entry["dispatch"]["mode"] == "independent-review")
+    result = runtime.resume_after_authorized_commit(request)
+    after = next(entry["dispatch"] for entry in result["dispatch_set"]["dispatches"] if entry["dispatch"]["mode"] == "independent-review")
+    assert before["node_id"] not in result["preserved_node_ids"]
+    assert request["previous_capture"]["merge_base"] in before["change_target"]
+    assert after["change_target"] == before["change_target"]
+    assert after["owned_paths"] == before["owned_paths"]
+
+
 def test_committed_branch_deletion_preserves_absent_path_identity(tmp_path: Path) -> None:
     git, repository, initial = _captured_baseline_repository(tmp_path)
     (repository / "tool.py").unlink()

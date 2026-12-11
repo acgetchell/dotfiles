@@ -9,6 +9,16 @@ import pytest
 import skills_install
 
 
+def test_locked_versions_resolves_equivalent_names_and_rejects_conflicting_pins(tmp_path: Path) -> None:
+    lock = tmp_path / "uv.lock"
+    lock.write_text('[[package]]\nname = "example-project"\nversion = "1.0"\n')
+    assert skills_install.locked_versions(tmp_path, "Example.Project", "example_project") == ("1.0", "1.0")
+    with lock.open("a") as stream:
+        stream.write('[[package]]\nname = "Example_Project"\nversion = "2.0"\n')
+    with pytest.raises(ValueError, match="exactly one version"):
+        skills_install.locked_versions(tmp_path, "example-project")
+
+
 def sources(tmp_path: Path) -> Path:
     """Make two complete portable skills with sibling resources."""
     root = tmp_path / "alternate checkout/skills"

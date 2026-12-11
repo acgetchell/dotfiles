@@ -6,9 +6,10 @@ import json
 import shlex
 import subprocess
 import sys
+from collections import ChainMap
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
 from review_graph_git import compact_branch_target, generated_change_comparison
@@ -25,8 +26,22 @@ from review_graph_starter import STARTER_EXAMPLE, STARTER_SCHEMA, starter_metric
 from review_graph_user_instruction import frozen_user_instruction, verified_user_instruction
 from review_graph_validation_contracts import validation_reuse_prerequisite
 
+if TYPE_CHECKING:
+    from collections.abc import MutableMapping, Sequence
+
 RUNTIME_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "runtime-operation-inputs.schema.json"
 _SCOPE_MODES = {"baseline": "baseline", "branch": "branch", "staged": "staged-only", "worktree": "changed-file-only"}
+_REQUIREMENT_DEFAULTS: dict[str, Any] = {
+    "allowed_artifacts": [],
+    "baseline": False,
+    "canonical_recipe": None,
+    "evidence_id": None,
+    "expected_workspace_effects": [],
+    "isolation_root": None,
+    "planning_blocker": None,
+    "required": True,
+    "requires_isolation": False,
+}
 
 
 def _source_state(capture: dict[str, Any]) -> list[object]:
@@ -59,7 +74,7 @@ def _long_selection(capture: dict[str, Any], capture_path: Path, template: dict[
     if not paths:
         return None
     target = template.get("change_target")
-    if target is None and capture.get("capture_mode") == "branch" and isinstance(capture.get("merge_base"), str):
+    if target is None and isinstance(capture.get("merge_base"), str):
         target = generated_change_comparison(capture)
     if len(_capture_command(capture)) <= MAX_NATIVE_IDENTIFIER_LENGTH and (not isinstance(target, str) or len(target) <= MAX_NATIVE_IDENTIFIER_LENGTH):
         return None
@@ -87,12 +102,16 @@ def _detach_containers(value: Any) -> Any:
     return value
 
 
-def _bind_comparison(merged: dict[str, Any], capture: dict[str, Any], selection: CaptureSelection | None) -> None:
+def _bind_comparison(merged: MutableMapping[str, Any], capture: dict[str, Any], selection: CaptureSelection | None) -> None:
     """Bind a change template to the selected Git side and literal path boundary."""
     mode = capture.get("capture_mode")
     paths = capture.get("captured_scope_paths")
     if mode == "baseline":
-        merged.setdefault("concrete_change_target", False)
+        if capture.get("merge_base"):
+            merged["concrete_change_target"] = True
+            merged["change_target"] = generated_change_comparison(capture, selection)
+        else:
+            merged.setdefault("concrete_change_target", False)
         return
     if not isinstance(paths, list):
         return
@@ -113,13 +132,14 @@ def _bind_comparison(merged: dict[str, Any], capture: dict[str, Any], selection:
 
 def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, selection: CaptureSelection | None = None) -> dict[str, Any]:
     """Return an independently editable planning document bound to the supplied capture."""
-    merged = dict(template)
-    if (binding := frozen_user_instruction()) and isinstance(paths := merged.get("instruction_paths", []), list):
-        merged["instruction_paths"] = [path for path in paths if path not in (binding["path"], binding["resolved_path"])] + [binding["path"]]
     capture_mode = capture.get("capture_mode")
     captured_paths = capture.get("captured_scope_paths")
-    _bind_comparison(merged, capture, selection)
-    merged.update(
+    defaults: dict[str, Any] = {"authorization": "review-only", "execution_profile": "grouped", "release_readiness": False, "schema_version": 1}
+    if "routing_decisions" not in template:
+        defaults["routing_overrides"] = []
+    if capture_mode in _SCOPE_MODES:
+        defaults["scope_mode"] = _SCOPE_MODES[capture_mode]
+    merged = ChainMap(
         {
             "base_ref": capture.get("base_ref"),
             "branch": capture.get("branch"),
@@ -138,41 +158,21 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, sel
             "source_state": _source_state(capture),
             "status": capture.get("status", []),
             "untracked_paths": capture.get("untracked_paths", []),
-        }
+        },
+        template,
+        defaults,
     )
-    merged.setdefault("authorization", "review-only")
-    merged.setdefault("execution_profile", "grouped")
-    merged.setdefault("release_readiness", False)
-    if "routing_decisions" not in merged:
-        merged.setdefault("routing_overrides", [])
-    merged.setdefault("schema_version", 1)
-    if capture_mode in _SCOPE_MODES:
-        merged.setdefault("scope_mode", _SCOPE_MODES[capture_mode])
+    if (binding := frozen_user_instruction()) and isinstance(paths := merged.get("instruction_paths", []), list):
+        merged["instruction_paths"] = [path for path in paths if path not in (binding["path"], binding["resolved_path"])] + [binding["path"]]
+    _bind_comparison(merged, capture, selection)
 
-    capture_command = _capture_command(capture, selection)
+    requirement_capture = {"capture_command": _capture_command(capture, selection), "captured_paths": captured_paths, "source_state": merged["source_state"]}
     raw_requirements = merged.get("validation_requirements", [])
     if isinstance(raw_requirements, list):
-        normalized: list[object] = []
-        for raw in raw_requirements:
-            if not isinstance(raw, dict):
-                normalized.append(raw)
-                continue
-            item = dict(raw)
-            item["capture_command"] = capture_command
-            item["captured_paths"] = captured_paths
-            item["source_state"] = _source_state(capture)
-            item.setdefault("allowed_artifacts", [])
-            item.setdefault("baseline", False)
-            item.setdefault("canonical_recipe", None)
-            item.setdefault("evidence_id", None)
-            item.setdefault("expected_workspace_effects", [])
-            item.setdefault("isolation_root", None)
-            item.setdefault("planning_blocker", None)
-            item.setdefault("required", True)
-            item.setdefault("requires_isolation", False)
-            normalized.append(item)
-        merged["validation_requirements"] = normalized
-    return _detach_containers(merged)
+        merged["validation_requirements"] = [
+            dict(ChainMap(requirement_capture, raw, _REQUIREMENT_DEFAULTS)) if isinstance(raw, dict) else raw for raw in raw_requirements
+        ]
+    return {key: _detach_containers(value) for key, value in merged.items()}
 
 
 def _write_once(path: Path, value: object) -> None:
@@ -195,7 +195,7 @@ def _parser() -> argparse.ArgumentParser:
             "Every graph needs a repository validation requirement with baseline: true. "
             "This marks the repository check, not baseline review scope: a branch just ci unit uses "
             "baseline: true with requested_scope: branch. "
-            "For branch or baseline-release just-ci presets, use --starter-config instead of --input. "
+            "For the branch, baseline and baseline-release just-ci presets, use --starter-config. "
             "Its artifact isolation root contains external cache/log output; requires_isolation=false "
             "keeps execution in the captured checkout. Starter mode runs read-only preflight before returning a dispatch command. "
             f"Starter choices: {STARTER_SCHEMA}; example: {STARTER_EXAMPLE}. "
@@ -205,7 +205,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--capture", type=Path, required=True, help="capture_scope.py JSON manifest")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--input", type=Path, help="compact routing and validation template")
-    inputs.add_argument("--starter-config", type=Path, help="explicit operator choices; preset is branch (default) or baseline-release")
+    inputs.add_argument("--starter-config", type=Path, help="operator choices for branch (default), baseline or baseline-release")
     parser.add_argument("--resume-from", type=Path, help="saved starter bundle; rerun only preflight with updated operator choices")
     parser.add_argument("--output", type=Path, required=True, help="immutable normalized planning document")
     parser.add_argument("--catalog", type=Path, default=DEFAULT_ROUTING_CATALOG)
@@ -251,7 +251,7 @@ def _path_inventory_reference(output: dict[str, Any], output_path: Path) -> None
         }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Normalize, validate, plan, and persist one deterministic bootstrap result."""
     args = _parser().parse_args(argv)
     try:
