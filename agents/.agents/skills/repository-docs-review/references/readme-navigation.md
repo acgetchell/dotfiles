@@ -39,11 +39,16 @@ configured default branch, escaping any regex metacharacters. If
 `git symbolic-ref --short refs/remotes/origin/HEAD` prints `origin/trunk`,
 remove the `origin/` prefix and use `trunk`.
 
+Compute the snapshot URI with the reviewed project's interpreter. For a
+locked uv project, use its pinned uv version from the snapshot root, even
+when the skills checkout pins another version. For a non-uv project, replace
+`uv run --locked python` with its documented isolated Python interpreter.
+
 ```sh
-snapshot_uri=$(python -c 'from pathlib import Path; print(Path.cwd().as_uri())')
 github_path='^https://github\.com/(?i:example/widgets)/(?:blob|tree)/trunk(?:/([^#]*))?(#.*)?$'
-lychee --offline --include-fragments=anchor-only --index-files 'README.md,.' \
-  --remap "$github_path $snapshot_uri/"'$1$2' -- README.md
+snapshot_uri=$(uv run --locked python -B -c 'from pathlib import Path; print(Path.cwd().as_uri())') &&
+  lychee --offline --include-fragments=anchor-only --index-files 'README.md,.' \
+    --remap "$github_path $snapshot_uri/"'$1$2' -- README.md
 ```
 
 Pass additional in-scope Markdown files as arguments. For a template with a

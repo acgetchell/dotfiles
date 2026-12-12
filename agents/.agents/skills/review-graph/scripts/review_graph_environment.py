@@ -14,7 +14,7 @@ from typing import Any
 ORIGIN_FILE = "python-origin.json"
 _PACKAGE = "research_repo_tools"
 # Generated from the dotfiles supplier pin for standalone and frozen skill copies.
-STANDALONE_HELPER_VERSION = "0.3.6"
+STANDALONE_HELPER_VERSION = "0.3.7"
 REQUIRED_APIS = {
     "archives": ("ArchiveLimits",),
     "evidence": ("sha256",),

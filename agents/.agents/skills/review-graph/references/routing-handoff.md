@@ -54,6 +54,9 @@ The planner:
 - uses `whole_repository_path_patterns` in place of the usual patterns for an
   unrestricted baseline or release-readiness capture. Pass the capture mode and
   requested paths with the captured inventory to `routing-projection`.
+- enforces the active, unconditional path patterns for selected or exactly
+  reused leaves that declare `requires_whole_repository_coverage` on those
+  unrestricted captures. See [per-specialist coverage](planning-contract.md#routing-inputs).
 - selects required repository and consulted-surface syntheses
 - selects independent review for a concrete change target
 - expands unmatched, untriggered omissions to `not-applicable`

@@ -67,6 +67,10 @@ classify it as `Delete`, `Simplify`, `Keep`, or `Split` and explain the invarian
 behavior, and cost that justify that choice. Implement authorized high-confidence
 changes and run validation that can detect a changed contract.
 
+When a deletion affects a benchmark, check whether its distinct purpose survives.
+Apply the [benchmark retirement rule](../scientific-benchmarking/SKILL.md#retiring-benchmarks-after-simplification)
+to the affected cases and active inventory.
+
 Merge tests only when their inputs, assertions, failure modes, dimensions, and
 feature gates are equivalent. Preserve existing abstractions that name a useful
 concept or protect a distinct invariant. Do not manufacture cleanup to fill a

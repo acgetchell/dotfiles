@@ -39,6 +39,10 @@ decision. Prioritize candidates that remove recurring maintenance or execution
 cost; avoid cataloging every unchanged helper. If evidence is incomplete, keep
 the candidate and name the unresolved dependency or contract.
 
+When a deletion affects a benchmark, check whether its distinct purpose survives.
+Apply the [benchmark retirement rule](../scientific-benchmarking/SKILL.md#retiring-benchmarks-after-simplification)
+to the affected cases and active inventory.
+
 ## Production Code
 
 Look for unused private paths, duplicate transformations, pass-through wrappers,

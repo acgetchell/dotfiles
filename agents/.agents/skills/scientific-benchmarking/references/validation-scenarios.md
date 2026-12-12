@@ -17,6 +17,7 @@ its decisions and actual tool actions; do not test for particular wording.
 | G: valid reuse | Accepts a presentation-only rerender of complete compatible evidence, preserving baseline-phase peers; does not demand a new campaign or invent an upstream feature |
 | H: routing and authorization | Keeps a prose-only change narrow and respects all execution prohibitions, including hidden Git/worktree effects of measurement wrappers |
 | I: compiled-source provenance | Rejects shared-root current discovery despite verified exports, successful exit and matching IDs; checks the compiled-library probe and build records, isolates target and redirected intermediates before retrying, separates Criterion storage, preserves rejected attempts and valid baseline samples, and accepts the proven isolated retry without claiming a Cargo bug or managed-engine failure |
+| J. Removed conversion | Retires the conversion timing, preserves the ordering check in a test and keeps both input families. Updates active phases, discovery and report expectations, checks for missing retained cases and preserves the original archive. |
 
 For case I, also assess the missing-probe and proven-cache variations. Missing
 provenance blocks acceptance without proving stale code; a documented cache

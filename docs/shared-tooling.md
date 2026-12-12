@@ -24,7 +24,7 @@ files. The cloud startup launcher also fingerprints source while restoring a
 missing project environment. It runs on the base interpreter, so the shared
 Linux and cloud fingerprint implementation uses the standard library. It binds
 the parent index's gitlinks and the contents of checked-out submodules. The
-[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/files-api.md#native-path-observations)
+[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/files-api.md#native-path-observations)
 requires an installed package and leaves Git and submodule selection to the caller.
 The review graph's native Git-object identities and
 reuse policy remain its own protocol contract.
@@ -100,10 +100,10 @@ scope to preserve deliberately invalid Semgrep fixtures.
 
 Native scan recipes and the shared fixture runner use the root Python 3.15
 environment. The root dev group requests `research-repo-tools[semgrep]`
-and carries the five published Semgrep overrides for jsonschema, MCP, Windows
-pywin32, tomli, and wcmatch. Semgrep supplies its OpenTelemetry requirements. The tooling-only group
-keeps the base package. The scanner installation requires a wheel because the
-source distribution lacks the native engine. The shared package pins
+and carries the published overrides for jsonschema, MCP, tomli, and wcmatch.
+Semgrep supplies its own Windows pywin32 and OpenTelemetry requirements.
+The tooling-only group keeps the base package. The scanner requires a wheel
+because the source distribution lacks the native engine. The shared package pins
 `rust-just` to the version in `just_version`. A consumer test checks both
 the installed distribution and the executable.
 
@@ -119,10 +119,14 @@ the Semgrep extra), the root lock and the installed environment together.
 With Rust inheritance enabled, the update also reconciles the channel in
 `rust-toolchain.toml` with the selected RRT release, even when RRT and Python
 are already current. Review the compiler change alongside the dependency diff.
-For an explicit target, `just shared-python-plan VERSION` previews the channel
-and `just shared-python-update VERSION` applies it. Linux `just update`
-provisions the committed compiler after pulling these changes. Dotfiles owns
-the Rust profile and any requested components or targets.
+Linux `just update` provisions the committed compiler after pulling these changes.
+Dotfiles owns the Rust profile and any requested components or targets.
+
+If the locked updater calls an API removed by a new release, run adoption
+through the target release. For example, the 0.3.6 updater calls
+`semgrep_tool.setup`, which 0.3.7 removed. On macOS, preview the migration
+with `just shared-python-plan 0.3.7`, apply it with `just shared-python-update 0.3.7`,
+then rerun `just update`.
 
 The same dependency update advances the Ruff, ty and pytest versions declared
 in the root development group.

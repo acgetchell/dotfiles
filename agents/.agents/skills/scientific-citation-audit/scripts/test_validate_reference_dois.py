@@ -5,6 +5,7 @@ import base64
 import contextlib
 import io
 import json
+import sys
 import tempfile
 from dataclasses import replace
 from hashlib import sha256
@@ -79,6 +80,42 @@ def test_doi_digits_and_link_destinations_are_not_publication_years(doi: str) ->
     assert result.status == MODULE.AuditStatus.MISMATCH
     assert result.local_years == ("1997",)
     assert result.mismatched_fields == ("year",)
+
+
+@pytest.mark.parametrize(
+    ("publication", "status", "years", "fields"),
+    [("(2023). ", "MISMATCH", ("2023",), ("year",)), ("", "INSUFFICIENT_CONTEXT", (), ()), ("(2005). ", "OK", ("2005",), ())],
+)
+def test_visible_arxiv_id_cannot_supply_a_publication_year(publication: str, status: str, years: tuple[str, ...], fields: tuple[str, ...]) -> None:
+    arxiv = "[arXiv:2005.01234](https://arxiv.org/abs/2005.01234)"
+    (entry,) = MODULE.extract_entries(f"Adams. Robust predicates. {publication}{arxiv} [DOI](https://doi.org/10.1234/example)")
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: metadata("Robust predicates", family="Adams", year=2005))
+
+    assert result.status == status
+    assert result.local_years == years
+    assert result.mismatched_fields == fields
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "[arXiv:2206.01726](https://arxiv.org/abs/2206.01726)",
+        "arXiv: 1205.2005v2",
+        "[2005.01234](https://arxiv.org/abs/2005.01234)",
+        "[_arXiv:2005.01234_](https://arxiv.org/abs/2005.01234)",
+        r"[arXiv:2005\.01234](https://arxiv.org/abs/2005.01234)",
+        "[arXiv:2005&#46;01234](https://arxiv.org/abs/2005.01234)",
+    ],
+)
+def test_arxiv_identifiers_leave_adjacent_publication_evidence_intact(identifier: str) -> None:
+    title = "Average-case analysis of the Gaussian elimination with partial pivoting"
+    (entry,) = MODULE.extract_entries(f'Huang, Han, and K. Tikhomirov. "{title}." {identifier} (2024). [DOI](https://doi.org/10.1007/s00440-024-01276-2)')
+    raw = metadata(title, year=2024)
+    raw["author"] = [{"family": "Huang"}, {"family": "Tikhomirov"}]
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: raw)
+
+    assert result.status == MODULE.AuditStatus.OK
+    assert result.local_years == ("2024",)
 
 
 def test_pagination_preserves_other_date_candidates() -> None:
@@ -604,6 +641,63 @@ def test_scholarly_authors_match_complete_names_without_title_token_filters(reso
     assert result.mismatched_fields == (() if matches else ("authors",))
 
 
+@pytest.mark.parametrize(
+    ("local", "resolved", "status", "score"),
+    [
+        ("Adams and Jones", ("Adams", "Brown"), "MISMATCH", 0.5),
+        ("Adams", ("Adams", "Brown"), "MISMATCH", 0.5),
+        ("Adams and Brown", ("Adams", "Brown"), "OK", 1.0),
+        ("Adams and _Brown_", ("Adams", "Brown"), "OK", 1.0),
+        ("Adams et al", ("Adams", "Brown"), "INSUFFICIENT_CONTEXT", None),
+        ("Adams _et al_", ("Adams",), "INSUFFICIENT_CONTEXT", None),
+        ("Adams et&nbsp;al", ("Adams", "Brown"), "INSUFFICIENT_CONTEXT", None),
+        ("Adams and others", ("Adams", "Brown"), "INSUFFICIENT_CONTEXT", None),
+        ("Adams … Brown", ("Adams", "Brown"), "INSUFFICIENT_CONTEXT", None),
+        ("A. Li", ("Li", "Li"), "MISMATCH", 0.5),
+        ("A. Li and B. Li", ("Li", "Li"), "OK", 1.0),
+        ("Van Loan", ("Loan", "Van Loan"), "MISMATCH", 0.5),
+        ("Van Loan and Loan", ("Loan", "Van Loan"), "OK", 1.0),
+        ("Ann Smith Wu and Jane Ann Smith", ("Ann Smith", "Smith Wu"), "OK", 1.0),
+        ("Ann Smith Wu", ("Ann Smith", "Smith Wu"), "MISMATCH", 0.5),
+        ("Ann Smith and Jane Ann Smith", ("Ann Smith", "Smith Wu"), "MISMATCH", 0.5),
+        ("Ann Smith Wu and Jane Ann Smith", ("Ann Smith", "Smith Wu", "Brown"), "MISMATCH", 2 / 3),
+        ("Van Li Li Li", ("Van Li", "Li Li"), "OK", 1.0),
+        (" and ".join(["Van Li"] * 48), ("Van Li",) * 16 + ("Li",) * 16 + ("Brown",), "MISMATCH", 32 / 33),
+    ],
+)
+def test_scholarly_match_requires_evidence_for_each_author(local: str, resolved: tuple[str, ...], status: str, score: float | None) -> None:
+    (entry,) = MODULE.extract_entries(f"{local}. Robust predicates. (2024). [DOI](https://doi.org/10.1234/example)")
+    raw = metadata("Robust predicates", year=2024)
+    raw["author"] = [{"family": family} for family in resolved]
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: raw)
+
+    assert result.status == status
+    assert result.author_score == score
+    assert result.mismatched_fields == (("authors",) if status == "MISMATCH" else ())
+
+
+@pytest.mark.parametrize(("year", "status", "fields"), [(2024, "INSUFFICIENT_CONTEXT", ()), (2023, "MISMATCH", ("year",))])
+def test_inconclusive_author_search_preserves_other_evidence(monkeypatch: pytest.MonkeyPatch, year: int, status: str, fields: tuple[str, ...]) -> None:
+    # A single scan finds only one name. Resolving both requires revisiting overlapping candidates.
+    monkeypatch.setattr(MODULE, "_MAX_NAME_BACKTRACK_STEPS", 0)
+    (entry,) = MODULE.extract_entries(f"Ann Smith Wu and Jane Ann Smith. Robust predicates. ({year}). [DOI](https://doi.org/10.1234/example)")
+    raw = metadata("Robust predicates", year=2024)
+    raw["author"] = [{"family": "Ann Smith"}, {"family": "Smith Wu"}]
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: raw)
+    assert result.status == status
+    assert result.author_score is None
+    assert result.mismatched_fields == fields
+
+
+@pytest.mark.parametrize("citation", ["Adams et al. Robust predicates. (2023).", "Adams *et al.* (2023). Robust predicates."])
+def test_abbreviated_author_list_preserves_a_definite_year_mismatch(citation: str) -> None:
+    (entry,) = MODULE.extract_entries(f"{citation} [DOI](https://doi.org/10.1234/example)")
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: metadata("Robust predicates", family="Adams", year=2024))
+    assert result.status == MODULE.AuditStatus.MISMATCH
+    assert result.author_score is None
+    assert result.mismatched_fields == ("year",)
+
+
 @pytest.mark.parametrize("local_author", ["Wrong", "Li"])
 @pytest.mark.parametrize("citation", ["{author}. {title}. (1997).", "{author}, J. R. (1997). *{title}*.", "J. R. {author}. {title}. 1997."])
 def test_title_surname_is_not_author_evidence(local_author: str, citation: str) -> None:
@@ -709,7 +803,7 @@ def test_scholarly_year_comparison_distinguishes_absence_from_conflict(local_yea
         assert "manual verification" in result.message
 
 
-@pytest.mark.parametrize("incomplete_author", [{"given": "A."}, {}, {"family": "", "literal": ""}, None, "Unknown"])
+@pytest.mark.parametrize("incomplete_author", [{"given": "A."}, {}, {"family": "", "literal": ""}, {"family": "---"}, None, "Unknown"])
 def test_one_incomplete_resolver_author_prevents_scholarly_success(incomplete_author: object) -> None:
     raw = metadata("Robust predicates")
     raw["author"] = [{"family": "Shewchuk"}, incomplete_author]
@@ -1769,6 +1863,17 @@ def test_duplicate_canonical_fields_are_rejected_before_audit(tmp_path: Path, ca
     assert MODULE.run([str(markdown), "--citation-cff", str(cff), "--json"]) == 2
     output = capsys.readouterr()
     assert f"duplicate CITATION.cff field {field!r}" in output.err
+    assert not output.out
+
+
+def test_cff_missing_yaml_names_the_reviewed_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    markdown, cff = tmp_path / "README.md", tmp_path / "CITATION.cff"
+    markdown.write_text(SOFTWARE_LINKS[0], encoding="utf-8")
+    cff.write_text(CFF, encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    assert MODULE.run([str(markdown), "--citation-cff", str(cff), "--json"]) == 2
+    output = capsys.readouterr()
+    assert "--citation-cff requires PyYAML in the reviewed project's Python environment" in output.err
     assert not output.out
 
 

@@ -89,7 +89,7 @@ def _load_cff(content: bytes) -> object:
     try:
         import yaml  # noqa: PLC0415
     except ImportError as exc:
-        msg = "--citation-cff requires PyYAML; use uv run --with PyYAML"
+        msg = "--citation-cff requires PyYAML in the reviewed project's Python environment"
         raise ValueError(msg) from exc
 
     class CitationLoader(yaml.SafeLoader):
@@ -766,7 +766,8 @@ def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDe
     for match in sorted(matches, key=lambda match: match.start, reverse=True):
         visible = text[match.start + 1 : match.start + 1 + len(match.text)]
         text = text[: match.start] + visible + text[match.end :]
-    return text
+    # Match names and identifiers as rendered, including emphasis and escaped punctuation.
+    return visible_label(text, keep_autolink_delimiters=True).text
 
 
 def publication_years(entry: str, doi: str, *, exclude_title: str | None = None) -> tuple[str, ...]:
@@ -779,6 +780,8 @@ def publication_years(entry: str, doi: str, *, exclude_title: str | None = None)
         if words:
             title = r"(?<!\w)" + r"[\W_]+".join(map(re.escape, words)) + r"(?!\w)"
             text = re.sub(title, " ", unicodedata.normalize("NFC", text), count=1, flags=re.IGNORECASE)
+    # Visible arXiv labels can show just YYMM.NNNN[N], optionally followed by a version.
+    text = re.sub(r"\b[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}(?:v[0-9]+)?\b", " ", text, flags=re.IGNORECASE)
     # Only exclude ranges in a pagination slot. A date range in a title or annotation remains ambiguous.
     pagination = r"(\bpp?\.\s*|\bpages?\s+|\b\d+(?:\.\d+|\(\d+\))?\s*\(\d{4}\)\s*[:,]\s*|\b\d+(?:\(\d+\))?\s*:\s*)"
     text = re.sub(pagination + r"\d+\s*(?:--?|[\u2013\u2014])\s*\d+\b", r"\1", text, flags=re.IGNORECASE)

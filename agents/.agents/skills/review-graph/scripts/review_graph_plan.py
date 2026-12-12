@@ -282,6 +282,7 @@ class RoutingCatalogEntry:
     classifier_guarded_path_patterns: tuple[tuple[str, tuple[str, ...]], ...] = ()
     semantic_triggers: tuple[str, ...] = ()
     excluded_path_patterns: tuple[str, ...] = ()
+    requires_whole_repository_coverage: bool = False
 
 
 @dataclass(frozen=True)
@@ -1395,12 +1396,16 @@ def load_routing_catalog(path: Path, *, skill_roots: Sequence[Path] = (DEFAULT_S
             classifier_guarded_path_patterns=tuple(guarded_patterns),
             semantic_triggers=required_routing_texts(raw, "semantic_triggers"),
             excluded_path_patterns=_catalog_path_patterns(raw, "excluded_path_patterns"),
+            requires_whole_repository_coverage=_boolean_field(raw, "requires_whole_repository_coverage", default=False),
         )
         if entry.layer not in ROUTING_LAYERS:
             msg = f"unknown routing layer for {entry.catalog_id}: {entry.layer}"
             raise ValueError(msg)
         if entry.target_kind not in ROUTING_TARGET_KINDS:
             msg = f"unknown routing target kind for {entry.catalog_id}: {entry.target_kind}"
+            raise ValueError(msg)
+        if entry.requires_whole_repository_coverage and (entry.target_kind != "leaf" or not (whole_repo_patterns or patterns)):
+            msg = f"{entry.catalog_id} requires_whole_repository_coverage needs a leaf with path patterns"
             raise ValueError(msg)
         _priority_rank(entry.default_priority)
         entries.append(entry)
@@ -5992,16 +5997,17 @@ def _baseline_skill_coverage(
     catalog: tuple[RoutingCatalogEntry, ...], decisions: tuple[RoutingDecision, ...], paths: Sequence[str], exclusions: tuple[dict[str, str], ...]
 ) -> tuple[str, ...]:
     """Check explicit whole-repo skill contracts independently of union ownership."""
-    style = next((decision for decision in decisions if decision.catalog_id == "rust.style"), None)
-    if style is None or style.disposition not in {"selected", "exact-evidence-reused"}:
-        return ()
-    entry = next((entry for entry in catalog if entry.catalog_id == style.catalog_id), None)
-    if entry is None:
-        msg = "rust.style coverage requires its catalog entry"
-        raise ValueError(msg)
-    required = set(_catalog_matched_paths(entry, paths, classify_repository_paths(paths))) - excluded_paths(exclusions, (style.catalog_id,))
-    missing = sorted(required - set(style.review_surface))
-    return ("rust.style whole-repository coverage omits required paths: " + ", ".join(missing),) if missing else ()
+    surfaces = {item.catalog_id: item.review_surface for item in decisions if item.disposition in {"selected", "exact-evidence-reused"}}
+    blockers: list[str] = []
+    for entry in catalog:
+        if not entry.requires_whole_repository_coverage or entry.catalog_id not in surfaces:
+            continue
+        # Classifier guards and projection exclusions are hints. Only bound policy can excuse a required path.
+        required = {path for path in paths if any(_catalog_path_matches(path, pattern) for pattern in entry.path_patterns)}
+        missing = sorted(required.difference(surfaces[entry.catalog_id], excluded_paths(exclusions, (entry.catalog_id,))))
+        if missing:
+            blockers.append(f"{entry.catalog_id} whole-repository coverage omits required paths: " + ", ".join(missing))
+    return tuple(blockers)
 
 
 def _resolved_reference_tuple(item: Mapping[str, Any], name: str, skill_roots: Sequence[Path]) -> tuple[str, ...]:

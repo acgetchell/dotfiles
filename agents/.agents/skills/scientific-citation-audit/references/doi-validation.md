@@ -3,16 +3,24 @@
 Read this reference only when auditing Markdown DOI labels or verifying DOI
 metadata.
 
-Run the bundled checker:
+Run the checker from the reviewed repository root. Set `skill_dir` to the
+absolute directory containing the loaded `SKILL.md`. The example uses the
+installed symlink. For a checkout, use the directory
+`agents/.agents/skills/scientific-citation-audit` under the dotfiles root.
+
+In a locked uv project, use the reviewed project's exact uv version even if
+dotfiles pins a different version. Launch Python first so uv selects the
+project and lockfile from the working directory. Passing the script directly
+to uv can select the dotfiles project or leave the lock flags ineffective.
 
 ```bash
-uv run <skill-directory>/scripts/validate_reference_dois.py REFERENCES.md
+skill_dir="$HOME/.agents/skills/scientific-citation-audit"
+uv run --locked python -B "$skill_dir/scripts/validate_reference_dois.py" REFERENCES.md --json
 ```
 
-Resolve `<skill-directory>` from the loaded `SKILL.md`. When the active
-repository does not use `uv`, run the default dependency-free check through its
-documented isolated Python environment rather than installing into a system
-interpreter.
+For non-uv projects, replace `uv run --locked python` in both examples with
+the project's documented isolated Python interpreter. The default check needs
+only the standard library. Keep optional dependencies out of system Python.
 
 The script extracts DOI labels from Markdown, queries DOI content negotiation
 for CSL JSON metadata, and compares the resolved title with the surrounding
@@ -20,21 +28,27 @@ bibliography entry. An explicit DOI in the link text must agree with its
 destination. A disagreement reports both identifiers and the referring line,
 alongside the destination's metadata checks. Use `--json` for machine-readable output.
 
-Ordinary bibliography entries require usable names for every resolved author
-record and a publication year in both the entry and metadata before the checker
-reports `OK`. Author matching retains short names and requires complete names
-rather than substrings, using only the author-leading text before an identified
-resolved title. An unidentified title boundary, explicit contributor roles such
-as "Translated by" in the pre-title text, or missing author or year evidence yields
-`INSUFFICIENT_CONTEXT` and exit status 1 for manual verification. Any definite
-metadata contradiction still takes precedence as `MISMATCH`.
+For a scholarly `OK`, both the entry and the resolver must supply a publication
+year. Every resolver author record must have a usable family or entity name
+that appears separately in the author list before the title. Short names count.
+Each match uses a distinct span of text. If overlapping names exceed the
+search budget, verify the authors manually. A partial assignment cannot
+establish that an author is missing.
+An explicit list that omits or replaces a resolved name yields `MISMATCH`,
+even when other names match. An abbreviated list such as “Adams et al.”,
+an unclear title boundary, mixed contributor roles such as “Translated by”,
+or missing author or publication year evidence yields `INSUFFICIENT_CONTEXT`
+and exit status 1 for manual verification. A definite contradiction still
+takes precedence as `MISMATCH`.
 
 Publication years prefer `published-print`, `published`, `published-online`, then
 `issued`. JSON retains all these date fields and deposit/index dates in
 `date_provenance`; deposit/index/update dates never supply the publication year.
 Contradictory publication fields remain `MISMATCH` for primary-record review.
-Rows retain `mismatched_fields` and `local_years`; a resolver year alone is not
-authority to change a correct bibliography. For example,
+Rows retain `mismatched_fields` and `local_years`. DOI and arXiv identifiers
+are excluded from year evidence, including visible link labels. In
+`(2024). arXiv:2206.01726`, only 2024 counts.
+A resolver year alone is insufficient grounds to change a bibliography. For example,
 [NUMDAM](https://www.numdam.org/articles/10.24033/rhm.30/) records 2005 for
 10.24033/rhm.30, and
 [Hopkins Press](https://www.press.jhu.edu/books/title/10678/matrix-computations)
@@ -46,14 +60,17 @@ resolved identity with `CITATION.cff` or primary metadata. This outcome retains
 exit status 1 (manual verification needed), not a successful bibliographic match.
 Resolution failures remain `FAIL`; contradictory reference text remains `MISMATCH`.
 
-For project software links, supply canonical metadata explicitly:
+For project software links, use the same checker with the reviewed project's
+locked PyYAML dependency and supply canonical metadata explicitly.
 
 ```bash
-uv run --with PyYAML <skill-directory>/scripts/validate_reference_dois.py README.md --citation-cff CITATION.cff --json
+uv run --locked python -B "$skill_dir/scripts/validate_reference_dois.py" README.md --citation-cff CITATION.cff --json
 ```
 
-Use the repository's locked environment when it already provides PyYAML. This
-optional mode reads the root software `doi`, `title`, `authors`, and
+If the lock lacks PyYAML and the project permits a temporary dependency,
+use `uv run --locked --with PyYAML python -B` with the same arguments.
+For non-uv projects, use an isolated environment that includes PyYAML.
+This optional mode reads the root software `doi`, `title`, `authors`, and
 `date-released` according to the
 [CFF schema guide](https://github.com/citation-file-format/citation-file-format/blob/main/schema-guide.md).
 It does not substitute `preferred-citation` or a DOI from `references` or

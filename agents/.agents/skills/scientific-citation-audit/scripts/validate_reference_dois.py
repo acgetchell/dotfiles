@@ -16,6 +16,8 @@ import re
 import ssl
 import sys
 import urllib.request
+from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from hashlib import sha256
@@ -52,6 +54,8 @@ _CONTRIBUTOR_ROLE = re.compile(
     r"|\(\s*(?:translators?|editors?|compilers?|illustrators?|trans\.?|eds?\.?)\s*\)",
     re.IGNORECASE,
 )
+_ABBREVIATED_AUTHORS = re.compile(r"\bet\W+al\b|\band\s+others\b|\u2026|\.{3}", re.IGNORECASE)
+_MAX_NAME_BACKTRACK_STEPS = 50_000
 
 
 class AuditStatus(StrEnum):
@@ -94,10 +98,10 @@ class DoiEntry:
         elif self.claims is None:
             text = mask_images(entry, include_links=True)
             text = re.sub(r"\[([^\]]*)\]\([^\s]+\)", r"\1", text)
+            text = replace_html_breaks(text)
         else:
             text = entry
         if definition is None:
-            text = replace_html_breaks(text)
             text = re.sub(
                 r"^If you use this library in academic work, please cite it using\s+CITATION\.cff"
                 r"(?:\s+\(or GitHub's \"Cite this repository\" feature\))?\.\s*",
@@ -451,7 +455,7 @@ def author_families(value: object) -> tuple[str, ...]:
             continue
         family = item.get("family") or item.get("literal")
         normalized = plain_text(family) if isinstance(family, str) else ""
-        if normalized:
+        if identity_text(normalized):
             families.append(normalized)
     return tuple(families)
 
@@ -471,15 +475,59 @@ def title_score(title: str, entry: str) -> float:
     return len(title_tokens & entry_tokens) / len(title_tokens)
 
 
+def _name_coverage(names: list[str], author_text: str) -> float | None:
+    """Maximize non-overlapping name matches, deferring ambiguous searches that exceed the work budget."""
+    text = identity_text(author_text)
+    remaining = Counter(names)
+    # Look ahead so overlapping occurrences of the same name remain available.
+    spans = sorted(
+        (match.start(), match.start() + len(name), name) for name in remaining for match in re.finditer(rf"(?<!\w)(?={re.escape(name)}(?!\w))", text)
+    )
+    starts = [start for start, _, _ in spans]
+    after = [bisect_left(starts, end) for _, end, _ in spans]
+    # Bound each suffix by the most disjoint spans it can supply, ignoring name limits.
+    capacity = [0] * (len(spans) + 1)
+    for i in reversed(range(len(spans))):
+        capacity[i] = max(capacity[i + 1], 1 + capacity[after[i]])
+
+    # Missing or underrepresented names also cap the best possible score.
+    upper = min(capacity[0], (remaining & Counter(name for _, _, name in spans)).total())
+    budget = len(spans) + _MAX_NAME_BACKTRACK_STEPS
+    best = 0
+    chosen: list[str] = []
+    pending = [(0, 0)]
+    while pending and best < upper:
+        i, prefix = pending.pop()
+        # Undo only choices after the fork instead of copying a counter for every conflict.
+        while len(chosen) > prefix:
+            remaining[chosen.pop()] += 1
+        while len(chosen) + capacity[i] > best:
+            if not budget:
+                return None
+            budget -= 1
+            name = spans[i][2]
+            if not remaining[name]:
+                i += 1
+                continue
+            # A disjoint occurrence can always be taken now. Only conflicts need alternatives.
+            if after[i] > i + 1:
+                pending.append((i + 1, len(chosen)))
+            remaining[name] -= 1
+            chosen.append(name)
+            best = max(best, len(chosen))
+            i = after[i]
+    return best / len(names)
+
+
 def author_score(author_names: Iterable[str], entry: str, title: str) -> float | None:
-    """Return the fraction of distinct resolver names found in the author text before the title.
+    """Return the fraction of resolver authors found in the author text before the title.
 
     A score of 0.0 means no names matched. Return None when there are no usable names
-    or the entry does not identify an unambiguous author prefix.
+    or the author prefix or overlapping name assignments cannot be resolved.
     """
-    names = {normalized for name in author_names if (normalized := identity_text(name))}
+    names = [identity_text(name) for name in author_names]
     title_pattern = r"\W+".join(re.escape(word) for word in re.findall(r"\w+", normalize("NFC", title)))
-    if not names or not title_pattern:
+    if not names or not all(names) or not title_pattern:
         return None
     entry = normalize("NFC", entry)
     for match in re.finditer(rf"(?<!\w){title_pattern}(?!\w)", entry, flags=re.IGNORECASE):
@@ -490,11 +538,9 @@ def author_score(author_names: Iterable[str], entry: str, title: str) -> float |
         # the authors end. Retain initials and author-date punctuation.
         if not author_text.endswith((".", ")")):
             return None
-        # Mixed author/contributor prefixes need manual role attribution.
-        if _CONTRIBUTOR_ROLE.search(author_text):
+        if _CONTRIBUTOR_ROLE.search(author_text) or _ABBREVIATED_AUTHORS.search(author_text):
             return None
-        normalized_authors = f" {identity_text(author_text)} "
-        return sum(f" {name} " in normalized_authors for name in names) / len(names)
+        return _name_coverage(names, author_text)
     return None
 
 
@@ -576,8 +622,8 @@ def _validate_destination(
     if resolved_title_score < min_title_score:
         problems.append("resolved title has low overlap with local entry")
         fields.append("title")
-    if resolved_author_score == 0.0:
-        problems.append("resolved authors do not appear in local entry")
+    if resolved_author_score is not None and resolved_author_score < 1.0:
+        problems.append("one or more resolved authors are missing from the local author list")
         fields.append("authors")
     if metadata.year is not None and eligible_years and metadata.year not in eligible_years:
         problems.append("resolved year does not appear in local entry; reconcile the cited edition or print issue with primary publication records")
