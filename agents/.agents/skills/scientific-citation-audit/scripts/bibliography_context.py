@@ -766,7 +766,8 @@ def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDe
     """Derive citation claims separately from raw source and hidden identifiers."""
     for definition in parsed:
         if definition.start <= doi_idx < definition.end:
-            return definition.title
+            # Link titles decode punctuation escapes and character references but keep inline markup literal.
+            return _MARKDOWN_ESCAPE.sub(_decode_escape, definition.title)
     text = masked_entry if masked_entry is not None else mask_images(collect_entry(lines, doi_idx, parsed), parsed, include_links=True)
     matches = (match for match in _link_matches(text, _definition_destinations(parsed)) if not match.image)
     # Keep offsets aligned while excluding link labels, where Markdown formatting still applies.

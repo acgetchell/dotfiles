@@ -86,9 +86,19 @@ def test_doi_digits_and_link_destinations_are_not_publication_years(doi: str) ->
     ("publication", "status", "years", "fields"),
     [("(2023). ", "MISMATCH", ("2023",), ("year",)), ("", "INSUFFICIENT_CONTEXT", (), ()), ("(2005). ", "OK", ("2005",), ())],
 )
-def test_visible_arxiv_id_cannot_supply_a_publication_year(publication: str, status: str, years: tuple[str, ...], fields: tuple[str, ...]) -> None:
-    arxiv = "[arXiv:2005.01234](https://arxiv.org/abs/2005.01234)"
-    (entry,) = MODULE.extract_entries(f"Adams. Robust predicates. {publication}{arxiv} [DOI](https://doi.org/10.1234/example)")
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Adams. Robust predicates. {publication}[arXiv:2005.01234](https://arxiv.org/abs/2005.01234) [DOI](https://doi.org/10.1234/example)",
+        r'[paper]: https://doi.org/10.1234/example "Adams. Robust predicates. {publication}arXiv:2005\.01234"',
+        '[paper]: https://doi.org/10.1234/example "Adams. Robust predicates. {publication}arXiv:2005&#46;01234"',
+    ],
+    ids=["link-label", "escaped-definition-title", "entity-definition-title"],
+)
+def test_visible_arxiv_id_cannot_supply_a_publication_year(
+    template: str, publication: str, status: str, years: tuple[str, ...], fields: tuple[str, ...]
+) -> None:
+    (entry,) = MODULE.extract_entries(template.format(publication=publication))
     result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: metadata("Robust predicates", family="Adams", year=2005))
 
     assert result.status == status
