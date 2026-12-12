@@ -1023,6 +1023,28 @@ def software_citation(tmp_path_factory: pytest.TempPathFactory) -> SoftwareCitat
     return SoftwareCitation.load(cff)
 
 
+@pytest.mark.parametrize(
+    ("pointer", "doi"),
+    [
+        ("https://doi.org/10.1234/_example_", "10.1234/_example_"),
+        ("[See](https://example.org) https://doi.org/10.1234/_example_", "10.1234/_example_"),
+        ("<https://doi.org/10.1234/_example_>", "10.1234/_example_"),
+        ("https://doi.org/10.1234/*example*.", "10.1234/*example*"),
+        ("[https://doi.org/10.1234/_example_](https://doi.org/10.1234/example)", "10.1234/example"),
+    ],
+)
+def test_software_pointer_preserves_the_extracted_doi(tmp_path: Path, pointer: str, doi: str) -> None:
+    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_DOI, doi).encode())
+    raw = {**software_metadata(), "DOI": doi}
+    (entry,) = MODULE.extract_entries(f"DOI: {pointer}")
+    assert entry.doi.name == doi
+    assert doi in entry.bibliographic_claims
+    assert entry.context_only
+    row = MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw, citation=citation)
+    assert row.status == MODULE.AuditStatus.OK
+    assert row.canonical_software is not None
+
+
 @pytest.mark.parametrize(("layout", "line"), [(README_BADGES + README_BADGE_DEFINITIONS, 1), (README_DEFINITIONS, 2)])
 def test_readme_badge_and_definition_blocks_use_canonical_identity(software_citation: SoftwareCitation, layout: str, line: int) -> None:
     entries = MODULE.extract_entries(layout)
