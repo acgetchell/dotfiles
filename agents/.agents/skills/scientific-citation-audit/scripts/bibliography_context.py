@@ -518,8 +518,8 @@ def _label_source_lines(parts: Sequence[str], first_lines: Sequence[int]) -> Ite
             line += int(char == "\n")
 
 
-def visible_label(text: str, *, keep_autolink_delimiters: bool = False, literal_urls: Mapping[int, str] | None = None) -> VisibleLabel:
-    """Render inline label text while retaining source lines for DOI diagnostics."""
+def _inline_parts(text: str, literals: Mapping[int, tuple[int, str]], *, keep_autolink_delimiters: bool) -> tuple[list[str], list[int]]:
+    """Render original source tokens, consuming each pre-rendered span as a single literal."""
     parts = []
     first_lines = []
     openers: list[_EmphasisOpener] = []
@@ -527,9 +527,9 @@ def visible_label(text: str, *, keep_autolink_delimiters: bool = False, literal_
     while cursor < len(text):
         start = cursor
         first_line = source_line
-        if literal_urls is not None and (url := literal_urls.get(cursor, "")):
-            parts.append(url)
-            cursor += len(url)
+        if (literal := literals.get(cursor)) is not None:
+            cursor, rendered = literal
+            parts.append(rendered)
         elif text[cursor] == "`":
             end = _code_span_end(text, cursor)
             span = text[cursor:end]
@@ -557,6 +557,12 @@ def visible_label(text: str, *, keep_autolink_delimiters: bool = False, literal_
             cursor += 1
         first_lines.append(first_line)
         source_line += text.count("\n", start, cursor)
+    return parts, first_lines
+
+
+def visible_label(text: str, *, keep_autolink_delimiters: bool = False) -> VisibleLabel:
+    """Render inline label text while retaining source lines for DOI diagnostics."""
+    parts, first_lines = _inline_parts(text, {}, keep_autolink_delimiters=keep_autolink_delimiters)
     return VisibleLabel("".join(parts).replace("\n", " "), tuple(_label_source_lines(parts, first_lines)))
 
 
@@ -769,15 +775,14 @@ def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDe
             # Link titles decode punctuation escapes and character references but keep inline markup literal.
             return _MARKDOWN_ESCAPE.sub(_decode_escape, definition.title)
     text = masked_entry if masked_entry is not None else mask_images(collect_entry(lines, doi_idx, parsed), parsed, include_links=True)
-    matches = (match for match in _link_matches(text, _definition_destinations(parsed)) if not match.image)
-    # Keep offsets aligned while excluding link labels, where Markdown formatting still applies.
-    outside_links = text
-    for match in sorted(matches, key=lambda match: match.start, reverse=True):
-        visible = text[match.start + 1 : match.start + 1 + len(match.text)]
-        text = text[: match.start] + visible + text[match.end :]
-        outside_links = outside_links[: match.start] + " " * len(visible) + outside_links[match.end :]
-    # Bare URLs use the literal DOI spelling from extraction, even when the suffix contains paired underscores.
-    return visible_label(text, keep_autolink_delimiters=True, literal_urls=dict(raw_doi_urls(outside_links))).text
+    links = [link for link in _link_matches(text, _definition_destinations(parsed)) if not link.image]
+    # Keep bare DOI URLs literal. Render each label in isolation so its edges cannot form markup with neighboring prose.
+    outside_links = _mask_ranges(text, ((link.start, link.end) for link in links))
+    literals = {start: (start + len(url), url) for start, url in raw_doi_urls(outside_links)}
+    for link in links:
+        literals[link.start] = (link.end, visible_label(link.text, keep_autolink_delimiters=True).text)
+    parts, _ = _inline_parts(text, literals, keep_autolink_delimiters=True)
+    return "".join(parts).replace("\n", " ")
 
 
 def publication_years(entry: str, doi: str, *, exclude_title: str | None = None) -> tuple[str, ...]:

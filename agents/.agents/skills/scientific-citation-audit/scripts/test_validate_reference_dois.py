@@ -652,6 +652,27 @@ def test_scholarly_authors_match_complete_names_without_title_token_filters(reso
 
 
 @pytest.mark.parametrize(
+    ("author", "rendered", "status"),
+    [
+        ("Ad[<span](https://example.org)>ams", "Ad<span>ams", "MISMATCH"),
+        ("Ad[<span][ref]>ams", "Ad<span>ams", "MISMATCH"),
+        ("Ad[&#9](https://example.org)7;ms", "Ad&#97;ms", "MISMATCH"),
+        ("Ad[ams](https://example.org)", "Adams", "OK"),
+        ("Ad[_ams_][ref]", "Adams", "OK"),
+        ("_Ad[ams][ref]_", "Adams", "OK"),
+        ("Ad[&#97;ms](https://example.org)", "Adams", "OK"),
+    ],
+)
+def test_author_link_boundaries_preserve_visible_text(author: str, rendered: str, status: str) -> None:
+    citation = f"{author}. Robust predicates. (2005). [DOI](https://doi.org/10.1234/example)"
+    (entry,) = MODULE.extract_entries(citation + "\n\n[ref]: https://example.org")
+    assert entry.bibliographic_claims == f"{rendered}. Robust predicates. (2005). DOI"
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: metadata("Robust predicates", family="Adams", year=2005))
+    assert result.status == status
+    assert result.mismatched_fields == (("authors",) if status == "MISMATCH" else ())
+
+
+@pytest.mark.parametrize(
     ("local", "resolved", "status", "score"),
     [
         ("Adams and Jones", ("Adams", "Brown"), "MISMATCH", 0.5),
