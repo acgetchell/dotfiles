@@ -299,6 +299,51 @@ def test_rust_pin_is_checked_before_work(linux_boundary: dict[str, str], mode: s
             assert not (report_path.parent / "launch.json").exists()
 
 
+def test_artifact_root_collision_preserves_file_and_reports_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The CLI should diagnose an unusable artifact path without leaking its contents or location."""
+    root = tmp_path / "private-marker"
+    root.write_bytes(b"preserve")
+    monkeypatch.setenv("DOTFILES_REVIEW_ARTIFACTS", str(root))
+
+    assert linux_review.main(["check"]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "DOTFILES_REVIEW_ARTIFACTS" in captured.err
+    assert "private-marker" not in captured.err
+    assert root.read_bytes() == b"preserve"
+
+
+@pytest.mark.parametrize("collision", ["directory", "symlink"])
+def test_report_write_failure_does_not_announce_a_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], collision: str
+) -> None:
+    """Report the publication failure even when the tool check has already failed."""
+    monkeypatch.setenv("DOTFILES_REVIEW_ARTIFACTS", str(tmp_path))
+
+    existing = tmp_path / "existing"
+    existing.write_bytes(b"preserve")
+
+    def unavailable_inventory() -> None:
+        receipt = next(tmp_path.glob("check-*")) / "environment.json"
+        if collision == "directory":
+            receipt.mkdir()
+        else:
+            receipt.symlink_to(existing)
+        msg = "missing required tool"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(linux_review, "inventory", unavailable_inventory)
+    assert linux_review.main(["check"]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "missing required tool" in captured.err
+    assert "environment.json" in captured.err
+    assert str(tmp_path) not in captured.err
+    assert existing.read_bytes() == b"preserve"
+
+
 @pytest.mark.parametrize("existing_path", [None, ""])
 def test_missing_path_does_not_add_current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_path: str | None) -> None:
     monkeypatch.chdir(tmp_path)

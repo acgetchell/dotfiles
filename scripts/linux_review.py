@@ -379,16 +379,35 @@ def _configure_tools() -> None:
             os.environ["PATH"] = binaries + (os.pathsep + existing_path if existing_path else "")
 
 
+def _artifact_directory(mode: str) -> Path:
+    """Create a private directory for one run before starting any tools."""
+    root = Path(os.environ.get("DOTFILES_REVIEW_ARTIFACTS", REPOSITORY / "target/linux-review")).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix=f"{mode}-", dir=root))
+    output.chmod(0o700)
+    return output
+
+
+def _require_tools(environment: EnvironmentInventory) -> None:
+    """Require both the review commands and the private scanner to match their pins."""
+    required_tools = {**environment["tools"], "scanner Python": environment["scanner"]["python"], "Semgrep": environment["scanner"]["semgrep"]}
+    missing = [name for name, tool in required_tools.items() if not tool["available"] or not tool["pin_matches"]]
+    if missing:
+        msg = f"Required tools unavailable or incorrectly pinned: {', '.join(missing)}. Load site modules or rerun connected setup."
+        raise ValueError(msg)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Configure the process for pinned tools without Rust auto-install, then run the selected mode."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("setup", "check", "smoke", "probe"))
     args = parser.parse_args(argv)
     _configure_tools()
-    root = Path(os.environ.get("DOTFILES_REVIEW_ARTIFACTS", REPOSITORY / "target/linux-review")).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix=f"{args.mode}-", dir=root))
-    output.chmod(0o700)
+    try:
+        output = _artifact_directory(args.mode)
+    except OSError:
+        print("linux-review: cannot create a private artifact directory. Check DOTFILES_REVIEW_ARTIFACTS and permissions.", file=sys.stderr)
+        return 2
     report: dict[str, object] = {
         "schema_version": 1,
         "mode": args.mode,
@@ -400,12 +419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         environment = inventory()
         report.update(environment)
-        tools = environment["tools"]
-        required_tools = {**tools, "scanner Python": environment["scanner"]["python"], "Semgrep": environment["scanner"]["semgrep"]}
-        missing = [name for name, tool in required_tools.items() if not tool["available"] or not tool["pin_matches"]]
-        if missing:
-            msg = f"Required tools unavailable or incorrectly pinned: {', '.join(missing)}. Load site modules or rerun connected setup."
-            raise ValueError(msg)
+        _require_tools(environment)
         destination = Path(os.environ.get("DOTFILES_REVIEW_SKILLS_DIR", SKILLS))
         if args.mode == "setup":
             install_skills(destination)
@@ -431,8 +445,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["status"] = "unavailable"
         print("linux-review: environment or skill directory unavailable; check tool pins and skill collisions, then rerun setup.", file=sys.stderr)
     report["exit_code"] = code
-    (output / "environment.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
-    print(output / "environment.json")
+    receipt = output / "environment.json"
+    try:
+        with receipt.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        print("linux-review: cannot write environment.json. Check the artifact directory and available space.", file=sys.stderr)
+        return 2
+    print(receipt)
     return code
 
 

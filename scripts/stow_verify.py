@@ -47,14 +47,15 @@ def check_stowed_file(home_file: Path, source: Path, dotfiles_dir: Path, report:
     """Check that one stowed file is a symlink resolving to its expected repository source."""
     if home_file.is_symlink():
         raw_target = home_file.readlink()
+        target = (home_file.parent / raw_target).resolve()
         if not home_file.exists():
             report.fail(f"{home_file} is a dangling symlink -> {raw_target}")
-        elif (target := (home_file.parent / raw_target).resolve()) == source.resolve():
-            report.ok(f"{home_file} -> {raw_target}")
-        elif target.is_relative_to(dotfiles_dir):
+        elif not target.is_relative_to(dotfiles_dir.resolve()):
+            report.fail(f"{home_file} symlink points outside {dotfiles_dir}")
+        elif target != source.resolve():
             report.fail(f"{home_file} symlink points to the wrong repository file (expected {source})")
         else:
-            report.fail(f"{home_file} symlink points outside {dotfiles_dir}")
+            report.ok(f"{home_file} -> {raw_target}")
     elif home_file.exists():
         report.fail(f"{home_file} exists but is not a stow symlink into {dotfiles_dir}")
     else:
@@ -143,17 +144,17 @@ def check_skills(home: Path, dotfiles_dir: Path) -> Report:
     if not dangling:
         report.ok(f"no dangling symlinks in {skills_dir}")
 
-    all_stowed = True
     for entry in sorted(repo_skills_dir.iterdir()):
         if not entry.is_dir():
             continue
-        if (skills_dir / entry.name / "SKILL.md").is_symlink():
+        manifest = skills_dir / entry.name / "SKILL.md"
+        if manifest.is_symlink():
             report.fail(f"SKILL.md is a file symlink and Codex will skip {entry.name} (run: just stow-restow agents)")
-            all_stowed = False
-        if not check_stowed_skill(skills_dir / entry.name, entry, report):
-            all_stowed = False
+        elif not manifest.is_file():
+            report.fail(f"missing or non-regular skill manifest: {manifest}")
+        check_stowed_skill(skills_dir / entry.name, entry, report)
 
-    if all_stowed:
+    if not report.failures:
         report.ok(f"all repo skills reachable from {skills_dir}")
     return report
 

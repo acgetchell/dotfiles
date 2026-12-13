@@ -8,7 +8,11 @@ description: "Gate initial and corrective PR pushes on local security, full CI, 
 - **`Use $pr-push-gate to open a PR.`** Run the local gates, open or update
   the PR, and inspect hosted checks on its current head. Return the PR link
   and current status, including pending or failed checks. Leave the merge
-  decision to the user.
+  decision to the user. Never enable auto-merge or submit to a queue for this request.
+- **`Use $pr-push-gate to enable auto-merge and follow the PR through merge.`**
+  [Enable and verify the request](#manage-requested-auto-merge) while required
+  checks and reviews run. Continue reviewing each head through merge.
+  Permission to enable auto-merge does not authorize a direct merge.
 - **`Use $pr-push-gate to open a PR and follow it through merge.`** Open or
   resume the PR and monitor each head through checks, review, and corrections.
   Finish by verifying the merge on the intended base and reporting the PR link
@@ -98,13 +102,57 @@ continue with the existing PR. Inspect hosted checks on the published head.
 For an open-only request, report the PR link and current status, including
 any missing [hosted review evidence](#reconcile-each-hosted-head).
 
+## Manage requested auto-merge
+
+At takeover and after every corrective push or other head change, read the
+PR state, `baseRefName`, `headRefOid`, `autoMergeRequest` and `mergeQueueEntry`.
+Check the effective branch protection and rulesets on that base, including
+required checks, security results, approvals and thread resolution for each
+new head.
+
+If a previously active request disappeared, check for a merge or queue entry
+first. Inspect the latest `AutoMergeDisabledEvent`, its actor, reason and
+timing relative to the push. A new SHA alone cannot explain the removal.
+Respect manual cancellation across later pushes.
+
+Only enable or restore [auto-merge](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/automatically-merging-a-pull-request)
+on explicit request for an open, eligible PR on the authorized base. If a
+queue is required, follow the [queue instructions](#follow-the-pr-through-merge).
+Identify any mandatory conditions GitHub cannot enforce and satisfy them
+before enabling auto-merge. If an active request could bypass a requirement,
+suspend it when authorized and verify the hold. Record why you suspended it
+so you can restore it once safe. Alert the maintainer immediately if you
+cannot prevent an unsafe merge.
+
+Apply the first matching row after these checks.
+
+| Situation | Auto-merge | Next step |
+| --- | --- | --- |
+| Open only | Leave unchanged | Report status and leave merge controls alone. |
+| Manual cancellation or unclear cause | Stop | Do not re-enable, enqueue or merge. Report the cancellation or uncertainty. |
+| Unprotected base or unknown rules | Hold | Report the missing protection. Never bypass or change the rules. |
+| Already active, including after a corrective push | Preserve | Reconcile the current SHA without toggling the request. |
+| Confirmed automatic reset or resolved safety hold | Re-enable | Recheck eligibility under the original authorization on the same base. |
+| Required checks pending or a blocking `CHANGES_REQUESTED` review | Enable now | Let GitHub block completion. Investigate the review and monitor the builds. |
+
+Use the [GraphQL mutation](https://docs.github.com/en/graphql/reference/pulls#enablepullrequestautomerge)
+`enablePullRequestAutoMerge` with the PR ID, permitted merge method and
+`expectedHeadOid` set to the observed SHA. This checks the head at activation
+only. With permission for auto-merge alone, do not use
+[`gh pr merge --auto`](https://github.com/cli/cli/blob/trunk/pkg/cmd/pr/merge/merge.go)
+because it can merge immediately. If the PR is already mergeable or activation
+is unavailable, report the state. Never substitute a direct merge.
+
+Read back `autoMergeRequest` and its method on the same base and head, even
+after an ambiguous response. Report whether it is active. If the head changed,
+reassess it before retrying. If the PR merged concurrently,
+[verify what landed](#follow-the-pr-through-merge).
+
 ## Reconcile each hosted head
 
-When authorized to manage the merge, inspect auto-merge and queue state at
-takeover and on each new head. Before reconciling an unverified head, disable
-any armed auto-merge and remove any active queue entry that could merge it.
-Confirm the PR is still open and those requests are cleared. If it merged
-concurrently, verify which head landed and report any checks still outstanding.
+Continue this review while auto-merge is active. On each new head, recheck
+[merge controls](#manage-requested-auto-merge) and start fresh evidence for
+that SHA. Never disable auto-merge solely because the head changed.
 
 Track the remote head SHA, its workflow jobs, check runs, commit statuses,
 security findings, and unresolved review threads. Investigate findings as
@@ -125,6 +173,8 @@ and reconcile open findings against the current head.
 If the status says `success` with `Review rate limited`, the attempt was
 skipped. Hold merge and queue submission while current-head completion
 evidence is missing, even if `gh pr checks` is green or threads auto-resolved.
+Treat a skipped required review as an unmet condition GitHub may let through.
+Suspend unsafe auto-merge or queue entries when authorized and verify the hold.
 If a review is still needed, check included capacity with maintainer
 authorization (`@coderabbitai rate limit`). Once available and authorized,
 request one ordinary incremental review (`@coderabbitai review`) on the
@@ -144,31 +194,33 @@ are in scope.
 Reconcile the final reports and threads against the current code. Explain any
 findings that do not warrant a change. When fixes are needed, address valid
 issues together, preserve the regression contract, and rerun all three local
-gates on the combined fixes. Push one corrective batch unless the user
-explicitly requests separate pushes. Whenever the remote head SHA changes,
-inspect the new head and repeat.
+gates on the combined fixes. Before pushing, confirm the base rules will
+protect the next head if auto-merge carries over. Push one authorized
+corrective batch unless the user explicitly requests separate pushes.
+Whenever the remote head SHA changes, inspect the new head and repeat.
 
 ## Follow the PR through merge
 
-Retain the head SHA whose checks and reviews you reconciled. When requirements
-pass, supply it as a precondition on the authorized merge or queue submission.
-GitHub CLI accepts `--match-head-commit` for a direct merge. GitHub's GraphQL
-`enqueuePullRequest` mutation accepts `expectedHeadOid`. On a mismatch,
-reconcile the new head before retrying.
+Retain the reconciled head SHA. Keep monitoring active auto-merge through
+completion. For a separately authorized direct merge, wait for all requirements
+and pass that SHA to `--match-head-commit`. On a mismatch, reconcile the new
+head before retrying.
 
-For requested auto-merge or a required merge queue, ensure that a new head
-invalidates the pending merge. If auto-merge could carry over to a later head,
-wait for the checks and use a SHA-conditional merge. Monitor the queue entry
-and its merge-group checks. If the entry is removed, inspect the removal
-reason. Respect a manual cancellation. For a failed check, diagnose the
-failure, validate and publish any corrections, then reconcile the current
-head before requeuing it with its SHA. Report a persistent failure that
-requires maintainer action.
+Never bypass a required merge queue. For an authorized submission, reconcile
+the head first and use `enqueuePullRequest` with its SHA as `expectedHeadOid`.
+Verify the entry covers that head and monitor merge-group checks. If the head
+changes, confirm the old entry cannot merge another head unchecked. Inspect
+removal reasons and respect manual cancellation. For a failed check, diagnose
+it, repeat all three local gates before pushing corrections, then reconcile
+the new head before requeuing with its SHA.
 
-Verify that GitHub reports `MERGED`. Read the merge commit SHA from the PR
-and confirm it is an ancestor of the intended base branch's current remote
-tip, for example with `git merge-base --is-ancestor` after fetching the base.
-Return the PR link and verified merge SHA.
+Verify `MERGED` on the intended base. Compare the merged PR's `headRefOid`
+with the reconciled SHA. If they differ or a merge raced review, identify
+the actual merged head, reconcile its reports and flag any outstanding gaps.
+Read `mergeCommit.oid` separately and verify that it is an ancestor of the
+intended base's current remote tip, for example with `git merge-base --is-ancestor`
+using current local objects. Return the PR link, merged head and verified
+merge SHA. Report any mismatch or unverified ancestry explicitly.
 
 If progress requires human approval, a paid-review decision, or another
 unavailable prerequisite, finish independent work and report the PR link

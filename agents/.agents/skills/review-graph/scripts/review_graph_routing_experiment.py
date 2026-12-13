@@ -193,6 +193,16 @@ def prepare(case: dict[str, Any], *, plan: dict[str, Any] | None = None) -> dict
     return packet
 
 
+def _is_probability(value: object) -> bool:
+    """Require a JSON number in the closed unit interval, excluding boolean aliases of its endpoints."""
+    return (type(value) is int or type(value) is float) and 0 <= value <= 1
+
+
+def _valid_band(floor: float, threshold: float) -> bool:
+    """Keep the lower cutoff strictly below the inclusion threshold."""
+    return _is_probability(floor) and _is_probability(threshold) and floor < threshold
+
+
 def _validate_response(value: object, ids: set[str]) -> tuple[str, dict[str, float], dict[str, Any]]:
     """Require one probability per candidate and return the response model, probabilities, and validated usage."""
     if not isinstance(value, dict) or not isinstance(value.get("model"), str) or not value["model"]:
@@ -209,7 +219,7 @@ def _validate_response(value: object, ids: set[str]) -> tuple[str, dict[str, flo
             raise ValueError(msg)
         probability = answer.get("noul")
         # Check the interval before converting arbitrary JSON integers to float.
-        if type(probability) not in {float, int} or not 0 <= probability <= 1:
+        if not _is_probability(probability):
             msg = "response has an invalid probability"
             raise ValueError(msg)
         probabilities[key] = float(probability)
@@ -374,7 +384,7 @@ def _routing_evidence(packet: dict[str, Any], result: dict[str, Any]) -> _Comple
     probabilities = result.get("probabilities", {})
     if isinstance(probabilities, dict) and set(probabilities) != set(packet["request"]["questions"]):
         return _UnavailableEvidence("partial-response")
-    if not isinstance(probabilities, dict) or any(type(p) not in {int, float} or not 0 <= p <= 1 for p in probabilities.values()):
+    if not isinstance(probabilities, dict) or not all(map(_is_probability, probabilities.values())):
         return _UnavailableEvidence("invalid-response")
     return _CompleteEvidence(MappingProxyType(dict(probabilities)))
 
@@ -395,7 +405,7 @@ def compare(
 ) -> dict[str, Any]:
     """Report raw disagreement and provisional label errors without altering routing."""
     no_threshold, yes_threshold = 0.2, 0.8
-    if not 0 <= inclusion_threshold <= 1:
+    if not _is_probability(inclusion_threshold):
         msg = "inclusion threshold must lie in [0, 1]"
         raise ValueError(msg)
     evidence = _routing_evidence(packet, result)
@@ -475,7 +485,7 @@ def assess_borderline(
     packet: dict[str, Any], result: dict[str, Any], *, inclusion_threshold: float, coordinator_floor: float, assessment: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Keep borderline suggestions pending until an exactly bound coordinator judgment exists."""
-    if not 0 <= coordinator_floor < inclusion_threshold <= 1:
+    if not _valid_band(coordinator_floor, inclusion_threshold):
         msg = "coordinator floor must be below the inclusion threshold, within [0, 1]"
         raise ValueError(msg)
     evidence = _routing_evidence(packet, result)
@@ -497,7 +507,8 @@ def assess_borderline(
             and result.get("request_digest") == packet["request_digest"]
             and result.get("response_model") == packet["request"]["model"]
         )
-        if not complete or not evidence_bound or any(assessment.get(key) != value for key, value in binding.items()):
+        policy_bound = _is_probability(assessment.get("inclusion_threshold")) and _is_probability(assessment.get("coordinator_floor"))
+        if not complete or not evidence_bound or not policy_bound or any(assessment.get(key) != value for key, value in binding.items()):
             msg = "coordinator assessment has stale evidence or policy bindings"
             raise ValueError(msg)
         judgments = _choices(assessment.get("decisions"), set(borderline), nullable=True)
@@ -562,7 +573,7 @@ def budget_manifest(*, cases: int, max_requests: int, max_retries: int, max_inpu
     if any(type(v) is not int or v < 0 for v in (cases, max_requests, max_retries, max_input_tokens)) or not 0 <= max_retries <= 3:
         msg = "limits must be nonnegative integers; at most three retries are supported"
         raise ValueError(msg)
-    if not math.isfinite(max_cost_usd) or max_cost_usd < 0:
+    if type(max_cost_usd) not in {int, float} or not 0 <= max_cost_usd < math.inf:
         msg = "cost limit must be finite and nonnegative"
         raise ValueError(msg)
     attempts = cases * (1 + max_retries)
@@ -610,8 +621,8 @@ def _run_prepared_case(packet: dict[str, Any], baseline_usage: dict[str, Any], o
     if (
         type(max_retries) is not int
         or not 0 <= max_retries <= 3
-        or not 0 <= inclusion_threshold <= 1
-        or (coordinator_floor is not None and not 0 <= coordinator_floor < inclusion_threshold)
+        or not _is_probability(inclusion_threshold)
+        or (coordinator_floor is not None and not _valid_band(coordinator_floor, inclusion_threshold))
     ):
         msg = "invalid retry or inclusion policy"
         raise ValueError(msg)
@@ -751,10 +762,10 @@ def main() -> int:
     """Run an explicit small-scope comparison or fixture split; no network by default."""
     args = _argument_parser().parse_args()
     try:
-        if not 0 <= args.inclusion_threshold <= 1:
+        if not _is_probability(args.inclusion_threshold):
             msg = "inclusion threshold must lie in [0, 1]"
             raise ValueError(msg)
-        if args.coordinator_floor is not None and not 0 <= args.coordinator_floor < args.inclusion_threshold:
+        if args.coordinator_floor is not None and not _valid_band(args.coordinator_floor, args.inclusion_threshold):
             msg = "coordinator floor must be below the inclusion threshold, within [0, 1]"
             raise ValueError(msg)
         if args.coordinator_assessment and (not args.replay_case or args.coordinator_floor is None):

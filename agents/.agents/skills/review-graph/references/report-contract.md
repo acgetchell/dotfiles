@@ -139,8 +139,11 @@ persisted accepted bundle rather than regenerating it from memory.
 Routine work uses `report-delivery` against persisted evidence, without repeating
 commands or generating synthesis merely to report delivered fixes. Deferred
 certification nodes remain visible but do not block otherwise complete semantic
-verification. Unfinished reviews, failed/missing required validation, findings
-and unresolved routing still block readiness.
+verification. Unfinished reviews, missing or unresolved failed required
+validation, findings and unresolved routing still block readiness. For
+[scholarly DOI reconciliation](scholarly-doi-reconciliation.md#routine-delivery),
+report the failed execution, accepted dispositions and unresolved occurrences
+separately. Only a fully verified resolution clears that validator's blocker.
 
 Before reporting a `complete` formal proof, run `review_graph_runtime.py finalize-proof` with
 the current capture. It

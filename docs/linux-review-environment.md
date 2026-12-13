@@ -178,8 +178,13 @@ A passing connected probe does not prove the compute environment has API access.
 
 ## Evidence and verification status
 
-Each command creates a new private directory and prints its `environment.json`.
-It records source commit and checkout content digest, distribution, architecture,
+Each review run creates a private directory and prints the path to
+`environment.json` after writing the report. If the helper cannot create the
+directory or write the report, it exits with status 2 and prints a diagnostic
+to stderr. Check `DOTFILES_REVIEW_ARTIFACTS`, permissions, and free space
+before retrying. The helper preserves any existing file at the report path.
+
+The report records source commit and checkout content digest, distribution, architecture,
 libc, Python, shell/tool identities, command outcome, and artifact references.
 The checkout digest uses versioned framing that distinguishes missing paths,
 regular/executable files and exact symlink targets. It is an observation of the

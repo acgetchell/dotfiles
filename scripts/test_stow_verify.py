@@ -80,6 +80,34 @@ def test_relative_symlinks_resolve_into_repository(tmp_path: Path) -> None:
     assert report.failures == []
 
 
+def test_package_source_link_cannot_redirect_stow_outside_repository(tmp_path: Path) -> None:
+    """A matching home link still fails if the package source redirects outside the checkout."""
+    home, dotfiles = make_env(tmp_path)
+    source = dotfiles / "zsh" / ".zshrc"
+    foreign = tmp_path / "external"
+    source.rename(foreign)
+    source.symlink_to(foreign)
+
+    report = stow_verify.check_package_files(home, dotfiles)
+
+    assert any(".zshrc" in failure and "outside" in failure for failure in report.failures)
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_linked_skill_requires_regular_manifest(tmp_path: Path, directory: bool) -> None:
+    """The directory link alone cannot make a skill discoverable."""
+    home, dotfiles = make_env(tmp_path)
+    manifest = dotfiles / "agents" / ".agents" / "skills" / "skill-a" / "SKILL.md"
+    manifest.unlink()
+    if directory:
+        manifest.mkdir()
+
+    report = stow_verify.check_skills(home, dotfiles)
+
+    assert any("skill-a" in failure and "SKILL.md" in failure for failure in report.failures)
+    assert not any("all repo skills reachable" in message for message in report.passes)
+
+
 def test_stow_and_verifier_ignore_generated_python_bytecode(tmp_path: Path) -> None:
     """Running Python before or after Stow must not require bytecode links."""
     home, dotfiles = make_env(tmp_path)

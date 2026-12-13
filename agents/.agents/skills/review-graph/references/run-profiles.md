@@ -88,6 +88,12 @@ pending nodes, validation dispositions and readiness. It always records
 scientific or validation obligations. Continue authorized affected verification
 when feasible and disclose anything that remains blocked.
 
+For a completed DOI check with disputed dates, split family names, or missing
+standards metadata, follow [scholarly DOI reconciliation](scholarly-doi-reconciliation.md#routine-delivery).
+Supply retained reviewer evidence with `report-delivery --scholarly-doi-resolutions <file>`.
+The report separates verified dispositions from unresolved occurrences and
+preserves the original failed validation.
+
 ## Explicit Certification
 
 Select `--delivery-profile certification` when the user explicitly asks for a

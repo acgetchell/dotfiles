@@ -502,6 +502,30 @@ def test_borderline_assessment_is_explicit_bound_and_advisory(packet: dict[str, 
         experiment.compare(packet, result, inclusion_threshold=0.7, coordinator_floor=0.5, assessment=assessment)
 
 
+@pytest.mark.parametrize("field", ["inclusion_threshold", "coordinator_floor"])
+def test_assessment_rejects_boolean_disguised_as_endpoint(packet: dict[str, Any], field: str) -> None:
+    """Only numeric endpoints can bind a saved coordinator assessment."""
+    result = _bound_result(packet, dict.fromkeys(packet["request"]["questions"], 1.0))
+    result["result_digest"] = experiment.digest(result)
+    report = experiment.compare(packet, result, inclusion_threshold=1.0, coordinator_floor=0.0)
+    binding = report["coordinator_assessment"]["binding"]
+    assessment = {**binding, "decisions": {}, "reasons": {}}
+    accepted = experiment.compare(packet, result, inclusion_threshold=1.0, coordinator_floor=0.0, assessment=assessment)
+    assert accepted["coordinator_assessment"]["assessment_applied"]
+
+    assessment[field] = bool(binding[field])
+    with pytest.raises(ValueError, match="stale"):
+        experiment.compare(packet, result, inclusion_threshold=1.0, coordinator_floor=0.0, assessment=assessment)
+
+
+@pytest.mark.parametrize("policy", [{"inclusion_threshold": True}, {"coordinator_floor": False}])
+def test_boolean_thresholds_are_rejected_before_publication(case: dict[str, Any], tmp_path: Path, policy: dict[str, bool]) -> None:
+    output = tmp_path / "not-created"
+    with pytest.raises(ValueError, match="policy"):
+        experiment.run_case(case, output, live=False, policy=policy)
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("floor", [-0.1, 0.7, 0.8, float("nan"), float("inf")])
 def test_invalid_coordinator_band_rejects_before_network_or_artifacts(case: dict[str, Any], tmp_path: Path, floor: float) -> None:
     output = tmp_path / "not-created"
@@ -667,7 +691,8 @@ def test_explicit_failure_reasons_remain_redacted(
 
 
 @pytest.mark.parametrize(
-    "limit", [{"max_requests": 1}, {"max_input_tokens": 127_999}, {"max_cost_usd": 0.005}, {"max_retries": -1}, {"max_cost_usd": float("nan")}]
+    "limit",
+    [{"max_requests": 1}, {"max_input_tokens": 127_999}, {"max_cost_usd": 0.005}, {"max_retries": -1}, {"max_cost_usd": float("nan")}, {"max_cost_usd": True}],
 )
 def test_budget_reserves_all_attempts_including_unknown_failures(limit: dict[str, Any]) -> None:
     policy: dict[str, Any] = {"cases": 2, "max_requests": 2, "max_retries": 0, "max_input_tokens": 128_000, "max_cost_usd": 1.0}
