@@ -275,23 +275,21 @@ def read_stdin_rejection(receipt_path: Path, owner: str) -> tuple[dict[str, Any]
     return parse_json_object(content), digest
 
 
-def _preserves_findings(mode: str, receipt: dict[str, Any], corrected: list[dict[str, Any]]) -> bool:
-    """Permit schema repairs and the specific location corrections identified by preflight."""
-    findings = _ledger_entries(receipt["payload"].get("findings"))
-    if not findings:
-        return True
-    if len(findings) > len(corrected):
+def _preserves_results(schema: dict[str, Any], key: str, receipt: dict[str, Any], corrected: list[dict[str, Any]]) -> bool:
+    """Preserve valid fields in each result, including failed checks and their requirements."""
+    original = _ledger_entries(receipt["payload"].get(key))
+    if len(original) > len(corrected):
         return False
-    name = "independent-payload" if mode == "independent-review" else "review-payload"
-    schema = load_schema(Path(__file__).resolve().parents[1] / "references/schemas" / f"{name}.schema.json")
-    fields = schema["properties"]["findings"]["items"]["properties"]
-    for index, finding in enumerate(findings):
-        if not isinstance(finding, dict):
+    item = schema["properties"][key]["items"]
+    # A validation requirement may carry explicit commands or a planned digest.
+    fields = {name: field for shape in item.get("oneOf", [item]) for name, field in shape["properties"].items()}
+    for index, result in enumerate(original):
+        if not isinstance(result, dict):
             return False
-        for key, value in finding.items():
-            if key == "location" and index in receipt["invalid_locations"]:
+        for name, value in result.items():
+            if key == "findings" and name == "location" and index in receipt["invalid_locations"]:
                 continue
-            if key in fields and value != corrected[index].get(key) and not schema_diagnostics(value, {**fields[key], "$defs": schema.get("$defs", {})}):
+            if name in fields and value != corrected[index].get(name) and not schema_diagnostics(value, {**fields[name], "$defs": schema.get("$defs", {})}):
                 return False
     return True
 
@@ -302,7 +300,11 @@ def _preserves_history(mode: str, receipt: dict[str, Any], payload: dict[str, An
         entries = _ledger_entries(receipt["payload"].get(key))
         if payload.get(key, [])[: len(entries)] != entries:
             return False
-    return _preserves_findings(mode, receipt, payload.get("findings", []))
+    independent = mode == "independent-review"
+    name = "independent-payload" if independent else "review-payload"
+    schema = load_schema(Path(__file__).resolve().parents[1] / "references/schemas" / f"{name}.schema.json")
+    keys = ("findings",) if independent else ("findings", "validation_requirements", "validation_limits")
+    return all(_preserves_results(schema, key, receipt, payload.get(key, [])) for key in keys)
 
 
 def _historical_publication(dispatch: dict[str, Any], payload: dict[str, Any], *, submitted_digest: str | None = None) -> tuple[int, dict[str, dict[str, str]]]:
@@ -327,7 +329,7 @@ def _historical_publication(dispatch: dict[str, Any], payload: dict[str, Any], *
         or receipt["input_path"] != invocations[-1][1]
         or not _preserves_history(dispatch["mode"], receipt, payload)
     ):
-        msg = "redirected correction requires this node's original rejection, findings, read history and a new publication command"
+        msg = "redirected correction requires this node's original rejection, findings, validation requirements, failed checks and read history"
         raise ValueError(msg)
     history = {}
     for command, path in invocations:

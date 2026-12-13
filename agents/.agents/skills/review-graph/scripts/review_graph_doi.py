@@ -826,9 +826,8 @@ def _proceedings_year(text: str, title: re.Pattern[str], authors: list[str]) -> 
     return None
 
 
-def _citation_dates(text: str, primary: dict[str, Any], venue: str | None, month: str) -> tuple[str, set[str], set[str]]:
+def _citation_dates(text: str, primary: dict[str, Any], venue: str | None, month: str) -> tuple[str, set[str]]:
     """Read dates tied to a title before masking title and authors for the remaining date checks."""
-    article_years: set[str] = set()
     print_years: set[str] = set()
     for fact in (primary["title"], *primary["authors"]):
         words = r"\W+".join(map(re.escape, _identity(fact).split()))
@@ -836,11 +835,20 @@ def _citation_dates(text: str, primary: dict[str, Any], venue: str | None, month
             pattern = re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE)
             if fact == primary["title"]:
                 if venue is not None:
-                    article_years.update(_article_publication_years(text, pattern, venue, month))
+                    print_years.update(_article_publication_years(text, pattern, venue, month))
                 if primary.get("authority") == "journal-archive" and (printed := _proceedings_year(text, pattern, primary["authors"])) is not None:
                     print_years.add(printed)
             text = pattern.sub(" ", text)
-    return text, article_years, print_years
+    issue = rf"\bVolume\s+\d+\s*•\s*Issue\s+\d+\s*•\s*{month}\.?\s+([12]\d{{3}})\b(?!\s*[-\u2013\u2014]\s*\d)"
+    print_years.update(re.findall(issue, text, re.IGNORECASE))
+    print_years.update(re.findall(r"\b(?:volume|vol\.?|tome)\s+\d+\s*\(\s*([12]\d{3})\s*\)", text, re.IGNORECASE))
+    if venue is not None and (name := _identity(html.unescape(venue))):
+        journal = r"\W+".join(map(re.escape, name.split()))
+        # A comma introduces the date. Numbers in a page range alone cannot supply it.
+        details = r"(?:[\s,.:()\d\u2013\u2014-]|\b(?:vol(?:ume)?|no|issue|pp|pages)\b)*?"
+        date_slot = rf"(?:\s*,\s*|{details},\s*{month}\.?\s+)"
+        print_years.update(re.findall(rf"\b{journal}\b{date_slot}([12]\d{{3}})\b(?!\s*[-\u2013\u2014]\s*\d)", text, re.IGNORECASE))
+    return text, print_years
 
 
 def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
@@ -850,36 +858,20 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
         r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
         r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
     )
-    text, article_years, print_years = _citation_dates(_bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt), primary, venue, month)
-    issue = rf"\bVolume\s+\d+\s*•\s*Issue\s+\d+\s*•\s*{month}\.?\s+([12]\d{{3}})\b(?!\s*[-\u2013\u2014]\s*\d)"
-    print_years.update(re.findall(issue, text, re.IGNORECASE))
+    text, print_years = _citation_dates(_bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt), primary, venue, month)
     date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
     label = r"(published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)"
     labelled = re.findall(rf"\b{label}(?: on| in)? {date_pattern}", _identity(text))
-    if print_years and not require_label:
-        # A separate online publication can postdate the printed issue.
-        online = {value for statement, value in labelled if statement == "published online"}
-        print_years.update(article_years)
-        print_years.update(value for statement, value in labelled if statement != "published online")
-        return len(print_years) == 1 and (year in print_years or online == {year})
-    if labelled or require_label:
+    if require_label:
         years_by_kind: dict[str, set[str]] = {}
         for statement, value in labelled:
             kind = statement if statement in {"published online", "published in print", "issued"} else "publication"
             years_by_kind.setdefault(kind, set()).add(value)
         return {year} in years_by_kind.values()
-    # Journal citations may state the date immediately after the venue and
-    # volume/issue/pages, without a separate publication label.
-    if article_years:
-        return article_years == {year}
-    if venue is not None and (name := _identity(html.unescape(venue))):
-        journal = r"\W+".join(map(re.escape, name.split()))
-        # A comma introduces the date. Numbers in a page range alone cannot supply it.
-        details = r"(?:[\s,.:()\d\u2013\u2014-]|\b(?:vol(?:ume)?|no|issue|pp|pages)\b)*?"
-        date_slot = rf"(?:\s*,\s*|{details},\s*{month}\.?\s+)"
-        if re.search(rf"\b{journal}\b{date_slot}{re.escape(year)}\b(?![-\u2013\u2014]\d)", text, re.IGNORECASE):
-            return True
-    return re.search(rf"\b(?:volume|vol\.?|tome)\s+\d+\s*\(\s*{re.escape(year)}\s*\)", text, re.IGNORECASE) is not None
+    # An online publication can postdate print. Neither can resolve conflicting dates.
+    online = {value for statement, value in labelled if statement == "published online"}
+    print_years.update(value for statement, value in labelled if statement != "published online")
+    return len(print_years) <= 1 and len(online) <= 1 and year in print_years | online
 
 
 def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str) -> None:

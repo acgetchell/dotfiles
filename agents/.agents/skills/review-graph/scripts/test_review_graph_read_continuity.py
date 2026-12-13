@@ -334,6 +334,49 @@ def test_redirected_retry_can_complete_but_not_rewrite_a_finding(tmp_path: Path,
         assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
 
 
+@pytest.mark.parametrize("change", ["unchanged", "drop-both", "drop-limit", "downgrade", "rewrite-requirement", "repair-reason"])
+def test_redirected_retry_preserves_failed_checks_and_requirements(tmp_path: Path, change: str) -> None:
+    _lifecycle, entries = _worker_input_fixture(tmp_path)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    publish = shlex.join(entry["dispatch"]["worker_payload_persistence"]["publish_command"])
+    planned = entry["dispatch"]["command_policy"]["planned_validation_units"][0]
+    requirement = {
+        "requirement_id": planned["requirement_ids"][0],
+        "planned_validation_digest": planned["planned_validation_digest"],
+        "owner": "review-validator",
+        "reason": "Required platform validation",
+        "expected_evidence": "Checks pass",
+    }
+    failed = {"requirement_id": requirement["requirement_id"], "status": "failed", "environment": "current host", "reason": "Platform check failed"}
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    payload = _compact_audit_payload(entry, commands=(publish + " < " + shlex.quote(str(first)),))
+    payload.update(validation_requirements=[requirement], validation_limits=[failed])
+    invalid = {"validation_limits": [{**failed, "reason": None}]} if change == "repair-reason" else {"unknown_field": True}
+    first.write_bytes(json.dumps({**payload, **invalid}).encode())
+    with pytest.raises(runtime.SchemaValidationError, match="reason" if change == "repair-reason" else "unknown_field"):
+        runtime.publish_worker_payload_bytes(contract, first.read_bytes())
+    payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
+    if change == "drop-both":
+        payload.update(validation_requirements=[], validation_limits=[])
+    elif change == "drop-limit":
+        del payload["validation_limits"]
+    elif change == "downgrade":
+        failed["status"] = "delegated"
+    elif change == "rewrite-requirement":
+        requirement["expected_evidence"] = "No checks needed"
+    second.write_bytes(json.dumps(payload).encode())
+    if change in {"unchanged", "repair-reason"}:
+        assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
+        saved = json.loads(Path(contract["worker_payload_path"]).read_bytes())
+        assert saved["validation_limits"] == [failed]
+        assert saved["validation_requirements"] == [requirement]
+    else:
+        with pytest.raises(ValueError, match=r"redirected correction.*failed checks"):
+            runtime.publish_worker_payload_bytes(contract, second.read_bytes())
+        assert not Path(contract["worker_payload_path"]).exists()
+
+
 @pytest.mark.parametrize("change", ["repair", "summary", "other-location"])
 def test_redirected_semantic_replay_retains_original_preflight_diagnostic(tmp_path: Path, change: str) -> None:
     _lifecycle, entries = _worker_input_fixture(tmp_path)

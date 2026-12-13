@@ -21,8 +21,9 @@ generated command and its literal
 `< /external/attempt-1.json` in that submission's command history. Keep the
 file unchanged after rejection. The runtime retains a node-local receipt with
 the failing input digest, contract and diagnostic. For a permitted correction,
-preserve findings, reads and the exact ledger. Repair missing or invalid
-finding fields while keeping every valid value in order. Append the new
+preserve findings, validation requirements, failed checks, reads and the
+exact ledger. Repair missing or invalid fields while keeping every valid
+value in order. Append the new
 publication command and submit the corrected bytes from a new file.
 The first command binds to the rejection receipt. If using the read-only
 `review-worker-payload-write` preflight on the correction, record it too
