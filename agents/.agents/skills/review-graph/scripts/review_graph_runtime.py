@@ -11067,10 +11067,10 @@ def _retain_redirected_rejection(document: dict[str, Any], content: bytes, error
         require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "stdinWorkerPayloadContract")
         payload = parse_json_object(content)
         dispatch = _publication_dispatch(document)
-        path = submitted_redirect(dispatch, payload, content)
         violations = isolation_violations(dispatch, rejected_read_ledgers(payload))
     except KeyError, TypeError, ValueError, OSError:
         return None  # No verifiable submission. Preserve the original input diagnostic.
+    path = submitted_redirect(dispatch, payload, content)
     if path is None:
         return None
     if violations:
@@ -11093,6 +11093,10 @@ def _retain_redirected_rejection(document: dict[str, Any], content: bytes, error
     name = f"{owner}.stdin-rejected.{digest_bytes(data).removeprefix('sha256:')}.json"
     with exclusive_regular_lock(target.with_name(f".{dispatch['node_id']}.stdin.lock")):
         attempts = stdin_rejections(dispatch)
+        if not attempts:
+            # Only the first receipt authorizes a correction. Every redirected
+            # input it would authenticate must already match these exact bytes.
+            verify_submitted_redirects(dispatch, payload, content)
         if len(attempts) < 2 and not any(read_stdin_rejection(attempt, owner)[0]["payload_digest"] == receipt["payload_digest"] for attempt in attempts):
             _write_bytes_atomically_once(target.with_name(name), data, mode=0o400)
             return len(attempts) + 1

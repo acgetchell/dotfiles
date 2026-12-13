@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from capture_scope import _scope_data
 from review_graph_doi import (
+    _command_inputs,
     _doi_output_error,
     _issuer_anchor,
     _primary_excerpt,
@@ -339,6 +340,29 @@ def test_print_date_supported_by_issue_or_archived_proceedings(  # noqa: PLR0913
         assert original == before
 
 
+@pytest.mark.parametrize("ending", [". DOI 10.1234/work.", ".", ";", " on the Conf. on Methods.", " at the Intl. Conf. on Methods."])
+@pytest.mark.parametrize(("byline", "authors"), [("Brezinski", ["Brezinski"]), ("Kalibera, Tomas, Jones, Richard E.", ["Kalibera", "Jones"])])
+@pytest.mark.parametrize(("years", "supported"), [(("2005", "2005"), True), (("2005", "2006"), False), (("2006", "2005"), False)])
+def test_repeated_proceedings_dates_must_agree(byline: str, authors: list[str], years: tuple[str, str], supported: bool, ending: str) -> None:
+    title = "La méthode de Cholesky"
+    primary = {"title": title, "authors": authors, "authority": "journal-archive", "publication_year": "2005"}
+    citation = f"{byline} ({{year}}) {title}. In: Proceedings of the Conference{ending}"
+    excerpt = " ".join(citation.format(year=year) for year in years)
+    assert _primary_publication_year(excerpt, primary, None) is supported
+
+
+@pytest.mark.parametrize(
+    "other", ["Other", "Other and Brezinski", "Brezinski and Other", "Curie and A. Brezinski", "Curie, A. Brezinski", "Curie and Ch. Brezinski"]
+)
+def test_repeated_proceedings_date_requires_the_complete_byline(other: str) -> None:
+    primary = {"title": "A Study", "authors": ["Brezinski"], "authority": "journal-archive", "publication_year": "2005"}
+    excerpt = f"Brezinski (2005) A Study. In: Proceedings. {other} (2006) A Study. In: Proceedings."
+    assert _primary_publication_year(excerpt, primary, None)
+    assert not _primary_publication_year(excerpt, {**primary, "publication_year": "2006"}, None)
+    assert not _primary_publication_year(f"{other} (2005) A Study. In: Proceedings.", primary, None)
+    assert _primary_publication_year(excerpt.replace("Proceedings.", "Proceedings of the Conf. on Methods."), primary, None)
+
+
 @pytest.mark.parametrize("defect", ["", "venue-comma", "repeated-title", "conflicting-dates", "wrong-issue-year", "different-venue", "different-doi"])
 def test_acm_article_number_and_parenthesized_issue_date(tmp_path: Path, defect: str) -> None:
     doi = "10.1145/3054947"
@@ -502,6 +526,75 @@ def test_redirect_matches_declared_report_without_rewriting_its_identity(tmp_pat
     path.write_bytes(path.read_bytes() + b"\n")
     assert captured_doi_inputs(original, capture) == {}
     assert not delivery_doi_review(original, resolution, {})["reconciled"]
+
+
+@pytest.mark.parametrize(
+    "launcher", ["uv run --directory docs", "uv --directory=docs run", "uv run --project . --directory=docs", "UV_WORKING_DIR=docs uv run"]
+)
+def test_doi_redirect_uses_shell_directory_but_checker_reads_from_uv_directory(tmp_path: Path, launcher: str) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    command = f"{launcher} python /tools/validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff --json >report.json"
+    inputs = _command_inputs({"command": command, "working_directory": str(tmp_path)})
+    assert inputs == (docs / "REFERENCES.md", docs / "CITATION.cff")
+    assert _doi_output_error(command, str(tmp_path), {"report.json": "report"}, tmp_path) is None
+    error = _doi_output_error(command, str(tmp_path), {"docs/report.json": "report"}, tmp_path)
+    assert error is not None
+    assert str(tmp_path / "report.json") in error
+
+
+@pytest.mark.parametrize("prefix", ["echo", "printf '%s'", "uv run echo", "python helper.py", "python -c", "python -m"])
+@pytest.mark.parametrize("redirect", [">", ">>"])
+def test_doi_redirect_ignores_checker_name_in_arguments(tmp_path: Path, prefix: str, redirect: str) -> None:
+    command = f"{prefix} validate_reference_dois.py README.md --json {redirect}notes.txt"
+    assert _doi_output_error(command, str(tmp_path), {"notes.txt": "log"}, tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        "python",
+        "python -X utf8 -W error",
+        "python3 -Xutf8 -Wignore",
+        "/venv/bin/python3.15 -I -B",
+        "uv run",
+        "uv run --locked python -B",
+        "uv run --locked --with PyYAML python -B",
+        "env LANG=C uv run --no-sync python3",
+    ],
+)
+@pytest.mark.parametrize("redirect", [">", ">>"])
+def test_doi_redirect_recognizes_direct_and_wrapped_checker(tmp_path: Path, prefix: str, redirect: str) -> None:
+    command = f"{prefix} '/skill dir/validate_reference_dois.py' README.md --json {redirect}dois.json"
+    error = _doi_output_error(command, str(tmp_path), {"dois.json": "log"}, tmp_path)
+    assert error is not None
+    assert "kind: report" in error
+    if redirect == ">":
+        assert "kind: log" in error
+        assert "dois.json" in error
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "true # validate_reference_dois.py README.md --json >>unused",
+        "validate_reference_dois.py README.md --json # >>unused",
+        "true;#validate_reference_dois.py README.md --json >>unused",
+    ],
+)
+def test_doi_redirect_ignores_shell_comments(tmp_path: Path, command: str) -> None:
+    assert _doi_output_error(command, str(tmp_path), {}, tmp_path) is None
+
+
+@pytest.mark.parametrize("markdown", ["notes#draft.md", "'#draft.md'", '"#draft.md"', r"\#draft.md"])
+def test_doi_redirect_keeps_literal_hashes_and_later_commands(tmp_path: Path, markdown: str) -> None:
+    literal = f"validate_reference_dois.py {markdown} --json >report#draft.json"
+    assert _doi_output_error(literal, str(tmp_path), {"report#draft.json": "report"}, tmp_path) is None
+    command = f"true # no check here\nvalidate_reference_dois.py {markdown} --json >>unused"
+    error = _doi_output_error(command, str(tmp_path), {}, tmp_path)
+    assert error is not None
+    assert "single terminal stdout redirect" in error
 
 
 @pytest.mark.parametrize("suffix", ["2>error", "2>>error", "2>&1", "| cat >other", '">" literal', r"\>escaped", "&& echo done >log"])

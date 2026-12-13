@@ -305,11 +305,13 @@ def _preserves_results(schema: dict[str, Any], key: str, receipt: dict[str, Any]
 
 
 def _preserves_history(mode: str, receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
-    """A schema rejection may have omitted or null lists. Retain every actual entry in order."""
+    """Keep all invocations and each required path in first-read order."""
+    independent = mode == "independent-review"
     for key, entries in rejected_read_ledgers(receipt["payload"]).items():
+        if key == "files_inspected" or (independent and key == "nearby_contract_owners"):
+            entries = list(dict.fromkeys(entries))
         if payload.get(key, [])[: len(entries)] != entries:
             return False
-    independent = mode == "independent-review"
     name = "independent-payload" if independent else "review-payload"
     schema = load_schema(Path(__file__).resolve().parents[1] / "references/schemas" / f"{name}.schema.json")
     keys = ("findings",) if independent else ("findings", "validation_requirements", "validation_limits")

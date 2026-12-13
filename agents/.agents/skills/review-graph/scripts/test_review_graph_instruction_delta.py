@@ -1,6 +1,7 @@
 """Fresh semantic reconciliation preserves unchanged Rust build evidence only."""
 
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -204,7 +205,7 @@ def test_redirected_instruction_correction_keeps_both_submissions_and_their_hist
     first, second = tmp_path / "attempt 1.json", tmp_path / "attempt 2.json"
     publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
     review = shlex.join(dispatch["worker_payload_persistence"]["review_command"])
-    commands = [publish + redirect.format(quoted=shlex.quote(str(path)), path=path) for path in (first, second)]
+    commands = [publish + redirect.format(quoted=shlex.quote(str(path)), path=re.sub(r'(["\\$`])', r"\\\1", str(path))) for path in (first, second)]
     if preflight:
         commands.insert(0, review + " < " + shlex.quote(str(first)))
     payload = _assessment(entry)

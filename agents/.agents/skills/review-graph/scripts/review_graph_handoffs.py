@@ -23,7 +23,8 @@ def _literal_piece(piece: str) -> str:
 # or commands. Escaped operators are literal, but line continuations are not.
 # Embedded tildes (for example HEAD~1) are literal. Leading tildes and
 # assignment-value boundaries remain excluded because shells expand them.
-_PIECE = r"""(?:[^\s'"\\<>|;&()$`*?\[\]{}~#]|(?<=[^\s=:])~|'[^']*'|"(?:[^"\\$`]|\\[^\r\n])*"|\\[^\r\n])"""
+# An unquoted hash is literal only inside an existing word.
+_PIECE = r"""(?:[^\s'"\\<>|;&()$`*?\[\]{}~#]|(?<=[^\s=:])~|(?<=[^\s<>])#|'[^']*'|"(?:[^"\\$`]|\\[^\r\n])*"|\\[^\r\n])"""
 _WORDS = rf"[ \t]*{_PIECE}+(?:[ \t]+{_PIECE}+)*[ \t]*"
 
 

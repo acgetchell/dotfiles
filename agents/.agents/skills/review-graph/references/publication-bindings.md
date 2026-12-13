@@ -29,7 +29,8 @@ The first command binds to the rejection receipt. If using the read-only
 `review-worker-payload-write` preflight on the correction, record it too
 and pass the same corrected file to both commands. A standalone read-only
 preflight cannot issue a rejection receipt or authenticate a different
-historical input.
+historical input. The first receipt requires every redirected input in
+that submission to match the submitted bytes, including whitespace.
 Keep both files for compilation and reuse. A second rejection exhausts the
 correction. Approval retries still require identical bytes.
 

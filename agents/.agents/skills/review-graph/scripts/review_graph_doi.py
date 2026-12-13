@@ -1,6 +1,7 @@
 """Readiness reconciliation for immutable scholarly and software DOI reports."""
 
 import base64
+import getopt
 import html
 import re
 import runpy
@@ -57,22 +58,65 @@ def _execution(record: dict[str, Any], index: int, result: str) -> dict[str, Any
     return execution
 
 
-def _checker_arguments(command: str) -> list[str]:
+def _uv_run(words: list[str], index: int, directory: Path) -> tuple[int, Path]:
+    """Locate the executable and effective directory of uv run. --project only selects the project."""
+    valued = {"--with", "--group", "--project", "--directory", "--python", "-p"}
+    run = False
+    while index < len(words):
+        option = words[index]
+        if option == "run" and not run:
+            run = True
+        elif option == "--":
+            index += 1
+            break
+        elif not option.startswith("-"):
+            break
+        elif option in valued:
+            index += 1
+            if option == "--directory" and index < len(words):
+                directory = Path(words[index])
+        elif option.startswith("--directory="):
+            directory = Path(option.removeprefix("--directory="))
+        index += 1
+    return (index if run else len(words)), directory
+
+
+def _invoked_checker(words: list[str]) -> tuple[list[str], Path] | None:
+    """Recognize the checker in executable or Python script position, including the documented uv launchers."""
+    index = 1 if words and Path(words[0]).name in {"env", "env.exe"} else 0
+    environment: dict[str, str] = {}
+    while index < len(words) and re.match(r"[A-Za-z_]\w*=", words[index]):
+        name, _, value = words[index].partition("=")
+        environment[name] = value
+        index += 1
+    directory = Path()
+    if index < len(words) and Path(words[index]).name in {"uv", "uv.exe"}:
+        index, directory = _uv_run(words, index + 1, Path(environment.get("UV_WORKING_DIR", ".")))
+    if index < len(words) and re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", Path(words[index]).name):
+        # Stop at the Python script. Neither -c nor -m runs a script operand.
+        try:
+            _, tail = getopt.getopt(words[index + 1 :], "bBdEiIOPqRsSuvW:xX:", ["check-hash-based-pycs="])
+        except getopt.GetoptError:
+            return None
+        index = len(words) - len(tail)
+    if index < len(words) and Path(words[index]).name == "validate_reference_dois.py":
+        return words[index + 1 :], directory
+    return None
+
+
+def _checker_arguments(command: str) -> tuple[list[str], Path]:
     """Extract arguments for a single DOI checker invocation, removing trailing report redirection."""
     words = literal_stdout(command)[0] if ">" in command else shlex.split(command)
-    scripts = [index for index, word in enumerate(words) if Path(word).name == "validate_reference_dois.py"]
-    if len(scripts) != 1:
+    invocation = _invoked_checker(words)
+    if invocation is None or any(Path(word).name == "validate_reference_dois.py" for word in invocation[0]):
         msg = "execution must invoke validate_reference_dois.py"
         raise _reject(msg)
-    if any(word in {";", "&&", "||", "|", ">", "2>"} for word in words[: scripts[0]]):
-        msg = "compound checker commands cannot be reconciled"
-        raise _reject(msg)
-    return words[scripts[0] + 1 :]
+    return invocation
 
 
 def _command_inputs(execution: dict[str, Any]) -> tuple[Path, Path | None]:
     """Resolve the Markdown and optional CFF inputs against the checker's recorded working directory."""
-    args = _checker_arguments(execution["command"])
+    args, checker_directory = _checker_arguments(execution["command"])
     positional: list[str] = []
     cff = None
     has_json = False
@@ -96,6 +140,7 @@ def _command_inputs(execution: dict[str, Any]) -> tuple[Path, Path | None]:
     if not directory.is_absolute():
         msg = "checker working directory must be absolute"
         raise _reject(msg)
+    directory /= checker_directory
     return (directory / positional[0]).resolve(), (directory / cff).resolve() if cff is not None and cff else None
 
 
@@ -281,18 +326,24 @@ def _unresolved_output_error(command: str) -> str | None:
     # command owns its own redirects, and 2> and 2>&1 only redirect stderr.
     word = r"""(?:[^\s'"\\<>|;&]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
     operator = r"[0-9]*>>?[&|]?|&>>?|[|;&\n]"
-    checker = json_option = stdout = False
-    for token in re.finditer(rf"(?P<operator>{operator})|{word}", command):
+    words: list[str] = []
+    stdout = operand = False
+    # The word branch consumes embedded hashes. Only a new word can start a comment.
+    for token in re.finditer(rf"#[^\n]*|(?P<operator>{operator})|{word}", command + "\n"):
+        if token[0].startswith("#"):
+            continue
         if token["operator"] is None:
-            (argument,) = shlex.split(token[0])
-            checker |= Path(argument).name == "validate_reference_dois.py"
-            json_option |= argument == "--json"
-        elif ">" not in token[0]:
-            checker = json_option = stdout = False
-        elif token[0].startswith((">", "1>", "&>")):
-            stdout = True
-        if checker and json_option and stdout:
-            return "Cannot bind DOI JSON output. Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
+            if not operand:
+                words.extend(shlex.split(token[0]))
+            operand = False
+        elif ">" in token[0]:
+            stdout |= token[0].startswith((">", "1>", "&>"))
+            operand = True
+        else:
+            if stdout and (checker := _invoked_checker(words)) is not None and "--json" in checker[0]:
+                return "Cannot bind DOI JSON output. Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
+            words.clear()
+            stdout = operand = False
     return None
 
 
@@ -829,22 +880,56 @@ def _article_publication_years(text: str, title: re.Pattern[str], venue: str, mo
     return years
 
 
-def _proceedings_year(text: str, title: re.Pattern[str], authors: list[str]) -> str | None:
-    """Recognize an archive's author list, parenthesized date, exact title and proceedings clause."""
-    match = title.search(text)
-    if not authors or not match or not re.match(r"\s*[.,]?\s*(?:In\s*:|Proceedings\b)", text[match.end() :], re.IGNORECASE):
-        return None
-    date_slot = re.search(r"\s+\(([12]\d{3})\)\s*$", text[: match.start()])
-    if not date_slot:
-        return None
-    byline = text[: date_slot.start()].strip()
-    names = re.split(r"\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+", byline, flags=re.IGNORECASE)
-    # Institutional records commonly alternate family names and given names.
-    if len(names) == 2 * len(authors) and all(re.fullmatch(r"[^\W\d_]+(?:[.' -]+[^\W\d_]+)*\.?", name) for name in names[1::2]):
+def _proceedings_byline(byline: str, authors: list[str]) -> bool:
+    """Match the entire archive byline in publication order."""
+    parts = re.split(r"(\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+)", byline, flags=re.IGNORECASE)
+    names, separators = parts[::2], parts[1::2]
+    # A family/given pair needs a comma. Conjunctions separate coauthors.
+    if (
+        len(names) == 2 * len(authors)
+        and all(separator.strip() == "," for separator in separators[::2])
+        and all(re.fullmatch(r"[^\W\d_]+(?:[.' -]+[^\W\d_]+)*\.?", name) for name in names[1::2])
+    ):
         names = names[::2]
-    if list(map(_identity, names)) == list(map(_identity, authors)):
-        return str(date_slot[1])
-    return None
+    return list(map(_identity, names)) == list(map(_identity, authors))
+
+
+def _after_proceedings(prefix: str, following: str) -> str:
+    """Remove one previous proceedings clause, without searching inside the next byline for a known surname."""
+    clause = prefix.lstrip("., \t")
+    if not re.match(r"(?:In\s*:|Proceedings\b)", clause, re.IGNORECASE):
+        return clause
+    if boundary := re.search(r"[;|•]|\bDOI\b:?|\s{2,}", clause, re.IGNORECASE):
+        return clause[boundary.end() :].strip()
+    # Compare the two venue clauses before splitting at a full stop. This
+    # keeps abbreviations in the venue and initials in the following byline.
+    venue = following.lstrip("., \t")
+    stops = [stop.end() for stop in re.finditer(r"\.+(?=\s)", clause)]
+    for end in reversed(stops):
+        if venue.startswith(clause[:end]):
+            return clause[end:].strip()
+    return clause[stops[0] :].strip() if stops else clause
+
+
+def _proceedings_years(text: str, title: re.Pattern[str], authors: list[str]) -> set[str]:
+    """Collect each archive date immediately between the complete byline and the proceedings title."""
+    years: set[str] = set()
+    if not authors:
+        return years
+    start = 0
+    for match in title.finditer(text):
+        prefix = text[start : match.start()]
+        repeated = start > 0
+        start = match.end()
+        if not re.match(r"\s*[.,]?\s*(?:In\s*:|Proceedings\b)", text[start:], re.IGNORECASE):
+            continue
+        date_slot = re.search(r"\s+\(([12]\d{3})\)\s*$", prefix)
+        if date_slot is None:
+            continue
+        byline = prefix[: date_slot.start()].strip()
+        if _proceedings_byline(_after_proceedings(byline, text[start:]) if repeated else byline, authors):
+            years.add(date_slot[1])
+    return years
 
 
 def _citation_dates(text: str, primary: dict[str, Any], venue: str | None, month: str) -> tuple[str, set[str]]:
@@ -857,8 +942,8 @@ def _citation_dates(text: str, primary: dict[str, Any], venue: str | None, month
             if fact == primary["title"]:
                 if venue is not None:
                     print_years.update(_article_publication_years(text, pattern, venue, month))
-                if primary.get("authority") == "journal-archive" and (printed := _proceedings_year(text, pattern, primary["authors"])) is not None:
-                    print_years.add(printed)
+                if primary.get("authority") == "journal-archive":
+                    print_years.update(_proceedings_years(text, pattern, primary["authors"]))
             text = pattern.sub(" ", text)
     issue = rf"\bVolume\s+\d+\s*•\s*Issue\s+\d+\s*•\s*{month}\.?\s+([12]\d{{3}})\b(?!\s*[-\u2013\u2014]\s*\d)"
     print_years.update(re.findall(issue, text, re.IGNORECASE))

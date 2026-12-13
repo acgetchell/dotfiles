@@ -159,6 +159,30 @@ def test_bootstrap_binds_comparison_to_selected_git_side(mode: str) -> None:
     ]
 
 
+@pytest.mark.parametrize("ledger", ["files_inspected", "nearby_contract_owners"])
+def test_redirected_retry_preserves_distinct_independent_paths_in_order(tmp_path: Path, ledger: str) -> None:
+    result = runtime.advance_after_mutation(_repair(tmp_path))
+    entry = next(item for item in result["dispatch_set"]["dispatches"] if item["dispatch"]["mode"] == "independent-review")
+    dispatch = entry["dispatch"]
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    payload = _compact_independent_payload(dispatch)
+    payload["nearby_contract_owners"].extend(["cliff.toml", "state.rs"])
+    payload["commands_executed"] = [publish + " < " + shlex.quote(str(first))]
+    paths = payload[ledger]
+    first.write_bytes(json.dumps({**payload, ledger: [paths[0], *paths]}).encode())
+    with pytest.raises(ValueError, match=ledger):
+        runtime.publish_worker_payload_bytes(contract, first.read_bytes())
+    payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
+    second.write_bytes(json.dumps({**payload, ledger: paths[::-1]}).encode())
+    with pytest.raises(ValueError, match="redirected correction"):
+        runtime.review_worker_payload_write(contract, second.read_bytes())
+    second.write_bytes(json.dumps(payload).encode())
+    assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
+    assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
+
+
 @pytest.mark.parametrize("missing", ["LICENSE", "new.txt", "tool.py"])
 def test_repair_cannot_publish_without_each_changed_or_untracked_file(tmp_path: Path, missing: str) -> None:
     result = runtime.advance_after_mutation(_repair(tmp_path))
