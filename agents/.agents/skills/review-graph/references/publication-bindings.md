@@ -16,14 +16,19 @@ If the review artifact cannot be saved, its reference is null and publication
 is blocked. The read-only review command still returns full details without
 writing, and Python publication receipts include full details plus the reference.
 
-For redirected publication, record the generated command and its literal
+For redirected publication, start with `publish-worker-payload`. Record the
+generated command and its literal
 `< /external/attempt-1.json` in that submission's command history. Keep the
 file unchanged after rejection. The runtime retains a node-local receipt with
 the failing input digest, contract and diagnostic. For a permitted correction,
-preserve findings, reads and the exact ledger. Supply any missing required
-finding fields while keeping all recorded values in order. Append the new
-publication command and submit the corrected bytes from a new file. The first command
-binds to the rejection receipt and the second to the current stdin bytes.
+preserve findings, reads and the exact ledger. Repair missing or invalid
+finding fields while keeping every valid value in order. Append the new
+publication command and submit the corrected bytes from a new file.
+The first command binds to the rejection receipt. If using the read-only
+`review-worker-payload-write` preflight on the correction, record it too
+and pass the same corrected file to both commands. A standalone read-only
+preflight cannot issue a rejection receipt or authenticate a different
+historical input.
 Keep both files for compilation and reuse. A second rejection exhausts the
 correction. Approval retries still require identical bytes.
 
@@ -31,7 +36,9 @@ Fresh-context cross-node reads fail `publish-worker-payload` before success. The
 rejection retains the exact attempted bytes and returns a node-local recovery
 receipt. Keep the truthful ledger; one clean replacement worker may use that
 node's unchanged dispatch. Repeating identical rejected bytes is an idempotent
-receipt replay. A second distinct isolation failure blocks that node. Accepted
+receipt replay. The clean worker starts its own ledger and correction budget.
+The prior worker's receipts remain intact. A second distinct isolation failure
+blocks that node. Accepted
 nodes, source/Git identities, validators, and the review's repair budget are not
 replayed or reset by this recovery.
 

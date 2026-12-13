@@ -144,6 +144,22 @@ def _resolve_capture(reference: Any, captures: dict[str, str]) -> None:
     reference["content_base64"] = captures[reference["digest"]]
 
 
+def _report_root(record: dict[str, Any]) -> Path | None:
+    """Only the captured checkout can anchor a repository-relative artifact."""
+    root = record.get("source_inputs", {}).get("repository_root")
+    return Path(root) if isinstance(root, str) and Path(root).is_absolute() else None
+
+
+def _artifact_location(path: str, root: Path | None) -> Path | None:
+    """Keep the declared spelling for file checks, without falling back to the process directory."""
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return candidate
+    if root is None or not (root / candidate).resolve().is_relative_to(root.resolve()):
+        return None
+    return root / candidate
+
+
 def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, markdown: Path | None = None) -> dict[tuple[str, int], dict[str, Any]]:
     """Verify the report artifact and index each occurrence by DOI identity and source line."""
     artifacts = [item for item in record.get("artifacts", []) if item["path"] == path]
@@ -151,11 +167,12 @@ def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, mar
         msg = "report is not bound to the accepted execution"
         raise _reject(msg)
     artifact = artifacts[0]
-    if artifact.get("artifact_digest_mode") != "content-sha256-v1" or not Path(path).is_absolute() or Path(path).is_symlink() or not Path(path).is_file():
+    location = _artifact_location(path, _report_root(record) if artifact.get("repository_status") == "ignored" else None)
+    if artifact.get("artifact_digest_mode") != "content-sha256-v1" or location is None or location.is_symlink() or not location.is_file():
         msg = "report requires an absolute regular file with a content digest"
         raise _reject(msg)
     try:
-        content = Path(path).read_bytes()
+        content = location.read_bytes()
         if digest_bytes(content) != artifact["artifact_digest"]:
             msg = "report bytes changed after validation"
             raise _reject(msg)
@@ -256,7 +273,13 @@ def _redirected_output(command: str, directory: str) -> str | None:
     return None
 
 
-def _doi_output_error(command: str, directory: str, kinds: dict[str, str]) -> str | None:
+def _matches_output(path: str, root: Path | None, output: str) -> bool:
+    """Compare filesystem destinations without changing the keys of accepted evidence."""
+    location = _artifact_location(path, root)
+    return location is not None and location.resolve() == Path(output)
+
+
+def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None) -> str | None:
     """Diagnose a redirected JSON report without inferring evidence from its extension."""
     if "validate_reference_dois.py" not in command or "--json" not in command:
         return None
@@ -265,19 +288,24 @@ def _doi_output_error(command: str, directory: str, kinds: dict[str, str]) -> st
         output = _redirected_output(command, directory)
     except ValueError:
         return None  # Only the supported single-checker invocation has a known report destination.
-    if output is None or kinds.get(output) == "report":
+    if output is None:
         return None
-    declaration = f"kind: {kinds[output]}" if output in kinds else "no matching allowed artifact"
+    matching = [kind for path, kind in kinds.items() if _matches_output(path, root, output)]
+    if matching == ["report"]:
+        return None
+    if len(matching) > 1:
+        return f"DOI JSON output {output} matches multiple allowed artifacts. Declare one path with kind: report."
+    declaration = f"kind: {matching[0]}" if matching else "no matching allowed artifact"
     return f"DOI JSON output {output} has {declaration}. Declare this exact path in allowed_artifacts with kind: report."
 
 
-def doi_output_blockers(unit: ValidationRequirement | ValidationUnit) -> list[str]:
+def doi_output_blockers(unit: ValidationRequirement | ValidationUnit, repository_root: Path) -> list[str]:
     """Apply the same report contract before initial and late validator execution."""
     kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
     return [
         error
         for command, directory in zip(unit.commands, unit.working_directories, strict=True)
-        if (error := _doi_output_error(command, directory, kinds)) is not None
+        if (error := _doi_output_error(command, directory, kinds, repository_root)) is not None
     ]
 
 
@@ -287,7 +315,7 @@ def _canonical_report_path(record: dict[str, Any], execution: dict[str, Any]) ->
         artifact["path"] for artifact in record["artifacts"] if artifact["kind"] == "report" and artifact["path"] in execution.get("artifact_paths", [])
     ]
     if (output := _redirected_output(execution["command"], execution["working_directory"])) is not None:
-        candidates = [path for path in candidates if path == output]
+        candidates = [path for path in candidates if _matches_output(path, _report_root(record), output)]
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -833,7 +861,7 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
         online = {value for statement, value in labelled if statement == "published online"}
         print_years.update(article_years)
         print_years.update(value for statement, value in labelled if statement != "published online")
-        return print_years == {year} or online == {year}
+        return len(print_years) == 1 and (year in print_years or online == {year})
     if labelled or require_label:
         years_by_kind: dict[str, set[str]] = {}
         for statement, value in labelled:
@@ -987,7 +1015,8 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
             path = _canonical_report_path(original, execution)
             if path is None:
                 kinds = {artifact["path"]: artifact["kind"] for artifact in original["artifacts"]}
-                msg = _doi_output_error(execution["command"], execution["working_directory"], kinds) or "no unambiguous DOI report for the failed execution"
+                msg = _doi_output_error(execution["command"], execution["working_directory"], kinds, _report_root(original))
+                msg = msg or "no unambiguous DOI report for the failed execution"
                 raise ValueError(msg)
             result["original_report"] = path
             result["report_digest"] = digests[path]

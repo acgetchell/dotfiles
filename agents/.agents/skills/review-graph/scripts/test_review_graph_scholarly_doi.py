@@ -478,6 +478,31 @@ def test_primary_excerpt_requires_complete_facts_and_year_outside_doi(tmp_path: 
         validate_scholarly_doi_resolution(resolution, original, {})
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_redirect_matches_declared_report_without_rewriting_its_identity(tmp_path: Path, *, relative: bool) -> None:
+    original, _, resolution, capture = _scholarly_fixture(tmp_path)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    original["source_inputs"] = capture
+    artifact = original["artifacts"][0]
+    path = Path(artifact["path"])
+    subdirectory = tmp_path / "sub"
+    subdirectory.mkdir()
+    declared = path.name if relative else str(subdirectory / ".." / path.name)
+    artifact.update(path=declared, repository_status="ignored")
+    execution = original["executions"][0]
+    execution.update(working_directory=str(subdirectory), artifact_paths=[declared], command=f"validate_reference_dois.py ../README.md --json > ../{path.name}")
+    resolution["checks"][0]["original_report"] = declared
+    before = deepcopy(original)
+    assert captured_doi_inputs(original, capture) == original["captured_doi_inputs"]
+    review = delivery_doi_review(original, resolution, {})
+    assert review["reconciled"], review
+    assert review["checks"][0]["original_report"] == declared
+    assert original == before
+    path.write_bytes(path.read_bytes() + b"\n")
+    assert captured_doi_inputs(original, capture) == {}
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+
+
 def test_historical_redirected_json_log_stays_failed_and_unbound(tmp_path: Path) -> None:
     original, _, resolution, capture = _scholarly_fixture(tmp_path)
     artifact = original["artifacts"][0]
@@ -1235,6 +1260,7 @@ def test_ieee_local_edition_requires_the_complete_designation(local: str, expect
         ("Journal of Surveys 11, 3, Article 7 (July 2019). Volume 11 • Issue 3 • July 2019. Published online 2020.", True),
         ("Volume 11 • Issue 3 • July 2020\u20132021", False),
         ("Volume 11 • Issue 3 • July 2020. Volume 12 • Issue 1 • May 2021.", False),
+        ("Volume 11 • Issue 3 • July 2019. Volume 12 • Issue 1 • May 2021. Published online 2020.", False),
         ("Volume 11 • Issue 3 • pp. 2020\u20132021", False),
         ("In: Proceedings of the 2020 Conference.", False),
         ("In: Proceedings of the Conference (2020).", False),

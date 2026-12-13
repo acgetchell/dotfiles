@@ -1,7 +1,9 @@
 """Explicit reader grammars and truthful external instruction provenance."""
 
+import io
 import json
 import shlex
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -248,7 +250,49 @@ def test_undeclared_reader_operand_cannot_hide_external_dependency(tmp_path: Pat
     assert any(reason.get("path") == "/unbound/external.py" for reason in decision["reasons"])
 
 
-def _rejected_redirect(tmp_path: Path, *, incomplete: bool = False) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+@pytest.mark.parametrize("operation", ["command", "review_command", "publish_command"])
+@pytest.mark.parametrize("followed_by_publish", [False, True])
+def test_each_redirect_requires_identical_bytes(tmp_path: Path, operation: str, *, followed_by_publish: bool) -> None:
+    _lifecycle, entries = _worker_input_fixture(tmp_path)
+    audit = next(entry for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "audit")
+    contract = json.loads(Path(audit["worker_payload_contract_path"]).read_bytes())
+    persistence = audit["dispatch"]["worker_payload_persistence"]
+    path = tmp_path / "submitted.json"
+    commands = [shlex.join(persistence[operation]) + " < " + shlex.quote(str(path))]
+    if followed_by_publish:
+        commands.append(shlex.join(persistence["publish_command"]))
+    content = json.dumps(_compact_audit_payload(audit, commands=tuple(commands))).encode()
+    path.write_bytes(content + b"\n")
+    with pytest.raises(ValueError, match="submitted worker payload bytes"):
+        runtime.review_worker_payload_write(contract, content)
+    path.write_bytes(content)
+    review = runtime.review_worker_payload_write(contract, content)
+    runtime.persist_worker_payload_bytes(contract, content, approval_identity=review["approval_identity"])
+    assert Path(contract["worker_payload_path"]).read_bytes() == content
+
+
+@pytest.mark.parametrize("ledger", ["commands_executed", "files_inspected", "nearby_contract_owners"])
+def test_invalid_redirect_with_a_peer_read_allows_clean_replacement(tmp_path: Path, ledger: str) -> None:
+    _lifecycle, entries = _worker_input_fixture(tmp_path)
+    audit, other, *_ = [item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit"]
+    contract = json.loads(Path(audit["worker_payload_contract_path"]).read_bytes())
+    publish = shlex.join(audit["dispatch"]["worker_payload_persistence"]["publish_command"])
+    path = tmp_path / "contaminated.json"
+    payload = _compact_audit_payload(audit)
+    payload[ledger] = [*payload[ledger], f"cat {other['metadata_path']}" if ledger == "commands_executed" else other["metadata_path"]]
+    payload["commands_executed"].append(publish + " < " + shlex.quote(str(path)))
+    path.write_bytes(json.dumps({**payload, "unknown_field": True}).encode())
+    with pytest.raises(runtime.IsolationPublicationError) as failure:
+        runtime.publish_worker_payload_bytes(contract, path.read_bytes())
+    assert failure.value.receipt["replacement_allowed"]
+    assert Path(failure.value.receipt["rejected_payload"]["path"]).read_bytes() == path.read_bytes()
+    assert not runtime.stdin_rejections(contract)
+    clean = json.dumps(_compact_audit_payload(audit)).encode()
+    assert runtime.publish_worker_payload_bytes(contract, clean)["status"] == "published"
+    assert Path(contract["worker_payload_path"]).read_bytes() == clean
+
+
+def _rejected_redirect(tmp_path: Path, *, defect: str = "unknown_field") -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
     """Reject one real redirected payload with a finding and a metadata error."""
     _lifecycle, entries = _worker_input_fixture(tmp_path)
     entry, peer, *_ = [item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit"]
@@ -259,20 +303,23 @@ def _rejected_redirect(tmp_path: Path, *, incomplete: bool = False) -> tuple[dic
     payload = _compact_audit_payload(entry, commands=tuple(commands))
     finding = {"severity": "P3", "location": payload["files_inspected"][0] + ":1", "summary": "Fixture finding", "evidence": "Fixture", "remediation": "Fix"}
     payload.update(status="completed", findings=[finding])
-    if incomplete:
+    if defect == "missing":
         rejected = json.dumps({**payload, "findings": [{key: value for key, value in finding.items() if key != "remediation"}]}).encode()
+    elif defect == "null":
+        rejected = json.dumps({**payload, "findings": [{**finding, "remediation": None}]}).encode()
     else:
         rejected = json.dumps({**payload, "unknown_field": True}).encode()
     first.write_bytes(rejected)
     for _ in range(2):
-        with pytest.raises(ValueError, match="remediation" if incomplete else "unknown_field"):
+        with pytest.raises(ValueError, match="unknown_field" if defect == "unknown_field" else "remediation"):
             runtime.publish_worker_payload_bytes(contract, rejected)
     return contract, peer, payload, publish
 
 
 @pytest.mark.parametrize("rewrite", [False, True])
-def test_redirected_retry_can_complete_but_not_rewrite_a_finding(tmp_path: Path, *, rewrite: bool) -> None:
-    contract, _, payload, publish = _rejected_redirect(tmp_path, incomplete=True)
+@pytest.mark.parametrize("defect", ["missing", "null"])
+def test_redirected_retry_can_complete_but_not_rewrite_a_finding(tmp_path: Path, defect: str, *, rewrite: bool) -> None:
+    contract, _, payload, publish = _rejected_redirect(tmp_path, defect=defect)
     second = tmp_path / "second.json"
     payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
     if rewrite:
@@ -287,15 +334,133 @@ def test_redirected_retry_can_complete_but_not_rewrite_a_finding(tmp_path: Path,
         assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
 
 
-def test_redirected_retry_can_correct_null_findings_without_losing_reads(tmp_path: Path) -> None:
+@pytest.mark.parametrize("change", ["repair", "summary", "other-location"])
+def test_redirected_semantic_replay_retains_original_preflight_diagnostic(tmp_path: Path, change: str) -> None:
+    _lifecycle, entries = _worker_input_fixture(tmp_path)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    publish = shlex.join(entry["dispatch"]["worker_payload_persistence"]["publish_command"])
+    path = tmp_path / "first.json"
+    payload = _compact_audit_payload(entry, commands=(publish + " < " + shlex.quote(str(path)),))
+    finding = {"severity": "P3", "location": "not-inspected.py:1", "summary": "Fixture finding", "evidence": "Fixture", "remediation": "Fix"}
+    owned = payload["files_inspected"][0]
+    other = {**finding, "location": f"{owned}:1", "summary": "Second finding"}
+    payload.update(status="completed", findings=[finding, other])
+    path.write_bytes(json.dumps(payload).encode())
+    messages = []
+    for _ in range(2):
+        with pytest.raises(ValueError, match="requires one inspected primary path") as failure:
+            runtime.publish_worker_payload_bytes(contract, path.read_bytes())
+        messages.append(str(failure.value))
+    (receipt,) = runtime.stdin_rejections(contract)
+    assert messages[0] == messages[1] == json.loads(receipt.read_bytes())["error"]
+    assert not Path(contract["worker_payload_path"]).exists()
+    second = tmp_path / "corrected.json"
+    payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
+    finding["location"] = f"{owned}:1"
+    if change == "summary":
+        finding["summary"] = "Substituted finding"
+    elif change == "other-location":
+        other["location"] = f"{owned}:2"
+    second.write_bytes(json.dumps(payload).encode())
+    if change == "repair":
+        assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
+        assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
+    else:
+        with pytest.raises(ValueError, match="redirected correction"):
+            runtime.publish_worker_payload_bytes(contract, second.read_bytes())
+
+
+def test_redirected_replacement_has_its_own_correction_history(tmp_path: Path) -> None:
+    contract, peer, payload, publish = _rejected_redirect(tmp_path)
+    (original,) = runtime.stdin_rejections(contract)
+    before = original.read_bytes()
+    contaminated = tmp_path / "contaminated.json"
+    commands = payload["commands_executed"]
+    commands.extend([f"cat {peer['metadata_path']}", publish + " < " + shlex.quote(str(contaminated))])
+    contaminated.write_bytes(json.dumps(payload).encode())
+    with pytest.raises(runtime.IsolationPublicationError) as failure:
+        runtime.publish_worker_payload_bytes(contract, contaminated.read_bytes())
+    assert failure.value.receipt["replacement_allowed"]
+    assert not runtime.stdin_rejections(contract)
+    first, second = tmp_path / "clean-first.json", tmp_path / "clean-second.json"
+    payload.update(commands_executed=[publish + " < " + shlex.quote(str(first))], status="no-findings", findings=[])
+    first.write_bytes(json.dumps({**payload, "unknown_field": True}).encode())
+    with pytest.raises(runtime.SchemaValidationError, match="unknown_field"):
+        runtime.publish_worker_payload_bytes(contract, first.read_bytes())
+    (replacement,) = runtime.stdin_rejections(contract)
+    assert replacement != original
+    payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
+    second.write_bytes(json.dumps(payload).encode())
+    assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
+    assert original.read_bytes() == before
+    assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
+
+
+def test_redirected_cli_reports_distinct_retained_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _lifecycle, entries = _worker_input_fixture(tmp_path)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    publish = shlex.join(entry["dispatch"]["worker_payload_persistence"]["publish_command"])
+    payload = _compact_audit_payload(entry)
+    for attempt in (1, 2):
+        path = tmp_path / f"attempt-{attempt}.json"
+        payload["commands_executed"].append(publish + " < " + shlex.quote(str(path)))
+        path.write_bytes(json.dumps({**payload, "unknown_field": True}).encode())
+        for _ in range(2):
+            monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(path.read_bytes()), encoding="utf-8"))
+            assert runtime.main(["publish-worker-payload", "--input", entry["worker_payload_contract_path"]]) == 2
+            diagnostic = json.loads(capsys.readouterr().err)
+            assert diagnostic["retry_allowed"] is (attempt == 1)
+            assert diagnostic["handoff_attempt"] == len(runtime.stdin_rejections(entry["dispatch"])) == attempt
+            assert diagnostic["maximum_handoff_attempts"] == 2
+
+
+@pytest.mark.parametrize("failure_point", ["lock", "write"])
+def test_redirected_rejection_storage_failure_keeps_schema_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure_point: str
+) -> None:
+    _lifecycle, entries = _worker_input_fixture(tmp_path)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    publish = shlex.join(entry["dispatch"]["worker_payload_persistence"]["publish_command"])
+    path = tmp_path / "first.json"
+    payload = _compact_audit_payload(entry, commands=(publish + " < " + shlex.quote(str(path)),))
+    path.write_bytes(json.dumps({**payload, "unknown_field": True}).encode())
+
+    def deny_storage(target: Path, *_args: Any, **_kwargs: Any) -> None:
+        assert ".stdin" in target.name
+        msg = "receipt directory unavailable"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(runtime, "exclusive_regular_lock" if failure_point == "lock" else "_write_bytes_atomically_once", deny_storage)
+    with pytest.raises(runtime.SchemaValidationError, match="unknown_field") as failure:
+        runtime.publish_worker_payload_bytes(contract, path.read_bytes())
+    assert "receipt directory unavailable" in failure.value.__notes__[0]
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(path.read_bytes()), encoding="utf-8"))
+    assert runtime.main(["publish-worker-payload", "--input", entry["worker_payload_contract_path"]]) == 2
+    diagnostic = json.loads(capsys.readouterr().err)
+    assert diagnostic["diagnostics"] == failure.value.as_dict()["diagnostics"]
+    assert diagnostic["notes"] == failure.value.__notes__
+    assert not diagnostic["retry_allowed"]
+    assert not runtime.stdin_rejections(contract)
+    assert not Path(contract["worker_payload_path"]).exists()
+
+
+@pytest.mark.parametrize("defect", ["null-findings", "scalar-command"])
+def test_redirected_retry_can_correct_malformed_fields_without_losing_reads(tmp_path: Path, defect: str) -> None:
     _lifecycle, entries = _worker_input_fixture(tmp_path)
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     publish = shlex.join(entry["dispatch"]["worker_payload_persistence"]["publish_command"])
     first, second = tmp_path / "first.json", tmp_path / "second.json"
     payload = _compact_audit_payload(entry, commands=("cat -- tool.py", publish + " < " + shlex.quote(str(first))))
-    first.write_bytes(json.dumps({**payload, "findings": None}).encode())
-    with pytest.raises(ValueError, match="findings"):
+    if defect == "scalar-command":
+        payload["commands_executed"] = ["\n".join(payload["commands_executed"])]
+        invalid = {"commands_executed": payload["commands_executed"][0]}
+    else:
+        invalid = {"findings": None}
+    first.write_bytes(json.dumps({**payload, **invalid}).encode())
+    with pytest.raises(runtime.SchemaValidationError, match=next(iter(invalid))):
         runtime.publish_worker_payload_bytes(contract, first.read_bytes())
     payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
     second.write_bytes(json.dumps(payload).encode())
@@ -303,6 +468,17 @@ def test_redirected_retry_can_correct_null_findings_without_losing_reads(tmp_pat
     assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
     (retained,) = runtime.stdin_rejections(contract)
     assert json.loads(retained.read_bytes())["payload"] == json.loads(first.read_bytes())
+
+
+def test_redirected_history_does_not_authorize_a_duplicate_in_the_correction(tmp_path: Path) -> None:
+    contract, _, payload, publish = _rejected_redirect(tmp_path)
+    second = tmp_path / "second.json"
+    commands = payload["commands_executed"]
+    commands.extend([commands[-1], publish + " < " + shlex.quote(str(second))])
+    second.write_bytes(json.dumps(payload).encode())
+    with pytest.raises(ValueError, match="submitted worker payload bytes"):
+        runtime.publish_worker_payload_bytes(contract, second.read_bytes())
+    assert not Path(contract["worker_payload_path"]).exists()
 
 
 @pytest.mark.parametrize("damage", ["missing", "changed", "unrelated", "current", "receipt", "cross-node", "history", "finding", "exhausted"])

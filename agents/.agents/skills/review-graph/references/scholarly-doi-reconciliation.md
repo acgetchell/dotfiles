@@ -11,8 +11,11 @@ before recording the disposition. Network failures and identity mismatches
 remain blockers. Do not change correct dates merely to match resolver metadata.
 
 Before running `validate_reference_dois.py` with `--json > /proof-store/dois.json`,
-declare that exact absolute path in `allowed_artifacts` with `kind: report`.
-Include it in the execution's `artifact_paths`. Use `kind: log` for separate
+declare the destination in `allowed_artifacts` with `kind: report`. External
+paths must be absolute. Ignored outputs may be relative to the repository
+root. The shell resolves a relative redirect from its working directory.
+Use the exact declared spelling in the execution's `artifact_paths` and
+in the resolution. Use `kind: log` for separate
 text logs. The same rule applies to late validation requests. A completed
 check with a misclassified report cannot be relabeled for reconciliation.
 

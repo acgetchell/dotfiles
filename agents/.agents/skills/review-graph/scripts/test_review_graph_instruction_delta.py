@@ -196,14 +196,18 @@ def test_changed_guide_accepts_absolute_read_and_requires_the_dispatched_path(tm
     assert set(runtime.reused_paths(record["coverage_reuse"])) == set(dispatch["owned_paths"])
 
 
-def test_redirected_instruction_correction_keeps_both_submissions_and_their_history(tmp_path: Path) -> None:
+@pytest.mark.parametrize("preflight", [False, True])
+def test_redirected_instruction_correction_keeps_both_submissions_and_their_history(tmp_path: Path, *, preflight: bool) -> None:
     result, _original, entry = _fixture(tmp_path)
     dispatch = entry["dispatch"]
     first, second = tmp_path / "attempt 1.json", tmp_path / "attempt 2.json"
     publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
+    review = shlex.join(dispatch["worker_payload_persistence"]["review_command"])
     commands = [publish + " < " + shlex.quote(str(path)) for path in (first, second)]
+    if preflight:
+        commands.insert(0, review + " < " + shlex.quote(str(first)))
     payload = _assessment(entry)
-    payload["commands_executed"] = ["cat CONTRIBUTING.md", commands[0]]
+    payload["commands_executed"] = ["cat CONTRIBUTING.md", *commands[:-1]]
     extra = {
         "requirement_id": "ci",
         "original_planned_validation_digest": digest_bytes(b"original"),
@@ -217,14 +221,22 @@ def test_redirected_instruction_correction_keeps_both_submissions_and_their_hist
     first.write_bytes(rejected)
     shell = shutil.which("sh")
     assert shell is not None
-    failure = subprocess.run([shell, "-c", commands[0]], check=False, capture_output=True, timeout=60)  # noqa: S603 - generated fixture publication.
-    assert failure.returncode == 2
-    assert "omit validation_reassessments" in json.loads(failure.stderr)["message"]
+    for command in commands[:-1]:
+        failure = subprocess.run([shell, "-c", command], check=False, capture_output=True, timeout=60)  # noqa: S603 - generated fixture publication.
+        assert failure.returncode == 2
+        assert "omit validation_reassessments" in json.loads(failure.stderr)["message"]
     assert not Path(entry["worker_payload_path"]).exists()
-    payload["commands_executed"].append(commands[1])
+    if preflight:
+        commands.insert(-1, review + " < " + shlex.quote(str(second)))
+    payload["commands_executed"] = ["cat CONTRIBUTING.md", *commands]
     corrected = json.dumps(payload, indent=2).encode()
     second.write_bytes(corrected)
-    success = subprocess.run([shell, "-c", commands[1]], check=True, capture_output=True, timeout=60)  # noqa: S603 - generated fixture publication.
+    if preflight:
+        (rejection,) = runtime.stdin_rejections(dispatch)
+        subprocess.run([shell, "-c", commands[-2]], check=True, capture_output=True, timeout=60)  # noqa: S603 - generated fixture review.
+        assert runtime.stdin_rejections(dispatch) == [rejection]
+        assert not Path(entry["worker_payload_path"]).exists()
+    success = subprocess.run([shell, "-c", commands[-1]], check=True, capture_output=True, timeout=60)  # noqa: S603 - generated fixture publication.
     receipt = json.loads(success.stdout)
     assert receipt["reuse_eligibility"]["blockers"] == []
     assert Path(entry["worker_payload_path"]).read_bytes() == corrected
