@@ -14,7 +14,7 @@ from research_repo_tools.process import ExecutableNotFoundError
 from review_graph_metrics import projected_waves, source_demand
 from review_graph_plan import ValidationArtifact, validation_requirements_from_document
 from review_graph_replay import benchmark_fixture, replay_trial
-from test_support_review_graph import SKILL_ROOT, _sparse_plan, _sparse_plan_document, _worker_input_document, _worker_input_fixture
+from test_support_review_graph import SKILL_ROOT, _captured_rust_repository, _sparse_plan, _sparse_plan_document, _worker_input_document, _worker_input_fixture
 from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload
 from test_support_review_graph_lifecycle import _late_validation_fixture, _late_validation_plan
 from test_support_review_graph_scheduling import _preflight_request
@@ -162,6 +162,70 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
     assert report["units"][0]["repository_findings"] == []
     assert report["units"][0]["configuration_errors"] == []
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(("option", "kind", "blocked"), [("--json", "log", True), ("--json", "report", False), ("", "log", False)])
+@pytest.mark.parametrize("redirect", [" 1> ", " 1>", " >", ">", " 2>checker.err >"])
+def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: Path, option: str, kind: str, blocked: bool, redirect: str) -> None:
+    request = _preflight_request(tmp_path)
+    root = tmp_path.parent / f"{tmp_path.name}-isolated"
+    output = root / "citation output.json"
+    command = f"uv run validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff {option}{redirect}'{output}'"
+    artifact = ValidationArtifact(str(output), kind, "outside-repository", "isolated-output-directory")
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(commands=[command], canonical_recipe=None, allowed_artifacts=[asdict(artifact)], isolation_root=str(root))
+    request["command_policy"][0]["command"] = command
+    report = runtime.preflight_validation(request)
+    raw = _sparse_plan_document()["validation_requirements"][0]
+    raw.update(commands=[command], working_directories=[str(tmp_path)], canonical_recipe=None, isolation_root=str(root))
+    raw["allowed_artifacts"] = [{"path": str(output), "kind": kind, "repository_status": "outside-repository"}]
+    (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, tmp_path)
+    late = runtime._late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only")
+    assert not output.exists()
+    if option == "--json" and "2>" in redirect:
+        assert report["status"] == "blocked"
+        assert report["units"][0]["configuration_errors"] == list(late)
+        (message,) = late
+        assert "single terminal stdout redirect" in message
+        assert "kind: report" in message
+        return
+    assert report["status"] == ("blocked" if blocked else "ready")
+    assert report["units"][0]["configuration_errors"] == list(late)
+    if blocked:
+        (message,) = late
+        assert str(output) in message
+        assert "kind: log" in message
+        assert "kind: report" in message
+    else:
+        assert late == ()
+
+
+@pytest.mark.parametrize("kind", ["report", "log"])
+@pytest.mark.parametrize("redirect", ["> ", ">"])
+def test_doi_redirect_compares_ignored_artifacts_from_repository_root(tmp_path: Path, kind: str, redirect: str) -> None:
+    root = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    request = _preflight_request(root)
+    subdirectory = root / "sub"
+    subdirectory.mkdir()
+    command = f"uv run validate_reference_dois.py ../REFERENCES.md --json {redirect}../target/dois.json"
+    raw = _sparse_plan_document()["validation_requirements"][0]
+    raw.update(commands=[command], working_directories=[str(subdirectory)], canonical_recipe=None)
+    raw["allowed_artifacts"] = [{"path": "target/dois.json", "kind": kind, "repository_status": "ignored"}]
+    (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, root)
+    unit = request["plan"]["coalesced_validation_units"][0]
+    artifact = asdict(requirement.allowed_artifacts[0])
+    unit.update(commands=[command], working_directories=[str(subdirectory)], canonical_recipe=None, allowed_artifacts=[artifact])
+    request["command_policy"][0]["command"] = command
+    report = runtime.preflight_validation(request)
+    late = runtime._late_validation_quality_blockers(requirement, repository_root=root, authorization="review-only")
+    assert report["units"][0]["configuration_errors"] == list(late)
+    if kind == "report":
+        assert report["status"] == "ready"
+        assert not late
+    else:
+        assert report["status"] == "blocked"
+        assert "kind: log" in late[0]
+    assert not (root / "target").exists()
 
 
 def test_preflight_absent_permitted_output_is_ready_and_not_created(tmp_path: Path) -> None:

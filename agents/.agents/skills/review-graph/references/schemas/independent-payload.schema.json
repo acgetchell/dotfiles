@@ -43,7 +43,7 @@
     "source_mutated": {"const": false},
     "git_mutated": {"const": false},
     "command_policy_attested": {"const": true},
-    "commands_executed": {"$ref": "#/$defs/strings", "description": "Only commands actually executed by this reviewer; omit delegated commands."},
+    "commands_executed": {"type": "array", "items": {"$ref": "#/$defs/command"}, "description": "One exact string per shell invocation, including newlines in grouped reads. Omit delegated commands."},
     "limitations": {"$ref": "#/$defs/strings", "description": "Blocking incomplete owned inspection, unresolved semantic uncertainty, or unclassified caveats. Requires status=blocked when nonempty; completed/no-findings requires an empty array. Never move inspection gaps into tests or branches."},
     "no_finding_evidence": {"$ref": "#/$defs/strings"},
     "adversarial_checks": {
@@ -97,6 +97,7 @@
       }
     },
     "text": {"type": "string", "minLength": 1, "pattern": "^[^\\r\\n]*\\S[^\\r\\n]*$"},
+    "command": {"type": "string", "minLength": 1, "pattern": "^[^\\S\\r]*\\S[^\\r]*$"},
     "strings": {"type": "array", "items": {"$ref": "#/$defs/text"}},
     "state": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"$ref": "#/$defs/text"}}
   }

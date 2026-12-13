@@ -16,9 +16,9 @@ from test_support_review_graph_evidence import _compact_independent_payload
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture
 
 
-def _repair(tmp_path: Path, comparison: str = "commit") -> dict[str, Any]:
+def _repair(tmp_path: Path, comparison: str = "commit", *, instructions: bool = False) -> dict[str, Any]:
     """Build a repair request spanning modified and newly created paths in a real checkout."""
-    git, repository, template, before, plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, before, plan = _baseline_mutation_fixture(tmp_path, instructions=instructions)
     (repository / "tool.py").write_text("value = 2\n")
     (repository / "new.txt").write_text("new untracked input\n")
     template["routing_overrides"].append(
@@ -81,6 +81,42 @@ def test_baseline_repair_publishes_complete_change_and_separate_context(tmp_path
     assert json.loads(Path(entry["worker_payload_path"]).read_bytes()) == payload
 
 
+def test_independent_grouped_reads_keep_one_invocation_and_all_dependencies(tmp_path: Path) -> None:
+    result = runtime.advance_after_mutation(_repair(tmp_path, instructions=True))
+    entries = result["dispatch_set"]["dispatches"]
+    entry = next(item for item in entries if item["dispatch"]["mode"] == "independent-review")
+    dispatch = entry["dispatch"]
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    payload = _compact_independent_payload(dispatch)
+    context = dispatch["instruction_context"]
+    guide = str(Path(dispatch["repository_root"]) / "AGENTS.md")
+    read = shlex.join([*context["read_command"], "--path", guide, "--chunk", "0"])
+    group = read + "\ncat -- tool.py\nsed -n '1,20p' cliff.toml\n"
+    payload["commands_executed"] = [group]
+    for field, value in (("branches", group), ("commands_executed", [" \n "])):
+        with pytest.raises(ValueError, match=field):
+            runtime.review_worker_payload_write(contract, json.dumps({**payload, field: value}).encode())
+    peer = next(item for item in entries if item["dispatch"]["mode"] == "audit")
+    with pytest.raises(ValueError, match="another node"):
+        runtime.review_worker_payload_write(contract, json.dumps({**payload, "commands_executed": [group + "cat " + peer["worker_input_path"]]}).encode())
+    content = json.dumps(payload, indent=2).encode()
+    runtime.publish_worker_payload_bytes(contract, content)
+    assert Path(entry["worker_payload_path"]).read_bytes() == content
+    state = result["new_source_state"]
+    native, metadata = runtime.compile_independent_payload({"dispatch": {**dispatch, "before_state": state, "after_state": state}, "payload": payload})
+    assert tuple(metadata["expectation"]["audit_input_identity"]["command_read_paths"]) == ("cliff.toml", "tool.py")
+    Path(entry["artifact_path"]).write_bytes(native)
+    Path(entry["metadata_path"]).write_text(json.dumps(metadata))
+    source = runtime._load_evidence_source(entry, require_normalized=True)
+    assert isinstance(source, runtime.LoadedReviewSource)
+    record = source.to_document()
+    assert record is not None
+    assert record["commands_executed"] == [group]
+    assert record["protocol_commands"] == [group]
+    manifest = context["manifest"]
+    assert dict(record["runtime_inputs"])[manifest["path"]] == manifest["digest"]
+
+
 @pytest.mark.parametrize("scope", ["branch", "baseline-repair"])
 def test_verified_change_requires_a_concrete_review_target(tmp_path: Path, scope: str) -> None:
     if scope == "branch":
@@ -121,6 +157,30 @@ def test_bootstrap_binds_comparison_to_selected_git_side(mode: str) -> None:
         "--",
         "literal [a].py",
     ]
+
+
+@pytest.mark.parametrize("ledger", ["files_inspected", "nearby_contract_owners"])
+def test_redirected_retry_preserves_distinct_independent_paths_in_order(tmp_path: Path, ledger: str) -> None:
+    result = runtime.advance_after_mutation(_repair(tmp_path))
+    entry = next(item for item in result["dispatch_set"]["dispatches"] if item["dispatch"]["mode"] == "independent-review")
+    dispatch = entry["dispatch"]
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    payload = _compact_independent_payload(dispatch)
+    payload["nearby_contract_owners"].extend(["cliff.toml", "state.rs"])
+    payload["commands_executed"] = [publish + " < " + shlex.quote(str(first))]
+    paths = payload[ledger]
+    first.write_bytes(json.dumps({**payload, ledger: [paths[0], *paths]}).encode())
+    with pytest.raises(ValueError, match=ledger):
+        runtime.publish_worker_payload_bytes(contract, first.read_bytes())
+    payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
+    second.write_bytes(json.dumps({**payload, ledger: paths[::-1]}).encode())
+    with pytest.raises(ValueError, match="redirected correction"):
+        runtime.review_worker_payload_write(contract, second.read_bytes())
+    second.write_bytes(json.dumps(payload).encode())
+    assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
+    assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
 
 
 @pytest.mark.parametrize("missing", ["LICENSE", "new.txt", "tool.py"])

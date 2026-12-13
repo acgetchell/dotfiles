@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 from capture_scope import _scope_data
 from review_graph_doi import (
+    _command_inputs,
+    _doi_output_error,
     _issuer_anchor,
     _primary_excerpt,
     _primary_publication_year,
@@ -20,6 +22,7 @@ from review_graph_doi import (
     _verify_primary_author,
     captured_doi_inputs,
     captured_software_inputs,
+    delivery_doi_review,
     validate_scholarly_doi_resolution,
 )
 from review_graph_plan import plan_from_document
@@ -272,6 +275,94 @@ def test_issue_year_reconciles_with_four_digit_pages(tmp_path: Path, monkeypatch
         validate_scholarly_doi_resolution(resolution, original, {})
 
 
+@pytest.mark.parametrize(
+    ("doi", "title", "authors", "year", "online", "authority", "url", "listing"),
+    [
+        (
+            "10.1137/0611023",
+            "Average-Case Stability of Gaussian Elimination",
+            ["Trefethen", "Schreiber"],
+            "1990",
+            "2006",
+            "publisher",
+            "https://epubs.siam.org/doi/10.1137/0611023",
+            "{title}. Lloyd N. Trefethen and Robert S. Schreiber. Volume 11 • Issue 3 • July {year}. Published online: 17 July 2006.",
+        ),
+        (
+            "10.1145/2464157.2464160",
+            "Rigorous Benchmarking in Reasonable Time",
+            ["Kalibera", "Jones"],
+            "2013",
+            "2018",
+            "journal-archive",
+            "https://kar.kent.ac.uk/33611/",
+            "Kalibera, Tomas, Jones, Richard E. ({year}) {title}. In: ACM SIGPLAN International Symposium on Memory Management (ISMM 2013).",
+        ),
+    ],
+)
+def test_print_date_supported_by_issue_or_archived_proceedings(  # noqa: PLR0913, PLR0917 - two complete retained publication records.
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, doi: str, title: str, authors: list[str], year: str, online: str, authority: str, url: str, listing: str
+) -> None:
+    original, _, resolution, capture = _scholarly_fixture(tmp_path, first_doi=doi)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    occurrence = resolution["checks"][0]["occurrences"][0]
+    resolution["checks"][0]["occurrences"] = [occurrence]
+    markdown = f'{", ".join(authors)}. "{title}." ({year}). DOI: https://doi.org/{doi}'
+    content = markdown.encode()
+    source = {"path": str(tmp_path / "README.md"), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode()}
+    resolver = {
+        "doi": doi,
+        "resolved_authors": authors,
+        "resolved_title": title,
+        "resolved_year": year,
+        "date_provenance": {"published-online": online, "published-print": year},
+    }
+    rows = _checker_report(markdown, [resolver], source, monkeypatch)
+    _save_captured_report(original, capture, rows, content)
+    occurrence.update(resolver_field="published-online", resolver_value=online)
+    primary = occurrence["primary_record"]
+    primary.update(authors=authors, title=title, publication_year=year, authority=authority, url=url)
+    before = deepcopy(original)
+    for printed in (year, "2021"):
+        excerpt = listing.format(year=printed, title=title) + f" DOI {doi}."
+        Path(primary["path"]).write_bytes(excerpt.encode())
+        primary.update(excerpt=excerpt, digest=fixture_digest(excerpt.encode()))
+        review = delivery_doi_review(original, resolution, {})
+        assert review["checks"][0]["exit_code"] == 1
+        if printed == year:
+            assert review["reconciled"], review
+            assert review["checks"][0]["accepted_dispositions"] == [occurrence]
+        else:
+            assert not review["reconciled"]
+            assert "publication year" in review["error"]
+            assert doi in review["error"]
+            assert review["checks"][0]["unresolved_occurrences"][0]["mismatched_fields"] == ["year"]
+        assert original == before
+
+
+@pytest.mark.parametrize("ending", [". DOI 10.1234/work.", ".", ";", " on the Conf. on Methods.", " at the Intl. Conf. on Methods."])
+@pytest.mark.parametrize(("byline", "authors"), [("Brezinski", ["Brezinski"]), ("Kalibera, Tomas, Jones, Richard E.", ["Kalibera", "Jones"])])
+@pytest.mark.parametrize(("years", "supported"), [(("2005", "2005"), True), (("2005", "2006"), False), (("2006", "2005"), False)])
+def test_repeated_proceedings_dates_must_agree(byline: str, authors: list[str], years: tuple[str, str], supported: bool, ending: str) -> None:
+    title = "La méthode de Cholesky"
+    primary = {"title": title, "authors": authors, "authority": "journal-archive", "publication_year": "2005"}
+    citation = f"{byline} ({{year}}) {title}. In: Proceedings of the Conference{ending}"
+    excerpt = " ".join(citation.format(year=year) for year in years)
+    assert _primary_publication_year(excerpt, primary, None) is supported
+
+
+@pytest.mark.parametrize(
+    "other", ["Other", "Other and Brezinski", "Brezinski and Other", "Curie and A. Brezinski", "Curie, A. Brezinski", "Curie and Ch. Brezinski"]
+)
+def test_repeated_proceedings_date_requires_the_complete_byline(other: str) -> None:
+    primary = {"title": "A Study", "authors": ["Brezinski"], "authority": "journal-archive", "publication_year": "2005"}
+    excerpt = f"Brezinski (2005) A Study. In: Proceedings. {other} (2006) A Study. In: Proceedings."
+    assert _primary_publication_year(excerpt, primary, None)
+    assert not _primary_publication_year(excerpt, {**primary, "publication_year": "2006"}, None)
+    assert not _primary_publication_year(f"{other} (2005) A Study. In: Proceedings.", primary, None)
+    assert _primary_publication_year(excerpt.replace("Proceedings.", "Proceedings of the Conf. on Methods."), primary, None)
+
+
 @pytest.mark.parametrize("defect", ["", "venue-comma", "repeated-title", "conflicting-dates", "wrong-issue-year", "different-venue", "different-doi"])
 def test_acm_article_number_and_parenthesized_issue_date(tmp_path: Path, defect: str) -> None:
     doi = "10.1145/3054947"
@@ -410,6 +501,163 @@ def test_primary_excerpt_requires_complete_facts_and_year_outside_doi(tmp_path: 
     primary["digest"] = fixture_digest(path.read_bytes())
     with pytest.raises(ValueError, match="primary excerpt does not support"):
         validate_scholarly_doi_resolution(resolution, original, {})
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_redirect_matches_declared_report_without_rewriting_its_identity(tmp_path: Path, *, relative: bool) -> None:
+    original, _, resolution, capture = _scholarly_fixture(tmp_path)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    original["source_inputs"] = capture
+    artifact = original["artifacts"][0]
+    path = Path(artifact["path"])
+    subdirectory = tmp_path / "sub"
+    subdirectory.mkdir()
+    declared = path.name if relative else str(subdirectory / ".." / path.name)
+    artifact.update(path=declared, repository_status="ignored")
+    execution = original["executions"][0]
+    execution.update(working_directory=str(subdirectory), artifact_paths=[declared], command=f"validate_reference_dois.py ../README.md --json > ../{path.name}")
+    resolution["checks"][0]["original_report"] = declared
+    before = deepcopy(original)
+    assert captured_doi_inputs(original, capture) == original["captured_doi_inputs"]
+    review = delivery_doi_review(original, resolution, {})
+    assert review["reconciled"], review
+    assert review["checks"][0]["original_report"] == declared
+    assert original == before
+    path.write_bytes(path.read_bytes() + b"\n")
+    assert captured_doi_inputs(original, capture) == {}
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+
+
+@pytest.mark.parametrize(
+    "launcher", ["uv run --directory docs", "uv --directory=docs run", "uv run --project . --directory=docs", "UV_WORKING_DIR=docs uv run"]
+)
+def test_doi_redirect_uses_shell_directory_but_checker_reads_from_uv_directory(tmp_path: Path, launcher: str) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    command = f"{launcher} python /tools/validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff --json >report.json"
+    inputs = _command_inputs({"command": command, "working_directory": str(tmp_path)})
+    assert inputs == (docs / "REFERENCES.md", docs / "CITATION.cff")
+    assert _doi_output_error(command, str(tmp_path), {"report.json": "report"}, tmp_path) is None
+    error = _doi_output_error(command, str(tmp_path), {"docs/report.json": "report"}, tmp_path)
+    assert error is not None
+    assert str(tmp_path / "report.json") in error
+
+
+@pytest.mark.parametrize("prefix", ["echo", "printf '%s'", "uv run echo", "python helper.py", "python -c", "python -m"])
+@pytest.mark.parametrize("redirect", [">", ">>"])
+def test_doi_redirect_ignores_checker_name_in_arguments(tmp_path: Path, prefix: str, redirect: str) -> None:
+    command = f"{prefix} validate_reference_dois.py README.md --json {redirect}notes.txt"
+    assert _doi_output_error(command, str(tmp_path), {"notes.txt": "log"}, tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        "python",
+        "python -X utf8 -W error",
+        "python3 -Xutf8 -Wignore",
+        "/venv/bin/python3.15 -I -B",
+        "uv run",
+        "uv run --locked python -B",
+        "uv run --locked --with PyYAML python -B",
+        "env LANG=C uv run --no-sync python3",
+    ],
+)
+@pytest.mark.parametrize("redirect", [">", ">>"])
+def test_doi_redirect_recognizes_direct_and_wrapped_checker(tmp_path: Path, prefix: str, redirect: str) -> None:
+    command = f"{prefix} '/skill dir/validate_reference_dois.py' README.md --json {redirect}dois.json"
+    error = _doi_output_error(command, str(tmp_path), {"dois.json": "log"}, tmp_path)
+    assert error is not None
+    assert "kind: report" in error
+    if redirect == ">":
+        assert "kind: log" in error
+        assert "dois.json" in error
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "true # validate_reference_dois.py README.md --json >>unused",
+        "validate_reference_dois.py README.md --json # >>unused",
+        "true;#validate_reference_dois.py README.md --json >>unused",
+    ],
+)
+def test_doi_redirect_ignores_shell_comments(tmp_path: Path, command: str) -> None:
+    assert _doi_output_error(command, str(tmp_path), {}, tmp_path) is None
+
+
+@pytest.mark.parametrize("markdown", ["notes#draft.md", "'#draft.md'", '"#draft.md"', r"\#draft.md"])
+def test_doi_redirect_keeps_literal_hashes_and_later_commands(tmp_path: Path, markdown: str) -> None:
+    literal = f"validate_reference_dois.py {markdown} --json >report#draft.json"
+    assert _doi_output_error(literal, str(tmp_path), {"report#draft.json": "report"}, tmp_path) is None
+    command = f"true # no check here\nvalidate_reference_dois.py {markdown} --json >>unused"
+    error = _doi_output_error(command, str(tmp_path), {}, tmp_path)
+    assert error is not None
+    assert "single terminal stdout redirect" in error
+
+
+@pytest.mark.parametrize("suffix", ["2>error", "2>>error", "2>&1", "| cat >other", '">" literal', r"\>escaped", "&& echo done >log"])
+def test_doi_redirect_ignores_outputs_other_than_checker_stdout(tmp_path: Path, suffix: str) -> None:
+    command = f"validate_reference_dois.py README.md --json {suffix}"
+    assert _doi_output_error(command, str(tmp_path), {}, tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "suffix", [">>append", '> "$HOME/expanded"', ">first >second", "2>error >report", ">report 2>error", "1>report 2>&1", "&>combined", ">"]
+)
+def test_doi_redirect_requires_one_literal_stdout_destination(tmp_path: Path, suffix: str) -> None:
+    command = f"validate_reference_dois.py README.md --json {suffix}"
+    error = _doi_output_error(command, str(tmp_path), {}, tmp_path)
+    assert error is not None
+    assert "single terminal stdout redirect" in error
+    assert "kind: report" in error
+
+
+def test_doi_redirect_distinguishes_quoted_operators_from_redirects(tmp_path: Path) -> None:
+    command = 'validate_reference_dois.py "notes>draft.md" --json>"report>draft.json"'
+    error = _doi_output_error(command, str(tmp_path), {}, tmp_path)
+    assert error is not None
+    assert str(tmp_path / "report>draft.json") in error
+
+
+@pytest.mark.parametrize("redirect", [">>", "2>checker.err >"])
+def test_historical_unbound_doi_redirect_preserves_failure_and_explains_recovery(tmp_path: Path, redirect: str) -> None:
+    original, _, _, capture = _scholarly_fixture(tmp_path)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    original["executions"][0]["command"] += f" {redirect} '{original['artifacts'][0]['path']}'"
+    original.pop("captured_doi_inputs")
+    before = deepcopy(original)
+    assert captured_doi_inputs(original, capture) == {}
+    review = delivery_doi_review(original, None, {})
+    assert not review["reconciled"]
+    (check,) = review["checks"]
+    assert check["exit_code"] == 1
+    assert "single terminal stdout redirect" in check["error"]
+    assert "kind: report" in check["error"]
+    assert original == before
+
+
+@pytest.mark.parametrize("redirect", ["> ", ">", "1>"])
+def test_historical_redirected_json_log_stays_failed_and_unbound(tmp_path: Path, redirect: str) -> None:
+    original, _, resolution, capture = _scholarly_fixture(tmp_path)
+    artifact = original["artifacts"][0]
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    original["executions"][0]["command"] += f" --citation-cff CITATION.cff {redirect}'{artifact['path']}'"
+    assert captured_doi_inputs(original, capture) == original["captured_doi_inputs"]
+    assert delivery_doi_review(original, resolution, {})["reconciled"]
+    artifact["kind"] = "log"
+    original.pop("captured_doi_inputs")
+    before = deepcopy(original)
+    assert captured_doi_inputs(original, capture) == {}
+    review = delivery_doi_review(original, None, {})
+    assert not review["reconciled"]
+    check = review["checks"][0]
+    assert check["exit_code"] == 1
+    assert artifact["path"] in check["error"]
+    assert "kind: log" in check["error"]
+    assert "kind: report" in check["error"]
+    assert original == before
 
 
 def test_primary_year_resolution_requires_every_author_even_with_shared_surnames(tmp_path: Path) -> None:
@@ -1142,6 +1390,22 @@ def test_ieee_local_edition_requires_the_complete_designation(local: str, expect
         ("Journal of Surveys, 2021.", False),
         ("Journal of Surveys, submitted 2020. Published 2021.", False),
         ("Tome 11 (2020).", True),
+        ("Volume 11 • Issue 3 • July 2020", True),
+        ("Journal of Surveys, 2021. Volume 11 • Issue 3 • July 2020", False),
+        ("Journal of Surveys, 2020. Volume 11 • Issue 3 • July 2021", False),
+        ("Journal of Surveys 18(3):305-363, May 2021. Volume 11 • Issue 3 • July 2020", False),
+        ("Journal of Surveys, 2019. Volume 11 • Issue 3 • July 2019. Published online 2020.", True),
+        ("Journal of Surveys, 2020. Tome 11 (2021).", False),
+        ("Journal of Surveys, 2020 - 2021.", False),
+        ("Journal of Surveys 11, 3, Article 7 (July 2021). Volume 11 • Issue 3 • July 2020", False),
+        ("Journal of Surveys 11, 3, Article 7 (July 2020). Volume 11 • Issue 3 • July 2020", True),
+        ("Journal of Surveys 11, 3, Article 7 (July 2019). Volume 11 • Issue 3 • July 2019. Published online 2020.", True),
+        ("Volume 11 • Issue 3 • July 2020\u20132021", False),
+        ("Volume 11 • Issue 3 • July 2020. Volume 12 • Issue 1 • May 2021.", False),
+        ("Volume 11 • Issue 3 • July 2019. Volume 12 • Issue 1 • May 2021. Published online 2020.", False),
+        ("Volume 11 • Issue 3 • pp. 2020\u20132021", False),
+        ("In: Proceedings of the 2020 Conference.", False),
+        ("In: Proceedings of the Conference (2020).", False),
     ],
 )
 def test_publication_date_has_evidence_outside_title_and_doi(date_text: str, supported: bool) -> None:

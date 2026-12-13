@@ -72,9 +72,12 @@ def reconcile_requirements(context: dict[str, Any] | None, payload: dict[str, An
     """Seal fresh judgments without accepting old validation success or planning blockers."""
     pending = (context or {}).get("validation_reassessment", [])
     judgments = payload.get("validation_reassessments", [])
-    if not pending and not judgments:
+    if not pending:
+        if judgments or ("validation_reassessments" in payload and (context or {}).get("instruction_reconciliations")):
+            msg = "omit validation_reassessments: no validation reassessment is pending for this dispatch"
+            raise ValueError(msg)
         return context
-    if context is None or not fresh or not pending or len(judgments) != len(pending):
+    if context is None or not fresh or len(judgments) != len(pending):
         msg = "validation reassessment requires a fresh judgment for every pending requirement"
         raise ValueError(msg)
     by_id = {item["requirement_id"]: item for item in judgments}

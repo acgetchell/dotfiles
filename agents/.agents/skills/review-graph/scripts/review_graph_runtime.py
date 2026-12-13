@@ -67,7 +67,7 @@ from review_graph_coverage import (
     validate_coverage_units,
 )
 from review_graph_discovery import SourceDiscovery, discovery_context
-from review_graph_doi import captured_doi_inputs, captured_software_inputs, delivery_doi_review, inspect_canonical_recheck
+from review_graph_doi import captured_doi_inputs, captured_software_inputs, delivery_doi_review, doi_output_blockers, inspect_canonical_recheck
 from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resolved_records
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
 from review_graph_executor import executor_permissions, remedied_features
@@ -174,7 +174,18 @@ from review_graph_plan import (
 )
 from review_graph_preflight import inspect_executor_executables
 from review_graph_provenance import INSPECTED_PATHS_POINTER, independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
-from review_graph_read_provenance import MissingReadProvenanceError, bind_runtime_reads, normalized_read_provenance
+from review_graph_read_provenance import (
+    MissingReadProvenanceError,
+    bind_runtime_reads,
+    correction_owner,
+    isolation_attempts,
+    normalized_read_provenance,
+    read_stdin_rejection,
+    rejected_read_ledgers,
+    stdin_rejections,
+    submitted_redirect,
+    verify_submitted_redirects,
+)
 from review_graph_reads import bound_read_operands
 from review_graph_receipts import artifact_reference, stage_receipt
 from review_graph_repair_followup import repair_origin, verify_followup_finding, verify_followup_origin
@@ -324,6 +335,15 @@ class JournalEventRequest:
     status: str
     source: dict[str, Any] | None = None
     reason: str | None = None
+
+
+class _FindingLocationError(ValueError):
+    """Identify every finding location that failed the inspected-path check."""
+
+    def __init__(self, indices: list[int]) -> None:
+        self.indices = indices
+        problems = [f"$.findings[{index}].location requires one inspected primary path (e.g. src/module.py:12-18)." for index in indices]
+        super().__init__(" ".join(problems) + " Put other paths in evidence.")
 
 
 class WorkerPayloadWriteError(OSError):
@@ -1062,7 +1082,7 @@ def _reconciled_coverage(dispatch: dict[str, Any], payload: dict[str, Any]) -> d
         require_schema(payload, _REVIEW_PAYLOAD_SCHEMA)
     bound = _publication_dispatch(dispatch) if has_reconciliation and "compiler_preflight" in dispatch else dispatch
     fresh = _required_bool(bound, "fresh_context", default=False)
-    context = reconcile_instructions(dispatch.get("coverage_reuse"), payload, fresh=fresh)
+    context = reconcile_instructions(dispatch.get("coverage_reuse"), payload, fresh=fresh, root=Path(bound.get("repository_root", ".")))
     context = reconcile_requirements(context, payload, fresh=fresh)
     validate_partial_obligations(context, payload)
     return context
@@ -1205,10 +1225,8 @@ def compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  #
     if mode == "audit" and payload.get("findings"):
         reads = {**payload, **normalized_read_provenance(audit_inputs), "coverage_reuse": coverage_reuse}
         root = PurePosixPath(dispatch["repository_root"]) if dispatch.get("repository_root") else None
-        for index, path in enumerate(_historical_finding_paths(reads, root)):
-            if path is None:
-                msg = f"$.findings[{index}].location requires one inspected primary path (e.g. src/module.py:12-18). Put other paths in evidence."
-                raise ValueError(msg)
+        if invalid := [index for index, path in enumerate(_historical_finding_paths(reads, root)) if path is None]:
+            raise _FindingLocationError(invalid)
     scope_body = review_scope_body(payload, mode=mode, audit_inputs=audit_inputs, coverage_reuse=coverage_reuse)
     compact_scope = mode == "audit" and (bool(audit_inputs and audit_inputs.inherited_paths) or len(scope_body.encode()) > MAX_NATIVE_SECTION_BYTES)
     if compact_scope:
@@ -3387,11 +3405,13 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
     if kind == "review":
         expectation = _review_expectation(expectation_raw)
         evidence = _review_evidence(evidence_raw)
+        instruction_root = Path()
         if expectation.coverage_reuse is not None:
+            proof = _coverage_proof(expectation.coverage_reuse)
             _verify_delta_context(
-                _coverage_proof(expectation.coverage_reuse),
-                {**expectation_raw, "owned_paths": list(expectation.audit_input_identity.owned_paths) if expectation.audit_input_identity else []},
+                proof, {**expectation_raw, "owned_paths": list(expectation.audit_input_identity.owned_paths) if expectation.audit_input_identity else []}
             )
+            instruction_root = Path(proof["target"]["repository_root"])
         assessment = assess_review_evidence(expectation, evidence)
         blockers = (*assessment.blockers, *_review_native_result_blockers(content, expectation, evidence))
         if blockers:
@@ -3420,7 +3440,7 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
             if expectation.mode == "independent-review":
                 recomputed = _independent_normalized_record(content, expectation, evidence)
             else:
-                reconcile_instructions(expectation.coverage_reuse, payload, fresh=evidence.fresh_context)
+                reconcile_instructions(expectation.coverage_reuse, payload, fresh=evidence.fresh_context, root=instruction_root)
                 reconcile_requirements(expectation.coverage_reuse, payload, fresh=evidence.fresh_context)
                 _validate_audit_caveats(
                     {
@@ -4469,6 +4489,8 @@ def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_by
         bound = _publication_dispatch(contract_document)
         if violations := isolation_violations(bound, payload):
             raise IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
+        if bound["mode"] in {"audit", "independent-review"}:
+            verify_submitted_redirects(bound, payload, payload_bytes)
         if contract == "compact-review":
             _validate_audit_caveats(contract_document, payload)
             blockers = _review_scope_coverage_blockers(contract_document, payload, status=_required_text(payload, "status"))
@@ -8754,7 +8776,7 @@ def _fallback_to_coordinator_locked(document: dict[str, Any], args: argparse.Nam
 
 def _late_validation_quality_blockers(requirement: ValidationRequirement, *, repository_root: Path, authorization: str) -> tuple[str, ...]:  # noqa: C901
     """Reject audit-authored proof obligations that cannot validate the captured epoch."""
-    blockers: list[str] = []
+    blockers = doi_output_blockers(requirement, repository_root)
     recipes = benchmark_recipes(repository_root)
     cargo_manifest = repository_root / "Cargo.toml"
     benches: dict[str, set[str]] = {}
@@ -9437,7 +9459,7 @@ def _preflight_executor(unit: ValidationUnit, prerequisite: dict[str, Any] | Non
 def _preflight_outputs(unit: ValidationUnit, repository_root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     """Classify declared output locations and report conflicts with approved artifacts or workspace effects."""
     observations: list[dict[str, Any]] = []
-    blockers: list[str] = []
+    blockers = doi_output_blockers(unit, repository_root)
     approved = {artifact.path: artifact for artifact in unit.allowed_artifacts}
     effect_root = Path(unit.isolation_root) if unit.requires_isolation and unit.isolation_root is not None else repository_root
     paths = tuple(dict.fromkeys((*unit.expected_workspace_effects, *approved)))
@@ -10812,6 +10834,8 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
     isolation_dispatch = {**raw_dispatch, "fresh_context_forbidden_artifacts": current_artifacts}
     if violations := isolation_violations(isolation_dispatch, payload):
         raise IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
+    if raw_dispatch["mode"] in {"audit", "independent-review"}:
+        verify_submitted_redirects(raw_dispatch, payload, payload_bytes)
 
     artifact_path = Path(_required_text(entry, "artifact_path")).resolve()
     metadata_path = Path(_required_text(entry, "metadata_path")).resolve()
@@ -10960,22 +10984,16 @@ def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -
     return finalize_proof(_finalize_document_from_files(document, args))
 
 
-def _isolation_attempts(document: dict[str, Any]) -> list[str]:
-    """List retained isolation-rejected payload paths for the node, excluding separate receipt files."""
-    target = Path(document["worker_payload_path"])
-    return sorted(str(path) for path in target.parent.glob(f"{document['node_id']}.isolation-rejected.*.json") if not path.name.endswith(".receipt.json"))
-
-
 def _provenance_attempts(document: dict[str, Any]) -> list[Path]:
     """Find the node's retained provenance rejection files beside its payload destination."""
-    return list(Path(document["worker_payload_path"]).parent.glob(f"{document['node_id']}.provenance-rejected.*.json"))
+    return list(Path(document["worker_payload_path"]).parent.glob(f"{correction_owner(document)}.provenance-rejected.*.json"))
 
 
 def _retain_provenance_rejection(document: dict[str, Any], content: bytes, error: ValueError) -> None:
     """Write a read-only rejection receipt keyed by the submitted payload's content digest."""
     target = Path(document["worker_payload_path"])
     identity = digest_bytes(content).removeprefix("sha256:")
-    path = target.with_name(f"{document['node_id']}.provenance-rejected.{identity}.json")
+    path = target.with_name(f"{correction_owner(document)}.provenance-rejected.{identity}.json")
     receipt = {
         "error": str(error),
         "payload": parse_json_object(content),
@@ -10989,7 +11007,7 @@ def _retain_provenance_rejection(document: dict[str, Any], content: bytes, error
 
 def _require_isolation_budget(document: dict[str, Any]) -> None:
     """Stop replacement publication after two retained isolation rejections for the same node."""
-    if len(_isolation_attempts(document)) >= 2:
+    if len(isolation_attempts(document)) >= 2:
         msg = "audit isolation replacement exhausted; retain rejected attempts and leave only this node blocked"
         raise ValueError(msg)
 
@@ -11014,7 +11032,7 @@ def _retain_isolation_rejection(document: dict[str, Any], payload_bytes: bytes, 
             ),
         }
         _write_bytes_atomically_once(rejected.with_suffix(".receipt.json"), (canonical_json(receipt) + "\n").encode(), mode=0o400)
-        attempts = _isolation_attempts(document)
+        attempts = isolation_attempts(document)
         return {**receipt, "rejected_attempts": attempts, "replacement_allowed": len(attempts) == 1}
 
 
@@ -11033,9 +11051,74 @@ def _validation_owner_warnings(contract: dict[str, Any], payload_bytes: bytes) -
     ]
 
 
+class _RedirectedSchemaError(SchemaValidationError):
+    """Keep the original diagnostics and the attempt count observed under the receipt lock."""
+
+    def __init__(self, error: SchemaValidationError, attempt: int) -> None:
+        super().__init__(error.schema_id, error.diagnostics)
+        self.attempt = attempt
+
+
+def _retain_redirected_rejection(document: dict[str, Any], content: bytes, error: ValueError) -> int | None:
+    """Retain only a verified redirected review submission, never a failed approval or an isolation replacement."""
+    if document.get("mode") not in {"audit", "independent-review"} or isinstance(error, IsolationPublicationError):
+        return None
+    try:
+        require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "stdinWorkerPayloadContract")
+        payload = parse_json_object(content)
+        dispatch = _publication_dispatch(document)
+        violations = isolation_violations(dispatch, rejected_read_ledgers(payload))
+    except KeyError, TypeError, ValueError, OSError:
+        return None  # No verifiable submission. Preserve the original input diagnostic.
+    path = submitted_redirect(dispatch, payload, content)
+    if path is None:
+        return None
+    if violations:
+        isolation = IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
+        raise IsolationPublicationError(_retain_isolation_rejection(document, content, isolation)) from error
+    owner = correction_owner(dispatch)
+    cause = error.__cause__
+    receipt = {
+        "node_id": dispatch["node_id"],
+        "owner": owner,
+        "invalid_locations": cause.indices if isinstance(cause, _FindingLocationError) else [],
+        "contract_digest": digest_json(document),
+        "input_path": path,
+        "payload_digest": digest_bytes(content),
+        "payload": payload,
+        "error": str(error),
+    }
+    data = (canonical_json(receipt) + "\n").encode()
+    target = Path(dispatch["worker_payload_path"])
+    name = f"{owner}.stdin-rejected.{digest_bytes(data).removeprefix('sha256:')}.json"
+    with exclusive_regular_lock(target.with_name(f".{dispatch['node_id']}.stdin.lock")):
+        attempts = stdin_rejections(dispatch)
+        if not attempts:
+            # Only the first receipt authorizes a correction. Every redirected
+            # input it would authenticate must already match these exact bytes.
+            verify_submitted_redirects(dispatch, payload, content)
+        if len(attempts) < 2 and not any(read_stdin_rejection(attempt, owner)[0]["payload_digest"] == receipt["payload_digest"] for attempt in attempts):
+            _write_bytes_atomically_once(target.with_name(name), data, mode=0o400)
+            return len(attempts) + 1
+        return len(attempts)
+
+
 def publish_worker_payload_bytes(document: dict[str, Any], payload_bytes: bytes, *, approval_identity: str | None = None) -> dict[str, Any]:
     """Review and publish identical bound bytes in one supported transaction."""
-    review = _approved_worker_payload_write(document, payload_bytes, approval_identity)
+    try:
+        review = _approved_worker_payload_write(document, payload_bytes, approval_identity)
+    except ValueError as error:
+        if approval_identity is None:
+            try:
+                attempt = _retain_redirected_rejection(document, payload_bytes, error)
+            except IsolationPublicationError:
+                raise
+            except (OSError, ValueError, KeyError, TypeError) as storage_error:
+                error.add_note(f"Could not retain rejected stdin submission: {storage_error}")
+            else:
+                if isinstance(error, SchemaValidationError) and attempt is not None:
+                    raise _RedirectedSchemaError(error, attempt) from error
+        raise
     return persist_worker_payload_bytes(document, payload_bytes, approval_identity=approval_identity or review["approval_identity"])
 
 
@@ -11294,6 +11377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return _run_operation(operation_document, args)
     except (ExecutableNotFoundError, OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        notes = getattr(error, "__notes__", []) if args.operation == "publish-worker-payload" else []
         if isinstance(error, IsolationPublicationError):
             print(canonical_json(error.receipt), file=sys.stderr)
         elif isinstance(error, WorkerPayloadWriteError):
@@ -11314,12 +11398,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(canonical_json(_worker_payload_cli_output(output, full_output=args.full_output)), file=sys.stderr)
         elif isinstance(error, SchemaValidationError):
             attempt = document.get("handoff_attempt", 1) if isinstance(document, dict) else 1
+            if isinstance(error, _RedirectedSchemaError):
+                attempt = error.attempt
             retry_allowed = isinstance(attempt, int) and not isinstance(attempt, bool) and attempt == 1
             output = {
                 **error.as_dict(),
                 "handoff_attempt": attempt,
                 "maximum_handoff_attempts": 2,
-                "retry_allowed": retry_allowed,
+                "retry_allowed": retry_allowed and not notes,
+                **({"notes": notes} if notes else {}),
                 "rejection": EvaluationRejection.from_exception(error).as_dict(),
             }
             print(canonical_json(output), file=sys.stderr)
@@ -11329,6 +11416,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     {
                         "status": "rejected",
                         "message": f"review_graph_runtime: {format_exception_diagnostics(error)}",
+                        **({"notes": notes} if notes else {}),
                         "rejection": EvaluationRejection.from_exception(error).as_dict(),
                     }
                 ),

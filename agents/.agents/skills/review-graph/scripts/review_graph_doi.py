@@ -1,6 +1,7 @@
 """Readiness reconciliation for immutable scholarly and software DOI reports."""
 
 import base64
+import getopt
 import html
 import re
 import runpy
@@ -12,12 +13,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, override
 
 from review_graph_git_objects import GitPathIdentity
+from review_graph_handoffs import literal_stdout
 from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes
 from review_graph_results import EvaluationBoundaryError, RejectionKind, parse_json_value
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
 from review_graph_schema import require_schema_definition
 
 if TYPE_CHECKING:
+    from review_graph_plan import ValidationRequirement, ValidationUnit
+
     from bibliography_context import SoftwareCitation
 
 SYNTHESIS_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/synthesis-payload.schema.json"
@@ -54,25 +58,65 @@ def _execution(record: dict[str, Any], index: int, result: str) -> dict[str, Any
     return execution
 
 
-def _checker_arguments(command: str) -> list[str]:
+def _uv_run(words: list[str], index: int, directory: Path) -> tuple[int, Path]:
+    """Locate the executable and effective directory of uv run. --project only selects the project."""
+    valued = {"--with", "--group", "--project", "--directory", "--python", "-p"}
+    run = False
+    while index < len(words):
+        option = words[index]
+        if option == "run" and not run:
+            run = True
+        elif option == "--":
+            index += 1
+            break
+        elif not option.startswith("-"):
+            break
+        elif option in valued:
+            index += 1
+            if option == "--directory" and index < len(words):
+                directory = Path(words[index])
+        elif option.startswith("--directory="):
+            directory = Path(option.removeprefix("--directory="))
+        index += 1
+    return (index if run else len(words)), directory
+
+
+def _invoked_checker(words: list[str]) -> tuple[list[str], Path] | None:
+    """Recognize the checker in executable or Python script position, including the documented uv launchers."""
+    index = 1 if words and Path(words[0]).name in {"env", "env.exe"} else 0
+    environment: dict[str, str] = {}
+    while index < len(words) and re.match(r"[A-Za-z_]\w*=", words[index]):
+        name, _, value = words[index].partition("=")
+        environment[name] = value
+        index += 1
+    directory = Path()
+    if index < len(words) and Path(words[index]).name in {"uv", "uv.exe"}:
+        index, directory = _uv_run(words, index + 1, Path(environment.get("UV_WORKING_DIR", ".")))
+    if index < len(words) and re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", Path(words[index]).name):
+        # Stop at the Python script. Neither -c nor -m runs a script operand.
+        try:
+            _, tail = getopt.getopt(words[index + 1 :], "bBdEiIOPqRsSuvW:xX:", ["check-hash-based-pycs="])
+        except getopt.GetoptError:
+            return None
+        index = len(words) - len(tail)
+    if index < len(words) and Path(words[index]).name == "validate_reference_dois.py":
+        return words[index + 1 :], directory
+    return None
+
+
+def _checker_arguments(command: str) -> tuple[list[str], Path]:
     """Extract arguments for a single DOI checker invocation, removing trailing report redirection."""
-    words = shlex.split(command)
-    scripts = [index for index, word in enumerate(words) if Path(word).name == "validate_reference_dois.py"]
-    if len(scripts) != 1:
+    words = literal_stdout(command)[0] if ">" in command else shlex.split(command)
+    invocation = _invoked_checker(words)
+    if invocation is None or any(Path(word).name == "validate_reference_dois.py" for word in invocation[0]):
         msg = "execution must invoke validate_reference_dois.py"
         raise _reject(msg)
-    if any(word in {";", "&&", "||", "|", ">", "2>"} for word in words[: scripts[0]]):
-        msg = "compound checker commands cannot be reconciled"
-        raise _reject(msg)
-    args = words[scripts[0] + 1 :]
-    if len(args) >= 2 and args[-2] in {">", "1>"}:
-        args = args[:-2]
-    return args
+    return invocation
 
 
 def _command_inputs(execution: dict[str, Any]) -> tuple[Path, Path | None]:
     """Resolve the Markdown and optional CFF inputs against the checker's recorded working directory."""
-    args = _checker_arguments(execution["command"])
+    args, checker_directory = _checker_arguments(execution["command"])
     positional: list[str] = []
     cff = None
     has_json = False
@@ -96,6 +140,7 @@ def _command_inputs(execution: dict[str, Any]) -> tuple[Path, Path | None]:
     if not directory.is_absolute():
         msg = "checker working directory must be absolute"
         raise _reject(msg)
+    directory /= checker_directory
     return (directory / positional[0]).resolve(), (directory / cff).resolve() if cff is not None and cff else None
 
 
@@ -142,6 +187,22 @@ def _resolve_capture(reference: Any, captures: dict[str, str]) -> None:
     reference["content_base64"] = captures[reference["digest"]]
 
 
+def _report_root(record: dict[str, Any]) -> Path | None:
+    """Only the captured checkout can anchor a repository-relative artifact."""
+    root = record.get("source_inputs", {}).get("repository_root")
+    return Path(root) if isinstance(root, str) and Path(root).is_absolute() else None
+
+
+def _artifact_location(path: str, root: Path | None) -> Path | None:
+    """Keep the declared spelling for file checks, without falling back to the process directory."""
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return candidate
+    if root is None or not (root / candidate).resolve().is_relative_to(root.resolve()):
+        return None
+    return root / candidate
+
+
 def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, markdown: Path | None = None) -> dict[tuple[str, int], dict[str, Any]]:
     """Verify the report artifact and index each occurrence by DOI identity and source line."""
     artifacts = [item for item in record.get("artifacts", []) if item["path"] == path]
@@ -149,11 +210,12 @@ def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, mar
         msg = "report is not bound to the accepted execution"
         raise _reject(msg)
     artifact = artifacts[0]
-    if artifact.get("artifact_digest_mode") != "content-sha256-v1" or not Path(path).is_absolute() or Path(path).is_symlink() or not Path(path).is_file():
+    location = _artifact_location(path, _report_root(record) if artifact.get("repository_status") == "ignored" else None)
+    if artifact.get("artifact_digest_mode") != "content-sha256-v1" or location is None or location.is_symlink() or not location.is_file():
         msg = "report requires an absolute regular file with a content digest"
         raise _reject(msg)
     try:
-        content = Path(path).read_bytes()
+        content = location.read_bytes()
         if digest_bytes(content) != artifact["artifact_digest"]:
             msg = "report bytes changed after validation"
             raise _reject(msg)
@@ -246,15 +308,86 @@ def _reported_citation(canonical: dict[str, Any], cff: Path, content: bytes) -> 
     return citation
 
 
+def _redirected_output(command: str, directory: str) -> str | None:
+    """Resolve the checker's supported terminal stdout redirect against the execution directory."""
+    output = literal_stdout(command)[1] if ">" in command else None
+    return str((Path(directory) / output).resolve()) if output is not None else None
+
+
+def _matches_output(path: str, root: Path | None, output: str) -> bool:
+    """Compare filesystem destinations without changing the keys of accepted evidence."""
+    location = _artifact_location(path, root)
+    return location is not None and location.resolve() == Path(output)
+
+
+def _unresolved_output_error(command: str) -> str | None:
+    """Detect unbound stdout for diagnostics only. Never derive an evidence path from this scan."""
+    # Keep quoted or escaped operators in their words. A pipeline's next
+    # command owns its own redirects, and 2> and 2>&1 only redirect stderr.
+    word = r"""(?:[^\s'"\\<>|;&]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
+    operator = r"[0-9]*>>?[&|]?|&>>?|[|;&\n]"
+    words: list[str] = []
+    stdout = operand = False
+    # The word branch consumes embedded hashes. Only a new word can start a comment.
+    for token in re.finditer(rf"#[^\n]*|(?P<operator>{operator})|{word}", command + "\n"):
+        if token[0].startswith("#"):
+            continue
+        if token["operator"] is None:
+            if not operand:
+                words.extend(shlex.split(token[0]))
+            operand = False
+        elif ">" in token[0]:
+            stdout |= token[0].startswith((">", "1>", "&>"))
+            operand = True
+        else:
+            if stdout and (checker := _invoked_checker(words)) is not None and "--json" in checker[0]:
+                return "Cannot bind DOI JSON output. Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
+            words.clear()
+            stdout = operand = False
+    return None
+
+
+def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None) -> str | None:
+    """Diagnose a redirected JSON report without inferring evidence from its extension."""
+    if "validate_reference_dois.py" not in command or "--json" not in command or ">" not in command:
+        return None
+    try:
+        _command_inputs({"command": command, "working_directory": directory})
+        output = _redirected_output(command, directory)
+    except ValueError:
+        return _unresolved_output_error(command)
+    if output is None:
+        return None
+    matching = [kind for path, kind in kinds.items() if _matches_output(path, root, output)]
+    if matching == ["report"]:
+        return None
+    if len(matching) > 1:
+        return f"DOI JSON output {output} matches multiple allowed artifacts. Declare one path with kind: report."
+    declaration = f"kind: {matching[0]}" if matching else "no matching allowed artifact"
+    return f"DOI JSON output {output} has {declaration}. Declare this exact path in allowed_artifacts with kind: report."
+
+
+def doi_output_blockers(unit: ValidationRequirement | ValidationUnit, repository_root: Path) -> list[str]:
+    """Apply the same report contract before initial and late validator execution."""
+    kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
+    return [
+        error
+        for command, directory in zip(unit.commands, unit.working_directories, strict=True)
+        if (error := _doi_output_error(command, directory, kinds, repository_root)) is not None
+    ]
+
+
 def _canonical_report_path(record: dict[str, Any], execution: dict[str, Any]) -> str | None:
     """Return the sole matching report path after applying output redirection, or None if the match is absent or ambiguous."""
     candidates: list[str] = [
         artifact["path"] for artifact in record["artifacts"] if artifact["kind"] == "report" and artifact["path"] in execution.get("artifact_paths", [])
     ]
-    words = shlex.split(execution["command"])
-    if len(words) >= 2 and words[-2] in {">", "1>"}:
-        output = str((Path(execution["working_directory"]) / words[-1]).resolve())
-        candidates = [path for path in candidates if path == output]
+    try:
+        output = _redirected_output(execution["command"], execution["working_directory"])
+    except ValueError:
+        return None  # No trustworthy destination. Delivery explains the required declaration.
+    if output is not None:
+        candidates = [path for path in candidates if _matches_output(path, _report_root(record), output)]
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -747,57 +880,122 @@ def _article_publication_years(text: str, title: re.Pattern[str], venue: str, mo
     return years
 
 
-def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
-    """Read a publication date or a venue's bibliographic date outside identity fields."""
-    year = primary["publication_year"]
-    text = _bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt)
-    month = (
-        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
-        r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-    )
-    article_years: set[str] = set()
+def _proceedings_byline(byline: str, authors: list[str]) -> bool:
+    """Match the entire archive byline in publication order."""
+    parts = re.split(r"(\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+)", byline, flags=re.IGNORECASE)
+    names, separators = parts[::2], parts[1::2]
+    # A family/given pair needs a comma. Conjunctions separate coauthors.
+    if (
+        len(names) == 2 * len(authors)
+        and all(separator.strip() == "," for separator in separators[::2])
+        and all(re.fullmatch(r"[^\W\d_]+(?:[.' -]+[^\W\d_]+)*\.?", name) for name in names[1::2])
+    ):
+        names = names[::2]
+    return list(map(_identity, names)) == list(map(_identity, authors))
+
+
+def _after_proceedings(prefix: str, following: str) -> str:
+    """Remove one previous proceedings clause, without searching inside the next byline for a known surname."""
+    clause = prefix.lstrip("., \t")
+    if not re.match(r"(?:In\s*:|Proceedings\b)", clause, re.IGNORECASE):
+        return clause
+    if boundary := re.search(r"[;|•]|\bDOI\b:?|\s{2,}", clause, re.IGNORECASE):
+        return clause[boundary.end() :].strip()
+    # Compare the two venue clauses before splitting at a full stop. This
+    # keeps abbreviations in the venue and initials in the following byline.
+    venue = following.lstrip("., \t")
+    stops = [stop.end() for stop in re.finditer(r"\.+(?=\s)", clause)]
+    for end in reversed(stops):
+        if venue.startswith(clause[:end]):
+            return clause[end:].strip()
+    return clause[stops[0] :].strip() if stops else clause
+
+
+def _proceedings_years(text: str, title: re.Pattern[str], authors: list[str]) -> set[str]:
+    """Collect each archive date immediately between the complete byline and the proceedings title."""
+    years: set[str] = set()
+    if not authors:
+        return years
+    start = 0
+    for match in title.finditer(text):
+        prefix = text[start : match.start()]
+        repeated = start > 0
+        start = match.end()
+        if not re.match(r"\s*[.,]?\s*(?:In\s*:|Proceedings\b)", text[start:], re.IGNORECASE):
+            continue
+        date_slot = re.search(r"\s+\(([12]\d{3})\)\s*$", prefix)
+        if date_slot is None:
+            continue
+        byline = prefix[: date_slot.start()].strip()
+        if _proceedings_byline(_after_proceedings(byline, text[start:]) if repeated else byline, authors):
+            years.add(date_slot[1])
+    return years
+
+
+def _citation_dates(text: str, primary: dict[str, Any], venue: str | None, month: str) -> tuple[str, set[str]]:
+    """Read dates tied to a title before masking title and authors for the remaining date checks."""
+    print_years: set[str] = set()
     for fact in (primary["title"], *primary["authors"]):
         words = r"\W+".join(map(re.escape, _identity(fact).split()))
         if words:
             pattern = re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE)
-            if venue is not None and fact == primary["title"]:
-                article_years.update(_article_publication_years(text, pattern, venue, month))
+            if fact == primary["title"]:
+                if venue is not None:
+                    print_years.update(_article_publication_years(text, pattern, venue, month))
+                if primary.get("authority") == "journal-archive":
+                    print_years.update(_proceedings_years(text, pattern, primary["authors"]))
             text = pattern.sub(" ", text)
-    date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
-    label = r"(published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)"
-    labelled = re.findall(rf"\b{label}(?: on| in)? {date_pattern}", _identity(text))
-    if labelled or require_label:
-        years_by_kind: dict[str, set[str]] = {}
-        for statement, value in labelled:
-            kind = statement if statement in {"published online", "published in print", "issued"} else "publication"
-            years_by_kind.setdefault(kind, set()).add(value)
-        return {year} in years_by_kind.values()
-    # Journal citations may state the date immediately after the venue and
-    # volume/issue/pages, without a separate publication label.
-    if article_years:
-        return article_years == {year}
+    issue = rf"\bVolume\s+\d+\s*•\s*Issue\s+\d+\s*•\s*{month}\.?\s+([12]\d{{3}})\b(?!\s*[-\u2013\u2014]\s*\d)"
+    print_years.update(re.findall(issue, text, re.IGNORECASE))
+    print_years.update(re.findall(r"\b(?:volume|vol\.?|tome)\s+\d+\s*\(\s*([12]\d{3})\s*\)", text, re.IGNORECASE))
     if venue is not None and (name := _identity(html.unescape(venue))):
         journal = r"\W+".join(map(re.escape, name.split()))
         # A comma introduces the date. Numbers in a page range alone cannot supply it.
         details = r"(?:[\s,.:()\d\u2013\u2014-]|\b(?:vol(?:ume)?|no|issue|pp|pages)\b)*?"
         date_slot = rf"(?:\s*,\s*|{details},\s*{month}\.?\s+)"
-        if re.search(rf"\b{journal}\b{date_slot}{re.escape(year)}\b(?![-\u2013\u2014]\d)", text, re.IGNORECASE):
-            return True
-    return re.search(rf"\b(?:volume|vol\.?|tome)\s+\d+\s*\(\s*{re.escape(year)}\s*\)", text, re.IGNORECASE) is not None
+        print_years.update(re.findall(rf"\b{journal}\b{date_slot}([12]\d{{3}})\b(?!\s*[-\u2013\u2014]\s*\d)", text, re.IGNORECASE))
+    return text, print_years
+
+
+def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
+    """Read a publication date or a venue's bibliographic date outside identity fields."""
+    year = primary["publication_year"]
+    month = (
+        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
+        r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    )
+    text, print_years = _citation_dates(_bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt), primary, venue, month)
+    date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
+    label = r"(published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)"
+    labelled = re.findall(rf"\b{label}(?: on| in)? {date_pattern}", _identity(text))
+    if require_label:
+        years_by_kind: dict[str, set[str]] = {}
+        for statement, value in labelled:
+            kind = statement if statement in {"published online", "published in print", "issued"} else "publication"
+            years_by_kind.setdefault(kind, set()).add(value)
+        return {year} in years_by_kind.values()
+    # An online publication can postdate print. Neither can resolve conflicting dates.
+    online = {value for statement, value in labelled if statement == "published online"}
+    print_years.update(value for statement, value in labelled if statement != "published online")
+    return len(print_years) <= 1 and len(online) <= 1 and year in print_years | online
 
 
 def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str) -> None:
     """Check the reviewer's extracted facts against retained primary evidence."""
     excerpt = _retained_excerpt(primary)
     normalized = f" {_identity(excerpt)} "
-    facts = (primary["title"], *primary["authors"])
-    if (
-        not _primary_identity_anchor(row, primary, field, excerpt)
-        or not all(f" {_identity(value)} " in normalized for value in facts)
-        or not _primary_publication_year(excerpt, primary, row.get("resolved_container"), require_label=field == "issuer-year")
-    ):
-        msg = "primary excerpt does not support DOI, title, authors, and publication year"
-        raise _reject(msg)
+    if not _primary_identity_anchor(row, primary, field, excerpt):
+        missing = "DOI"
+    elif f" {_identity(primary['title'])} " not in normalized:
+        missing = "title"
+    elif not all(f" {_identity(value)} " in normalized for value in primary["authors"]):
+        missing = "authors"
+    elif not _primary_publication_year(excerpt, primary, row.get("resolved_container"), require_label=field == "issuer-year"):
+        missing = "publication year"
+    else:
+        return
+    msg = f"primary excerpt does not support {missing} for {row['doi']}"
+    raise _reject(msg)
 
 
 def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any]) -> dict[str, Any]:
@@ -914,7 +1112,9 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
         try:
             path = _canonical_report_path(original, execution)
             if path is None:
-                msg = "no unambiguous DOI report for the failed execution"
+                kinds = {artifact["path"]: artifact["kind"] for artifact in original["artifacts"]}
+                msg = _doi_output_error(execution["command"], execution["working_directory"], kinds, _report_root(original))
+                msg = msg or "no unambiguous DOI report for the failed execution"
                 raise ValueError(msg)
             result["original_report"] = path
             result["report_digest"] = digests[path]
