@@ -504,10 +504,21 @@ def test_redirect_matches_declared_report_without_rewriting_its_identity(tmp_pat
     assert not delivery_doi_review(original, resolution, {})["reconciled"]
 
 
-@pytest.mark.parametrize("suffix", ["2>error", ">>append", "| cat >other", '">" literal', '> "$HOME/expanded"', ">first >second"])
-def test_doi_redirect_requires_one_literal_stdout_destination(tmp_path: Path, suffix: str) -> None:
+@pytest.mark.parametrize("suffix", ["2>error", "2>>error", "2>&1", "| cat >other", '">" literal', r"\>escaped", "&& echo done >log"])
+def test_doi_redirect_ignores_outputs_other_than_checker_stdout(tmp_path: Path, suffix: str) -> None:
     command = f"validate_reference_dois.py README.md --json {suffix}"
     assert _doi_output_error(command, str(tmp_path), {}, tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "suffix", [">>append", '> "$HOME/expanded"', ">first >second", "2>error >report", ">report 2>error", "1>report 2>&1", "&>combined", ">"]
+)
+def test_doi_redirect_requires_one_literal_stdout_destination(tmp_path: Path, suffix: str) -> None:
+    command = f"validate_reference_dois.py README.md --json {suffix}"
+    error = _doi_output_error(command, str(tmp_path), {}, tmp_path)
+    assert error is not None
+    assert "single terminal stdout redirect" in error
+    assert "kind: report" in error
 
 
 def test_doi_redirect_distinguishes_quoted_operators_from_redirects(tmp_path: Path) -> None:
@@ -515,6 +526,23 @@ def test_doi_redirect_distinguishes_quoted_operators_from_redirects(tmp_path: Pa
     error = _doi_output_error(command, str(tmp_path), {}, tmp_path)
     assert error is not None
     assert str(tmp_path / "report>draft.json") in error
+
+
+@pytest.mark.parametrize("redirect", [">>", "2>checker.err >"])
+def test_historical_unbound_doi_redirect_preserves_failure_and_explains_recovery(tmp_path: Path, redirect: str) -> None:
+    original, _, _, capture = _scholarly_fixture(tmp_path)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    original["executions"][0]["command"] += f" {redirect} '{original['artifacts'][0]['path']}'"
+    original.pop("captured_doi_inputs")
+    before = deepcopy(original)
+    assert captured_doi_inputs(original, capture) == {}
+    review = delivery_doi_review(original, None, {})
+    assert not review["reconciled"]
+    (check,) = review["checks"]
+    assert check["exit_code"] == 1
+    assert "single terminal stdout redirect" in check["error"]
+    assert "kind: report" in check["error"]
+    assert original == before
 
 
 @pytest.mark.parametrize("redirect", ["> ", ">", "1>"])

@@ -275,15 +275,36 @@ def _matches_output(path: str, root: Path | None, output: str) -> bool:
     return location is not None and location.resolve() == Path(output)
 
 
+def _unresolved_output_error(command: str) -> str | None:
+    """Detect unbound stdout for diagnostics only. Never derive an evidence path from this scan."""
+    # Keep quoted or escaped operators in their words. A pipeline's next
+    # command owns its own redirects, and 2> and 2>&1 only redirect stderr.
+    word = r"""(?:[^\s'"\\<>|;&]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
+    operator = r"[0-9]*>>?[&|]?|&>>?|[|;&\n]"
+    checker = json_option = stdout = False
+    for token in re.finditer(rf"(?P<operator>{operator})|{word}", command):
+        if token["operator"] is None:
+            (argument,) = shlex.split(token[0])
+            checker |= Path(argument).name == "validate_reference_dois.py"
+            json_option |= argument == "--json"
+        elif ">" not in token[0]:
+            checker = json_option = stdout = False
+        elif token[0].startswith((">", "1>", "&>")):
+            stdout = True
+        if checker and json_option and stdout:
+            return "Cannot bind DOI JSON output. Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
+    return None
+
+
 def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None) -> str | None:
     """Diagnose a redirected JSON report without inferring evidence from its extension."""
-    if "validate_reference_dois.py" not in command or "--json" not in command:
+    if "validate_reference_dois.py" not in command or "--json" not in command or ">" not in command:
         return None
     try:
         _command_inputs({"command": command, "working_directory": directory})
         output = _redirected_output(command, directory)
     except ValueError:
-        return None  # Only the supported single-checker invocation has a known report destination.
+        return _unresolved_output_error(command)
     if output is None:
         return None
     matching = [kind for path, kind in kinds.items() if _matches_output(path, root, output)]
@@ -310,7 +331,11 @@ def _canonical_report_path(record: dict[str, Any], execution: dict[str, Any]) ->
     candidates: list[str] = [
         artifact["path"] for artifact in record["artifacts"] if artifact["kind"] == "report" and artifact["path"] in execution.get("artifact_paths", [])
     ]
-    if (output := _redirected_output(execution["command"], execution["working_directory"])) is not None:
+    try:
+        output = _redirected_output(execution["command"], execution["working_directory"])
+    except ValueError:
+        return None  # No trustworthy destination. Delivery explains the required declaration.
+    if output is not None:
         candidates = [path for path in candidates if _matches_output(path, _report_root(record), output)]
     return candidates[0] if len(candidates) == 1 else None
 

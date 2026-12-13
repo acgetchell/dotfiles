@@ -165,7 +165,7 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
 
 
 @pytest.mark.parametrize(("option", "kind", "blocked"), [("--json", "log", True), ("--json", "report", False), ("", "log", False)])
-@pytest.mark.parametrize("redirect", [" 1> ", " 1>", " >", ">"])
+@pytest.mark.parametrize("redirect", [" 1> ", " 1>", " >", ">", " 2>checker.err >"])
 def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: Path, option: str, kind: str, blocked: bool, redirect: str) -> None:
     request = _preflight_request(tmp_path)
     root = tmp_path.parent / f"{tmp_path.name}-isolated"
@@ -182,6 +182,13 @@ def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: P
     (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, tmp_path)
     late = runtime._late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only")
     assert not output.exists()
+    if option == "--json" and "2>" in redirect:
+        assert report["status"] == "blocked"
+        assert report["units"][0]["configuration_errors"] == list(late)
+        (message,) = late
+        assert "single terminal stdout redirect" in message
+        assert "kind: report" in message
+        return
     assert report["status"] == ("blocked" if blocked else "ready")
     assert report["units"][0]["configuration_errors"] == list(late)
     if blocked:

@@ -207,20 +207,22 @@ def _ledger_entries(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
+def _recorded_text(value: Any) -> list[str]:
+    """Keep every string in order. Malformed non-text entries remain in the immutable receipt."""
+    return [entry for entry in _ledger_entries(value) if isinstance(entry, str)]
+
+
 def rejected_read_ledgers(payload: dict[str, Any]) -> dict[str, list[str]]:
-    """Recover only recorded text for isolation checks on schema-invalid submissions."""
-    return {
-        key: [entry for entry in _ledger_entries(payload.get(key)) if isinstance(entry, str)]
-        for key in ("files_inspected", "nearby_contract_owners", "commands_executed")
-    }
+    """Use the same recorded text for isolation checks and corrections."""
+    return {key: _recorded_text(payload.get(key)) for key in ("files_inspected", "nearby_contract_owners", "commands_executed")}
 
 
 def _publications(dispatch: dict[str, Any], payload: dict[str, Any], *, start: int = 0) -> list[tuple[str, str | None]]:
     """Recognize generated invocations in order without changing the recorded ledger."""
     prefixes = _publication_prefixes(dispatch)
-    commands = _ledger_entries(payload.get("commands_executed"))
-    if not prefixes or not all(isinstance(item, str) for item in commands):
+    if not prefixes:
         return []
+    commands = _recorded_text(payload.get("commands_executed"))
     invocations = []
     for entry in commands[start:]:
         for line in ledger_commands(entry):
@@ -304,8 +306,7 @@ def _preserves_results(schema: dict[str, Any], key: str, receipt: dict[str, Any]
 
 def _preserves_history(mode: str, receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
     """A schema rejection may have omitted or null lists. Retain every actual entry in order."""
-    for key in ("commands_executed", "files_inspected", "nearby_contract_owners"):
-        entries = _ledger_entries(receipt["payload"].get(key))
+    for key, entries in rejected_read_ledgers(receipt["payload"]).items():
         if payload.get(key, [])[: len(entries)] != entries:
             return False
     independent = mode == "independent-review"
@@ -352,7 +353,7 @@ def _historical_publication(dispatch: dict[str, Any], payload: dict[str, Any], *
         # A semantic preflight can reject after read binding. Keep the original
         # diagnostic on an exact replay without authorizing a new publication.
         raise ValueError(receipt["error"])
-    prefix = len(_ledger_entries(previous["commands_executed"]))
+    prefix = len(_recorded_text(previous["commands_executed"]))
     if not _publications(dispatch, payload, start=prefix):
         msg = "redirected correction requires a new publication command"
         raise ValueError(msg)

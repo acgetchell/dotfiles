@@ -515,7 +515,7 @@ def test_redirected_rejection_storage_failure_keeps_schema_error(
     assert not Path(contract["worker_payload_path"]).exists()
 
 
-@pytest.mark.parametrize("defect", ["null-findings", "scalar-command"])
+@pytest.mark.parametrize("defect", ["null-findings", "scalar-command", "commands_executed", "files_inspected", "nearby_contract_owners"])
 def test_redirected_retry_can_correct_malformed_fields_without_losing_reads(tmp_path: Path, defect: str) -> None:
     _lifecycle, entries = _worker_input_fixture(tmp_path)
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
@@ -526,11 +526,19 @@ def test_redirected_retry_can_correct_malformed_fields_without_losing_reads(tmp_
     if defect == "scalar-command":
         payload["commands_executed"] = ["\n".join(payload["commands_executed"])]
         invalid = {"commands_executed": payload["commands_executed"][0]}
-    else:
+    elif defect == "null-findings":
         invalid = {"findings": None}
+    else:
+        invalid = {defect: [*payload[defect], None]}
     first.write_bytes(json.dumps({**payload, **invalid}).encode())
     with pytest.raises(runtime.SchemaValidationError, match=next(iter(invalid))):
         runtime.publish_worker_payload_bytes(contract, first.read_bytes())
+    (retained,) = runtime.stdin_rejections(contract)
+    assert json.loads(retained.read_bytes())["payload"] == json.loads(first.read_bytes())
+    if defect == "commands_executed":
+        missing_read = {**payload, "commands_executed": [payload["commands_executed"][-1], publish]}
+        with pytest.raises(ValueError, match="redirected correction"):
+            runtime.review_worker_payload_write(contract, json.dumps(missing_read).encode())
     payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
     second.write_bytes(json.dumps(payload).encode())
     runtime.publish_worker_payload_bytes(contract, second.read_bytes())
