@@ -8,6 +8,7 @@ lazy from pathlib import Path
 
 from review_graph_doi import captured_software_inputs
 from review_graph_reuse import SNAPSHOT_FORMAT, regular_file_fingerprint, snapshot_fingerprint, source_snapshot
+from review_graph_runtime import JournalEventRequest, append_journal_event, compile_validation
 from test_support_review_graph import _sparse_plan_document
 from test_support_review_graph_integrity import fixture_digest
 
@@ -20,6 +21,34 @@ authors:
 
 
 README_CONTENT = b"Project documentation\n\nDOI: https://doi.org/10.5281/zenodo.123\n"
+
+
+def _compile_validator(
+    entry: dict[str, Any], lifecycle: dict[str, Any], journal: Path, record: dict[str, Any], *, capture: dict[str, Any] | None = None
+) -> dict[str, str]:
+    """Compile the validator's result and register its evidence as accepted in the journal."""
+    dispatch = {
+        **entry["dispatch"],
+        "before_state": lifecycle["source_state"],
+        "after_state": lifecycle["source_state"],
+        "source_capture": capture if capture is not None else _source_capture(Path(record["executions"][0]["working_directory"])),
+        "workspace_before": [],
+        "workspace_after": [
+            {"path": artifact["path"], "digest": artifact["artifact_digest"], "snapshot_mode": "content-sha256-v1", "status": "outside-repository"}
+            for artifact in record["artifacts"]
+        ],
+    }
+    content, metadata = compile_validation(
+        {"dispatch": dispatch, "payload": {key: record[key] for key in ("status", "executions", "artifacts")} | {"schema_version": 4, "limitations": []}}
+    )
+    Path(entry["artifact_path"]).write_bytes(content)
+    Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")
+    source: dict[str, str] = {key: entry[key] for key in ("artifact_path", "metadata_path")}
+    append_journal_event(journal, lifecycle, JournalEventRequest(entry["node_id"], "accepted", source=source))
+    if capture is not None and record["artifacts"]:
+        assert "captured_doi_inputs" in metadata["normalized_record"]
+    assert metadata["source_capture"] == dispatch["source_capture"]
+    return source
 
 
 def _source_capture(root: Path, cff: bytes = CFF_CONTENT) -> dict[str, Any]:

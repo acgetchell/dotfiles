@@ -1,4 +1,4 @@
-"""Narrow readiness reconciliation for immutable software DOI validation reports."""
+"""Readiness reconciliation for immutable scholarly and software DOI reports."""
 
 import base64
 import html
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from bibliography_context import SoftwareCitation
 
 SYNTHESIS_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/synthesis-payload.schema.json"
+_SOFTWARE_PREFIX = "software DOI reconciliation: "
 
 
 class _UnusableReportError(ValueError):
@@ -29,7 +30,7 @@ class _UnusableReportError(ValueError):
 
 def _reject(detail: str) -> ValueError:
     """Give DOI reconciliation failures a consistent diagnostic prefix."""
-    return ValueError(f"software DOI reconciliation: {detail}")
+    return ValueError(_SOFTWARE_PREFIX + detail)
 
 
 @cache
@@ -468,6 +469,15 @@ def _match_score(row: dict[str, Any], field: str) -> float:
 
 def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
     """Verify the primary record and apply the disposition for this resolver defect."""
+    authors = row.get("resolved_authors")
+    if (
+        not isinstance(row.get("resolved_title"), str)
+        or not isinstance(authors, list)
+        or any(not isinstance(name, str) or not name.strip() for name in authors)
+        or not isinstance(row.get("resolved_container"), str | None)
+    ):
+        msg = "primary evidence requires a recorded resolver identity"
+        raise _reject(msg)
     primary = occurrence["primary_record"]
     authorities = {"year": {"publisher", "journal-archive"}, "family-name": {"publisher", "author"}, "issuer-year": {"standards-body"}}
     require_schema_definition(primary["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
@@ -492,9 +502,8 @@ def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
     if not _year_only(row) or _match_score(row, "title_score") < 0.8 or _match_score(row, "author_score") != 1.0:
         msg = "scholarly resolution requires a year-only disagreement with matching title and authors"
         raise _reject(msg)
-    if occurrence["disposition"] != "retain-local-publication-year" or {_identity(name) for name in primary["authors"]} != {
-        _identity(name) for name in row["resolved_authors"]
-    }:
+    # The resolver reports family names, which can repeat for distinct coauthors.
+    if occurrence["disposition"] != "retain-local-publication-year" or sorted(map(_identity, primary["authors"])) != sorted(map(_identity, authors)):
         msg = "primary evidence identifies different authors or disposition"
         raise _reject(msg)
     _publication_disagreement(row, occurrence, primary["publication_year"])
@@ -825,6 +834,15 @@ def _year_only(row: dict[str, Any]) -> bool:
     return bool(row.get("status") == "MISMATCH" and row.get("mismatched_fields") == ["year"])
 
 
+def _scholarly_occurrences(check: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
+    """Index dispositions by the same DOI identity and source line as the report."""
+    occurrences = {(_bibliography_parser()["Doi"](item["doi"]).identity, item["line"]): item for item in check["occurrences"]}
+    if len(occurrences) != len(check["occurrences"]):
+        msg = "scholarly resolution repeats an occurrence"
+        raise _reject(msg)
+    return occurrences
+
+
 def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]]) -> None:
     """Resolve primary-supported year, family-name and issuer/year discrepancies alongside optional software rows."""
     failed = {index for index, execution in enumerate(original["executions"]) if execution["result"] == "failed"}
@@ -840,10 +858,7 @@ def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict
         execution = _execution(original, check["execution_index"], "failed")
         markdown, _cff = _command_inputs(execution)
         rows = _report(original, execution, check["original_report"], markdown=markdown)
-        occurrences = {(_bibliography_parser()["Doi"](item["doi"]).identity, item["line"]): item for item in check["occurrences"]}
-        if len(occurrences) != len(check["occurrences"]):
-            msg = "scholarly resolution repeats an occurrence"
-            raise _reject(msg)
+        occurrences = _scholarly_occurrences(check)
         scholarly = set(occurrences)
         if not scholarly or not scholarly <= rows.keys():
             msg = "supply scholarly DOI and line occurrences present in the original report"
@@ -862,6 +877,82 @@ def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict
             msg = "unresolved non-scholarly DOI occurrences still block readiness"
             raise _reject(msg)
         _scholarly_software_followup(verification, original, records.get(verification["evidence_id"]), markdown, rows, occurrences=occurrences)
+
+
+def _partial_dispositions(original: dict[str, Any], index: int, path: str, check: dict[str, Any] | None) -> dict[str, Any]:
+    """Diagnose individual occurrences without granting validator-wide reconciliation."""
+    execution = _execution(original, index, "failed")
+    markdown, _cff = _command_inputs(execution)
+    rows = _report(original, execution, path, markdown=markdown)
+    try:
+        occurrences = _scholarly_occurrences(check) if check is not None else {}
+    except ValueError:
+        occurrences = {}  # A repeated identity cannot establish an unambiguous disposition.
+    accepted, unresolved = [], []
+    for key, row in rows.items():
+        if row.get("status") == "OK":
+            continue
+        if key in occurrences:
+            try:
+                _verify_primary(_source_row(row, markdown, original), occurrences[key])
+                accepted.append(occurrences[key])
+                continue
+            except KeyError, OSError, TypeError, ValueError:
+                pass  # The complete resolution already supplies the blocking diagnostic.
+        unresolved.append({field: row.get(field) for field in ("doi", "line", "status", "mismatched_fields")})
+    return {"accepted_dispositions": accepted, "unresolved_occurrences": unresolved}
+
+
+def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]], *, reconciled: bool) -> list[dict[str, Any]]:
+    """Discover failed DOI reports from the execution, independently of the submitted coverage."""
+    results = []
+    digests = {artifact["path"]: artifact["artifact_digest"] for artifact in original["artifacts"]}
+    for index, execution in enumerate(original["executions"]):
+        if execution["result"] != "failed" or "validate_reference_dois.py" not in execution["command"]:
+            continue
+        result = {"execution_index": index, "exit_code": execution["exit_code"]}
+        try:
+            path = _canonical_report_path(original, execution)
+            if path is None:
+                msg = "no unambiguous DOI report for the failed execution"
+                raise ValueError(msg)
+            result["original_report"] = path
+            result["report_digest"] = digests[path]
+            matches = [check for check in checks if check["execution_index"] == index]
+            check = matches[0] if len(matches) == 1 and matches[0]["original_report"] == path else None
+            if reconciled:
+                if check is None:
+                    msg = "scholarly resolution must name the executed DOI report"
+                    raise ValueError(msg)
+                result.update(accepted_dispositions=check["occurrences"], unresolved_occurrences=[])
+                if "software_verification" in check:
+                    result["software_verification"] = check["software_verification"]
+            else:
+                result.update(_partial_dispositions(original, index, path, check))
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            if reconciled:
+                raise
+            result["error"] = str(error).removeprefix(_SOFTWARE_PREFIX)
+        results.append(result)
+    return results
+
+
+def delivery_doi_review(original: dict[str, Any], resolution: dict[str, Any] | None, records: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Only the full synthesis verifier can discharge a failed local DOI check."""
+    review = {"evidence_id": original["evidence_id"], "artifact_digest": original["artifact_digest"], "reconciled": False}
+    checks = []
+    if resolution is not None:
+        checks = resolution["checks"]
+        review["reason"] = resolution["reason"]
+        try:
+            if original.get("failure_kind", "source") != "source" or not resolution["reason"].strip():
+                msg = "requires a completed source check and a reviewer rationale"
+                raise ValueError(msg)
+            validate_scholarly_doi_resolution(resolution, original, records)
+            return {**review, "reconciled": True, "checks": _delivery_doi_checks(original, checks, reconciled=True)}
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            review["error"] = str(error).removeprefix(_SOFTWARE_PREFIX)
+    return {**review, "checks": _delivery_doi_checks(original, checks, reconciled=False)}
 
 
 def _scholarly_software_followup(  # noqa: PLR0913 - bind both source reports and the verified scholarly partition.

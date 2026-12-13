@@ -67,7 +67,7 @@ from review_graph_coverage import (
     validate_coverage_units,
 )
 from review_graph_discovery import SourceDiscovery, discovery_context
-from review_graph_doi import captured_doi_inputs, captured_software_inputs, inspect_canonical_recheck
+from review_graph_doi import captured_doi_inputs, captured_software_inputs, delivery_doi_review, inspect_canonical_recheck
 from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resolved_records
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
 from review_graph_executor import executor_permissions, remedied_features
@@ -9857,6 +9857,9 @@ def _delivery_snapshot(document: dict[str, Any], snapshots: Sequence[ReviewSourc
             msg = "delivery scope differs from the current reviewed capture"
             raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
         return snapshot
+    if "scholarly_doi_resolutions" in document:
+        msg = "scholarly DOI reconciliation requires a full current capture"
+        raise EvaluationBoundaryError(RejectionKind.MISSING_EVIDENCE, msg)
     return next((snapshot for snapshot in snapshots if snapshot.source_state == current), None)
 
 
@@ -9870,6 +9873,60 @@ def _delivery_history_status(
     return history, verifications, blockers
 
 
+def _delivery_doi_resolutions(submission: dict[str, Any] | None, records: dict[str, dict[str, Any]], blockers: list[str]) -> dict[str, dict[str, Any]]:
+    """Bind reviewer judgments to unique current local validation artifacts."""
+    if submission is None:
+        return {}
+    require_schema_definition(submission, _SYNTHESIS_PAYLOAD_SCHEMA, "routineScholarlyDoiResolutions")
+    resolutions = {}
+    submitted = {item["evidence_id"]: item for item in submission["resolutions"]}
+    counts = Counter(item["evidence_id"] for item in submission["resolutions"])
+    for identity, item in submitted.items():
+        record = records.get(identity)
+        if counts[identity] != 1 or record is None or item["artifact_digest"] != record["artifact_digest"] or record["status"] != "failed":
+            blockers.append(f"scholarly DOI resolution requires a unique current failed validation artifact: {identity}")
+            continue
+        resolutions[identity] = item["scholarly_doi_resolution"]
+    return resolutions
+
+
+def _delivery_validation_blockers(
+    validations: list[dict[str, Any]], evidence: Sequence[EvidenceRecord], document: dict[str, Any], snapshot: ReviewSourceSnapshot | None
+) -> list[str]:
+    """Keep the failed execution visible and change only its own readiness disposition."""
+    local = {item["node_id"]: item for item in validations if item["execution"] == "local"}
+    validators = [item for item in evidence if isinstance(item, VerifiedValidationRecord)]
+    stale = set(_text_list(document, "stale_evidence_ids"))
+    counts = Counter(item.record.evidence_id for item in validators)
+    nodes = Counter(item.record.node_id for item in validators)
+    records = {
+        item.record.evidence_id: item.to_document()
+        for item in validators
+        if item.record.node_id in local
+        and counts[item.record.evidence_id] == nodes[item.record.node_id] == 1
+        and item.record.evidence_id not in stale
+        and snapshot is not None
+        and item.record.source_inputs == snapshot
+        and local[item.record.node_id]["status"] in {"passed", "failed"}
+        and any("validate_reference_dois.py" in execution.command for execution in item.record.executions)
+    }
+    blockers: list[str] = []
+    resolutions = _delivery_doi_resolutions(document.get("scholarly_doi_resolutions"), records, blockers)
+    for identity, record in records.items():
+        if record["status"] != "failed":
+            continue
+        review = delivery_doi_review(record, resolutions.get(identity), records)
+        if "error" in review:
+            blockers.append(f"scholarly DOI resolution for {identity}: {review['error']}")
+        if review["checks"]:
+            local[record["node_id"]]["scholarly_doi"] = review
+    for item in validations:
+        status = item.get("delivered_source_status", item["status"])
+        if item["required"] and status not in {"passed", "reused"} and not item.get("scholarly_doi", {}).get("reconciled"):
+            blockers.append(f"required validation {item['node_id']}: {status}")
+    return blockers
+
+
 def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
     """Report verified current evidence and outstanding work without certifying a proof."""
     plan = _graph_plan(document["plan"])
@@ -9877,7 +9934,7 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
     if _state(document, "current_source_state") != _current_metadata_state(document):
         msg = "delivery report requires the current reviewed capture"
         raise EvaluationBoundaryError(RejectionKind.UNSUPPORTED_TRANSITION, msg)
-    records = []
+    evidence_records: list[EvidenceRecord] = []
     rejected = []
     for source in _evidence_sources(document, plan):
         bound_source = _load_evidence_source(source, require_normalized=True)
@@ -9904,9 +9961,9 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
         if isinstance(expectation, ValidationEvidenceExpectation) and expectation.validation_unit not in plan.coalesced_validation_units:
             rejected.append(evidence.evidence_id)
             continue
-        records.append(record)
-    blockers = [*plan.blockers, *plan.routing_completion_blockers, *_metadata_evidence_blockers(document, records)]
-    records = [_record_document(record) for record in records]
+        evidence_records.append(record)
+    blockers = [*plan.blockers, *plan.routing_completion_blockers, *_metadata_evidence_blockers(document, evidence_records)]
+    records = [_record_document(record) for record in evidence_records]
     accepted = {record["node_id"]: record for record in records}
     incomplete = [node.node_id for node in plan.actual_worker_nodes if node.node_id not in accepted or accepted[node.node_id]["status"] == "blocked"]
     pending_semantic = [node.node_id for node in plan.actual_worker_nodes if node.mode != "synthesis" and node.node_id in incomplete]
@@ -9931,11 +9988,7 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
     snapshots.extend(source_snapshot(record["source_inputs"]) for record in records if record.get("source_inputs"))
     current_snapshot = _delivery_snapshot(document, snapshots)
     validations = [_delivery_validation_coverage(item, accepted, current_snapshot) for item in validations]
-    blockers.extend(
-        f"required validation {item['node_id']}: {item.get('delivered_source_status', item['status'])}"
-        for item in validations
-        if item["required"] and item.get("delivered_source_status", item["status"]) not in {"passed", "reused"}
-    )
+    blockers.extend(_delivery_validation_blockers(validations, evidence_records, document, current_snapshot))
     blockers.extend(f"rejected evidence: {identity}" for identity in rejected)
     handoffs = reconcile_handoffs(document)
     blockers.extend(handoffs["blockers"])
@@ -10397,6 +10450,7 @@ def _argument_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     final_parser.add_argument("--journal", type=Path, help=_INITIAL_JOURNAL_HELP)
     final_parser.add_argument("--output", type=Path, required=True)
     delivery_parser = _runtime_subparser(subparsers, "report-delivery", "report fixes, verified evidence and pending CI without formal certification")
+    delivery_parser.add_argument("--scholarly-doi-resolutions", type=Path, help="reviewer evidence for failed DOI checks on the current captured source")
     for flag in ("input", "output", "dispatches", "journal", "current-capture"):
         delivery_parser.add_argument("--" + flag, type=Path, required=True)
     return parser
@@ -10896,7 +10950,13 @@ def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -
     if args.operation == "next-ready":
         return _next_ready_from_files(document, args)
     if args.operation == "report-delivery":
-        return report_delivery(_finalize_document_from_files(document, args, for_delivery=True))
+        delivery = _finalize_document_from_files(document, args, for_delivery=True)
+        if args.scholarly_doi_resolutions is not None:
+            if "sources" in document:
+                msg = "scholarly DOI reconciliation requires journal discovery without explicit sources"
+                raise ValueError(msg)
+            delivery["scholarly_doi_resolutions"] = read_json_object(args.scholarly_doi_resolutions)
+        return report_delivery(delivery)
     return finalize_proof(_finalize_document_from_files(document, args))
 
 

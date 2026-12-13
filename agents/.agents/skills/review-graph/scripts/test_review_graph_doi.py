@@ -25,7 +25,6 @@ from review_graph_runtime import (
     build_synthesis_bundle,
     capture_workspace_snapshot,
     compile_review,
-    compile_validation,
     main,
     materialize_dispatches,
     next_ready_nodes,
@@ -38,7 +37,7 @@ from review_graph_schema import SchemaValidationError, require_schema, require_s
 from review_graph_synthesis import validate_synthesis
 from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, _json_plan, _prepare_all_fixture_timing, _sparse_plan_document
 from test_support_review_graph_capture import _capture, _commit_all, _init_repo
-from test_support_review_graph_doi import CFF_CONTENT, _fixture, _report_fixture_rows, _requirement, _save_report, _source_capture
+from test_support_review_graph_doi import CFF_CONTENT, _compile_validator, _fixture, _report_fixture_rows, _requirement, _save_report, _source_capture
 from test_support_review_graph_evidence import _synthesis_payload
 from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
@@ -544,29 +543,6 @@ def test_doi_binding_rejects_invalid_construction_and_detaches_exports(tmp_path:
             SoftwareDoiRecheck(**raw)
         with pytest.raises((ValueError, TypeError)):
             replace(binding, **raw)
-
-
-def _compile_validator(entry: dict[str, Any], lifecycle: dict[str, Any], journal: Path, record: dict[str, Any]) -> dict[str, str]:
-    """Compile the validator's result and register its evidence as accepted in the journal."""
-    dispatch = {
-        **entry["dispatch"],
-        "before_state": lifecycle["source_state"],
-        "after_state": lifecycle["source_state"],
-        "source_capture": _source_capture(Path(record["executions"][0]["working_directory"])),
-        "workspace_before": [],
-        "workspace_after": [
-            {"path": artifact["path"], "digest": artifact["artifact_digest"], "snapshot_mode": "content-sha256-v1", "status": "outside-repository"}
-            for artifact in record["artifacts"]
-        ],
-    }
-    content, metadata = compile_validation(
-        {"dispatch": dispatch, "payload": {key: record[key] for key in ("status", "executions", "artifacts")} | {"schema_version": 4, "limitations": []}}
-    )
-    Path(entry["artifact_path"]).write_bytes(content)
-    Path(entry["metadata_path"]).write_text(json.dumps(metadata))
-    source: dict[str, str] = {key: entry[key] for key in ("artifact_path", "metadata_path")}
-    append_journal_event(journal, lifecycle, JournalEventRequest(entry["node_id"], "accepted", source=source))
-    return source
 
 
 def _doi_recovery_fixture(tmp_path: Path, *, checks_started: bool = True) -> tuple[dict[str, Any], Namespace, dict[str, Any], dict[str, Any]]:

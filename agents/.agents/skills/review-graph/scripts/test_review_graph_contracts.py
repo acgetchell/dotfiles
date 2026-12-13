@@ -158,6 +158,48 @@ def test_hosted_review_gate_requires_head_evidence_after_a_capacity_skip() -> No
     assert "#preserve-paid-review-consent" in skipped
 
 
+def test_requested_auto_merge_tracks_protected_heads_and_respects_cancellation() -> None:
+    """dotfiles#411 arose when a blocking review and pending builds delayed the auto-merge request itself."""
+    gate = (SKILL_ROOT / "pr-push-gate/SKILL.md").read_text(encoding="utf-8")
+    policy, hosted = gate.split("## Manage requested auto-merge", 1)[1].split("## Reconcile each hosted head", 1)
+    rows = (line.split("|") for line in policy.splitlines() if line.startswith("|"))
+    decisions = {row[1].strip(): row[2].strip() for row in rows}
+    assert decisions["Open only"] == "Leave unchanged"
+    assert decisions["Required checks pending or a blocking `CHANGES_REQUESTED` review"] == "Enable now"
+    assert decisions["Already active, including after a corrective push"] == "Preserve"
+    assert decisions["Confirmed automatic reset or resolved safety hold"] == "Re-enable"
+    assert decisions["Manual cancellation or unclear cause"] == "Stop"
+    assert decisions["Unprotected base or unknown rules"] == "Hold"
+    # A corrective push can leave checks pending even after the maintainer cancelled.
+    actions = list(decisions.values())
+    assert actions.index("Stop") < actions.index("Re-enable") < actions.index("Enable now")
+    assert actions.index("Hold") < actions.index("Preserve") < actions.index("Enable now")
+    assert policy.index("`headRefOid`") < policy.index("`enablePullRequestAutoMerge`") < policy.rindex("`autoMergeRequest`")
+    assert "`baseRefName`" in policy
+    assert "`expectedHeadOid`" in policy
+    assert "`AutoMergeDisabledEvent`" in policy
+    assert "mandatory conditions GitHub cannot enforce" in " ".join(policy.split())
+    assert "disable any armed auto-merge" not in " ".join(hosted.split())
+
+
+def test_auto_merge_keeps_direct_merge_and_queue_safeguards_separate() -> None:
+    gate = " ".join((SKILL_ROOT / "pr-push-gate/SKILL.md").read_text(encoding="utf-8").split())
+    assert "does not authorize a direct merge" in gate
+    assert "wait for the checks and use a SHA-conditional merge" not in gate
+    local = gate.split("## Complete all three local gates", 1)[1].split("## Preserve paid-review consent", 1)[0]
+    for command in ("`just review`", "`just security`", "`just ci`"):
+        assert command in local
+    completion = gate.split("## Follow the PR through merge", 1)[1]
+    assert "`--match-head-commit`" in completion
+    assert "`enqueuePullRequest`" in completion
+    assert "`expectedHeadOid`" in completion
+    assert "merge-group checks" in completion
+    assert "`MERGED`" in completion
+    assert "`headRefOid`" in completion
+    assert "`mergeCommit.oid`" in completion
+    assert "git merge-base --is-ancestor" in completion
+
+
 @pytest.mark.parametrize(
     ("path", "router"),
     [
@@ -210,6 +252,8 @@ def test_partial_assessment_reports_the_remaining_candidate(path: str, router: s
         ("```sh\nuv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\ncat <<'PY'\nuv run python - <<'END'\nprint(42)\nEND\nPY\n```\n"),
         ("```sh\n \t\n  uv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\n \t\ncat <<'PY'\nprint(42)\nPY\n```\n"),
         ("```sh\ncd pkg && uv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\ncd pkg && cat <<'PY'\nprint(42)\nPY\n```\n"),
+        ("```sh\nuv run --locked python <<'PY'\nprint(42)\nPY\n```\n", "```sh\npython script.py <<'PY'\nprint(42)\nPY\n```\n"),
+        ("```bash\ncd pkg && python3<<END\nprint(42)\nEND\n```\n", "```bash\npython3-tool <<END\nprint(42)\nEND\n```\n"),
         ("```sh\npython - <<-'PY'\n\tprint(42)\n\tPY\n```\n", "```sh\npython - <<-'PY'\n\tprint(42)\n PY\n```\n"),
         ("```sh\npython - <<-END\nprint(42)\nEND\n```\n", "```sh\npython - <<END\nprint(42)\n\tEND\n```\n"),
     ],

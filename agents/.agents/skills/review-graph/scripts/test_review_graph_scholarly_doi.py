@@ -3,11 +3,13 @@
 import base64
 import json
 import runpy
+import shutil
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import pytest
+from capture_scope import _scope_data
 from review_graph_doi import (
     _issuer_anchor,
     _primary_excerpt,
@@ -22,19 +24,11 @@ from review_graph_doi import (
 )
 from review_graph_plan import plan_from_document
 from review_graph_reuse import regular_file_fingerprint, snapshot_fingerprint, source_snapshot
-from review_graph_runtime import (
-    JournalEventRequest,
-    append_journal_event,
-    build_synthesis_bundle,
-    compile_review,
-    compile_validation,
-    main,
-    materialize_dispatches,
-)
+from review_graph_runtime import JournalEventRequest, append_journal_event, build_synthesis_bundle, compile_review, main, materialize_dispatches
 from review_graph_schema import load_schema, schema_diagnostics
 from review_graph_synthesis import validate_synthesis
-from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, _json_plan, _sparse_plan_document
-from test_support_review_graph_doi import CFF_CONTENT, _fixture, _report_fixture_rows, _requirement, _save_report, _source_capture
+from test_support_review_graph import ROUTING_CATALOG, SCHEMA_ROOT, SKILL_ROOT, _captured_rust_repository, _json_plan, _materialize, _sparse_plan_document
+from test_support_review_graph_doi import CFF_CONTENT, _compile_validator, _fixture, _report_fixture_rows, _requirement, _save_report, _source_capture
 from test_support_review_graph_evidence import _synthesis_payload
 from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
@@ -418,6 +412,17 @@ def test_primary_excerpt_requires_complete_facts_and_year_outside_doi(tmp_path: 
         validate_scholarly_doi_resolution(resolution, original, {})
 
 
+def test_primary_year_resolution_requires_every_author_even_with_shared_surnames(tmp_path: Path) -> None:
+    original, _verified, resolution, _capture = _scholarly_fixture(tmp_path)
+    report = Path(original["artifacts"][0]["path"])
+    rows = _report_fixture_rows(report)
+    rows[0]["resolved_authors"].append("Brezinski")
+    original["artifacts"] = [_save_report(report, rows)]
+
+    with pytest.raises(ValueError, match="different authors"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 def test_primary_year_resolution_retains_failed_history_and_mixed_software(tmp_path: Path, mixed: bool) -> None:
     original, verified, resolution, _capture = _scholarly_fixture(tmp_path, mixed=mixed)
@@ -605,30 +610,7 @@ def test_scholarly_resolution_final_proof_rechecks_primary_bytes(tmp_path: Path)
         if entry["dispatch"].get("mode") == "synthesis":
             continue
         if entry["result_contract"] == "compact-validation":
-            dispatch = {
-                **entry["dispatch"],
-                "before_state": lifecycle["source_state"],
-                "after_state": lifecycle["source_state"],
-                "source_capture": capture,
-                "workspace_before": [],
-                "workspace_after": [
-                    {"path": artifact["path"], "digest": artifact["artifact_digest"], "snapshot_mode": "content-sha256-v1", "status": "outside-repository"}
-                    for artifact in original["artifacts"]
-                ],
-            }
-            content, metadata = compile_validation(
-                {
-                    "dispatch": dispatch,
-                    "payload": {key: original[key] for key in ("status", "executions", "artifacts")} | {"schema_version": 4, "limitations": []},
-                }
-            )
-            Path(entry["artifact_path"]).write_bytes(content)
-            Path(entry["metadata_path"]).write_text(json.dumps(metadata))
-            source = {key: entry[key] for key in ("artifact_path", "metadata_path")}
-            append_journal_event(journal, lifecycle, JournalEventRequest(entry["node_id"], "accepted", source=source))
-            sources.append(source)
-            assert "captured_doi_inputs" in metadata["normalized_record"]
-            assert metadata["source_capture"] == capture
+            sources.append(_compile_validator(entry, lifecycle, journal, original, capture=capture))
         else:
             sources.append(_compile_repair_fixture_entry(entry, lifecycle, journal))
     for entry in dispatches["dispatches"]:
@@ -676,6 +658,217 @@ def test_scholarly_resolution_final_proof_rechecks_primary_bytes(tmp_path: Path)
     assert main([*command[:-1], str(tmp_path / "tampered-final.json")]) == 2
 
 
+def _routine_command(tmp_path: Path, original: dict[str, Any], *, unrelated: bool = False) -> list[str]:
+    """Bind the offline report to a live Git capture and journal all workers except synthesis."""
+    repository = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    report = Path(original["artifacts"][0]["path"])
+    rows = _report_fixture_rows(report)
+    markdown = repository / "README.md"
+    markdown.write_bytes(base64.b64decode(rows[0]["source"]["content_base64"]))
+    for row in rows:
+        row["source"]["path"] = str(markdown)
+    git = shutil.which("git")
+    assert git is not None
+    capture = _scope_data(git, repository, "baseline", None, ())
+    record = deepcopy(original)
+    record["executions"][0]["working_directory"] = str(repository)
+    record["artifacts"] = [_save_report(report, rows)]
+    record["observed_source_state"] = list(source_snapshot(capture).source_state)
+    records = {"original": record}
+    if unrelated:
+        other = deepcopy(record)
+        other["requirement_ids"] = ["unrelated"]
+        other["artifacts"] = []
+        other["executions"][0].update(command="false", artifact_paths=[], evidence="Unrelated command failed")
+        records["unrelated"] = other
+    planning = _sparse_plan_document()
+    planning["validation_requirements"] = [
+        {**_requirement(item, baseline=key == "original"), "requires_isolation": False, "isolation_root": str(report.parent)} for key, item in records.items()
+    ]
+    plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
+    lifecycle, dispatches, dispatch_path = _materialize(tmp_path, capture, plan)
+    journal, capture_path, lifecycle_path = (tmp_path / name for name in ("journal.jsonl", "capture.json", "lifecycle.json"))
+    capture_path.write_text(json.dumps(capture), encoding="utf-8")
+    lifecycle_path.write_text(json.dumps(lifecycle), encoding="utf-8")
+    for entry in dispatches["dispatches"]:
+        if entry["result_contract"] == "compact-validation":
+            key = entry["dispatch"]["validation_unit"]["requirement_ids"][0]
+            _compile_validator(entry, lifecycle, journal, records[key], capture=capture)
+        elif entry["dispatch"].get("mode") != "synthesis":
+            _compile_repair_fixture_entry(entry, lifecycle, journal)
+    return [
+        "report-delivery",
+        "--input",
+        str(lifecycle_path),
+        "--journal",
+        str(journal),
+        "--dispatches",
+        str(dispatch_path),
+        "--current-capture",
+        str(capture_path),
+    ]
+
+
+def _routine_submission(command: list[str], tmp_path: Path, resolution: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """Use only the first delivery report to identify the exact failed validation."""
+    initial = tmp_path / "initial.json"
+    assert main([*command, "--output", str(initial)]) == 0
+    report = json.loads(initial.read_bytes())
+    assert report["repository_readiness"] == "blocked"
+    assert report["graph_proof_status"] == "not-certified"
+    failed = next(item for item in report["local_validation"] if item["requirement_ids"] == ["original"])
+    assert failed["status"] == "failed"
+    doi = failed["scholarly_doi"]
+    assert not doi["reconciled"]
+    assert doi["checks"][0]["accepted_dispositions"] == []
+    assert [item["doi"] for item in doi["checks"][0]["unresolved_occurrences"]] == [item["doi"] for item in resolution["checks"][0]["occurrences"]]
+    submission = {"evidence_id": doi["evidence_id"], "artifact_digest": doi["artifact_digest"], "scholarly_doi_resolution": resolution}
+    return [*command, "--scholarly-doi-resolutions", str(tmp_path / "resolutions.json")], submission
+
+
+def _routine_report(command: list[str], submission: dict[str, Any], output: Path) -> dict[str, Any]:
+    """Read a new immutable routine report without altering the accepted journal."""
+    Path(command[-1]).write_text(json.dumps({"resolutions": [submission]}), encoding="utf-8")
+    assert main([*command, "--output", str(output)]) == 0
+    return json.loads(output.read_bytes())
+
+
+@pytest.mark.parametrize("unrelated", [False, True])
+def test_routine_reconciliation_is_local_to_the_failed_doi_validator(tmp_path: Path, unrelated: bool) -> None:
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    original, _, resolution, _ = _scholarly_fixture(reports)
+    command = _routine_command(tmp_path, original, unrelated=unrelated)
+    report_path = Path(resolution["checks"][0]["original_report"])
+    journal = Path(command[command.index("--journal") + 1])
+    before = report_path.read_bytes(), journal.read_bytes()
+    command, submission = _routine_submission(command, tmp_path, resolution)
+    report = _routine_report(command, submission, tmp_path / "resolved.json")
+    assert report["graph_proof_status"] == "not-certified"
+    assert report["pending_semantic_node_ids"] == []
+    assert report["incomplete_node_ids"]  # Formal synthesis remains outstanding.
+    local = {item["requirement_ids"][0]: item for item in report["local_validation"]}
+    assert local["original"]["status"] == "failed"
+    doi = local["original"]["scholarly_doi"]
+    assert doi["reconciled"]
+    check = doi["checks"][0]
+    assert check["accepted_dispositions"] == resolution["checks"][0]["occurrences"]
+    assert check["unresolved_occurrences"] == []
+    assert check["exit_code"] == 1
+    assert check["report_digest"] == fixture_digest(before[0])
+    assert (report_path.read_bytes(), journal.read_bytes()) == before
+    assert report["blockers"] == ([f"required validation {local['unrelated']['node_id']}: failed"] if unrelated else [])
+    assert report["repository_readiness"] == ("blocked" if unrelated else "verification-complete")
+
+
+@pytest.fixture
+def routine_review(tmp_path: Path) -> tuple[list[str], dict[str, Any]]:
+    """Prepare a reviewer submission for the unchanged two-article bibliography."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    original, _, resolution, _ = _scholarly_fixture(reports)
+    return _routine_submission(_routine_command(tmp_path, original), tmp_path, resolution)
+
+
+@pytest.mark.parametrize("defect", ["partial", "wrong-author", "tampered-primary"])
+def test_routine_tracks_outstanding_occurrences(tmp_path: Path, routine_review: tuple[list[str], dict[str, Any]], defect: str) -> None:
+    command, submission = routine_review
+    occurrences = submission["scholarly_doi_resolution"]["checks"][0]["occurrences"]
+    first, second = occurrences
+    if defect == "partial":
+        occurrences.pop()
+    elif defect == "wrong-author":
+        second["primary_record"]["authors"] = ["Golub"]
+    else:
+        Path(second["primary_record"]["path"]).write_bytes(b"tampered")
+    report = _routine_report(command, submission, tmp_path / "incomplete.json")
+    assert report["repository_readiness"] == "blocked"
+    validation = report["local_validation"][0]
+    assert f"required validation {validation['node_id']}: failed" in report["blockers"]
+    assert not validation["scholarly_doi"]["reconciled"]
+    detail = validation["scholarly_doi"]["error"]
+    assert detail
+    assert "software DOI reconciliation" not in detail
+    assert any("scholarly DOI resolution" in blocker and detail in blocker for blocker in report["blockers"])
+    check = validation["scholarly_doi"]["checks"][0]
+    assert check["accepted_dispositions"] == [first]
+    assert check["unresolved_occurrences"] == [{"doi": second["doi"], "line": second["line"], "status": "MISMATCH", "mismatched_fields": ["year"]}]
+
+
+@pytest.mark.parametrize("defect", ["unknown", "digest", "duplicate", "stale-id", "wrong-report"])
+def test_routine_requires_exact_current_evidence(tmp_path: Path, routine_review: tuple[list[str], dict[str, Any]], defect: str) -> None:
+    command, submission = routine_review
+    if defect == "unknown":
+        submission["evidence_id"] = "another-validator"
+    elif defect == "digest":
+        submission["artifact_digest"] = "sha256:" + "f" * 64
+    elif defect == "stale-id":
+        lifecycle = Path(command[command.index("--input") + 1])
+        data = json.loads(lifecycle.read_bytes())
+        lifecycle.write_text(json.dumps({**data, "stale_evidence_ids": [submission["evidence_id"]]}), encoding="utf-8")
+    elif defect == "wrong-report":
+        check = submission["scholarly_doi_resolution"]["checks"][0]
+        copy = tmp_path / "other.json"
+        copy.write_bytes(Path(check["original_report"]).read_bytes())
+        check["original_report"] = str(copy)
+    entries = [submission, submission] if defect == "duplicate" else [submission]
+    Path(command[-1]).write_text(json.dumps({"resolutions": entries}), encoding="utf-8")
+    output = tmp_path / "blocked.json"
+    assert main([*command, "--output", str(output)]) == 0
+    report = json.loads(output.read_bytes())
+    assert report["repository_readiness"] == "blocked"
+    assert any("scholarly DOI resolution" in blocker for blocker in report["blockers"])
+    assert not report["local_validation"][0].get("scholarly_doi", {}).get("reconciled")
+
+
+@pytest.mark.parametrize(
+    ("defect", "diagnostic"),
+    [("stale", "stale-capture"), ("fingerprints", "full current capture"), ("report", "normalized record"), ("missing", "primary_record")],
+)
+def test_routine_rechecks_source_and_report_on_resubmission(
+    tmp_path: Path, routine_review: tuple[list[str], dict[str, Any]], defect: str, diagnostic: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    command, submission = routine_review
+    accepted = tmp_path / "accepted.json"
+    assert _routine_report(command, submission, accepted)["repository_readiness"] == "verification-complete"
+    before = accepted.read_bytes()
+    check = submission["scholarly_doi_resolution"]["checks"][0]
+    if defect == "stale":
+        (tmp_path / "repository" / "README.md").write_bytes(b"changed after validation")
+    elif defect == "fingerprints":
+        capture = Path(command[command.index("--current-capture") + 1])
+        data = json.loads(capture.read_bytes())
+        capture.write_text(
+            json.dumps({key: data[key] for key in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")}), encoding="utf-8"
+        )
+    elif defect == "report":
+        Path(check["original_report"]).write_bytes(b"{}")
+    else:
+        del check["occurrences"][0]["primary_record"]
+        Path(command[-1]).write_text(json.dumps({"resolutions": [submission]}), encoding="utf-8")
+    output = tmp_path / "invalid.json"
+    assert main([*command, "--output", str(output)]) == 2
+    assert diagnostic in capsys.readouterr().err
+    assert not output.exists()
+    assert accepted.read_bytes() == before
+
+
+@pytest.mark.parametrize(("field", "value"), [("resolved_authors", [None]), ("resolved_title", None), ("author_score", 0.0)])
+def test_routine_cannot_accept_incomplete_resolver_identity(tmp_path: Path, field: str, value: object) -> None:
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    original, _, resolution, _ = _scholarly_fixture(reports)
+    path = Path(original["artifacts"][0]["path"])
+    rows = _report_fixture_rows(path)
+    rows[0][field] = value
+    original["artifacts"] = [_save_report(path, rows)]
+    command, submission = _routine_submission(_routine_command(tmp_path, original), tmp_path, resolution)
+    report = _routine_report(command, submission, tmp_path / "incomplete.json")
+    assert report["repository_readiness"] == "blocked"
+    check = report["local_validation"][0]["scholarly_doi"]["checks"][0]
+    assert [row["doi"] for row in check["unresolved_occurrences"]] == [rows[0]["doi"]]
+
+
 def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any]) -> str:
     """Exercise the edition cross-reference and the standards body's direct DOI listing."""
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
@@ -710,9 +903,8 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
     return excerpt
 
 
-@pytest.mark.parametrize(
-    "citation",
-    [
+@pytest.fixture(
+    params=[
         (
             "10.1007/PL00009321",
             "Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates",
@@ -749,16 +941,19 @@ def _check_standard_evidence(original: dict[str, Any], resolution: dict[str, Any
             ["1788", "2017"],
             "https://standards.ieee.org/ieee/400/6074/",
         ),
-    ],
+    ]
 )
-def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path, citation: tuple[str, str, str, str, str, list[str], str]) -> None:
-    doi, title, year, publication, annotation, years, primary_url = citation
-    original, _verified, resolution, capture = _scholarly_fixture(tmp_path)
+def author_citation(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Retain the same author and edition evidence for synthesis and routine delivery."""
+    doi, title, year, publication, annotation, years, primary_url = request.param
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    original, _verified, resolution, capture = _scholarly_fixture(reports)
     corporate = doi.startswith("10.1109/")
     kind = "issuer-year" if corporate else "family-name"
     author = "IEEE Computer Society" if corporate else "Jonathan Richard Shewchuk"
     local = author if corporate else "Shewchuk, Jonathan Richard"
-    markdown = tmp_path / "README.md"
+    markdown = reports / "README.md"
     content = (f'9. <a name="ref-9"></a> {local}. "{title}." {publication}\n   [DOI](https://doi.org/{doi})\n   {annotation}\n').encode()
     capture["repository_path_fingerprints"]["README.md"] = regular_file_fingerprint("README.md", content)
     capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
@@ -804,6 +999,36 @@ def test_primary_author_disposition_is_bound_to_original_citation(tmp_path: Path
         }
     occurrence.update(doi=doi, line=2, field=kind, disposition="retain-local-" + kind, resolver_value=None if corporate else "Richard Shewchuk")
     resolution["checks"][0]["occurrences"] = [occurrence]
+    return original, resolution, row
+
+
+def test_routine_author_disposition(tmp_path: Path, author_citation: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> None:
+    original, resolution, row = author_citation
+    command, submission = _routine_submission(_routine_command(tmp_path, original), tmp_path, resolution)
+    report = _routine_report(command, submission, tmp_path / "resolved.json")
+    assert report["repository_readiness"] == "verification-complete"
+    assert report["graph_proof_status"] == "not-certified"
+    check = report["local_validation"][0]["scholarly_doi"]["checks"][0]
+    assert check["accepted_dispositions"] == resolution["checks"][0]["occurrences"]
+    assert check["unresolved_occurrences"] == []
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    if "edition_record" in primary:
+        Path(primary["edition_record"]["path"]).write_bytes(b"wrong edition")
+    else:
+        primary["authors"] = row["resolved_authors"]
+    rejected = _routine_report(command, submission, tmp_path / "blocked.json")
+    assert rejected["repository_readiness"] == "blocked"
+    assert rejected["local_validation"][0]["scholarly_doi"]["checks"][0]["accepted_dispositions"] == []
+
+
+def test_primary_author_disposition_is_bound_to_original_citation(author_citation: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> None:
+    original, resolution, row = author_citation
+    occurrence = resolution["checks"][0]["occurrences"][0]
+    primary = occurrence["primary_record"]
+    doi, title, excerpt = primary["doi"], primary["title"], primary["excerpt"]
+    corporate = occurrence["field"] == "issuer-year"
+    edition = {"2019": "754", "2015": "1788", "2017": "1788.1"}.get(primary["publication_year"], "")
+    content = base64.b64decode(row["source"]["content_base64"])
     validate_scholarly_doi_resolution(resolution, original, {})
     assert original["executions"][0]["exit_code"] == 1
     for change in ({"authors": ["Other"]}, {"doi": doi + "2"}, {"authority": "journal-archive"}):

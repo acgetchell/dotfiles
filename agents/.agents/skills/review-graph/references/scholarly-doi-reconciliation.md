@@ -10,13 +10,60 @@ authentication. Inspect the primary URL, DOI, edition, title, authors, and date
 before recording the disposition. Network failures and identity mismatches
 remain blockers. Do not change correct dates merely to match resolver metadata.
 
-Keep the exit-1 validator and its original JSON artifact intact. Add
-`scholarly_doi_resolution` to its synthesis `validation_reconciliation` row,
-retaining `result: "failed"`. The current
-[synthesis schema](schemas/synthesis-payload.schema.json) uses the bibliography
-bytes bound to the original validation record. Each failed
-execution needs exactly one check; each year-only DOI/line occurrence needs
-exactly one disposition. A check has this shape:
+Keep the exit-1 validator and its original JSON artifact intact. Both delivery
+profiles use the same [resolution schema](schemas/synthesis-payload.schema.json)
+and the bibliography bytes bound to the original validation record.
+
+## Routine Delivery
+
+Run `report-delivery` first. In the failed `local_validation` row, inspect
+`scholarly_doi.checks`. Each check identifies its zero-based execution index,
+exit code, original report path and report digest. Read the report and verify
+each disputed occurrence against retained primary evidence.
+
+Save a separate JSON file outside the checkout. Copy `evidence_id` and
+`artifact_digest` from the row's `scholarly_doi` object. The latter identifies
+the compiled validator artifact, which includes the report digest. Use one
+entry per validator and replace the example's empty array with the
+[checks described below](#checks-and-primary-records).
+
+```json
+{
+  "resolutions": [{
+    "evidence_id": "validation:original-node",
+    "artifact_digest": "sha256:<compiled validator digest>",
+    "scholarly_doi_resolution": {
+      "reason": "The journal archive confirms the local publication year.",
+      "checks": []
+    }
+  }]
+}
+```
+
+Repeat the frozen runtime's delivery command with the same lifecycle,
+dispatches and journal, a full current capture, and a fresh output path.
+Let `RUNTIME` point to the run's retained `review_graph_runtime.py`.
+
+```sh
+uv run --locked python "$RUNTIME" report-delivery \
+  --input "$STORE/lifecycle.json" --dispatches "$STORE/dispatches.json" \
+  --journal "$STORE/execution.jsonl" --current-capture "$STORE/capture.json" \
+  --scholarly-doi-resolutions "$STORE/resolutions.json" \
+  --output "$STORE/reconciled-delivery.json"
+```
+
+Inspect `accepted_dispositions` and `unresolved_occurrences` for each check.
+Only complete verification sets `scholarly_doi.reconciled` to true and clears
+that validator's readiness blocker. A partial submission can show verified
+occurrences while the validator still blocks delivery. Invalid submissions
+or changed evidence can block or reject the report. The validator retains
+`status: failed` and the graph stays `not-certified`. Supply the file again
+on later reports. This operation leaves the journal and scheduling unchanged.
+
+## Checks And Primary Records
+
+Each failed execution needs exactly one check. Provide one disposition per
+scholarly DOI and line. The following example covers a publication year.
 
 ```json
 {
@@ -99,6 +146,10 @@ The follow-up may retain exit 1 for the same scholarly date disagreements.
 Attach a scholarly resolution to that failed validator as well, without a
 software verification when its software rows are already `OK`.
 
+## Explicit Certification
+
+Add `scholarly_doi_resolution` to the validator's synthesis
+`validation_reconciliation` row, retaining `result: "failed"`.
 Synthesis and final proof verify report and primary evidence digests again.
 Readiness can become `ready` only after every failed occurrence and every other
 readiness condition is reconciled. Final output exposes
