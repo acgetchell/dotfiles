@@ -48,11 +48,13 @@ Run selected rows in contract-dependency order. Establish build and platform con
 Select `project-tooling-review` outside this skill when recipes, workflows, validation configuration, installers, or tool versions are in scope. Select documentation review for suite-wide docs consistency. Shared ownership does not justify loading unrelated Python specialists.
 
 Include executable Python examples embedded in shell fences, such as a replay
-guide that passes Python source through a here-document. Capture recognizes
-direct invocations such as `python3`, `uv run python -`, and `uv run --locked python`,
-with or without a literal `cd pkg &&` prefix. For other shell examples, inspect
-which command consumes the here-document and select Python style review when
-Python executes its body as source.
+guide that passes Python source through a here-document. Capture looks for
+the invocation only on the first nonblank line of a shell fence. It recognizes
+`python3`, `uv run python -`, and `uv run --locked python`, with or without a
+literal `cd pkg &&` prefix. A preceding line such as `set -e` prevents automatic
+capture. For other shell examples, inspect which command consumes the
+here-document and select Python style review when Python executes its body
+as source.
 
 For PRs or platform-sensitive changes, the coordinator applies
 [platform coverage and native CI](../../review-graph/references/platform-ci-review.md)
