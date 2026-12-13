@@ -1,6 +1,6 @@
 # Verified benchmark payload review
 
-Use the consumer's pinned RRT and its [large payload procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload).
+Use the consumer's pinned RRT and its [large payload procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload).
 Confirm the pre-acquisition consumer policy covers this run. Run the documented
 offline candidate preflight against the clean preparation commit, original
 owner handoff, and independently trusted acquisition and publication digests.

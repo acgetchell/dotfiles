@@ -42,7 +42,7 @@ specialists keep their own coverage obligations. If no specialist owns a path,
 the separate whole-repository `captured_path_dispositions` assessment is still
 required. Do not use another specialist's inspection to discharge this skill's
 contract. The planning contract defines
-[whole-repository Rust style coverage](planning-contract.md#routing-inputs).
+[whole-repository coverage for Rust style and iterator reviews](planning-contract.md#routing-inputs).
 
 ## Continue Published Partial Evidence
 

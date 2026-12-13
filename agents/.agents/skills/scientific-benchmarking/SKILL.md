@@ -1,13 +1,11 @@
 ---
 name: scientific-benchmarking
-description: "Design or audit scientific benchmark workflows, remove duplicate measurements, and review performance evidence; not a benchmark campaign for ordinary code changes."
+description: "Design or audit scientific benchmarks, retire obsolete or duplicate measurements, and review performance evidence without launching a benchmark campaign."
 ---
 
 # Scientific Benchmarking
 
-Use this skill for benchmark design, orchestration audits, duplicate-run removal,
-or assessment of scientific performance evidence. Start with the requested
-workload and claim; do not expand a focused task into a repository-wide review.
+Start with the requested workload and claim. Keep a focused review within scope.
 
 ## Execution boundary
 
@@ -18,6 +16,22 @@ several of these actions through dependencies. Inspect that chain before running
 it; a report or preflight name does not establish its effects. If measurement is
 prohibited, use static inspection or bounded mocks and identify the missing
 measured evidence. Do not infer performance from those checks.
+
+## Retiring benchmarks after simplification
+
+When removing redundant code, retire any benchmark whose distinct purpose
+disappears with it. Identify the question each affected case answers. Keep or
+adapt cases that still measure a distinct caller cost, input regime, or
+performance guarantee, even when they now share an implementation. Preserve
+independent correctness checks and move any unique assertions out of retired
+cases. A failure or slowdown alone never justifies retirement.
+
+Update the harness and active inventory together, including affected discovery
+filters, comparison phases, report mappings, tests and documentation. Verify
+that discovery matches the revised plan and still rejects missing required
+cases. Preserve historical samples, plans and reports under their original
+identities. Apply the [evidence contract](references/evidence-contract.md)
+before reusing measurements.
 
 ## Bounded workflow
 

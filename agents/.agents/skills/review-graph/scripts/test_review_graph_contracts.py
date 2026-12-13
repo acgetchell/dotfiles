@@ -176,6 +176,10 @@ def test_path_matches_require_semantic_assessment_before_planning(path: str, rou
 @pytest.mark.parametrize(
     ("path", "router", "missing_catalog_id"),
     [
+        ("examples/const_det_4x4.rs", "rust-review-orchestrator", "rust.errors"),
+        ("benches/common/exact.rs", "rust-review-orchestrator", "rust.simplification"),
+        ("tests/proptest_interval.rs", "rust-review-orchestrator", "rust.scientific"),
+        ("crates/core/benches/common/exact.rs", "rust-review-orchestrator", "rust.iter-control"),
         ("src/app.py", "python-review-orchestrator", "python.parse"),
         ("src/api.pyi", "python-review-orchestrator", "python.api-design"),
         ("scripts/check.py", "python-review-orchestrator", "python.style"),
@@ -394,6 +398,20 @@ def test_routing_projection_is_complete_compact_and_hashed() -> None:
     assert projected["rust.errors"]["matched_paths"] == [captured_path]
     assert projected["rust.concurrency"]["matched_paths"] == [captured_path]
     assert projection["projection_digest"].startswith("sha256:")
+
+
+@pytest.mark.parametrize("mode", ["baseline", "branch"])
+def test_rust_specialists_project_their_own_candidates(mode: str) -> None:
+    source, test, bench, example = "src/lib.rs", "tests/proptest_interval.rs", "benches/common/exact.rs", "examples/const_det_4x4.rs"
+    paths = [source, test, bench, example]
+    projection = build_routing_projection_document(
+        {"capture_mode": mode, "scope_mode": mode, "captured_paths": paths, "consulted_routers": ["review-graph", "rust-review-orchestrator"]}
+    )
+    assert projection["unmatched_captured_paths"] == []
+    matches = {entry["catalog_id"]: set(entry["matched_paths"]) for entry in projection["entries"]}
+    assert matches["rust.errors"] == {source, bench, example}
+    for specialist in ("rust.iter-control", "rust.simplification", "rust.scientific", "rust.style"):
+        assert matches[specialist] == set(paths), specialist
 
 
 def test_skill_review_incident_requires_documentation_and_pytest_decisions() -> None:

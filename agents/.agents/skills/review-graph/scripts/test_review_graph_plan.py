@@ -958,6 +958,7 @@ def test_planning_document_rejects_noninteger_capacity(field: str, value: object
         ("semantic_triggers", [" "]),
         ("semantic_triggers", [None]),
         ("semantic_triggers", []),
+        ("requires_whole_repository_coverage", "false"),
     ],
 )
 def test_routing_catalog_rejects_malformed_rule_fields(tmp_path: Path, field: str, value: object) -> None:
@@ -967,6 +968,16 @@ def test_routing_catalog_rejects_malformed_rule_fields(tmp_path: Path, field: st
     path.write_text(json.dumps({"version": 1, "entries": [entry]}), encoding="utf-8")
     with pytest.raises(ValueError, match=field):
         load_routing_catalog(path)
+
+
+@pytest.mark.parametrize(("target_kind", "patterns"), [("router", ["**/*.rs"]), ("leaf", [])])
+def test_whole_repository_coverage_requires_a_leaf_and_a_path_contract(tmp_path: Path, target_kind: str, patterns: list[str]) -> None:
+    entry = next(item for item in json.loads(ROUTING_CATALOG.read_bytes())["entries"] if item["catalog_id"] == "rust.iter-control")
+    entry.update(target_kind=target_kind, path_patterns=patterns)
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps({"version": 1, "entries": [entry]}), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"rust\.iter-control requires_whole_repository_coverage needs a leaf with path patterns"):
+        load_routing_catalog(path, whole_repository=True)
 
 
 def test_catalog_uses_top_level_yaml_name_and_observes_edits(tmp_path: Path) -> None:

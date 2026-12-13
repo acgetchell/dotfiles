@@ -420,7 +420,7 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_patterns": ["**/src/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs"],
       "semantic_triggers": ["Error variants, conversions, Result propagation, or structured diagnostic context are material."]
     },
     {
@@ -448,9 +448,9 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs", "benches/**", "examples/**"],
+      "path_patterns": ["**/src/**/*.rs", "**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs", "benches/**", "examples/**"],
       "excluded_path_patterns": ["**/*.lock", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/pnpm-lock.yaml"],
-      "semantic_triggers": ["Formulae, numerical, geometric, topological, stochastic, tolerance, exactness, or scientific claims are material."]
+      "semantic_triggers": ["Formulae, numerical, geometric, topological, stochastic, tolerance, exactness, independent test oracles, or scientific claims are material."]
     },
     {
       "catalog_id": "rust.concurrency",
@@ -479,6 +479,7 @@
       "synthesis_dependency": "rust-synthesis",
       "path_patterns": ["src/**/*.rs", "tests/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"],
       "whole_repository_path_patterns": ["**/*.rs"],
+      "requires_whole_repository_coverage": true,
       "semantic_triggers": ["The repository specifies a per-file Rust convention, or naming, imports, path clarity, or redundant qualification are material."]
     },
     {
@@ -492,7 +493,8 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_patterns": ["**/src/**/*.rs", "**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs"],
+      "requires_whole_repository_coverage": true,
       "semantic_triggers": ["Iterators, loops, closures, patterns, exhaustiveness, or control-flow allocation are material."]
     },
     {
@@ -506,7 +508,7 @@
       "target_kind": "leaf",
       "default_priority": "optional-hygiene",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs", "tests/**/*.rs"],
+      "path_patterns": ["**/src/**/*.rs", "**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs"],
       "semantic_triggers": ["Deletion, deduplication, redundant helpers/tests/APIs, or accidental complexity are material."]
     },
     {

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, cast, override
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
 _BOUNDARY = re.compile(
@@ -89,7 +89,7 @@ def _load_cff(content: bytes) -> object:
     try:
         import yaml  # noqa: PLC0415
     except ImportError as exc:
-        msg = "--citation-cff requires PyYAML; use uv run --with PyYAML"
+        msg = "--citation-cff requires PyYAML in the reviewed project's Python environment"
         raise ValueError(msg) from exc
 
     class CitationLoader(yaml.SafeLoader):
@@ -510,8 +510,16 @@ class VisibleLabel:
     lines: tuple[int, ...]
 
 
-def visible_label(text: str, *, keep_autolink_delimiters: bool = False) -> VisibleLabel:
-    """Render inline label text while retaining source lines for DOI diagnostics."""
+def _label_source_lines(parts: Sequence[str], first_lines: Sequence[int]) -> Iterator[int]:
+    """Map each rendered character to its physical line after emphasis pairing is complete."""
+    for part, line in zip(parts, first_lines, strict=True):
+        for char in part:
+            yield line
+            line += int(char == "\n")
+
+
+def _inline_parts(text: str, literals: Mapping[int, tuple[int, str]], *, keep_autolink_delimiters: bool) -> tuple[list[str], list[int]]:
+    """Render original source tokens, consuming each pre-rendered span as a single literal."""
     parts = []
     first_lines = []
     openers: list[_EmphasisOpener] = []
@@ -519,7 +527,10 @@ def visible_label(text: str, *, keep_autolink_delimiters: bool = False) -> Visib
     while cursor < len(text):
         start = cursor
         first_line = source_line
-        if text[cursor] == "`":
+        if (literal := literals.get(cursor)) is not None:
+            cursor, rendered = literal
+            parts.append(rendered)
+        elif text[cursor] == "`":
             end = _code_span_end(text, cursor)
             span = text[cursor:end]
             content = span.strip("`") or span
@@ -546,12 +557,13 @@ def visible_label(text: str, *, keep_autolink_delimiters: bool = False) -> Visib
             cursor += 1
         first_lines.append(first_line)
         source_line += text.count("\n", start, cursor)
-    lines = []
-    for part, line in zip(parts, first_lines, strict=True):
-        for char in part:
-            lines.append(line)
-            line += int(char == "\n")
-    return VisibleLabel("".join(parts).replace("\n", " "), tuple(lines))
+    return parts, first_lines
+
+
+def visible_label(text: str, *, keep_autolink_delimiters: bool = False) -> VisibleLabel:
+    """Render inline label text while retaining source lines for DOI diagnostics."""
+    parts, first_lines = _inline_parts(text, {}, keep_autolink_delimiters=keep_autolink_delimiters)
+    return VisibleLabel("".join(parts).replace("\n", " "), tuple(_label_source_lines(parts, first_lines)))
 
 
 def _label_end(text: str, start: int) -> int | None:
@@ -760,13 +772,17 @@ def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDe
     """Derive citation claims separately from raw source and hidden identifiers."""
     for definition in parsed:
         if definition.start <= doi_idx < definition.end:
-            return definition.title
+            # Link titles decode punctuation escapes and character references but keep inline markup literal.
+            return _MARKDOWN_ESCAPE.sub(_decode_escape, definition.title)
     text = masked_entry if masked_entry is not None else mask_images(collect_entry(lines, doi_idx, parsed), parsed, include_links=True)
-    matches = (match for match in _link_matches(text, _definition_destinations(parsed)) if not match.image)
-    for match in sorted(matches, key=lambda match: match.start, reverse=True):
-        visible = text[match.start + 1 : match.start + 1 + len(match.text)]
-        text = text[: match.start] + visible + text[match.end :]
-    return text
+    links = [link for link in _link_matches(text, _definition_destinations(parsed)) if not link.image]
+    # Keep bare DOI URLs literal. Render each label in isolation so its edges cannot form markup with neighboring prose.
+    outside_links = _mask_ranges(text, ((link.start, link.end) for link in links))
+    literals = {start: (start + len(url), url) for start, url in raw_doi_urls(outside_links)}
+    for link in links:
+        literals[link.start] = (link.end, visible_label(link.text, keep_autolink_delimiters=True).text)
+    parts, _ = _inline_parts(text, literals, keep_autolink_delimiters=True)
+    return "".join(parts).replace("\n", " ")
 
 
 def publication_years(entry: str, doi: str, *, exclude_title: str | None = None) -> tuple[str, ...]:
@@ -779,6 +795,8 @@ def publication_years(entry: str, doi: str, *, exclude_title: str | None = None)
         if words:
             title = r"(?<!\w)" + r"[\W_]+".join(map(re.escape, words)) + r"(?!\w)"
             text = re.sub(title, " ", unicodedata.normalize("NFC", text), count=1, flags=re.IGNORECASE)
+    # Visible arXiv labels can show just YYMM.NNNN[N], optionally followed by a version.
+    text = re.sub(r"\b[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}(?:v[0-9]+)?\b", " ", text, flags=re.IGNORECASE)
     # Only exclude ranges in a pagination slot. A date range in a title or annotation remains ambiguous.
     pagination = r"(\bpp?\.\s*|\bpages?\s+|\b\d+(?:\.\d+|\(\d+\))?\s*\(\d{4}\)\s*[:,]\s*|\b\d+(?:\(\d+\))?\s*:\s*)"
     text = re.sub(pagination + r"\d+\s*(?:--?|[\u2013\u2014])\s*\d+\b", r"\1", text, flags=re.IGNORECASE)

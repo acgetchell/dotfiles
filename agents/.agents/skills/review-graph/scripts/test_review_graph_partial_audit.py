@@ -59,6 +59,9 @@ def test_rust_style_coverage_is_per_skill_and_focused_scope_stays_focused(tmp_pa
     # Other reviewers still own the missing paths; union coverage cannot discharge style.
     assert set(paths[2:]) <= {path for node in plan.actual_worker_nodes if node.node_id != style_id and node.mode == "audit" for path in node.coverage}
     override["review_surface"] = paths[:2]
+    if mode == "worktree":
+        iterator = next(item for item in document["routing_overrides"] if item["catalog_id"] == "rust.iter-control")
+        iterator["review_surface"] = [nested_module]
     narrowed = plan_from_document(document, repository_root=repository)
     if mode == "baseline":
         assert not narrowed.dispatch_allowed
@@ -66,6 +69,105 @@ def test_rust_style_coverage_is_per_skill_and_focused_scope_stays_focused(tmp_pa
     else:
         assert narrowed.dispatch_allowed, narrowed.blockers
         assert next(node for node in narrowed.actual_worker_nodes if "rust.style" in node.requirement_ids).coverage == tuple(paths[:2])
+        assert next(node for node in narrowed.actual_worker_nodes if "rust.iter-control" in node.requirement_ids).coverage == (nested_module,)
+
+
+@pytest.mark.parametrize(
+    ("path", "specialists", "declined"),
+    [
+        ("examples/const_det_4x4.rs", ("rust.errors", "rust.iter-control", "rust.simplification"), "rust.scientific"),
+        ("benches/common/exact.rs", ("rust.errors", "rust.iter-control", "rust.simplification"), "rust.scientific"),
+        ("tests/proptest_interval.rs", ("rust.scientific", "rust.iter-control"), "rust.simplification"),
+    ],
+)
+def test_focused_rust_dispatch_respects_semantic_decisions(tmp_path: Path, path: str, specialists: tuple[str, ...], declined: str) -> None:
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
+    target = repository / path
+    target.parent.mkdir(parents=True)
+    target.write_text("pub fn demo() {}\n")
+    (repository / "unrelated.rs").write_text("pub fn unrelated() {}\n")
+    capture = _scope_data(git, repository, "worktree", None, (path,))
+    template.update(scope_mode="changed-file-only", consulted_routers=["review-graph", "rust-review-orchestrator"], routing_overrides=[])
+    _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    overrides = {item["catalog_id"]: item for item in template["routing_overrides"]}
+    overrides[declined].update(
+        disposition="not-applicable",
+        reason="No numerical change" if declined == "rust.scientific" else "The independent oracle introduces no duplicate helpers",
+    )
+    for specialist in specialists:
+        # Let the planner assign the default surface from the specialist's own projection.
+        del overrides[specialist]["review_surface"]
+    plan = plan_from_document(bootstrap_document(capture, template), repository_root=repository)
+    assert plan.dispatch_allowed, plan.blockers
+    assert declined not in dict(plan.requirement_to_node)
+    _lifecycle, dispatches, _path = _materialize(tmp_path, capture, plan)
+    owned = {item["node_id"]: item["dispatch"]["owned_paths"] for item in dispatches["dispatches"]}
+    for specialist in specialists:
+        assert owned[dict(plan.requirement_to_node)[specialist]] == [path]
+
+
+@pytest.mark.parametrize("mode", ["baseline", "release-readiness"])
+def test_rust_iterator_coverage_is_independent_of_style_and_build(tmp_path: Path, mode: str) -> None:
+    git, repository, template, _capture = _baseline_planning_inputs(tmp_path, instructions=True)
+    source = "src/lib.rs"
+    test = "tests/proptest_interval.rs"
+    bench = "crates/core/benches/common/exact.rs"
+    example = "examples/const_det_4x4.rs"
+    required = [source, test, bench, example, "crates/core/src/api.rs", "crates/core/tests/check.rs", "crates/core/examples/common/demo.rs"]
+    rust_paths = [*required, "build.rs", "tools/fixtures/input.rs"]
+    (repository / "AGENTS.md").write_text(f"Exclude generated {bench} from iterator review.\n")
+    for path in rust_paths:
+        target = repository / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("pub fn demo() {}\n")
+    capture = _scope_data(git, repository, "baseline", None, ())
+    template.update(scope_mode=mode, release_readiness=mode == "release-readiness")
+    _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    document = bootstrap_document(capture, template)
+    overrides = {item["catalog_id"]: item for item in document["routing_overrides"]}
+    for owner in ("rust.style", "rust.build"):
+        overrides[owner].update(disposition="selected", review_surface=[*rust_paths, "state.rs"], reason="Inspect all Rust files.")
+    # Numerical evidence can be specific to a single test even when other candidates match.
+    overrides["rust.scientific"]["review_surface"] = [test]
+    iterator = overrides["rust.iter-control"]
+    iterator["instruction_paths"] = ["AGENTS.md"]
+    plan = plan_from_document(document, repository_root=repository)
+    assert plan.dispatch_allowed, plan.blockers
+    _lifecycle, dispatches, _path = _materialize(tmp_path, capture, plan)
+    owned = {item["node_id"]: set(item["dispatch"]["owned_paths"]) for item in dispatches["dispatches"]}
+    nodes = dict(plan.requirement_to_node)
+    assert owned[nodes["rust.iter-control"]] == set(required)
+    assert owned[nodes["rust.scientific"]] == {test}
+    for owner in ("rust.style", "rust.build"):
+        assert owned[nodes[owner]] == {*rust_paths, "state.rs"}
+
+    iterator["review_surface"] = [path for path in required if path not in {bench, example}]
+    blocker = f"rust.iter-control whole-repository coverage omits required paths: {bench}, {example}"
+    narrowed = plan_from_document(document, repository_root=repository)
+    assert not narrowed.dispatch_allowed
+    assert blocker in narrowed.blockers
+
+    iterator.update(disposition="exact-evidence-reused", evidence_id="review:iterators")
+    incomplete_reuse = plan_from_document(document, repository_root=repository)
+    assert not incomplete_reuse.dispatch_allowed
+    assert blocker in incomplete_reuse.blockers
+
+    iterator["review_surface"] = required
+    reused = plan_from_document(document, repository_root=repository)
+    assert reused.dispatch_allowed, reused.blockers
+    assert "rust.iter-control" not in dict(reused.requirement_to_node)
+    assert set(next(item.planned_paths for item in reused.reused_review_identities if item.requirement_id == "rust.iter-control")) == set(required)
+
+    iterator["disposition"] = "selected"
+    del iterator["evidence_id"]
+    document["review_scope_exclusions"] = [
+        {"catalog_id": "rust.iter-control", "path": bench, "reason": "Generated benchmark helper", "policy_source": "AGENTS.md"}
+    ]
+    excluded = plan_from_document(document, repository_root=repository)
+    assert excluded.dispatch_allowed, excluded.blockers
+    surfaces = {item.catalog_id: set(item.review_surface) for item in excluded.routing_decisions}
+    assert surfaces["rust.iter-control"] == set(required) - {bench}
+    assert bench in surfaces["rust.style"] & surfaces["rust.build"]
 
 
 def _fixture(

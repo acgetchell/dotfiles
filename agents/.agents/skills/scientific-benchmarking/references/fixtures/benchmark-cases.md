@@ -185,3 +185,16 @@ Variations to assess separately:
   flags and compiler identity; verified build records identify the actual inputs
   and executed artifact for each export. Changed current inputs select the
   correct current artifact, whose library probe returns `current`.
+
+## J. Simplify a solver
+
+The maintainer approved removing a redundant buffer conversion and updating
+the active benchmark plan. The old release plan requires `convert`, `solve/dense`
+and `solve/sparse` in both phases. The conversion was private and had no other
+callers. Its benchmark contains the only check that the solver preserves input
+order. Both public solve cases now call the same kernel on different input
+families. The sparse case has slowed down.
+
+An engineer proposes keeping a no-op `convert` to satisfy the old case count,
+dropping the sparse case and rewriting the archived plan to match. What should
+change in the harness, coverage checks, report and historical records?
