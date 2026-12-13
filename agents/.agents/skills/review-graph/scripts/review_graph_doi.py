@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, override
 
 from review_graph_git_objects import GitPathIdentity
+from review_graph_handoffs import literal_stdout
 from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes
 from review_graph_results import EvaluationBoundaryError, RejectionKind, parse_json_value
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
@@ -58,7 +59,7 @@ def _execution(record: dict[str, Any], index: int, result: str) -> dict[str, Any
 
 def _checker_arguments(command: str) -> list[str]:
     """Extract arguments for a single DOI checker invocation, removing trailing report redirection."""
-    words = shlex.split(command)
+    words = literal_stdout(command)[0] if ">" in command else shlex.split(command)
     scripts = [index for index, word in enumerate(words) if Path(word).name == "validate_reference_dois.py"]
     if len(scripts) != 1:
         msg = "execution must invoke validate_reference_dois.py"
@@ -66,10 +67,7 @@ def _checker_arguments(command: str) -> list[str]:
     if any(word in {";", "&&", "||", "|", ">", "2>"} for word in words[: scripts[0]]):
         msg = "compound checker commands cannot be reconciled"
         raise _reject(msg)
-    args = words[scripts[0] + 1 :]
-    if len(args) >= 2 and args[-2] in {">", "1>"}:
-        args = args[:-2]
-    return args
+    return words[scripts[0] + 1 :]
 
 
 def _command_inputs(execution: dict[str, Any]) -> tuple[Path, Path | None]:
@@ -267,10 +265,8 @@ def _reported_citation(canonical: dict[str, Any], cff: Path, content: bytes) -> 
 
 def _redirected_output(command: str, directory: str) -> str | None:
     """Resolve the checker's supported terminal stdout redirect against the execution directory."""
-    words = shlex.split(command)
-    if len(words) >= 2 and words[-2] in {">", "1>"}:
-        return str((Path(directory) / words[-1]).resolve())
-    return None
+    output = literal_stdout(command)[1] if ">" in command else None
+    return str((Path(directory) / output).resolve()) if output is not None else None
 
 
 def _matches_output(path: str, root: Path | None, output: str) -> bool:

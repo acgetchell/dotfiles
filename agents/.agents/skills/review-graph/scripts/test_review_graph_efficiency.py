@@ -165,11 +165,12 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
 
 
 @pytest.mark.parametrize(("option", "kind", "blocked"), [("--json", "log", True), ("--json", "report", False), ("", "log", False)])
-def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: Path, option: str, kind: str, blocked: bool) -> None:
+@pytest.mark.parametrize("redirect", [" 1> ", " 1>", " >", ">"])
+def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: Path, option: str, kind: str, blocked: bool, redirect: str) -> None:
     request = _preflight_request(tmp_path)
     root = tmp_path.parent / f"{tmp_path.name}-isolated"
     output = root / "citation output.json"
-    command = f"uv run validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff {option} 1> '{output}'"
+    command = f"uv run validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff {option}{redirect}'{output}'"
     artifact = ValidationArtifact(str(output), kind, "outside-repository", "isolated-output-directory")
     unit = request["plan"]["coalesced_validation_units"][0]
     unit.update(commands=[command], canonical_recipe=None, allowed_artifacts=[asdict(artifact)], isolation_root=str(root))
@@ -193,12 +194,13 @@ def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: P
 
 
 @pytest.mark.parametrize("kind", ["report", "log"])
-def test_doi_redirect_compares_ignored_artifacts_from_repository_root(tmp_path: Path, kind: str) -> None:
+@pytest.mark.parametrize("redirect", ["> ", ">"])
+def test_doi_redirect_compares_ignored_artifacts_from_repository_root(tmp_path: Path, kind: str, redirect: str) -> None:
     root = Path(_captured_rust_repository(tmp_path)["repository_root"])
     request = _preflight_request(root)
     subdirectory = root / "sub"
     subdirectory.mkdir()
-    command = "uv run validate_reference_dois.py ../REFERENCES.md --json > ../target/dois.json"
+    command = f"uv run validate_reference_dois.py ../REFERENCES.md --json {redirect}../target/dois.json"
     raw = _sparse_plan_document()["validation_requirements"][0]
     raw.update(commands=[command], working_directories=[str(subdirectory)], canonical_recipe=None)
     raw["allowed_artifacts"] = [{"path": "target/dois.json", "kind": kind, "repository_status": "ignored"}]

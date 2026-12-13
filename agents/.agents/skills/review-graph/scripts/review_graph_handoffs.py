@@ -19,17 +19,40 @@ def _literal_piece(piece: str) -> str:
     return piece
 
 
+# Single quotes preserve all bytes. Double quotes must not expand variables
+# or commands. Escaped operators are literal, but line continuations are not.
+# Embedded tildes (for example HEAD~1) are literal. Leading tildes and
+# assignment-value boundaries remain excluded because shells expand them.
+_PIECE = r"""(?:[^\s'"\\<>|;&()$`*?\[\]{}~#]|(?<=[^\s=:])~|'[^']*'|"(?:[^"\\$`]|\\[^\r\n])*"|\\[^\r\n])"""
+_WORDS = rf"[ \t]*{_PIECE}+(?:[ \t]+{_PIECE}+)*[ \t]*"
+
+
 def literal_command_words(command: str) -> list[str]:
     """Accept and decode literal shell pieces without evaluating the command."""
-    # Single quotes preserve all bytes; double quotes must not expand variables
-    # or commands. Escaped operators are literal, but line continuations are not.
-    # Embedded tildes (for example HEAD~1) are literal; leading tildes and
-    # assignment-value boundaries remain excluded because shells expand them.
-    piece = r"""(?:[^\s'"\\<>|;&()$`*?\[\]{}~#]|(?<=[^\s=:])~|'[^']*'|"(?:[^"\\$`]|\\[^\r\n])*"|\\[^\r\n])"""
-    if re.fullmatch(rf"[ \t]*{piece}+(?:[ \t]+{piece}+)*[ \t]*", command) is None:
+    if re.fullmatch(_WORDS, command) is None:
         msg = "capture must be a literal command without shell operators or expansions"
         raise ValueError(msg)
-    return ["".join(_literal_piece(part.group()) for part in re.finditer(piece, word.group())) for word in re.finditer(rf"{piece}+", command)]
+    return ["".join(_literal_piece(part.group()) for part in re.finditer(_PIECE, word.group())) for word in re.finditer(rf"{_PIECE}+", command)]
+
+
+def literal_stdout(command: str) -> tuple[list[str], str | None]:
+    """Separate one terminal stdout redirect before removing shell quoting."""
+    match = re.fullmatch(rf"({_WORDS})>[ \t]*({_PIECE}+)[ \t]*", command)
+    if match is None:
+        return literal_command_words(command), None
+    prefix, operand = match.groups()
+    # Only an unquoted numeric word adjacent to the operator is a descriptor.
+    last = list(re.finditer(rf"{_PIECE}+", prefix))[-1]
+    if last.end() == len(prefix) and re.fullmatch("[0-9]+", last.group()):
+        if last.group() != "1":
+            msg = "expected a stdout redirect"
+            raise ValueError(msg)
+        prefix = prefix[: last.start()]
+    (path,) = literal_command_words(operand)
+    if not path:
+        msg = "expected a nonempty stdout redirect path"
+        raise ValueError(msg)
+    return literal_command_words(prefix), path
 
 
 def _capture_words(dispatch: dict[str, Any]) -> list[str] | None:

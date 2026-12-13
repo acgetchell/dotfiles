@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from capture_scope import _scope_data
 from review_graph_doi import (
+    _doi_output_error,
     _issuer_anchor,
     _primary_excerpt,
     _primary_publication_year,
@@ -503,11 +504,25 @@ def test_redirect_matches_declared_report_without_rewriting_its_identity(tmp_pat
     assert not delivery_doi_review(original, resolution, {})["reconciled"]
 
 
-def test_historical_redirected_json_log_stays_failed_and_unbound(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["2>error", ">>append", "| cat >other", '">" literal', '> "$HOME/expanded"', ">first >second"])
+def test_doi_redirect_requires_one_literal_stdout_destination(tmp_path: Path, suffix: str) -> None:
+    command = f"validate_reference_dois.py README.md --json {suffix}"
+    assert _doi_output_error(command, str(tmp_path), {}, tmp_path) is None
+
+
+def test_doi_redirect_distinguishes_quoted_operators_from_redirects(tmp_path: Path) -> None:
+    command = 'validate_reference_dois.py "notes>draft.md" --json>"report>draft.json"'
+    error = _doi_output_error(command, str(tmp_path), {}, tmp_path)
+    assert error is not None
+    assert str(tmp_path / "report>draft.json") in error
+
+
+@pytest.mark.parametrize("redirect", ["> ", ">", "1>"])
+def test_historical_redirected_json_log_stays_failed_and_unbound(tmp_path: Path, redirect: str) -> None:
     original, _, resolution, capture = _scholarly_fixture(tmp_path)
     artifact = original["artifacts"][0]
     original["artifact_digest"] = fixture_digest(b"compiled validator")
-    original["executions"][0]["command"] += f" --citation-cff CITATION.cff > '{artifact['path']}'"
+    original["executions"][0]["command"] += f" --citation-cff CITATION.cff {redirect}'{artifact['path']}'"
     assert captured_doi_inputs(original, capture) == original["captured_doi_inputs"]
     assert delivery_doi_review(original, resolution, {})["reconciled"]
     artifact["kind"] = "log"

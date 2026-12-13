@@ -1,5 +1,6 @@
 """Bind external instruction and own-protocol reads independently of source paths."""
 
+import re
 import shlex
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -178,12 +179,19 @@ def _payload_input(path: str, dispatch: dict[str, Any], payload: dict[str, Any])
 
 def _redirect(command: str, prefix: str) -> str | None:
     """Recognize one literal stdin redirect on the exact generated command."""
-    if command.startswith(prefix + " < "):
-        suffix = command[len(prefix) + 3 :]
-        words = shell_words(suffix)
-        if words is not None and len(words) == 1 and suffix == shlex.quote(words[0]):
-            return words[0]
-    return None
+    command = command.lstrip(" \t")
+    if not command.startswith(prefix):
+        return None
+    suffix = command[len(prefix) :]
+    redirect = re.match(r"(?:[ \t]+0|[ \t]*)<(?![<&])", suffix)
+    if redirect is None:
+        return None
+    try:
+        (path,) = literal_command_words(suffix[redirect.end() :])
+    except ValueError as error:
+        msg = f"publication stdin redirect requires one literal path: {suffix.strip()}"
+        raise ValueError(msg) from error
+    return path
 
 
 def _publication_prefixes(dispatch: dict[str, Any]) -> tuple[str, ...]:
@@ -285,7 +293,7 @@ def _preserves_results(schema: dict[str, Any], key: str, receipt: dict[str, Any]
     fields = {name: field for shape in item.get("oneOf", [item]) for name, field in shape["properties"].items()}
     for index, result in enumerate(original):
         if not isinstance(result, dict):
-            return False
+            continue  # The corrected payload passed schema validation. Preserve the slot and compare its siblings.
         for name, value in result.items():
             if key == "findings" and name == "location" and index in receipt["invalid_locations"]:
                 continue

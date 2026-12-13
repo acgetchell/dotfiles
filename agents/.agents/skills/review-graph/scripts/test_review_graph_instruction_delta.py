@@ -197,13 +197,14 @@ def test_changed_guide_accepts_absolute_read_and_requires_the_dispatched_path(tm
 
 
 @pytest.mark.parametrize("preflight", [False, True])
-def test_redirected_instruction_correction_keeps_both_submissions_and_their_history(tmp_path: Path, *, preflight: bool) -> None:
+@pytest.mark.parametrize("redirect", [" < {quoted}", '<"{path}"'])
+def test_redirected_instruction_correction_keeps_both_submissions_and_their_history(tmp_path: Path, redirect: str, *, preflight: bool) -> None:
     result, _original, entry = _fixture(tmp_path)
     dispatch = entry["dispatch"]
     first, second = tmp_path / "attempt 1.json", tmp_path / "attempt 2.json"
     publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
     review = shlex.join(dispatch["worker_payload_persistence"]["review_command"])
-    commands = [publish + " < " + shlex.quote(str(path)) for path in (first, second)]
+    commands = [publish + redirect.format(quoted=shlex.quote(str(path)), path=path) for path in (first, second)]
     if preflight:
         commands.insert(0, review + " < " + shlex.quote(str(first)))
     payload = _assessment(entry)
