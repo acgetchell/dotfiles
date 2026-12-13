@@ -67,7 +67,7 @@ from review_graph_coverage import (
     validate_coverage_units,
 )
 from review_graph_discovery import SourceDiscovery, discovery_context
-from review_graph_doi import captured_doi_inputs, captured_software_inputs, delivery_doi_review, inspect_canonical_recheck
+from review_graph_doi import captured_doi_inputs, captured_software_inputs, delivery_doi_review, doi_output_blockers, inspect_canonical_recheck
 from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resolved_records
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
 from review_graph_executor import executor_permissions, remedied_features
@@ -174,7 +174,14 @@ from review_graph_plan import (
 )
 from review_graph_preflight import inspect_executor_executables
 from review_graph_provenance import INSPECTED_PATHS_POINTER, independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
-from review_graph_read_provenance import MissingReadProvenanceError, bind_runtime_reads, normalized_read_provenance
+from review_graph_read_provenance import (
+    MissingReadProvenanceError,
+    bind_runtime_reads,
+    normalized_read_provenance,
+    read_stdin_rejection,
+    stdin_rejections,
+    submitted_redirect,
+)
 from review_graph_reads import bound_read_operands
 from review_graph_receipts import artifact_reference, stage_receipt
 from review_graph_repair_followup import repair_origin, verify_followup_finding, verify_followup_origin
@@ -1062,7 +1069,7 @@ def _reconciled_coverage(dispatch: dict[str, Any], payload: dict[str, Any]) -> d
         require_schema(payload, _REVIEW_PAYLOAD_SCHEMA)
     bound = _publication_dispatch(dispatch) if has_reconciliation and "compiler_preflight" in dispatch else dispatch
     fresh = _required_bool(bound, "fresh_context", default=False)
-    context = reconcile_instructions(dispatch.get("coverage_reuse"), payload, fresh=fresh)
+    context = reconcile_instructions(dispatch.get("coverage_reuse"), payload, fresh=fresh, root=Path(bound.get("repository_root", ".")))
     context = reconcile_requirements(context, payload, fresh=fresh)
     validate_partial_obligations(context, payload)
     return context
@@ -3387,11 +3394,13 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
     if kind == "review":
         expectation = _review_expectation(expectation_raw)
         evidence = _review_evidence(evidence_raw)
+        instruction_root = Path()
         if expectation.coverage_reuse is not None:
+            proof = _coverage_proof(expectation.coverage_reuse)
             _verify_delta_context(
-                _coverage_proof(expectation.coverage_reuse),
-                {**expectation_raw, "owned_paths": list(expectation.audit_input_identity.owned_paths) if expectation.audit_input_identity else []},
+                proof, {**expectation_raw, "owned_paths": list(expectation.audit_input_identity.owned_paths) if expectation.audit_input_identity else []}
             )
+            instruction_root = Path(proof["target"]["repository_root"])
         assessment = assess_review_evidence(expectation, evidence)
         blockers = (*assessment.blockers, *_review_native_result_blockers(content, expectation, evidence))
         if blockers:
@@ -3420,7 +3429,7 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
             if expectation.mode == "independent-review":
                 recomputed = _independent_normalized_record(content, expectation, evidence)
             else:
-                reconcile_instructions(expectation.coverage_reuse, payload, fresh=evidence.fresh_context)
+                reconcile_instructions(expectation.coverage_reuse, payload, fresh=evidence.fresh_context, root=instruction_root)
                 reconcile_requirements(expectation.coverage_reuse, payload, fresh=evidence.fresh_context)
                 _validate_audit_caveats(
                     {
@@ -4469,6 +4478,8 @@ def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_by
         bound = _publication_dispatch(contract_document)
         if violations := isolation_violations(bound, payload):
             raise IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
+        if bound["mode"] in {"audit", "independent-review"}:
+            submitted_redirect(bound, payload, payload_bytes)
         if contract == "compact-review":
             _validate_audit_caveats(contract_document, payload)
             blockers = _review_scope_coverage_blockers(contract_document, payload, status=_required_text(payload, "status"))
@@ -8754,7 +8765,7 @@ def _fallback_to_coordinator_locked(document: dict[str, Any], args: argparse.Nam
 
 def _late_validation_quality_blockers(requirement: ValidationRequirement, *, repository_root: Path, authorization: str) -> tuple[str, ...]:  # noqa: C901
     """Reject audit-authored proof obligations that cannot validate the captured epoch."""
-    blockers: list[str] = []
+    blockers = doi_output_blockers(requirement)
     recipes = benchmark_recipes(repository_root)
     cargo_manifest = repository_root / "Cargo.toml"
     benches: dict[str, set[str]] = {}
@@ -9437,7 +9448,7 @@ def _preflight_executor(unit: ValidationUnit, prerequisite: dict[str, Any] | Non
 def _preflight_outputs(unit: ValidationUnit, repository_root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     """Classify declared output locations and report conflicts with approved artifacts or workspace effects."""
     observations: list[dict[str, Any]] = []
-    blockers: list[str] = []
+    blockers = doi_output_blockers(unit)
     approved = {artifact.path: artifact for artifact in unit.allowed_artifacts}
     effect_root = Path(unit.isolation_root) if unit.requires_isolation and unit.isolation_root is not None else repository_root
     paths = tuple(dict.fromkeys((*unit.expected_workspace_effects, *approved)))
@@ -10812,6 +10823,8 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
     isolation_dispatch = {**raw_dispatch, "fresh_context_forbidden_artifacts": current_artifacts}
     if violations := isolation_violations(isolation_dispatch, payload):
         raise IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
+    if raw_dispatch["mode"] in {"audit", "independent-review"}:
+        submitted_redirect(raw_dispatch, payload, payload_bytes)
 
     artifact_path = Path(_required_text(entry, "artifact_path")).resolve()
     metadata_path = Path(_required_text(entry, "metadata_path")).resolve()
@@ -11033,9 +11046,46 @@ def _validation_owner_warnings(contract: dict[str, Any], payload_bytes: bytes) -
     ]
 
 
+def _retain_redirected_rejection(document: dict[str, Any], content: bytes, error: ValueError) -> None:
+    """Retain only a verified redirected review submission, never a failed approval or an isolation replacement."""
+    if document.get("mode") not in {"audit", "independent-review"} or isinstance(error, IsolationPublicationError):
+        return
+    try:
+        require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "stdinWorkerPayloadContract")
+        payload = parse_json_object(content)
+        dispatch = _publication_dispatch(document)
+        path = submitted_redirect(dispatch, payload, content)
+    except KeyError, TypeError, ValueError, OSError:
+        return  # No verifiable submission. Preserve the original input diagnostic.
+    if path is None:
+        return
+    receipt = {
+        "node_id": dispatch["node_id"],
+        "contract_digest": digest_json(document),
+        "input_path": path,
+        "payload_digest": digest_bytes(content),
+        "payload": payload,
+        "error": str(error),
+    }
+    data = (canonical_json(receipt) + "\n").encode()
+    target = Path(dispatch["worker_payload_path"])
+    name = f"{dispatch['node_id']}.stdin-rejected.{digest_bytes(data).removeprefix('sha256:')}.json"
+    with exclusive_regular_lock(target.with_name(f".{dispatch['node_id']}.stdin.lock")):
+        attempts = stdin_rejections(dispatch)
+        if len(attempts) < 2 and not any(
+            read_stdin_rejection(attempt, dispatch["node_id"])[0]["payload_digest"] == receipt["payload_digest"] for attempt in attempts
+        ):
+            _write_bytes_atomically_once(target.with_name(name), data, mode=0o400)
+
+
 def publish_worker_payload_bytes(document: dict[str, Any], payload_bytes: bytes, *, approval_identity: str | None = None) -> dict[str, Any]:
     """Review and publish identical bound bytes in one supported transaction."""
-    review = _approved_worker_payload_write(document, payload_bytes, approval_identity)
+    try:
+        review = _approved_worker_payload_write(document, payload_bytes, approval_identity)
+    except ValueError as error:
+        if approval_identity is None:
+            _retain_redirected_rejection(document, payload_bytes, error)
+        raise
     return persist_worker_payload_bytes(document, payload_bytes, approval_identity=approval_identity or review["approval_identity"])
 
 

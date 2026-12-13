@@ -1,17 +1,58 @@
 """External reuse proofs, compact execution views, and fixed dispatch measurements."""
 
 import json
+import shlex
+import shutil
 from pathlib import Path
 
 import pytest
 import review_graph_coverage
 import review_graph_runtime as runtime
+from capture_scope import _scope_data
 from review_graph_coverage import coverage_execution_view
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_plan import graph_plan_digest
 from review_graph_views import execution_view_bytes
 from test_support_review_graph_evidence import _payload
-from test_support_review_graph_reuse import _audit_request, _compile, _proof_fixture
+from test_support_review_graph_reuse import _audit_request, _compile, _compile_audit_record, _proof_fixture
+
+
+def test_later_repair_replays_an_explicit_proof_read_and_checks_its_bytes(tmp_path: Path) -> None:
+    request, original, _payload_before = _audit_request(tmp_path)
+    first = runtime.advance_after_mutation(request)
+    entry = next(item for item in first["dispatch_set"]["dispatches"] if item["dispatch"]["skill_id"] == original["dispatch"]["skill_id"])
+    dispatch = entry["dispatch"]
+    proof = Path(dispatch["coverage_reuse"]["proof_reference"]["path"])
+    payload = _payload(request["changed_paths"], dispatch=dispatch)
+    payload["commands_executed"] = [shlex.join(["cat", "--", str(proof)])]
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    receipt = runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
+    assert receipt["reuse_eligibility"]["blockers"] == []
+    record = _compile_audit_record(first, entry, tmp_path / "compiled.json")
+    assert runtime.reused_paths(record["coverage_reuse"]) == ("LICENSE",)
+    assert record["files_inspected"] == ["tool.py"]
+    assert dict(record["runtime_inputs"])[str(proof)] == digest_bytes(proof.read_bytes())
+    repository = Path(dispatch["repository_root"])
+    git = shutil.which("git")
+    assert git is not None
+    (repository / "state.rs").write_text("pub fn state() { assert_eq!(2, 2); }\n")
+    next_request = {
+        **request,
+        "plan": json.loads(json.dumps(first["new_plan"])),
+        "source_state": first["new_source_state"],
+        "authorization_before": "review-and-fix",
+        "repair_epoch": 2,
+        "previous_capture": first["capture"],
+        "new_capture": _scope_data(git, repository, "baseline", None, ()),
+        "changed_paths": ["state.rs"],
+        "sources": [{key: entry[key] for key in ("artifact_path", "metadata_path")}],
+    }
+    second = runtime.advance_after_mutation(next_request)
+    assert record["evidence_id"] in second["reused_evidence_ids"]
+    proof.chmod(0o600)
+    proof.write_bytes(proof.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="coverage proof digest"):
+        runtime.advance_after_mutation({**next_request, "artifact_store": str(tmp_path / "invalid")})
 
 
 def test_empty_failure_diagnostic_cannot_promote_a_unit_to_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -164,6 +164,34 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize(("option", "kind", "blocked"), [("--json", "log", True), ("--json", "report", False), ("", "log", False)])
+def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: Path, option: str, kind: str, blocked: bool) -> None:
+    request = _preflight_request(tmp_path)
+    root = tmp_path.parent / f"{tmp_path.name}-isolated"
+    output = root / "citation output.json"
+    command = f"uv run validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff {option} 1> '{output}'"
+    artifact = ValidationArtifact(str(output), kind, "outside-repository", "isolated-output-directory")
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(commands=[command], canonical_recipe=None, allowed_artifacts=[asdict(artifact)], isolation_root=str(root))
+    request["command_policy"][0]["command"] = command
+    report = runtime.preflight_validation(request)
+    raw = _sparse_plan_document()["validation_requirements"][0]
+    raw.update(commands=[command], working_directories=[str(tmp_path)], canonical_recipe=None, isolation_root=str(root))
+    raw["allowed_artifacts"] = [{"path": str(output), "kind": kind, "repository_status": "outside-repository"}]
+    (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, tmp_path)
+    late = runtime._late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only")
+    assert not output.exists()
+    assert report["status"] == ("blocked" if blocked else "ready")
+    assert report["units"][0]["configuration_errors"] == list(late)
+    if blocked:
+        (message,) = late
+        assert str(output) in message
+        assert "kind: log" in message
+        assert "kind: report" in message
+    else:
+        assert late == ()
+
+
 def test_preflight_absent_permitted_output_is_ready_and_not_created(tmp_path: Path) -> None:
     request = _preflight_request(tmp_path)
     isolation_root = tmp_path.parent / f"{tmp_path.name}-isolated"

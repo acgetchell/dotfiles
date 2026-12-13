@@ -7,8 +7,9 @@ from typing import Any
 
 from review_graph_artifact_read import ArtifactRead, bind_artifact_read
 from review_graph_discovery import SourceDiscovery, bind_discovery
+from review_graph_files import open_regular_file
 from review_graph_handoffs import literal_command_words
-from review_graph_integrity import canonical_json, digest_bytes
+from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, ledger_commands, shell_words, source_read_operands
 from review_graph_results import parse_json_object, read_json_object
 from review_graph_selection import CaptureSelection
@@ -174,6 +175,111 @@ def _payload_input(path: str, dispatch: dict[str, Any], payload: dict[str, Any])
     return {path: digest}
 
 
+def _redirect(command: str, prefix: str) -> str | None:
+    """Recognize one literal stdin redirect on the exact generated command."""
+    if command.startswith(prefix + " < "):
+        suffix = command[len(prefix) + 3 :]
+        words = shell_words(suffix)
+        if words is not None and len(words) == 1 and suffix == shlex.quote(words[0]):
+            return words[0]
+    return None
+
+
+def _last_publication(dispatch: dict[str, Any], payload: dict[str, Any]) -> tuple[str, str | None] | None:
+    """Locate the current invocation without splitting the recorded command history."""
+    prefix = dispatch.get("worker_payload_persistence", {}).get("publish_command")
+    commands = payload.get("commands_executed", [])
+    if not prefix or not isinstance(commands, list) or not all(isinstance(item, str) for item in commands):
+        return None
+    publish = shlex.join(prefix)
+    for entry in reversed(commands):
+        for line in reversed(ledger_commands(entry)):
+            path = _redirect(line, publish)
+            if line == publish or path is not None:
+                return line, path
+    return None
+
+
+def submitted_redirect(dispatch: dict[str, Any], payload: dict[str, Any], content: bytes) -> str | None:
+    """Bind the last publication to the original stdin bytes whenever they are available."""
+    last = _last_publication(dispatch, payload)
+    if last is None or last[1] is None:
+        return None
+    path = last[1]
+    if Path(path).is_relative_to(dispatch["repository_root"]) or file_identity(path) != digest_bytes(content):
+        msg = "protocol payload input differs from the submitted worker payload bytes or is not external"
+        raise ValueError(msg)
+    return path
+
+
+def stdin_rejections(dispatch: dict[str, Any]) -> list[Path]:
+    """Find only this node's retained redirected submissions."""
+    if "worker_payload_path" not in dispatch or "node_id" not in dispatch:
+        return []
+    return list(Path(dispatch["worker_payload_path"]).parent.glob(f"{dispatch['node_id']}.stdin-rejected.*.json"))
+
+
+def read_stdin_rejection(receipt_path: Path, node_id: str) -> tuple[dict[str, Any], str]:
+    """Verify the retained receipt before using either the rejection history or its attempt budget."""
+    with open_regular_file(receipt_path, requirement="expected regular stdin rejection receipt", wrap_open_error=True) as stream:
+        content = stream.read()
+    digest = digest_bytes(content)
+    if receipt_path.name != f"{node_id}.stdin-rejected.{digest.removeprefix('sha256:')}.json":
+        msg = "redirected publication rejection receipt digest changed"
+        raise ValueError(msg)
+    return parse_json_object(content), digest
+
+
+def _preserves_history(previous: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """A schema rejection may have omitted or null lists. Retain every actual entry in order."""
+    for key in ("commands_executed", "files_inspected", "nearby_contract_owners"):
+        entries = previous.get(key)
+        if entries is not None and (not isinstance(entries, list) or payload.get(key, [])[: len(entries)] != entries):
+            return False
+    findings = previous.get("findings")
+    if findings is None:
+        return True
+    corrected = payload.get("findings", [])
+    # Both schemas require every permitted field. Only absent fields can be added.
+    return (
+        isinstance(findings, list)
+        and len(findings) <= len(corrected)
+        and all(isinstance(finding, dict) and finding.items() <= corrected[index].items() for index, finding in enumerate(findings))
+    )
+
+
+def _historical_publication(dispatch: dict[str, Any], payload: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """Check a single immutable rejection against the original command, input and node contract."""
+    attempts = stdin_rejections(dispatch)
+    if not attempts:
+        return {}
+    if len(attempts) > 1:
+        msg = "redirected publication correction exhausted; retain both rejected submissions"
+        raise ValueError(msg)
+    receipt_path = attempts[0]
+    receipt, digest = read_stdin_rejection(receipt_path, dispatch["node_id"])
+    previous = receipt["payload"]
+    first = _last_publication(dispatch, previous)
+    last = _last_publication(dispatch, payload)
+    if (
+        first is None
+        or first[1] is None
+        or first == last
+        or last is None
+        or receipt["node_id"] != dispatch["node_id"]
+        or receipt["contract_digest"] != digest_json(read_json_object(Path(dispatch["worker_payload_persistence"]["input_path"])))
+        or receipt["input_path"] != first[1]
+        or not _preserves_history(previous, payload)
+    ):
+        msg = "redirected correction requires this node's original rejection, findings, read history and a new publication command"
+        raise ValueError(msg)
+    inputs = _payload_input(first[1], dispatch, previous)
+    if inputs[first[1]] != receipt["payload_digest"]:
+        msg = "rejected publication input bytes changed"
+        raise ValueError(msg)
+    return {first[0]: {**inputs, str(receipt_path): digest}}
+
+
 def _publication_inputs(command: str, dispatch: dict[str, Any], payload: dict[str, Any]) -> dict[str, str] | None:
     """Identify inputs to a recognized publication command, returning None for an unrelated command."""
     persistence = dispatch.get("worker_payload_persistence", {})
@@ -181,12 +287,8 @@ def _publication_inputs(command: str, dispatch: dict[str, Any], payload: dict[st
     if command in publications:
         return {}
     for prefix in publications:
-        if not command.startswith(prefix + " < "):
-            continue
-        suffix = command[len(prefix) + 3 :]
-        words = shell_words(suffix)
-        if words is not None and len(words) == 1 and suffix == shlex.quote(words[0]):
-            return _payload_input(words[0], dispatch, payload)
+        if (path := _redirect(command, prefix)) is not None:
+            return _payload_input(path, dispatch, payload)
     return None
 
 
@@ -210,9 +312,11 @@ def _packet_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | Non
     return None
 
 
-def _operation_inputs(command: str, dispatch: dict[str, Any], payload: dict[str, Any]) -> tuple[dict[str, str], SourceDiscovery | ArtifactRead | None] | None:
+def _operation_inputs(
+    command: str, dispatch: dict[str, Any], payload: dict[str, Any], history: dict[str, dict[str, str]]
+) -> tuple[dict[str, str], SourceDiscovery | ArtifactRead | None] | None:
     """Bind a recognized worker operation to its inputs and optional discovery query, or return None."""
-    if (inputs := _publication_inputs(command, dispatch, payload)) is not None:
+    if (inputs := history.get(command) or _publication_inputs(command, dispatch, payload)) is not None:
         inputs.update((path, file_identity(path)) for path in dispatch.get("protocol_input_paths", []))
         return inputs, None
     if (inputs := _instruction_read(command, dispatch) or _packet_read(command, dispatch)) is not None:
@@ -287,6 +391,10 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     require_instruction_reads(dispatch, payload)
     root = Path(dispatch.get("repository_root", "."))
     allowed: dict[str, str] = dict(dispatch.get("runtime_input_digests", []))
+    # Compilation verifies the full proof and its projection before binding reads.
+    # Reading the proof does not imply inheriting any of its source judgments.
+    if proof := (dispatch.get("coverage_reuse") or {}).get("proof_reference"):
+        allowed[proof["path"]] = proof["digest"]
     if reference := dispatch.get("runtime_snapshot"):
         from review_graph_session import verify_snapshot  # noqa: PLC0415 - optional frozen resource verification.
 
@@ -298,11 +406,12 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     discoveries: list[SourceDiscovery] = []
     artifacts: list[ArtifactRead] = []
     protocol_used = False
+    history = _historical_publication(dispatch, payload)
     for command in payload.get("commands_executed", []):
         lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
         for line in lines:
-            if (operation := _operation_inputs(line, dispatch, payload)) is not None:
+            if (operation := _operation_inputs(line, dispatch, payload, history)) is not None:
                 inputs, query = operation
                 allowed.update(inputs)
                 reads.update(inputs)

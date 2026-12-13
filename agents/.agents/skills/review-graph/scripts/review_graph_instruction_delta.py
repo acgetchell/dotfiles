@@ -107,12 +107,16 @@ def effective_units(context: dict[str, Any]) -> list[dict[str, Any]]:
     return units
 
 
-def _check_judgment(judgment: dict[str, Any], unit: dict[str, Any], payload: dict[str, Any]) -> None:
+def _check_judgment(judgment: dict[str, Any], unit: dict[str, Any], payload: dict[str, Any], root: Path) -> None:
     """Require assessments for every changed instruction and inspection of affected paths when changes are material."""
     assessments = judgment["assessments"]
     paths = {delta["path"] for delta in unit["input_deltas"]}
-    if len(assessments) != len(paths) or {item["path"] for item in assessments} != paths or not paths <= set(payload["nearby_contract_owners"]):
-        msg = "instruction reconciliation requires every changed document and truthful read attestation"
+    if len(assessments) != len(paths) or {item["path"] for item in assessments} != paths:
+        msg = "instruction reconciliation requires every changed document exactly once using its input_deltas path: " + ", ".join(sorted(paths))
+        raise ValueError(msg)
+    declared = {root / path for path in payload["nearby_contract_owners"]}
+    if missing := sorted(path for path in paths if root / path not in declared):
+        msg = "instruction reconciliation requires every changed document in nearby_contract_owners; missing: " + ", ".join(missing)
         raise ValueError(msg)
     for item in assessments:
         if any(not item[dimension]["reason"].strip() for dimension in _DIMENSIONS) or item["changed_sections_inspected"] is not True:
@@ -129,7 +133,7 @@ def _check_judgment(judgment: dict[str, Any], unit: dict[str, Any], payload: dic
         raise ValueError(msg)
 
 
-def reconcile_instructions(context: dict[str, Any] | None, payload: dict[str, Any], *, fresh: bool) -> dict[str, Any] | None:
+def reconcile_instructions(context: dict[str, Any] | None, payload: dict[str, Any], *, fresh: bool, root: Path) -> dict[str, Any] | None:
     """Require a fresh specialist's complete, explicit semantic delta assessment."""
     judgments = payload.get("instruction_reconciliations", [])
     if not judgments:
@@ -145,7 +149,7 @@ def reconcile_instructions(context: dict[str, Any] | None, payload: dict[str, An
         msg = "instruction reconciliation must assess every pending unit exactly once"
         raise ValueError(msg)
     for judgment in judgments:
-        _check_judgment(judgment, pending[judgment["unit_id"]], payload)
+        _check_judgment(judgment, pending[judgment["unit_id"]], payload, root)
     if context.get("instruction_reconciliations", judgments) != judgments:
         msg = "instruction reconciliation differs from its sealed worker payload"
         raise ValueError(msg)

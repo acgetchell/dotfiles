@@ -18,6 +18,8 @@ from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, s
 from review_graph_schema import require_schema_definition
 
 if TYPE_CHECKING:
+    from review_graph_plan import ValidationRequirement, ValidationUnit
+
     from bibliography_context import SoftwareCitation
 
 SYNTHESIS_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/synthesis-payload.schema.json"
@@ -246,14 +248,45 @@ def _reported_citation(canonical: dict[str, Any], cff: Path, content: bytes) -> 
     return citation
 
 
+def _redirected_output(command: str, directory: str) -> str | None:
+    """Resolve the checker's supported terminal stdout redirect against the execution directory."""
+    words = shlex.split(command)
+    if len(words) >= 2 and words[-2] in {">", "1>"}:
+        return str((Path(directory) / words[-1]).resolve())
+    return None
+
+
+def _doi_output_error(command: str, directory: str, kinds: dict[str, str]) -> str | None:
+    """Diagnose a redirected JSON report without inferring evidence from its extension."""
+    if "validate_reference_dois.py" not in command or "--json" not in command:
+        return None
+    try:
+        _command_inputs({"command": command, "working_directory": directory})
+        output = _redirected_output(command, directory)
+    except ValueError:
+        return None  # Only the supported single-checker invocation has a known report destination.
+    if output is None or kinds.get(output) == "report":
+        return None
+    declaration = f"kind: {kinds[output]}" if output in kinds else "no matching allowed artifact"
+    return f"DOI JSON output {output} has {declaration}. Declare this exact path in allowed_artifacts with kind: report."
+
+
+def doi_output_blockers(unit: ValidationRequirement | ValidationUnit) -> list[str]:
+    """Apply the same report contract before initial and late validator execution."""
+    kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
+    return [
+        error
+        for command, directory in zip(unit.commands, unit.working_directories, strict=True)
+        if (error := _doi_output_error(command, directory, kinds)) is not None
+    ]
+
+
 def _canonical_report_path(record: dict[str, Any], execution: dict[str, Any]) -> str | None:
     """Return the sole matching report path after applying output redirection, or None if the match is absent or ambiguous."""
     candidates: list[str] = [
         artifact["path"] for artifact in record["artifacts"] if artifact["kind"] == "report" and artifact["path"] in execution.get("artifact_paths", [])
     ]
-    words = shlex.split(execution["command"])
-    if len(words) >= 2 and words[-2] in {">", "1>"}:
-        output = str((Path(execution["working_directory"]) / words[-1]).resolve())
+    if (output := _redirected_output(execution["command"], execution["working_directory"])) is not None:
         candidates = [path for path in candidates if path == output]
     return candidates[0] if len(candidates) == 1 else None
 
@@ -747,25 +780,60 @@ def _article_publication_years(text: str, title: re.Pattern[str], venue: str, mo
     return years
 
 
-def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
-    """Read a publication date or a venue's bibliographic date outside identity fields."""
-    year = primary["publication_year"]
-    text = _bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt)
-    month = (
-        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
-        r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-    )
+def _proceedings_year(text: str, title: re.Pattern[str], authors: list[str]) -> str | None:
+    """Recognize an archive's author list, parenthesized date, exact title and proceedings clause."""
+    match = title.search(text)
+    if not authors or not match or not re.match(r"\s*[.,]?\s*(?:In\s*:|Proceedings\b)", text[match.end() :], re.IGNORECASE):
+        return None
+    date_slot = re.search(r"\s+\(([12]\d{3})\)\s*$", text[: match.start()])
+    if not date_slot:
+        return None
+    byline = text[: date_slot.start()].strip()
+    names = re.split(r"\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+", byline, flags=re.IGNORECASE)
+    # Institutional records commonly alternate family names and given names.
+    if len(names) == 2 * len(authors) and all(re.fullmatch(r"[^\W\d_]+(?:[.' -]+[^\W\d_]+)*\.?", name) for name in names[1::2]):
+        names = names[::2]
+    if list(map(_identity, names)) == list(map(_identity, authors)):
+        return str(date_slot[1])
+    return None
+
+
+def _citation_dates(text: str, primary: dict[str, Any], venue: str | None, month: str) -> tuple[str, set[str], set[str]]:
+    """Read dates tied to a title before masking title and authors for the remaining date checks."""
     article_years: set[str] = set()
+    print_years: set[str] = set()
     for fact in (primary["title"], *primary["authors"]):
         words = r"\W+".join(map(re.escape, _identity(fact).split()))
         if words:
             pattern = re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE)
-            if venue is not None and fact == primary["title"]:
-                article_years.update(_article_publication_years(text, pattern, venue, month))
+            if fact == primary["title"]:
+                if venue is not None:
+                    article_years.update(_article_publication_years(text, pattern, venue, month))
+                if primary.get("authority") == "journal-archive" and (printed := _proceedings_year(text, pattern, primary["authors"])) is not None:
+                    print_years.add(printed)
             text = pattern.sub(" ", text)
+    return text, article_years, print_years
+
+
+def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str | None, *, require_label: bool = False) -> bool:
+    """Read a publication date or a venue's bibliographic date outside identity fields."""
+    year = primary["publication_year"]
+    month = (
+        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
+        r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    )
+    text, article_years, print_years = _citation_dates(_bibliography_parser()["DISPLAYED_DOI"].sub(" ", excerpt), primary, venue, month)
+    issue = rf"\bVolume\s+\d+\s*•\s*Issue\s+\d+\s*•\s*{month}\.?\s+([12]\d{{3}})\b(?!\s*[-\u2013\u2014]\s*\d)"
+    print_years.update(re.findall(issue, text, re.IGNORECASE))
     date_pattern = rf"(?:(?:\d{{1,2}} )?{month} (?:\d{{1,2}} )?)?([12]\d{{3}})\b"
     label = r"(published(?: online| in print)?|publication (?:date|year)|(?:date|year) of publication|date published|datepublished|issued)"
     labelled = re.findall(rf"\b{label}(?: on| in)? {date_pattern}", _identity(text))
+    if print_years and not require_label:
+        # A separate online publication can postdate the printed issue.
+        online = {value for statement, value in labelled if statement == "published online"}
+        print_years.update(article_years)
+        print_years.update(value for statement, value in labelled if statement != "published online")
+        return print_years == {year} or online == {year}
     if labelled or require_label:
         years_by_kind: dict[str, set[str]] = {}
         for statement, value in labelled:
@@ -790,14 +858,18 @@ def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str
     """Check the reviewer's extracted facts against retained primary evidence."""
     excerpt = _retained_excerpt(primary)
     normalized = f" {_identity(excerpt)} "
-    facts = (primary["title"], *primary["authors"])
-    if (
-        not _primary_identity_anchor(row, primary, field, excerpt)
-        or not all(f" {_identity(value)} " in normalized for value in facts)
-        or not _primary_publication_year(excerpt, primary, row.get("resolved_container"), require_label=field == "issuer-year")
-    ):
-        msg = "primary excerpt does not support DOI, title, authors, and publication year"
-        raise _reject(msg)
+    if not _primary_identity_anchor(row, primary, field, excerpt):
+        missing = "DOI"
+    elif f" {_identity(primary['title'])} " not in normalized:
+        missing = "title"
+    elif not all(f" {_identity(value)} " in normalized for value in primary["authors"]):
+        missing = "authors"
+    elif not _primary_publication_year(excerpt, primary, row.get("resolved_container"), require_label=field == "issuer-year"):
+        missing = "publication year"
+    else:
+        return
+    msg = f"primary excerpt does not support {missing} for {row['doi']}"
+    raise _reject(msg)
 
 
 def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any]) -> dict[str, Any]:
@@ -914,7 +986,8 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
         try:
             path = _canonical_report_path(original, execution)
             if path is None:
-                msg = "no unambiguous DOI report for the failed execution"
+                kinds = {artifact["path"]: artifact["kind"] for artifact in original["artifacts"]}
+                msg = _doi_output_error(execution["command"], execution["working_directory"], kinds) or "no unambiguous DOI report for the failed execution"
                 raise ValueError(msg)
             result["original_report"] = path
             result["report_digest"] = digests[path]

@@ -16,6 +16,17 @@ If the review artifact cannot be saved, its reference is null and publication
 is blocked. The read-only review command still returns full details without
 writing, and Python publication receipts include full details plus the reference.
 
+For redirected publication, record the generated command and its literal
+`< /external/attempt-1.json` in that submission's command history. Keep the
+file unchanged after rejection. The runtime retains a node-local receipt with
+the failing input digest, contract and diagnostic. For a permitted correction,
+preserve findings, reads and the exact ledger. Supply any missing required
+finding fields while keeping all recorded values in order. Append the new
+publication command and submit the corrected bytes from a new file. The first command
+binds to the rejection receipt and the second to the current stdin bytes.
+Keep both files for compilation and reuse. A second rejection exhausts the
+correction. Approval retries still require identical bytes.
+
 Fresh-context cross-node reads fail `publish-worker-payload` before success. The
 rejection retains the exact attempted bytes and returns a node-local recovery
 receipt. Keep the truthful ledger; one clean replacement worker may use that

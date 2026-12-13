@@ -10,6 +10,12 @@ authentication. Inspect the primary URL, DOI, edition, title, authors, and date
 before recording the disposition. Network failures and identity mismatches
 remain blockers. Do not change correct dates merely to match resolver metadata.
 
+Before running `validate_reference_dois.py` with `--json > /proof-store/dois.json`,
+declare that exact absolute path in `allowed_artifacts` with `kind: report`.
+Include it in the execution's `artifact_paths`. Use `kind: log` for separate
+text logs. The same rule applies to late validation requests. A completed
+check with a misclassified report cannot be relabeled for reconciliation.
+
 Keep the exit-1 validator and its original JSON artifact intact. Both delivery
 profiles use the same [resolution schema](schemas/synthesis-payload.schema.json)
 and the bibliography bytes bound to the original validation record.
@@ -104,7 +110,12 @@ and table rows apart. Inspect ambiguous publisher layouts before selecting a pas
 The year disposition requires strong title overlap, all resolved authors, a year-only
 checker disagreement, and the primary year present in the captured local entry.
 Retain a publication-date statement or the date in the work's journal citation.
-A year appearing only in the title, author name or DOI cannot support the date.
+A publisher's issue label such as `Volume 11 • Issue 3 • July 1990` also establishes the print date.
+For an author-deposited proceedings citation in an institutional repository,
+use `authority: journal-archive`. Retain the family-first author list, the
+parenthesized publication year immediately before the exact title, the
+proceedings clause and the DOI in one listing. A year appearing only in the
+title, author name, DOI, conference name or page range cannot support the date.
 `resolver_field` defaults to `resolved_year`. When the selected year agrees with
 the bibliography but other resolver publication fields conflict, name the
 disagreeing `issued`, `published-print`, `published`, or `published-online` field

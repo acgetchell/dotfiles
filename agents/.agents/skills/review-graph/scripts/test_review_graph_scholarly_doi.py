@@ -20,6 +20,7 @@ from review_graph_doi import (
     _verify_primary_author,
     captured_doi_inputs,
     captured_software_inputs,
+    delivery_doi_review,
     validate_scholarly_doi_resolution,
 )
 from review_graph_plan import plan_from_document
@@ -272,6 +273,71 @@ def test_issue_year_reconciles_with_four_digit_pages(tmp_path: Path, monkeypatch
         validate_scholarly_doi_resolution(resolution, original, {})
 
 
+@pytest.mark.parametrize(
+    ("doi", "title", "authors", "year", "online", "authority", "url", "listing"),
+    [
+        (
+            "10.1137/0611023",
+            "Average-Case Stability of Gaussian Elimination",
+            ["Trefethen", "Schreiber"],
+            "1990",
+            "2006",
+            "publisher",
+            "https://epubs.siam.org/doi/10.1137/0611023",
+            "{title}. Lloyd N. Trefethen and Robert S. Schreiber. Volume 11 • Issue 3 • July {year}. Published online: 17 July 2006.",
+        ),
+        (
+            "10.1145/2464157.2464160",
+            "Rigorous Benchmarking in Reasonable Time",
+            ["Kalibera", "Jones"],
+            "2013",
+            "2018",
+            "journal-archive",
+            "https://kar.kent.ac.uk/33611/",
+            "Kalibera, Tomas, Jones, Richard E. ({year}) {title}. In: ACM SIGPLAN International Symposium on Memory Management (ISMM 2013).",
+        ),
+    ],
+)
+def test_print_date_supported_by_issue_or_archived_proceedings(  # noqa: PLR0913, PLR0917 - two complete retained publication records.
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, doi: str, title: str, authors: list[str], year: str, online: str, authority: str, url: str, listing: str
+) -> None:
+    original, _, resolution, capture = _scholarly_fixture(tmp_path, first_doi=doi)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    occurrence = resolution["checks"][0]["occurrences"][0]
+    resolution["checks"][0]["occurrences"] = [occurrence]
+    markdown = f'{", ".join(authors)}. "{title}." ({year}). DOI: https://doi.org/{doi}'
+    content = markdown.encode()
+    source = {"path": str(tmp_path / "README.md"), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode()}
+    resolver = {
+        "doi": doi,
+        "resolved_authors": authors,
+        "resolved_title": title,
+        "resolved_year": year,
+        "date_provenance": {"published-online": online, "published-print": year},
+    }
+    rows = _checker_report(markdown, [resolver], source, monkeypatch)
+    _save_captured_report(original, capture, rows, content)
+    occurrence.update(resolver_field="published-online", resolver_value=online)
+    primary = occurrence["primary_record"]
+    primary.update(authors=authors, title=title, publication_year=year, authority=authority, url=url)
+    before = deepcopy(original)
+    for printed in (year, "2021"):
+        excerpt = listing.format(year=printed, title=title) + f" DOI {doi}."
+        Path(primary["path"]).write_bytes(excerpt.encode())
+        primary.update(excerpt=excerpt, digest=fixture_digest(excerpt.encode()))
+        review = delivery_doi_review(original, resolution, {})
+        assert review["checks"][0]["exit_code"] == 1
+        if printed == year:
+            assert review["reconciled"], review
+            assert review["checks"][0]["accepted_dispositions"] == [occurrence]
+        else:
+            assert not review["reconciled"]
+            assert "publication year" in review["error"]
+            assert doi in review["error"]
+            assert review["checks"][0]["unresolved_occurrences"][0]["mismatched_fields"] == ["year"]
+        assert original == before
+
+
 @pytest.mark.parametrize("defect", ["", "venue-comma", "repeated-title", "conflicting-dates", "wrong-issue-year", "different-venue", "different-doi"])
 def test_acm_article_number_and_parenthesized_issue_date(tmp_path: Path, defect: str) -> None:
     doi = "10.1145/3054947"
@@ -410,6 +476,27 @@ def test_primary_excerpt_requires_complete_facts_and_year_outside_doi(tmp_path: 
     primary["digest"] = fixture_digest(path.read_bytes())
     with pytest.raises(ValueError, match="primary excerpt does not support"):
         validate_scholarly_doi_resolution(resolution, original, {})
+
+
+def test_historical_redirected_json_log_stays_failed_and_unbound(tmp_path: Path) -> None:
+    original, _, resolution, capture = _scholarly_fixture(tmp_path)
+    artifact = original["artifacts"][0]
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    original["executions"][0]["command"] += f" --citation-cff CITATION.cff > '{artifact['path']}'"
+    assert captured_doi_inputs(original, capture) == original["captured_doi_inputs"]
+    assert delivery_doi_review(original, resolution, {})["reconciled"]
+    artifact["kind"] = "log"
+    original.pop("captured_doi_inputs")
+    before = deepcopy(original)
+    assert captured_doi_inputs(original, capture) == {}
+    review = delivery_doi_review(original, None, {})
+    assert not review["reconciled"]
+    check = review["checks"][0]
+    assert check["exit_code"] == 1
+    assert artifact["path"] in check["error"]
+    assert "kind: log" in check["error"]
+    assert "kind: report" in check["error"]
+    assert original == before
 
 
 def test_primary_year_resolution_requires_every_author_even_with_shared_surnames(tmp_path: Path) -> None:
@@ -1142,6 +1229,15 @@ def test_ieee_local_edition_requires_the_complete_designation(local: str, expect
         ("Journal of Surveys, 2021.", False),
         ("Journal of Surveys, submitted 2020. Published 2021.", False),
         ("Tome 11 (2020).", True),
+        ("Volume 11 • Issue 3 • July 2020", True),
+        ("Journal of Surveys 11, 3, Article 7 (July 2021). Volume 11 • Issue 3 • July 2020", False),
+        ("Journal of Surveys 11, 3, Article 7 (July 2020). Volume 11 • Issue 3 • July 2020", True),
+        ("Journal of Surveys 11, 3, Article 7 (July 2019). Volume 11 • Issue 3 • July 2019. Published online 2020.", True),
+        ("Volume 11 • Issue 3 • July 2020\u20132021", False),
+        ("Volume 11 • Issue 3 • July 2020. Volume 12 • Issue 1 • May 2021.", False),
+        ("Volume 11 • Issue 3 • pp. 2020\u20132021", False),
+        ("In: Proceedings of the 2020 Conference.", False),
+        ("In: Proceedings of the Conference (2020).", False),
     ],
 )
 def test_publication_date_has_evidence_outside_title_and_doi(date_text: str, supported: bool) -> None:
