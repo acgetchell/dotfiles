@@ -220,6 +220,7 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
     failure_kind: str | None = None,
     prefixes: list[str] | None = None,
     contract: bool = True,
+    early_log: Path | None = None,
     instructions: bool = False,
     command: str | None = None,
     worktree: bool = False,
@@ -233,6 +234,11 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
         template["consulted_routers"].append("docs-review-orchestrator")
     if command is not None:
         template["validation_requirements"][0].update(commands=[command], canonical_recipe=None)
+    if early_log is not None:
+        requirement = template["validation_requirements"][0]
+        template["pre_review_validation_requirement_ids"] = [requirement["requirement_id"]]
+        requirement["isolation_root"] = str(early_log.parent)
+        requirement["allowed_artifacts"] = [{"path": str(early_log), "kind": "log", "repository_status": "outside-repository"}]
     commands = template["validation_requirements"][0]["commands"]
     registry = {
         "schema_version": 1,
@@ -269,6 +275,8 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
     entry = next(item for item in entries["dispatches"] if item["result_contract"] == "compact-validation")
     exit_code = {"passed": 0, "failed": 1}.get(result)
     payload = _execution_payload(entry, result, exit_code, "1s" if exit_code is not None else None)
+    if early_log is not None:
+        payload["executions"][0]["artifact_paths"] = [str(early_log)]
     if failure_kind is not None:
         payload["failure_kind"] = failure_kind
     if dependencies is not None:

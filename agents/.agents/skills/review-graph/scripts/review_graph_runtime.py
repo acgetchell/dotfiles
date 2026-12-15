@@ -6173,17 +6173,31 @@ def _historical_gate(record: EvidenceRecord, reasons: list[dict[str, str]], tran
     )
 
 
+def _preserved_validations(document: dict[str, Any]) -> set[tuple[str, str]]:
+    """A return to an earlier index does not make a carried result a fresh execution."""
+    history = _records(document.get("plan", {}), "delivery_history")
+    if not history:
+        return set()
+    latest = _read_delivery_history(ControlReference.from_document(history[-1]))
+    return {
+        (item["node_id"], item["artifact_digest"]) for item in latest["observations"] if item["mode"] == "validation" and item["disposition"] == "preserved"
+    }
+
+
 def _metadata_evidence_blockers(document: dict[str, Any], records: Sequence[EvidenceRecord], *, scheduling_plan: GraphPlan | None = None) -> list[str]:
     """Identify accepted evidence that cannot be carried across the recorded metadata change."""
     if not document.get("external_metadata_transitions"):
         return []
     current = _current_metadata_state(document)
     transition = metadata_transition(document["external_metadata_transitions"][-1])
+    preserved = _preserved_validations(document)
     blockers = []
     for record in records:
         report = _record_document(record)
-        crossed_staging = isinstance(record, VerifiedValidationRecord) and record.evidence.fingerprints.before != record.evidence.fingerprints.after
-        if (crossed_staging or tuple(report.get("observed_source_state", ())) != current) and (
+        carried = isinstance(record, VerifiedValidationRecord) and (
+            record.evidence.fingerprints.before != record.evidence.fingerprints.after or (record.record.node_id, record.record.artifact_digest) in preserved
+        )
+        if (carried or tuple(report.get("observed_source_state", ())) != current) and (
             reasons := _metadata_node_reasons(report.get("mode", "validation"), (), record, transition)
         ):
             if scheduling_plan and report["node_id"] in scheduling_plan.pre_review_validation_nodes and _historical_gate(record, reasons, transition):
@@ -7309,6 +7323,19 @@ def _observed_validation_selection(payload: dict[str, Any], archives: list[dict[
     )
 
 
+def _verify_restored_selection(dispatch: dict[str, Any], payload: dict[str, Any], workspace: dict[str, Any]) -> None:
+    """Matching endpoint captures cannot prove what a command enumerated during staging."""
+    if payload["status"] != "passed" or not any(item["kind"] == "input-selection" for item in payload.get("git_dependencies", [])):
+        return
+    # Ordinary compilation requires equal before and after fingerprints,
+    # including the captured selection. Use the same proof as recovery.
+    expected = source_snapshot(dispatch["source_capture"])
+    archives = list(_records(workspace, "validation_log_archives"))
+    if not _observed_validation_selection(payload, archives, expected, {"records": dispatch["workspace_before"]}):
+        msg = "input selection is unproven after staging. Retain the archived logs, recapture the source and revalidate"
+        raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)
+
+
 def _recovered_validation_entry(original: dict[str, Any]) -> dict[str, Any]:
     """Keep the original worker submission and reserve separate immutable compiler outputs for recovery."""
     entry = dict(original)
@@ -7592,7 +7619,9 @@ def _resume_metadata(document: dict[str, Any], transition: MetadataTransition, *
                 formal_reuse=item.get("formal_reuse"),
             )
             for item in decisions
-            if item.get("launch_blocked") or item["node_id"] in retained_logs
+            if item["mode"] == "validation"
+            and item["node_id"] in sources
+            and (item["disposition"] == "recheck" or item.get("scheduling_gate") or item.get("launch_blocked") or item["node_id"] in recovered)
         ],
         "node_counts": {
             "preserved": len(preserved),
@@ -9613,7 +9642,7 @@ def _fallback_to_coordinator_locked(document: dict[str, Any], args: argparse.Nam
 
 def _late_validation_quality_blockers(requirement: ValidationRequirement, *, repository_root: Path, authorization: str) -> tuple[str, ...]:  # noqa: C901
     """Reject audit-authored proof obligations that cannot validate the captured epoch."""
-    blockers = doi_output_blockers(requirement, repository_root)
+    blockers = doi_output_blockers({requirement.requirement_id: requirement}, repository_root)[requirement.requirement_id]
     recipes = benchmark_recipes(repository_root)
     cargo_manifest = repository_root / "Cargo.toml"
     benches: dict[str, set[str]] = {}
@@ -9763,6 +9792,10 @@ def _expanded_validation_plan(
             msg = f"late validation must be a new, required, source-matching discovered identity: {item.requirement_id}"
             raise ValueError(msg)
     units, mappings = coalesce_validation_requirements(additions, reserved_node_ids=tuple(node.node_id for node in plan.actual_worker_nodes))
+    output_errors = doi_output_blockers({unit.node_id: unit for unit in (*plan.coalesced_validation_units, *units)}, repository_root)
+    if errors := sorted({error for unit in units for error in output_errors[unit.node_id]}):
+        msg = "late validation output conflicts: " + "; ".join(errors)
+        raise ValueError(msg)
     exclusions = list(plan.validation_exclusions)
     for raw in _records(document, "user_exclusions"):
         exclusion = ValidationExclusion(
@@ -10378,7 +10411,7 @@ def _preflight_executor(unit: ValidationUnit, prerequisite: dict[str, Any] | Non
 def _preflight_outputs(unit: ValidationUnit, repository_root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     """Classify declared output locations and report conflicts with approved artifacts or workspace effects."""
     observations: list[dict[str, Any]] = []
-    blockers = doi_output_blockers(unit, repository_root)
+    blockers: list[str] = []
     approved = {artifact.path: artifact for artifact in unit.allowed_artifacts}
     effect_root = Path(unit.isolation_root) if unit.requires_isolation and unit.isolation_root is not None else repository_root
     paths = tuple(dict.fromkeys((*unit.expected_workspace_effects, *approved)))
@@ -10442,6 +10475,7 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C
             accessible, reason = False, str(error)
         cache_checks.append({"path": str(path), "accessible": accessible, "evidence": reason})
     units: list[dict[str, Any]] = []
+    doi_errors = doi_output_blockers({unit.node_id: unit for unit in plan.coalesced_validation_units}, repository_root)
     for unit in plan.coalesced_validation_units:
         blockers = [unit.planning_blocker] if unit.planning_blocker is not None else []
         if not unit.commands:
@@ -10455,6 +10489,7 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C
         executor_observations, executor_blockers = _preflight_executor(unit, prerequisites.get(unit.node_id), repository_root)
         blockers.extend(executor_blockers)
         outputs, output_blockers = _preflight_outputs(unit, repository_root)
+        output_blockers.extend(doi_errors[unit.node_id])
         if any(not item["accessible"] for item in cache_checks):
             blockers.append("declared executor cache is inaccessible; remedy it before dispatch")
         units.append(
@@ -12133,6 +12168,8 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
     if contract in {"compact-review", "compact-validation"}:
         payload = parse_json_object(payload_bytes)
         require_schema(payload, _review_payload_schema(dispatch) if contract == "compact-review" else VALIDATION_PAYLOAD_SCHEMA)
+        if archived_workspace is not None and "next_action" in archived_workspace:
+            _verify_restored_selection(dispatch, payload, archived_workspace)
         if dispatch.get("mode") == "synthesis":
             events, _lifecycle, _head = _journal_snapshot(journal, plan, source_state)
             entries = _dispatches_by_node(read_json_object(args.dispatches), plan=plan, source_state=source_state)
@@ -12234,9 +12271,10 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
             if _write_bytes_atomically_once(operation_output_path, result_bytes, mode=0o444):
                 created_paths.append(operation_output_path)
             _check_validation_index(dispatch, captured_index)
-            if contract == "compact-validation" and (
+            verify_source = contract == "compact-validation" and (
                 "repository_state_format" in dispatch["source_capture"] or (archived_workspace is not None and "next_action" in archived_workspace)
-            ):
+            )
+            if verify_source:
                 verify_live_source(dispatch["source_capture"])
             with journal.open("ab") as journal_stream:
                 journal_stream.seek(0, os.SEEK_END)
@@ -12246,6 +12284,8 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
                 journal_append_started = True
                 _persist_journal_event(journal_stream, journal, event, existing_size=existing_size)
             _check_validation_index(dispatch, captured_index)
+            if verify_source:
+                verify_live_source(dispatch["source_capture"])
             completed = True
             return result
         finally:

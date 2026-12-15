@@ -323,6 +323,57 @@ def test_standard_source_only_record_survives_metadata_handoff_without_rerunning
     assert entry["node_id"] not in {item["node_id"] for item in ready["ready_dispatches"]}
 
 
+def test_return_to_original_index_rechecks_preserved_early_pass(tmp_path: Path) -> None:
+    log = tmp_path / "logs" / "ci.log"
+    log.parent.mkdir()
+    log.write_bytes(b"passed")
+    lifecycle, entry, capture, git, repository, _metadata = _handoff(tmp_path, dependencies=[], contract=False, early_log=log)
+    node = entry["node_id"]
+    tool = repository / "tool.py"
+    tool.write_text("value = 2\n")
+    _run_test_git(git, "-C", str(repository), "add", "tool.py")
+    tool.write_text("value = 1\n")
+    staged = _scope_data(git, repository, "baseline", None, ())
+    request = {**lifecycle, "previous_capture": capture, "new_capture": staged, "artifact_store": str(tmp_path / "first")}
+    first = runtime.resume_after_external_metadata(request)
+    (action,) = first["validation_recovery"]
+    assert (action["node_id"], action["kind"], action["scheduling_gate"]) == (entry["node_id"], "continue-review", "historical-source-pass")
+    rerun = runtime.resume_after_external_metadata({**request, "require_current_validation": True, "artifact_store": str(tmp_path / "fresh")})
+    (recheck,) = rerun["validation_recovery"]
+    (archive,) = rerun["validation_log_archives"]
+    assert (recheck["node_id"], recheck["kind"], recheck["automatic_retry"]) == (entry["node_id"], "revalidate", False)
+    assert archive["node_id"] == recheck["node_id"]
+    assert Path(archive["path"]).read_bytes() == log.read_bytes()
+
+    _run_test_git(git, "-C", str(repository), "add", "tool.py")
+    restored = runtime.resume_after_external_metadata(
+        {
+            **first["lifecycle_input"],
+            "previous_capture": staged,
+            "new_capture": _scope_data(git, repository, "baseline", None, ()),
+            "journal_path": first["journal_path"],
+            "dispatches_path": first["dispatches_path"],
+            "artifact_store": str(tmp_path / "restored"),
+        }
+    )
+    assert restored["current_source_state"] == lifecycle["source_state"]
+    journal = Path(restored["journal_path"])
+    document = {**restored["lifecycle_input"], "current_source_state": restored["current_source_state"]}
+    plan = runtime._graph_plan(document["plan"])
+    events = runtime.read_execution_journal(journal, plan=plan, source_state=tuple(document["source_state"]))[0]
+    ready = runtime.next_ready_nodes(document, journal_events=events, dispatch_set=restored["dispatch_set"])
+    assert ready["ready_node_ids"]
+    assert any("validation-contract-unavailable" in blocker for blocker in ready["blockers"])
+    original = journal.read_bytes()
+    log.write_bytes(b"rotated")
+    held = runtime.next_ready_nodes(document, journal_events=events, dispatch_set=restored["dispatch_set"])
+    assert not held["ready_node_ids"]
+    audit = next(item["node_id"] for item in held["waiting"] if node in item.get("pre_review_validation_blockers", []))
+    with pytest.raises(ValueError, match="pre-review validation has not passed"):
+        runtime.append_journal_event(journal, document, runtime.JournalEventRequest(audit, "in-flight"))
+    assert journal.read_bytes() == original
+
+
 def test_declared_git_input_is_compared_with_the_current_context(tmp_path: Path) -> None:
     lifecycle, entry, capture, git, repository, _metadata = _handoff(tmp_path, dependencies=[{"kind": "head", "reason": "The recipe checks HEAD."}])
     _run_test_git(git, "-C", str(repository), "commit", "--allow-empty", "-m", "New HEAD")

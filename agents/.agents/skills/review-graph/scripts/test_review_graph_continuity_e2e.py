@@ -167,22 +167,38 @@ def _compile_observed(frozen: Path, dispatch_path: Path, journal: Path, entry: d
     )
 
 
-def _reject_stale_compile(frozen: Path, dispatch_path: Path, journal: Path, entry: dict[str, Any]) -> None:
-    """Ordinary compilation must not accept a stale index or consume the worker's output paths."""
+def _reject_stale_compile(frozen: Path, dispatch_path: Path, journal: Path, entry: dict[str, Any], *, selection_drift: bool = False) -> None:
+    """Ordinary compilation must not accept stale inputs or consume the worker's output paths."""
     output = journal.parent / "ordinary.json"
     original = journal.read_bytes()
     with pytest.raises(subprocess.CalledProcessError) as rejected:
         _compile_observed(frozen, dispatch_path, journal, entry, output)
     assert rejected.value.returncode == 2
-    assert b"reconcile-transition" in rejected.value.stderr
+    if selection_drift:
+        assert b"input selection" in rejected.value.stderr
+        assert b"recapture-source" in rejected.value.stderr
+    else:
+        assert b"reconcile-transition" in rejected.value.stderr
     assert journal.read_bytes() == original
     assert not output.exists()
     assert not Path(entry["artifact_path"]).exists()
     assert not Path(entry["metadata_path"]).exists()
 
 
+def _compile_after_restore(frozen: Path, dispatch_path: Path, journal: Path, entry: dict[str, Any], *, selection_drift: bool) -> None:
+    """A restored index permits ordinary acceptance only for a proven selection."""
+    if selection_drift:
+        _reject_stale_compile(frozen, dispatch_path, journal, entry, selection_drift=True)
+        return
+    output = journal.parent / "ordinary.json"
+    _compile_observed(frozen, dispatch_path, journal, entry, output)
+    assert json.loads(output.read_bytes())["journal_event"]["status"] == "accepted"
+
+
 def _observe_staging(entry: dict[str, Any], git: str, repository: Path, case: str) -> bytes:
     """Interleave staging with successive phases of the worker handoff."""
+    if case.startswith("restored-"):
+        case = "restored"
     if case == "branch":
         _run_test_git(git, "-C", str(repository), "switch", "-c", "review-validation")
     elif case not in {"late", "restored", "post-workspace"}:
@@ -449,6 +465,8 @@ def _verify_recovered_boundary(metadata: dict[str, Any], before: dict[str, Any],
         "selection-drift",
         "late",
         "restored",
+        "restored-input-selection",
+        "restored-selection-drift",
         "post-workspace",
         "branch",
         "repeated",
@@ -466,10 +484,11 @@ def _verify_recovered_boundary(metadata: dict[str, Any], before: dict[str, Any],
 )
 def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_path: Path, case: str) -> None:  # noqa: PLR0915 - one real, timed execution.
     exit_code = 37 if case == "failed" else 0
+    execution = case.removeprefix("restored-")
     git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(
         tmp_path,
         early=True,
-        input_selection=case in {"input-selection", "selection-drift"},
+        input_selection=execution in {"input-selection", "selection-drift"},
         custom_capture=case == "custom",
         exit_code=exit_code,
         second_command=case == "prefix",
@@ -488,20 +507,19 @@ def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_pa
     _cli(frozen, "prepare-validation-timing", "--input", entry["worker_payload_contract_path"], "--shell-policy", str(policy))
     launch = json.loads(Path(dispatch["timing_prerequisite"]["manifest_path"]).read_bytes())["launches"][0]
     before = _observe(entry, "before")
-    _run_observed_command(launch, repository, case, exit_code)
+    _run_observed_command(launch, repository, execution, exit_code)
     receipt_path = Path(launch["receipt_path"])
     receipt = receipt_path.read_bytes()
     log = Path(dispatch["validation_unit"]["allowed_artifacts"][0]["path"])
     original = log.read_bytes()
     index = _observe_staging(entry, git, repository, case)
     after = dispatch["validation_observations"]["after"]
-    payload = _timed_payload(entry, case, exit_code, receipt, log)
+    payload = _timed_payload(entry, execution, exit_code, receipt, log)
     _cli(frozen, "publish-worker-payload", "--input", entry["worker_payload_contract_path"], stdin=json.dumps(payload).encode())
-    if case == "restored":
+    if case.startswith("restored"):
         _run_test_git(git, "-C", str(repository), "restore", "--staged", "tool.py")
-        output = tmp_path / "ordinary.json"
-        _compile_observed(frozen, dispatch_path, journal, entry, output)
-        assert json.loads(output.read_bytes())["journal_event"]["status"] == "accepted"
+        _compile_after_restore(frozen, dispatch_path, journal, entry, selection_drift=execution == "selection-drift")
+        assert log.read_bytes() == original
         assert receipt_path.read_bytes() == receipt
         return
     _simulate_interrupted_compile(case, frozen, dispatch_path, journal, entry)

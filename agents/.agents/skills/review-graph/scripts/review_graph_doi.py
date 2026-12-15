@@ -6,7 +6,6 @@ import html
 import re
 import runpy
 import shlex
-from collections import Counter
 from datetime import date
 from difflib import SequenceMatcher
 from functools import cache
@@ -22,7 +21,7 @@ from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, s
 from review_graph_schema import require_schema_definition
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
     from review_graph_plan import ValidationRequirement, ValidationUnit
 
@@ -324,28 +323,42 @@ def _matches_output(path: str, root: Path | None, output: str) -> bool:
     return location is not None and location.resolve() == Path(output)
 
 
-def _redirect_tokens(command: str) -> Iterator[re.Match[str]]:
+_SHELL_PIECE = r"""[^\s'"\\<>|;&()]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]"""
+
+
+def _join_continued_word(word: str) -> str:
+    """Remove escaped newlines in shell words and here-document delimiters."""
+    if "\\\n" not in word:
+        return word
+    # Preserve single-quoted bytes and escaped pairs such as two backslashes.
+    return "".join(part[0] if part[0].startswith("'") else re.sub(r"(\\.)|\\\n", r"\1", part[0]) for part in re.finditer(_SHELL_PIECE, word))
+
+
+def _redirect_tokens(command: str) -> Iterator[tuple[str, bool]]:
     """Scan shell words and operators for preflight diagnostics, never for binding evidence."""
     # Keep quoted or escaped operators in their words. A pipeline's next
     # command owns its own redirects, and 2> and 2>&1 only redirect stderr.
-    word = r"""(?:[^\s'"\\<>|;&]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
-    operator = r"[0-9]*>>?[&|]?|&>>?|[|;&\n]"
-    here = rf"(?<!<)<<(?!<)(?P<strip>-?)[ \t]*(?P<marker>{word})"
+    word = rf"(?:{_SHELL_PIECE})+"
+    operator = r"[0-9]*>>?[&|]?|&>>?|[|;&()\n]"
+    # Consume leading whitespace and continuations before taking a word.
+    # They cannot become the delimiter even when the command is incomplete.
+    here = rf"(?<!<)<<(?!<)(?P<strip>-?)(?:[ \t]|\\\n)*+(?P<marker>{word})"
     # The word branch consumes embedded hashes. Only a new word can start a comment.
-    scanner = re.compile(rf"#[^\n]*|{here}|(?P<operator>{operator})|{word}")
+    scanner = re.compile(rf"#[^\n]*|\\\n|{here}|(?P<operator>{operator})|{word}")
     command += "\n"
     pending: list[tuple[str, bool]] = []
     offset = 0
     while token := scanner.search(command, offset):
         offset = token.end()
-        if token[0].startswith("#"):
+        if token[0].startswith("#") or token[0] == "\\\n":
             continue
         if token["marker"] is not None:
-            (marker,) = shlex.split(token["marker"])
+            (marker,) = shlex.split(_join_continued_word(token["marker"]))
             pending.append((marker, bool(token["strip"])))
             continue
-        yield token
-        if token[0] == "\n" and pending:
+        value = _join_continued_word(token[0])
+        yield value, token["operator"] is not None
+        if value == "\n" and pending:
             # Bodies start after the complete command line, including any
             # redirects following the delimiter. Resume after the last body.
             for marker, strip_tabs in pending:
@@ -357,34 +370,34 @@ def _redirect_tokens(command: str) -> Iterator[re.Match[str]]:
             pending.clear()
 
 
-def _literal_writes(command: str, directory: str) -> Iterator[str]:
+def _literal_writes(command: str, directory: str) -> Iterator[Path]:
     """Identify other literal redirects that can overwrite a planned DOI report."""
     redirect = ""
-    for token in _redirect_tokens(command):
-        if token["operator"] is not None:
-            redirect = token[0] if ">" in token[0] else ""
+    for value, operator in _redirect_tokens(command):
+        if operator:
+            redirect = value if ">" in value else ""
         elif redirect:
-            descriptor = redirect.endswith("&") and (token[0].isdigit() or token[0] == "-")
+            descriptor = redirect.endswith("&") and (value.isdigit() or value == "-")
             redirect = ""
             if not descriptor:
                 try:
-                    (path,) = literal_command_words(token[0])
+                    (path,) = literal_command_words(value)
                 except ValueError:
                     continue  # Expansions are not literal destinations.
-                yield str((Path(directory) / path).resolve())
+                yield (Path(directory) / path).resolve()
 
 
 def _unresolved_output_error(command: str, *, planning: bool = False) -> str | None:
     """Detect unbound stdout for diagnostics only. Never derive an evidence path from this scan."""
     words: list[str] = []
     stdout = operand = False
-    for token in _redirect_tokens(command):
-        if token["operator"] is None:
+    for token, operator in _redirect_tokens(command):
+        if not operator:
             if not operand:
-                words.extend(shlex.split(token[0]))
+                words.extend(shlex.split(token))
             operand = False
-        elif ">" in token[0]:
-            stdout |= token[0].startswith((">", "1>", "&>"))
+        elif ">" in token:
+            stdout |= token.startswith((">", "1>", "&>"))
             operand = True
         else:
             if (stdout or planning) and (checker := _invoked_checker(words)) is not None and "--json" in checker[0]:
@@ -399,9 +412,9 @@ def _unresolved_output_error(command: str, *, planning: bool = False) -> str | N
     return None
 
 
-def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None, *, planned_outputs: set[str] | None = None) -> str | None:
+def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None, *, planned_outputs: set[Path] | None = None) -> str | None:
     """Diagnose a redirected JSON report without inferring evidence from its extension."""
-    if "validate_reference_dois.py" not in command or "--json" not in command:
+    if "validate_reference_dois.py" not in command and "\\\n" not in command:
         return None
     try:
         _command_inputs({"command": command, "working_directory": directory})
@@ -413,7 +426,7 @@ def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root:
     matching = [kind for path, kind in kinds.items() if _matches_output(path, root, output)]
     if matching == ["report"]:
         if planned_outputs is not None:
-            planned_outputs.add(output)
+            planned_outputs.add(Path(output))
         return None
     if len(matching) > 1:
         return f"DOI JSON output {output} matches multiple allowed artifacts. Declare one path with kind: report."
@@ -421,22 +434,31 @@ def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root:
     return f"DOI JSON output {output} has {declaration}. Declare this exact path in allowed_artifacts with kind: report."
 
 
-def doi_output_blockers(unit: ValidationRequirement | ValidationUnit, repository_root: Path) -> list[str]:
-    """Apply the same report contract before initial and late validator execution."""
-    kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
-    destinations: set[str] = set()
-    blockers = [
-        f"{command}: {error}"
-        for command, directory in zip(unit.commands, unit.working_directories, strict=True)
-        if (error := _doi_output_error(command, directory, kinds, repository_root, planned_outputs=destinations)) is not None
-    ]
-    if destinations:
-        writes = Counter(
-            path for command, directory in zip(unit.commands, unit.working_directories, strict=True) for path in _literal_writes(command, directory)
-        )
-        blockers.extend(
-            f"DOI JSON output {path} is shared. Give each check a distinct path with kind: report." for path in sorted(destinations) if writes[path] > 1
-        )
+def doi_output_blockers(units: Mapping[str, ValidationRequirement | ValidationUnit], repository_root: Path) -> dict[str, list[str]]:
+    """Bind each report to one writer across the complete set of validation units."""
+    destinations: set[Path] = set()
+    blockers: dict[str, list[str]] = {}
+    for node, unit in units.items():
+        kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
+        blockers[node] = [
+            f"{command}: {error}"
+            for command, directory in zip(unit.commands, unit.working_directories, strict=True)
+            if (error := _doi_output_error(command, directory, kinds, repository_root, planned_outputs=destinations)) is not None
+        ]
+    if not destinations:
+        return blockers
+    writers: dict[Path, list[str]] = {path: [] for path in sorted(destinations)}
+    for node, unit in units.items():
+        for command, directory in zip(unit.commands, unit.working_directories, strict=True):
+            for path in _literal_writes(command, directory):
+                if path in writers:
+                    writers[path].append(node)
+    for path, nodes in writers.items():
+        if len(nodes) > 1:
+            owners = sorted(set(nodes))
+            message = f"DOI JSON output {path} is shared by {', '.join(owners)}. Give each check a distinct path with kind: report."
+            for node in owners:
+                blockers[node].append(message)
     return blockers
 
 

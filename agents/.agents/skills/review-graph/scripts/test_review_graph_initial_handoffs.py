@@ -31,7 +31,7 @@ from test_support_review_graph import (
     _worker_input_fixture,
 )
 from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload
-from test_support_review_graph_handoffs import _external, _staging_fixture
+from test_support_review_graph_handoffs import _external, _handoff, _staging_fixture
 from test_support_review_graph_lifecycle import _continuation_fixture
 from test_support_review_graph_sessions import _fixture, _invoke
 
@@ -221,6 +221,21 @@ def test_validation_publication_rolls_back_late_staging(
         after_capture.write_text(json.dumps({**capture, "repository_state_fingerprint": "restaged"}))
         assert runtime.main(arguments) == 2
         assert "recapture-source" in capsys.readouterr().err
+
+
+def test_validation_append_rolls_back_a_concurrent_source_edit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    persist = runtime._persist_journal_event
+
+    def edit_after_append(*args: Any, **kwargs: Any) -> None:
+        persist(*args, **kwargs)
+        (tmp_path / "repository" / "tool.py").write_text("value = 42\n")
+
+    monkeypatch.setattr(runtime, "_persist_journal_event", edit_after_append)
+    with pytest.raises(ValueError, match="source changed"):
+        _handoff(tmp_path, dependencies=[])
+    assert not (tmp_path / "execution.jsonl").exists()
+    assert not (tmp_path / "compiled.json").exists()
+    assert (tmp_path / "repository" / "tool.py").read_text() == "value = 42\n"
 
 
 def test_retained_execution_requires_typed_policy_fields(subtests: pytest.Subtests) -> None:
@@ -441,14 +456,14 @@ def test_timing_requires_shell_execute_permission_at_preparation_and_dispatch(tm
     assert all(not Path(launch["receipt_path"]).exists() for launch in manifest["launches"])
 
 
-def _two_launch_fixture(tmp_path: Path, policy: str = "stop-on-failure") -> tuple[dict[str, Any], Path, dict[str, Any], dict[str, Any]]:
+def _two_launch_fixture(tmp_path: Path, policy: str = "stop-on-failure", second_exit: int = 0) -> tuple[dict[str, Any], Path, dict[str, Any], dict[str, Any]]:
     dispatch = {
         "mode": "validation",
         "node_id": "blocked",
         "source_state": ["scope", "worktree", "repository"],
         "skill_path": str(SKILL_ROOT / "review-validator/SKILL.md"),
         "timing_prerequisite": {"manifest_path": str(tmp_path / "timing.json")},
-        "validation_unit": {"commands": ["printf first", "printf second"], "working_directories": [str(tmp_path)] * 2, "dependency_policy": policy},
+        "validation_unit": {"commands": ["printf first", f"exit {second_exit}"], "working_directories": [str(tmp_path)] * 2, "dependency_policy": policy},
     }
     shell = tmp_path / "approved-shell"
     shell.symlink_to("/bin/sh")
@@ -459,18 +474,25 @@ def _two_launch_fixture(tmp_path: Path, policy: str = "stop-on-failure") -> tupl
     return dispatch, shell, first, second
 
 
-@pytest.mark.parametrize("policy", ["stop-on-failure", "continue-independent"])
-def test_launch_failure_allows_only_independent_work_to_continue(tmp_path: Path, policy: str) -> None:
-    dispatch, shell, first, second = _two_launch_fixture(tmp_path, policy)
+@pytest.mark.parametrize(("policy", "exit_code"), [("stop-on-failure", 0), ("continue-independent", 0), ("continue-independent", 1)])
+def test_launch_failure_allows_only_independent_work_to_continue(tmp_path: Path, policy: str, exit_code: int) -> None:
+    dispatch, shell, first, second = _two_launch_fixture(tmp_path, policy, exit_code)
     shell.unlink()
     attempt = subprocess.run(first["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
     assert attempt.returncode == 2
     shell.symlink_to("/bin/sh")
-    subprocess.run(second["execute_command"], check=True, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
+    measured = subprocess.run(second["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
+    assert measured.returncode == exit_code
     elapsed = json.loads(Path(second["receipt_path"]).read_bytes().splitlines()[-1])["elapsed_seconds"]
     rows = [
         {"command": first["command"], "working_directory": str(tmp_path), "result": "blocked", "exit_code": None, "elapsed": None},
-        {"command": second["command"], "working_directory": str(tmp_path), "result": "passed", "exit_code": 0, "elapsed": elapsed},
+        {
+            "command": second["command"],
+            "working_directory": str(tmp_path),
+            "result": "failed" if exit_code else "passed",
+            "exit_code": exit_code,
+            "elapsed": elapsed,
+        },
     ]
     if policy == "stop-on-failure":
         with pytest.raises(ValueError, match="earlier launch failure"):
@@ -478,9 +500,13 @@ def test_launch_failure_allows_only_independent_work_to_continue(tmp_path: Path,
         return
     with pytest.raises(ValueError, match="dispatch order"):
         completed_timing(dispatch, rows[1:], blocked=True)
-    timing = completed_timing(dispatch, rows, blocked=True)
+    timing = completed_timing(dispatch, rows, blocked=exit_code == 0)
     assert [item["path"] for item in timing["receipts"]] == [first["receipt_path"], second["receipt_path"]]
     assert "launch_blocked" not in timing
+    if exit_code:
+        Path(first["receipt_path"]).unlink()
+        with pytest.raises(ValueError, match="missing timing receipt"):
+            completed_timing(dispatch, rows)
 
 
 def test_blocked_prefix_cannot_hide_started_commands(tmp_path: Path) -> None:

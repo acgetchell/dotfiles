@@ -49,7 +49,8 @@ conservative dependency categories. Additional HEAD/index/history dependencies
 apply to the whole unit without a `command`; this cannot weaken a repository
 contract. Do not classify a command as enumeration merely because it invokes Git.
 
-For an in-flight validation recovered across staging, each selecting command
+When staging interrupts a validation, including when the original index is
+restored before ordinary compilation, each selecting command
 must record the NUL-delimited paths it actually consumed in a separate, fresh
 regular log listed in its `artifact_paths`. The archived list must match both
 captures. A missing, shared, unchanged or mismatched log requires revalidation.

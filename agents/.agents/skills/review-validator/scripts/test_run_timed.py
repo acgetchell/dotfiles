@@ -231,7 +231,12 @@ while not Path('release').exists():
             assert finish["exit_code"] == 0
         finally:
             (timing.root / "release").touch()
-            process.wait(timeout=5)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signal return codes")

@@ -222,15 +222,17 @@ def verify_timing_receipts(dispatch: dict[str, Any], executions: list[dict[str, 
         if execution is not None and (execution["command"], execution["working_directory"]) != (launch["command"], launch["working_directory"]):
             msg = "validation timing requires the original command and directory in dispatch order"
             raise ValueError(msg)
-        if blocked and execution is not None and execution["result"] == "blocked" and execution["exit_code"] is None and execution["elapsed"] is None:
-            # A receipt must prove a failed spawn. Without one, only a
-            # matching coordinator denial can establish a prelaunch block.
-            execution = None
-        if execution is None or execution["result"] == "not-run":
+        # An independent command can fail after a spawn failure. The
+        # aggregate result does not determine whether this row started.
+        failed_spawn = execution is not None and execution["result"] == "blocked" and execution["exit_code"] is None and execution["elapsed"] is None
+        if execution is None or execution["result"] == "not-run" or failed_spawn:
             if not path.exists(follow_symlinks=False):
+                if failed_spawn and not blocked:
+                    msg = "missing timing receipt for a blocked command in a completed validation"
+                    raise ValueError(msg)
                 stopped = True
                 continue
-            if not blocked:
+            if not blocked and not failed_spawn:
                 msg = "an unattempted command cannot have a timing receipt"
                 raise ValueError(msg)
             # A not-run row can describe a failed spawn, never a started process.
