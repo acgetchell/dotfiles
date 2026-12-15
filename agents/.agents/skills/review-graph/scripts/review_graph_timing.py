@@ -38,11 +38,8 @@ def timing_documents(dispatch: dict[str, Any], policy: object) -> tuple[dict[Pat
     return _timing_documents(dispatch, policy, fresh=True)
 
 
-def _timing_documents(dispatch: dict[str, Any], policy: object, *, fresh: bool) -> tuple[dict[Path, bytes], dict[str, Any]]:
-    """Derive identical paths and bytes for initial preparation and completed attempt verification."""
-    if dispatch.get("mode") != "validation":
-        msg = "timing preparation requires a validator dispatch"
-        raise ValueError(msg)
+def timing_shell(policy: object, *, fresh: bool) -> list[str]:
+    """Check the shell policy shape even when loading a historical execution."""
     if not isinstance(policy, dict) or set(policy) != {"shell_argv"}:
         msg = "timing policy requires only shell_argv, explicitly chosen by the operator"
         raise ValueError(msg)
@@ -54,6 +51,15 @@ def _timing_documents(dispatch: dict[str, Any], policy: object, *, fresh: bool) 
     if not executable.is_absolute() or (fresh and (not executable.is_file() or not os.access(executable, os.X_OK))):
         msg = "shell_argv must start with the absolute path of an executable shell"
         raise ValueError(msg)
+    return list(shell)
+
+
+def _timing_documents(dispatch: dict[str, Any], policy: object, *, fresh: bool) -> tuple[dict[Path, bytes], dict[str, Any]]:
+    """Derive identical paths and bytes for initial preparation and completed attempt verification."""
+    if dispatch.get("mode") != "validation":
+        msg = "timing preparation requires a validator dispatch"
+        raise ValueError(msg)
+    shell = timing_shell(policy, fresh=fresh)
     manifest_path = Path(dispatch["timing_prerequisite"]["manifest_path"])
     unit = dispatch["validation_unit"]
     writes: dict[Path, bytes] = {}
@@ -161,7 +167,32 @@ def _verify_attempt(raw: bytes, argv: list[str], directory: str, execution: dict
         raise ValueError(msg)
 
 
-def completed_timing(dispatch: dict[str, Any], executions: list[dict[str, Any]], *, blocked: bool = False) -> dict[str, Any]:
+def _timing_result(manifest: dict[str, Any], receipts: list[dict[str, str]], denial: dict[str, Any] | None, *, blocked_before_start: bool) -> dict[str, Any]:
+    """Only a failed spawn or a matching coordinator denial can establish that no command started."""
+    result = {"manifest": manifest, "receipts": receipts}
+    if blocked_before_start and not receipts:
+        launch = manifest["launches"][0]
+        if (
+            denial is None
+            or denial.get("node_id") != manifest["node_id"]
+            or denial.get("command_started") is not False
+            or denial.get("receipt_path") != launch["receipt_path"]
+            or denial.get("launch_digest") != launch["launch"]["digest"]
+        ):
+            msg = "missing timing receipt requires a coordinator denial bound to this exact launch"
+            raise ValueError(msg)
+        result["prelaunch_denial"] = denial
+    elif denial is not None:
+        msg = "a prelaunch denial cannot replace an observed timing receipt"
+        raise ValueError(msg)
+    if blocked_before_start:
+        result["launch_blocked"] = True
+    return result
+
+
+def completed_timing(
+    dispatch: dict[str, Any], executions: list[dict[str, Any]], *, blocked: bool = False, prelaunch_denial: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Bind a completed attempt to the original shell, argv, directory, exit and elapsed time."""
     path = Path(dispatch["timing_prerequisite"]["manifest_path"])
     manifest = parse_json_object(_timing_bytes(path))
@@ -202,7 +233,7 @@ def completed_timing(dispatch: dict[str, Any], executions: list[dict[str, Any]],
         receipts.append({"path": launch["receipt_path"], "digest": digest_bytes(raw), "jsonl": raw.decode("utf-8")})
         stopped = execution is None
         command_started |= execution is not None
-    return {"manifest": expected, "receipts": receipts, **({"launch_blocked": True} if blocked and not command_started else {})}
+    return _timing_result(expected, receipts, prelaunch_denial, blocked_before_start=blocked and not command_started)
 
 
 def timing_blocker(dispatch: dict[str, Any]) -> dict[str, Any] | None:

@@ -134,6 +134,9 @@ def test_validation_log_stream_verifies_every_chunk_before_publication(tmp_path:
         runtime._publish_log_stream(stream, archive, digest)
     assert archive.read_bytes() == payload
     assert runtime._archived_log_digest(archive) == digest
+    with log.open("rb") as stream:
+        runtime._publish_log_stream(stream, archive, digest)
+        assert stream.tell() == 0
 
 
 @pytest.mark.parametrize("during_append", [False, True])
@@ -217,7 +220,17 @@ def test_validation_publication_rolls_back_late_staging(
         assert "recapture-source" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("change", ["index", "parent journal", "external edit"])
+def test_retained_execution_requires_typed_policy_fields(subtests: pytest.Subtests) -> None:
+    boundary = {"workspaces": {"before": {}, "after": {}}, "captures": {}}
+    timing = {"receipts": [], "manifest": {"policy": {"shell_argv": ["/bin/sh", "-c"]}}}
+    for name in ("launch_blocked", "selection_verified"):
+        with subtests.test(name=name), pytest.raises(TypeError, match=name):
+            runtime._retained_execution({**boundary, "timing": {**timing, name: "true"}})
+    with pytest.raises(ValueError, match="shell_argv"):
+        runtime._retained_execution({**boundary, "timing": {**timing, "manifest": {"policy": {"shell_argv": []}}}})
+
+
+@pytest.mark.parametrize("change", ["index", "parent journal", "external edit", "unstaged"])
 def test_resume_checks_for_changes_after_archival_even_without_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     if change == "external edit":
         request, _validator, repository, entries = _external(tmp_path)
@@ -236,16 +249,27 @@ def test_resume_checks_for_changes_after_archival_even_without_logs(tmp_path: Pa
             runtime.append_journal_event(journal, request, runtime.JournalEventRequest(audit["node_id"], "invalidated", reason="Review invalidated."))
         return result
 
-    monkeypatch.setattr(runtime, "_archive_metadata_validation_logs", change_after_archive)
+    publish = runtime._write_metadata_journal
+
+    def edit_during_publication(*args: Any, **kwargs: Any) -> None:
+        (repository / "tool.py").write_text("value = 42\n")
+        publish(*args, **kwargs)
+
+    if change == "unstaged":
+        monkeypatch.setattr(runtime, "_write_metadata_journal", edit_during_publication)
+    else:
+        monkeypatch.setattr(runtime, "_archive_metadata_validation_logs", change_after_archive)
     resume = runtime.resume_after_external_source if change == "external edit" else runtime.resume_after_external_metadata
-    with pytest.raises(ValueError, match="index changed" if change == "index" else "parent journal changed"):
+    message = {"index": "index changed", "unstaged": "source changed"}.get(change, "parent journal changed")
+    with pytest.raises(ValueError, match=message):
         resume(request)
     assert not (Path(request["artifact_store"]) / "execution.jsonl").exists()
-    if change == "index":
+    if change in {"index", "unstaged"}:
         assert journal.read_bytes() == original
-        assert not (Path(request["artifact_store"]) / "dispatches.json").exists()
     else:
         assert json.loads(journal.read_bytes().splitlines()[-1])["status"] == "invalidated"
+    if change == "index":
+        assert not (Path(request["artifact_store"]) / "dispatches.json").exists()
 
 
 def test_interrupted_workspace_publication_allows_a_changed_retry_until_the_snapshot_exists(tmp_path: Path) -> None:

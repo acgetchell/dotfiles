@@ -180,7 +180,8 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
         view["instructions"] += (
             " Apply executor permissions; report blocked if unavailable. Omit artifacts (runtime owns snapshots/digests). "
             "Before execution, run validation_observations.before.capture_command then its workspace_command. "
-            "Read the prepared timing manifest. Execute its exact launches in the dispatched environment, retain receipts and copy elapsed_seconds exactly. "
+            "Read the prepared timing manifest. Execute its exact launches in the dispatched environment and retain receipts. "
+            "Copy elapsed_seconds exactly for started commands only. For launch-failed, omit the unstarted row or set exit_code and elapsed to null. "
             "An existing receipt is an execution attempt: recover it without rerunning. "
             "After execution, run validation_observations.after.capture_command then its workspace_command before publishing. "
             "For reconcile-transition or recapture-source, publish once and return the action to the coordinator without rerunning the check. "

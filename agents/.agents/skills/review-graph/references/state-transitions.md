@@ -190,9 +190,9 @@ failure and remedy. Record that decision only after approval.
   `failure_kind` to `tool-probe-timeout`. The authorization field records
   the user's decision. It grants no execution permissions.
 - Set `permission_change` to `none` and keep the existing `executor_permissions`.
-  Use `remedy` of `reduce-host-contention` after competing work stops, or
-  `extend-probe-deadline` only when the tool supports a finite environment
-  override. Describe the specific change in `environment` and its rationale
+  Use `reduce-host-contention` as the remedy once competing work has stopped.
+  The timer inherits its environment and cannot apply a probe deadline override
+  from the request. Describe the specific change in `environment` and its rationale
   in `reason`. Preserve the command, directory, toolchain, target and source.
 - Supply the original `failure_evidence` files. Copy the complete version
   probe diagnostic from the approved log and execution evidence, including
@@ -477,13 +477,17 @@ consumed.
 
 ### Staging At The End Of A Timed Validation
 
-Leave the validator in flight. The dispatched after capture retries an index
-race once. If the index keeps moving, wait for a stable index and repeat only
+Leave the validator in flight. Only a framework after capture with a receipt
+and a non-staged scope retries an index race once. Staged-only and custom
+captures have no automatic retry. Wait for a stable index and repeat only
 the failed observation. Keep successful captures at their original paths.
 Run the bound after workspace command even when staging changed the index.
 It records the actual observed state and archives declared logs. A
 `reconcile-transition` action tells the worker to finish publishing the exact
 payload and hand both observations to the coordinator.
+If both captures match the dispatch and the original index has since been
+restored, use ordinary compilation with the sealed observations. The compiler
+checks the live source again under the journal lock before accepting the result.
 
 For a staged-only review the index is itself the target. If it changes, keep
 the execution evidence and follow `recapture-source`. Recapture the staged
@@ -521,8 +525,16 @@ unproven. Audits can still request new validation through
 `reconcile-validation-requirements`. A `revalidate` action keeps the gate closed. Use the replacement
 dispatch and retain `validation_log_archives` before reusing any log path.
 If launch was blocked before any command started, preserve the blocker and
-follow `recover-validation-launch` with an explicit remedy. Keep any timer
-receipt proving the shell failed to start. If earlier commands completed,
+follow `recover-validation-launch` with an explicit remedy. Keep the timer
+receipt proving the shell failed to start. A missing receipt alone proves
+nothing. If the executor denied the first launch before the timer ran, the
+coordinator can supply `prelaunch_denials` on a staging request. Omit this
+field for a Git-context change. For each
+independently observed denial, include `node_id`, `command_started: false`,
+the first launch's `receipt_path` and `launch.digest` as `launch_digest`, and
+the exact executor `diagnostic` recorded in the worker's limitations. Without
+that evidence, retain the attempt and obtain the missing receipt.
+If earlier commands completed,
 report that exact prefix as blocked and retain its receipts for revalidation.
 No action reruns the command automatically. The original journal remains
 unchanged. If publication of the continuation receipt was interrupted, repeat

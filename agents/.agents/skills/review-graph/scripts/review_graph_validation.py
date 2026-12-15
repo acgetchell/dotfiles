@@ -489,6 +489,7 @@ class RetainedExecution:
     shell: str
     after_workspace_json: str
     launch_blocked: bool
+    selection_verified: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -567,6 +568,12 @@ class VerifiedValidationRecord:
     def _staging_blockers(self) -> list[dict[str, str]]:
         """Never infer execution against the final index from a later observation of it."""
         fingerprints = self.evidence.fingerprints
+        if (
+            self.retained
+            and not self.retained.selection_verified
+            and any(item.kind == GitDependencyKind.INPUT_SELECTION for item in self.record.git_dependencies or ())
+        ):
+            return [{"reason_code": "validation-selection-changed", "reason": "Execution did not prove the captured tracked/nonignored membership."}]
         if fingerprints.before == fingerprints.after:
             return []
         if not fingerprints.metadata_transitions or self.record.status != ValidationStatus.PASSED:

@@ -501,6 +501,13 @@ def _git_blob_line_bounds(
     return {path: bounds[object_id] if mode in {b"100644", b"100755"} else 0 for path, (mode, object_id) in selected.items()}
 
 
+def _missing_line_identity(git: str, repo: Path, staged_index: bytes | None, relative: str) -> RuntimeError:
+    """A newly staged path can be absent from both the retained index and HEAD."""
+    if staged_index is not None:
+        _verify_index(staged_index, _run_git(git, repo, ("ls-files", "--stage", "-z")))
+    return RuntimeError(f"captured path has no current or base-side source identity: {relative}")
+
+
 @timed_phase("line_bounds")
 def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immutable base independently determine staged line bounds.
     *, git: str, repo: Path, mode: str, revisions: Sequence[str], paths: Sequence[str], staged_index: bytes | None, scope_identities: Mapping[str, str]
@@ -535,8 +542,7 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
         if current is not None:
             candidates.append(current)
         if not candidates:
-            message = f"captured path has no current or base-side source identity: {relative}"
-            raise RuntimeError(message)
+            raise _missing_line_identity(git, repo, staged_index, relative)
         bounds[relative] = max(candidates)
     return bounds, sorted(python_examples)
 

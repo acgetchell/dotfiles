@@ -103,6 +103,11 @@ def publish_bytes_once(path: Path, content: bytes | Callable[[BinaryIO], None], 
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
+        # Streamed log archives can be large. Let the caller verify an existing
+        # archive under the same lock without allocating another temporary copy.
+        if callable(content) and before_link is None and path.exists(follow_symlinks=False):
+            yield False
+            return
         descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         temporary = Path(name)
         created = False

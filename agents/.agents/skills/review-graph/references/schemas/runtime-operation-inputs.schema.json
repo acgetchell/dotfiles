@@ -646,7 +646,7 @@
             "const": "none"
           },
           "remedy": {
-            "enum": ["reduce-host-contention", "extend-probe-deadline"]
+            "const": "reduce-host-contention"
           }
         }
       },
@@ -759,6 +759,8 @@
     "resume-after-external-metadata": {
       "type": "object",
       "additionalProperties": false,
+      "if": {"required": ["git_context_authorization"]},
+      "then": {"properties": {"prelaunch_denials": {"const": []}}},
       "required": [
         "artifact_store",
         "dispatches_path",
@@ -802,6 +804,21 @@
         "git_context_authorization": {
           "type": "string",
           "minLength": 1
+        },
+        "prelaunch_denials": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["node_id", "receipt_path", "launch_digest", "command_started", "diagnostic"],
+            "properties": {
+              "node_id": {"type": "string", "minLength": 1},
+              "receipt_path": {"type": "string", "minLength": 1},
+              "launch_digest": {"type": "string", "minLength": 1},
+              "command_started": {"const": false},
+              "diagnostic": {"type": "string", "minLength": 1}
+            }
+          }
         }
       }
     },

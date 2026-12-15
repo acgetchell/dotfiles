@@ -10,9 +10,12 @@ from argparse import Namespace
 from pathlib import Path
 from typing import IO, Any
 
+from review_graph_integrity import digest_json
 from review_graph_plan import plan_from_document
 from review_graph_runtime import (
     JournalEventRequest,
+    _publish_workspace_observation,
+    _snapshot_validation_logs,
     append_journal_event,
     capture_workspace_snapshot,
     compile_review,
@@ -157,7 +160,14 @@ DENIAL = "PermissionError: [Errno 1] Operation not permitted"
 
 
 def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault through execution and evidence compilation.
-    lifecycle: dict[str, Any], args: Namespace, entry: dict[str, Any], directory: Path, *, permitted: bool, diagnostic: str = DENIAL
+    lifecycle: dict[str, Any],
+    args: Namespace,
+    entry: dict[str, Any],
+    directory: Path,
+    *,
+    permitted: bool,
+    diagnostic: str = DENIAL,
+    restored_index: bool = False,
 ) -> dict[str, str]:
     """Run a deterministic executor fault model, then use the real compiler gates."""
     directory.mkdir()
@@ -227,7 +237,17 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
     for phase, snapshot in (("before", before), ("after", after)):
         if lifecycle.get("external_metadata_transitions"):
             snapshot["observed_source_state"] = lifecycle["current_source_state"]
-        (directory / f"workspace-{phase}.json").write_text(json.dumps(snapshot))
+        workspace = directory / f"workspace-{phase}.json"
+        if restored_index:
+            # Preserve the sealed late-staging action even though the original index is now live.
+            snapshot.update(capture_digest=digest_json(json.loads(args.current_capture.read_bytes())), observed_source_state=lifecycle["source_state"])
+            if phase == "after":
+                output = Path(entry["dispatch"]["validation_observations"][phase]["workspace_path"])
+                snapshot["validation_log_archives"] = _snapshot_validation_logs(entry["dispatch"], snapshot, output)
+                snapshot["next_action"] = {"kind": "reconcile-transition", "operation": "resume-after-external-metadata", "automatic_retry": False}
+            _publish_workspace_observation(workspace, json.dumps(snapshot).encode())
+        else:
+            workspace.write_text(json.dumps(snapshot))
     lifecycle_path = directory / "lifecycle.json"
     lifecycle_path.write_text(json.dumps(lifecycle))
     assert (

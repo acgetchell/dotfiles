@@ -49,6 +49,12 @@ conservative dependency categories. Additional HEAD/index/history dependencies
 apply to the whole unit without a `command`; this cannot weaken a repository
 contract. Do not classify a command as enumeration merely because it invokes Git.
 
+For an in-flight validation recovered across staging, each selecting command
+must record the NUL-delimited paths it actually consumed in a separate, fresh
+regular log listed in its `artifact_paths`. The archived list must match both
+captures. A missing, shared, unchanged or mismatched log requires revalidation.
+Do not reconstruct the list by running Git again after the check.
+
 Unchanged membership and complete source identities can preserve a historical
 passed early scheduling gate when no repository registry exists. That admission
 remains `historical-source-pass`, with formal reuse unproven; it is not certified

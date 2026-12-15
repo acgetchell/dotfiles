@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from review_graph_bootstrap import bootstrap_document
 from review_graph_executor import executor_permissions
 from review_graph_plan import plan_from_document
 from review_graph_runtime import (
@@ -30,7 +31,7 @@ from review_graph_runtime import (
     report_delivery,
 )
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _prepare_all_fixture_timing, _sparse_plan_document
-from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
+from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry
 from test_support_review_graph_recovery import DENIAL, _compile_aggregate, _recovery_fixture
 
 TAPLO_PANIC = "thread 'main' panicked at /build/registry/system-configuration-0.5.1/src/dynamic_store.rs:154:9:\nAttempted to create a NULL object."
@@ -69,7 +70,13 @@ def _fixture(
         'if os.environ["FIXTURE_SOCKET_ACCESS"] != "permitted":\n'
         f'    {fault}\nprint("build completed")\n'
     )
-    planning = _sparse_plan_document()
+    if diagnostic == PROBE_TIMEOUT:
+        _, repository, template, capture = _baseline_planning_inputs(tmp_path)
+        planning = bootstrap_document(capture, template)
+    else:
+        repository = SKILL_ROOT.parents[2]
+        planning = _sparse_plan_document()
+        capture = {"scope_fingerprint": "scope", "captured_worktree_fingerprint": "worktree", "repository_state_fingerprint": "repository"}
     original = planning["validation_requirements"][0]
     planning["validation_requirements"].append(
         {
@@ -84,26 +91,26 @@ def _fixture(
         }
     )
     planning["pre_review_validation_requirement_ids"] = [original["requirement_id"], "aggregate"]
-    plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
-    lifecycle = {"plan": _json_plan(plan), "source_state": ["scope", "worktree", "repository"]}
+    plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
+    lifecycle = {"plan": _json_plan(plan), "source_state": original["source_state"]}
     dispatches = materialize_dispatches(
         {
             **lifecycle,
             "artifact_store": str(tmp_path / "initial"),
             "authorization": "review-only",
-            "repository_root": str(SKILL_ROOT.parents[2]),
+            "repository_root": str(repository),
             "state_verification_command": "capture_scope.py --mode baseline",
         }
     )
     args = Namespace(journal=tmp_path / "journal.jsonl", dispatches=tmp_path / "dispatches.json", current_capture=tmp_path / "capture.json")
     args.dispatches.write_text(json.dumps(dispatches))
-    args.current_capture.write_text(
-        json.dumps({"scope_fingerprint": "scope", "captured_worktree_fingerprint": "worktree", "repository_state_fingerprint": "repository"})
-    )
+    args.current_capture.write_text(json.dumps(capture))
     successful = _ready(lifecycle, args)["ready_dispatches"][0]
     _compile_repair_fixture_entry(successful, lifecycle, args.journal)
     failed = _ready(lifecycle, args)["ready_dispatches"][0]
-    failure = _compile_aggregate(lifecycle, args, failed, tmp_path / "first-execution", permitted=False, diagnostic=diagnostic)
+    failure = _compile_aggregate(
+        lifecycle, args, failed, tmp_path / "first-execution", permitted=False, diagnostic=diagnostic, restored_index=diagnostic == PROBE_TIMEOUT
+    )
     request = {
         **lifecycle,
         "artifact_store": str(tmp_path / "recovery"),
@@ -122,8 +129,14 @@ def _fixture(
 
 def _probe_fixture(tmp_path: Path, diagnostic: str = PROBE_TIMEOUT) -> tuple[dict[str, Any], Namespace, dict[str, Any], dict[str, Any]]:
     """A real failed aggregate with two completed checks and a deterministic probe diagnostic."""
-    artifacts = [{"path": str(tmp_path / name), "kind": "log", "repository_status": "outside-repository"} for name in ("ci.log", "probe.log")]
-    request, args, failed, successful = _fixture(tmp_path, diagnostic=diagnostic, unit_overrides={"allowed_artifacts": artifacts})
+    isolation = tmp_path / "validator"
+    isolation.mkdir()
+    artifacts = [{"path": str(isolation / name), "kind": "log", "repository_status": "outside-repository"} for name in ("ci.log", "probe.log")]
+    request, args, failed, successful = _fixture(
+        tmp_path,
+        diagnostic=diagnostic,
+        unit_overrides={"allowed_artifacts": artifacts, "isolation_root": str(isolation), "working_directories": [str(isolation)]},
+    )
     request.update(
         failure_kind="tool-probe-timeout",
         retry_authorized=True,
@@ -283,6 +296,21 @@ def _assert_retained_continuation(result: dict[str, Any], conflict: Path, reques
     assert child.journal.read_bytes() == advanced
 
 
+def _assert_live_probe_source(request: dict[str, Any], args: Namespace, control: Path, marker: Path | None = None) -> None:
+    """A tracked edit must neither reserve a new retry nor hide an existing one."""
+    expected = [] if marker is None else [marker]
+    assert list(control.glob("probe-*.json")) == expected
+    source = Path(json.loads(args.current_capture.read_bytes())["repository_root"]) / "tool.py"
+    original = source.read_bytes()
+    source.write_bytes(b"value = 42\n")
+    with pytest.raises(ValueError, match="source changed") as stale:
+        recover_validation_execution(request, args)
+    assert list(control.glob("probe-*.json")) == expected
+    if marker is not None:
+        assert str(marker) in str(stale.value)
+    source.write_bytes(original)
+
+
 def test_probe_retry_requires_authorization_and_cannot_fork_or_substitute_work(
     tmp_path: Path, subtests: pytest.Subtests, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -290,6 +318,7 @@ def test_probe_retry_requires_authorization_and_cannot_fork_or_substitute_work(
     for changes, message in (
         ({"retry_authorized": False}, "retry_authorized"),
         ({"remedy": "try again"}, "remedy"),
+        ({"remedy": "extend-probe-deadline"}, "remedy"),
         ({"executor_permissions": "require_escalated"}, "executor permissions"),
         ({"environment": failed["dispatch"]["validation_unit"]["environment"]}, "changed environment"),
         ({"commands": ["pytest -k semgrep"]}, "commands"),
@@ -303,7 +332,7 @@ def test_probe_retry_requires_authorization_and_cannot_fork_or_substitute_work(
     changed.write_text(json.dumps({**json.loads(args.current_capture.read_bytes()), "captured_worktree_fingerprint": "different"}))
     with pytest.raises(ValueError, match="unchanged source"):
         recover_validation_execution(request, Namespace(**{**vars(args), "current_capture": changed}))
-    extra_log = tmp_path / "probe.log"
+    extra_log = tmp_path / "validator/probe.log"
     extra_log.write_bytes(b"new workspace state")
     with pytest.raises(ValueError, match="post-execution workspace"):
         recover_validation_execution(request, args)
@@ -325,10 +354,10 @@ def test_probe_retry_requires_authorization_and_cannot_fork_or_substitute_work(
         with pytest.raises(OSError, match="interrupted history publication"):
             recover_validation_execution(request, args)
     control = Path(request["plan"]["review_lifecycle"]["run_control"]["identity"]["path"]).parent
-    assert not list(control.glob("probe-*.json"))
+    _assert_live_probe_source(request, args, control)
     recovered = recover_validation_execution(request, args)
-    (marker,) = control.glob("probe-*.json")
-    assert marker == Path(recovered["continuation_path"])
+    marker = Path(recovered["continuation_path"])
+    _assert_live_probe_source(request, args, control, marker)
     assert recover_validation_execution(request, args) == recovered
     _assert_retained_continuation(recovered, tmp_path / "result.json", request, args)
     lifecycle, _retry_args = _continuation(recovered)
@@ -356,6 +385,9 @@ def test_probe_diagnostic_requires_an_attributed_version_deadline_and_no_indepen
     (unit,) = plan.coalesced_validation_units
     direct = "command timed out after 2.5 seconds: /tools/ruff --version"
     _verify_probe_timeout(direct, direct.encode(), unit)
+    spaced = PROBE_TIMEOUT.replace("fixture tools", "build - retry")
+    _verify_probe_timeout(spaced, spaced.encode(), unit)
+    _verify_probe_timeout(direct, f"2 checks passed\n{direct}\nerror: recipe `ci` failed on line 10 with exit code 1\n".encode(), unit)
     for failure in (
         "failed to compile an independent target",
         "AssertionError: independent violation",
@@ -372,6 +404,7 @@ def test_probe_diagnostic_requires_an_attributed_version_deadline_and_no_indepen
         (PROBE_TIMEOUT.replace("--version", "scan"), "timed-out version command"),
         (direct.replace("ruff", "unknown"), "identified executable"),
         (direct.replace("ruff", "ruff check"), "identified executable"),
+        (direct.replace("/tools", "/tools --extra"), "identified executable"),
     ):
         with subtests.test(diagnostic=diagnostic), pytest.raises(ValueError, match=message):
             _verify_probe_timeout(diagnostic, diagnostic.encode(), unit)
