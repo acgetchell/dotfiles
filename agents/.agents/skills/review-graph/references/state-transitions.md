@@ -175,6 +175,51 @@ satisfies the active requirement without erasing that history. Follow the
 returned continuation paths together. Never alter source or Git metadata to
 unlock a retry, and never delete failure evidence to manufacture a clean result.
 
+### Authorized retry after a tool probe timeout
+
+When a started aggregate such as `just ci` fails during tool startup, keep
+the failed result. A focused pass can help diagnose the failure. Only the
+complete original command can satisfy the gate.
+
+Use `recover-validation-execution` with the same CLI files and
+[request fields](runtime-operation-examples-v1.json#/recover-validation-execution)
+as above. Ask the user to authorize **one full retry** for the identified
+failure and remedy. Record that decision only after approval.
+
+- Set `checks_started` and `retry_authorized` to `true` and
+  `failure_kind` to `tool-probe-timeout`. The authorization field records
+  the user's decision. It grants no execution permissions.
+- Set `permission_change` to `none` and keep the existing `executor_permissions`.
+  Use `remedy` of `reduce-host-contention` after competing work stops, or
+  `extend-probe-deadline` only when the tool supports a finite environment
+  override. Describe the specific change in `environment` and its rationale
+  in `reason`. Preserve the command, directory, toolchain, target and source.
+- Supply the original `failure_evidence` files. Copy the complete version
+  probe diagnostic from the approved log and execution evidence, including
+  its positive deadline. For example, the locked Semgrep check can report
+  `command timed out after 30 seconds: /path/to/semgrep --disable-version-check --version`.
+  A plain `--version` probe must name a tool in the planned toolchain.
+  Supply a standalone diagnostic or the single pytest failure from the
+  Semgrep fixture CLI exit check with its captured diagnostic and summary.
+  A test deadline, scanner timeout, unrelated assertion, mixed failures or
+  unverified claim cannot open this path.
+
+The failed unit must be accepted, all workers must be idle, and the current
+workspace must still match the post-execution snapshot. Once the history and
+child inputs are durable, the continuation manifest in the shared run-control
+directory binds the failed attempt and its history across journal copies.
+Use the returned `continuation_path`.
+Reuse the identical request after an interrupted publication. If the live log
+rotated, follow the reported path to inspect the existing continuation and
+its preserved evidence. Changed inputs cannot authorize a new retry. Never
+fork the old journal. Other successful validators stay accepted.
+Follow the returned continuation. Only a passing replacement opens the early
+gate. A second failure stays blocked and exhausts the shared recovery allowance.
+Read `execution_recovery` on the validation row in `report-delivery` for both
+statuses and evidence IDs.
+
+### Continuing review after validation
+
 Run `reconcile-handoffs` before expansion. Selected, exactly reused, or user-excluded
 catalog entries resolve handoffs; only `new_routing_triggers` expand routing.
 Final proof classification uses typed catalog mappings reparsed from accepted
@@ -429,6 +474,63 @@ complete path identities (including types/modes), applicable instructions, HEAD,
 and comparison base unchanged. Only branch name and index metadata may differ;
 changes to staged scope or source require replanning. No Git command changes the index and no repair epoch is
 consumed.
+
+### Staging At The End Of A Timed Validation
+
+Leave the validator in flight. The dispatched after capture retries an index
+race once. If the index keeps moving, wait for a stable index and repeat only
+the failed observation. Keep successful captures at their original paths.
+Run the bound after workspace command even when staging changed the index.
+It records the actual observed state and archives declared logs. A
+`reconcile-transition` action tells the worker to finish publishing the exact
+payload and hand both observations to the coordinator.
+
+For a staged-only review the index is itself the target. If it changes, keep
+the execution evidence and follow `recapture-source`. Recapture the staged
+scope and replan before validating again. Metadata recovery cannot carry a
+result across that change.
+
+Keep the companion `.sha256` file with each workspace snapshot. Recovery checks
+the original bytes before accepting report or log identities. Log directories
+retain full file contents even below build and cache directories. The ordinary
+compiler binds the same archives so later staging can use them after rotation.
+It checks the index around journal publication and rolls back on observed drift.
+
+Older snapshots may bind only directory metadata for build trees inside logs
+or normalize the spelling of a symlink target.
+When that identity still matches, the archive retains the original digest
+and records the current full tree as `observed_digest`. Treat
+`original_content: unproven` as a requirement to revalidate. The archive
+preserves what was available before the rerun and cannot prove earlier bytes.
+
+Use `resume-after-external-metadata` with the original lifecycle and journal.
+Supply the dispatched before capture as `previous_capture` and a fresh stable
+capture as `new_capture`. The latter can differ from the worker's after
+capture if staging continued. The runtime checks the original receipts, timed
+launches, exact elapsed seconds, workspace snapshots and source identities.
+For custom commands that write full capture JSON to stdout, the runtime verifies
+both captures against the digests saved by their workspace commands.
+Missing evidence blocks recovery. Retain the attempt and follow the typed
+rejection before considering a rerun.
+
+Read `validation_recovery` in the receipt. A `continue-review` action can
+release a routine early gate as `historical-source-pass` when the declared
+checks depend only on unchanged source or verified unchanged input selection.
+Without a reviewed contract, formal reuse and current readiness remain
+unproven. Audits can still request new validation through
+`reconcile-validation-requirements`. A `revalidate` action keeps the gate closed. Use the replacement
+dispatch and retain `validation_log_archives` before reusing any log path.
+If launch was blocked before any command started, preserve the blocker and
+follow `recover-validation-launch` with an explicit remedy. Keep any timer
+receipt proving the shell failed to start. If earlier commands completed,
+report that exact prefix as blocked and retain its receipts for revalidation.
+No action reruns the command automatically. The original journal remains
+unchanged. If publication of the continuation receipt was interrupted, repeat
+the same request before advancing the child journal. Use the evidence paths
+in the recovery receipt. An interrupted ordinary compile can leave its own
+report and metadata in place, separate from the recovered pair.
+
+### Continuing After Metadata Changes
 
 Use the full returned lifecycle input, including `external_metadata_transitions`,
 for `reconcile-validation-requirements`, `fallback-to-coordinator`,

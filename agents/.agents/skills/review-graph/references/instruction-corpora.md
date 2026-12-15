@@ -2,8 +2,10 @@
 
 Repository instruction ownership determines what must be read. Enumerate all
 applicable required guidance, including transitive references and mandatory
-globs, in planning `instruction_paths`; the runtime additionally discovers
-ancestor `AGENTS.md` files. It does not interpret prose to discover every
+globs, in planning `instruction_paths`. In compact routing, each selected or
+reused leaf inherits the global list. Its override can add paths, and an
+empty list keeps all global guidance. The runtime discovers ancestor
+`AGENTS.md` files and deduplicates paths. It does not interpret prose to discover every
 transitive obligation, select sections, or silently truncate large files.
 
 When a review also requires installed user guidance, pass

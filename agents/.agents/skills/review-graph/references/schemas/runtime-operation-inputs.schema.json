@@ -632,6 +632,24 @@
     "recover-validation-execution": {
       "type": "object",
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "failure_kind": {
+            "const": "tool-probe-timeout"
+          }
+        }
+      },
+      "then": {
+        "required": ["retry_authorized"],
+        "properties": {
+          "permission_change": {
+            "const": "none"
+          },
+          "remedy": {
+            "enum": ["reduce-host-contention", "extend-probe-deadline"]
+          }
+        }
+      },
       "required": [
         "artifact_store",
         "plan",
@@ -668,7 +686,10 @@
           "minLength": 1
         },
         "failure_kind": {
-          "const": "executor-permission"
+          "enum": ["executor-permission", "tool-probe-timeout"]
+        },
+        "retry_authorized": {
+          "const": true
         },
         "checks_started": {
           "const": true

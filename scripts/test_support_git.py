@@ -29,11 +29,16 @@ _GIT_LOCATIONS = frozenset(
 )
 
 
-def isolated_git(monkeypatch: pytest.MonkeyPatch) -> str:
-    """Keep Git and its descendants in the test repository for the fixture's lifetime."""
+def clear_git_locations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent inherited Git paths from redirecting a fixture's repository or index."""
     for name in tuple(os.environ):
         if name.upper() in _GIT_LOCATIONS:
             monkeypatch.delenv(name)
+
+
+def isolated_git(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Keep Git and its descendants in the test repository for the fixture's lifetime."""
+    clear_git_locations(monkeypatch)
     git = shutil.which("git")
     assert git is not None
     return git

@@ -574,11 +574,20 @@ def _branch_paths(git: str, repo: Path, head: str, merge_base: str, pathspecs: S
     return paths
 
 
+class IndexChangedError(RuntimeError):
+    """The staged entry inventory moved while a capture was being assembled."""
+
+
+def live_index_fingerprint(repo: Path) -> str:
+    """Detect staging after a capture without refreshing or writing the index."""
+    return sha256(_run_git("git", repo, ("ls-files", "--stage", "-z")))
+
+
 def _verify_index(expected: bytes, observed: bytes) -> None:
     """Reject a capture if Git's staged entry bytes changed during collection."""
     if expected != observed:
         message = "staged index changed during scope capture"
-        raise RuntimeError(message)
+        raise IndexChangedError(message)
 
 
 def _confirm_git_boundary(git: str, repo: Path, head: str, branch: str, expected_index: bytes) -> None:
@@ -649,11 +658,11 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
 
     head = _decode(_run_git(git, repo, ("rev-parse", "HEAD")))
     branch = _decode(_run_git(git, repo, ("branch", "--show-current")))
+    initial_index = _run_git(git, repo, ("ls-files", "--stage", "-z"))
     selected_untracked = [] if mode == "staged" else _untracked_paths(git, repo, pathspecs)
 
     base_ref: str | None = None
     merge_base: str | None = None
-    initial_index = _run_git(git, repo, ("ls-files", "--stage", "-z"))
 
     if mode == "branch" or base is not None:
         if base is not None and (not base or base.startswith("-")):
@@ -695,6 +704,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
     _verify_index(initial_index, index_entries)
     _verify_snapshot_paths(scope_identities, worktree_identities, repository_path_fingerprints)
     if _scope_members(git, repo, mode, head, merge_base, pathspecs=pathspecs, untracked=worktree_untracked) != (captured_scope_paths, delivery_paths):
+        _confirm_git_boundary(git, repo, head, branch, index_entries)
         message = "staged index changed during scope capture" if mode == "staged" else "scope path membership changed during capture"
         raise RuntimeError(message)
     identity, paths, fingerprint = (
@@ -820,6 +830,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--paths-digest", help="Required SHA-256 identity of the retained path selection")
     parser.add_argument("--output", type=Path, help="Atomically save the complete capture outside the repository and print a compact receipt")
     parser.add_argument("--timings", action="store_true", help="Write inclusive phase/Git timings to stderr, separately from source evidence")
+    parser.add_argument("--retry-index-race", action="store_true", help="Retry one interrupted worktree observation without repeating validation")
     return parser
 
 
@@ -898,8 +909,19 @@ def _capture_main(arguments: argparse.Namespace) -> int:
                 if arguments.paths_from_capture is not None
                 else _normalize_pathspecs(root, requested_repo, arguments.path)
             )
-        manifest = _scope_data(git, root, arguments.mode, arguments.base, pathspecs)
+        try:
+            manifest = _scope_data(git, root, arguments.mode, arguments.base, pathspecs)
+        except IndexChangedError:
+            if not arguments.retry_index_race or arguments.mode == CaptureMode.STAGED:
+                raise
+            manifest = _scope_data(git, root, arguments.mode, arguments.base, pathspecs)
+            print("capture_scope.py: observed a stable index after one retry.", file=sys.stderr)
         result = persist_capture(manifest, arguments.output) if arguments.output is not None else manifest
+    except IndexChangedError as error:
+        from review_graph_results import EvaluationRejection, RejectionKind  # noqa: PLC0415 - keep the success path lazy.
+
+        print(json.dumps({"error": str(error), "rejection": EvaluationRejection(RejectionKind.STALE_CAPTURE).as_dict()}), file=sys.stderr)
+        return 2
     except (ExecutableNotFoundError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"capture_scope.py: {format_exception_diagnostics(error)}", file=sys.stderr)
         return 2

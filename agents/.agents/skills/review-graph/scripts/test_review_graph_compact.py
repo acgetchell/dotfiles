@@ -5,7 +5,6 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 import review_graph_plan as plan
@@ -286,7 +285,16 @@ def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Pa
         paths["input"].write_text(json.dumps({**lifecycle, "artifact_store": str(tmp_path / "schedules")}))
     output = tmp_path / "ready.json"
     arguments = [operation, *(arg for key, path in paths.items() for arg in ("--" + key, str(path))), "--output", str(output)]
-    assert runtime.main([*arguments, *(["--compact"] if compact else [])]) == 0
+    if compact:
+        arguments.append("--compact")
+        lock = runtime.journal_lock_path(paths["journal"])
+        lock.mkdir()
+        try:
+            assert runtime.main(arguments) == 2
+            assert not output.exists()
+        finally:
+            lock.rmdir()
+    assert runtime.main(arguments) == 0
     receipt = json.loads(capsys.readouterr().out)
     launches = (
         json.loads(Path(receipt["launch_manifest_reference"]["path"]).read_bytes())["nodes"] if operation == "schedule-ready" else receipt["ready_dispatches"]
@@ -295,9 +303,19 @@ def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Pa
     entry = next(item for item in dispatches["dispatches"] if item["node_id"] == ready["node_id"])
     for phase in entry["dispatch"]["validation_observations"].values():
         Path(phase["capture_path"]).write_bytes(paths["current-capture"].read_bytes())
-        Path(phase["workspace_path"]).write_text(json.dumps(runtime.capture_workspace_snapshot(entry["dispatch"])))
+        snapshot = runtime.capture_workspace_snapshot(entry["dispatch"])
+        if compact:
+            snapshot["capture_digest"] = runtime.digest_json(json.loads(paths["current-capture"].read_bytes()))
+        runtime._publish_workspace_observation(Path(phase["workspace_path"]), json.dumps(snapshot).encode())
     _publish(entry, _execution_payload(entry, "passed", 0, "0s"))
     command = ready["compile_command"]
+    if compact:
+        capture = Path(entry["dispatch"]["validation_observations"]["after"]["capture_path"])
+        original = capture.read_bytes()
+        capture.write_text(json.dumps({**json.loads(original), "replaced": True}))
+        assert runtime.main(command[command.index("compile-node") :]) == 2
+        assert "custom validation after capture differs" in capsys.readouterr().err
+        capture.write_bytes(original)
     assert runtime.main(command[command.index("compile-node") :]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "accepted"
@@ -307,13 +325,18 @@ def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Pa
     assert state[entry["node_id"]] == "accepted"
 
 
-def test_planned_validation_identity_is_shared(tmp_path: Path) -> None:
+def test_planned_validation_identity_is_shared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     document = benchmark_fixture(tmp_path / "repository")
-    with patch.object(runtime, "_planned_validation_identity", wraps=runtime._planned_validation_identity) as build_identity:
-        materialized = runtime.materialize_dispatches({**document, "artifact_store": str(tmp_path / "proof")})
-    assert sorted(call.args[0].node_id for call in build_identity.call_args_list) == sorted(
-        unit["node_id"] for unit in document["plan"]["coalesced_validation_units"]
-    )
+    build = runtime._planned_validation_identity
+    built: list[str] = []
+
+    def track_identity(unit: plan.ValidationUnit) -> dict[str, Any]:
+        built.append(unit.node_id)
+        return build(unit)
+
+    monkeypatch.setattr(runtime, "_planned_validation_identity", track_identity)
+    materialized = runtime.materialize_dispatches({**document, "artifact_store": str(tmp_path / "proof")})
+    assert sorted(built) == sorted(unit["node_id"] for unit in document["plan"]["coalesced_validation_units"])
     audits = [entry for entry in materialized["dispatches"] if entry["dispatch"].get("mode") == "audit"]
     paths: set[str] = set()
     for entry in audits:

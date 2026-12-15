@@ -1043,9 +1043,18 @@ def test_routine_tracks_outstanding_occurrences(tmp_path: Path, routine_review: 
     assert check["unresolved_occurrences"] == [{"doi": second["doi"], "line": second["line"], "status": "MISMATCH", "mismatched_fields": ["year"]}]
 
 
-@pytest.mark.parametrize("defect", ["unknown", "digest", "duplicate", "stale-id", "wrong-report"])
-def test_routine_requires_exact_current_evidence(tmp_path: Path, routine_review: tuple[list[str], dict[str, Any]], defect: str) -> None:
-    command, submission = routine_review
+def test_routine_requires_exact_current_evidence(tmp_path: Path, routine_review: tuple[list[str], dict[str, Any]], subtests: pytest.Subtests) -> None:
+    """Check independent submissions against one immutable journal and original report."""
+    base_command, original = routine_review
+    for defect in ("unknown", "digest", "duplicate", "stale-id", "wrong-report"):
+        with subtests.test(defect=defect):
+            directory = tmp_path / defect
+            directory.mkdir()
+            command = [*base_command[:-1], str(directory / "resolutions.json")]
+            _assert_rejected_submission(directory, command, deepcopy(original), defect)
+
+
+def _assert_rejected_submission(tmp_path: Path, command: list[str], submission: dict[str, Any], defect: str) -> None:
     if defect == "unknown":
         submission["evidence_id"] = "another-validator"
     elif defect == "digest":
@@ -1053,7 +1062,9 @@ def test_routine_requires_exact_current_evidence(tmp_path: Path, routine_review:
     elif defect == "stale-id":
         lifecycle = Path(command[command.index("--input") + 1])
         data = json.loads(lifecycle.read_bytes())
-        lifecycle.write_text(json.dumps({**data, "stale_evidence_ids": [submission["evidence_id"]]}), encoding="utf-8")
+        stale = tmp_path / "lifecycle.json"
+        stale.write_text(json.dumps({**data, "stale_evidence_ids": [submission["evidence_id"]]}), encoding="utf-8")
+        command[command.index("--input") + 1] = str(stale)
     elif defect == "wrong-report":
         check = submission["scholarly_doi_resolution"]["checks"][0]
         copy = tmp_path / "other.json"

@@ -5,7 +5,7 @@ description: "Review Python tests and fixtures for meaningful assertions, isolat
 
 # Python Test Quality
 
-Evaluate whether tests prove behavior and risk contracts rather than merely execute lines. Own test design and durable evidence; let domain specialists define the behavior that should be true.
+Evaluate whether tests prove behavior and address risks. Domain specialists define the expected behavior.
 
 ## Scope And Boundaries
 
@@ -14,11 +14,14 @@ an exact parent scope, validation ledger, and result contract, read
 [`references/standalone-workflow.md`](references/standalone-workflow.md).
 Review-graph and Python-orchestrator dispatches already own that information.
 
-- Own pytest structure, fixtures, assertions, parametrization, properties, test determinism, regression evidence, and test-layer configuration here.
-- Let CLI, parsing, scientific, support, notebook, build, and production specialists define their domain contracts.
-- Select this skill when tests or fixtures changed, test/coverage review is requested, or weak evidence is itself a material risk. Running focused tests alone does not require this skill.
+- Review pytest structure, fixtures, assertions, parametrization, properties, determinism, regression evidence, and test configuration.
+- Select for changed tests or fixtures, test or coverage reviews, or material evidence gaps. Focused execution alone does not require this skill.
 
 ## Behavior-Driven Structure
+
+Use pytest exclusively. Replace `unittest` and `unittest.mock` with plain
+assertions, `pytest.raises`, fixtures, and `monkeypatch`. Update test recipes
+and preserve native platform coverage.
 
 Frame each test as a behavior scenario:
 
@@ -26,9 +29,9 @@ Frame each test as a behavior scenario:
 - **When** one observable action occurs
 - **Then** outcomes, diagnostics, effects, and unchanged guarantees are explicit
 
-Use descriptive scenario-style test names and clear arrange/act/assert structure. Add literal Given/When/Then comments only when they improve a complex test; do not require a BDD framework or ceremonial comments for simple cases.
+Use descriptive test names and clear arrange/act/assert structure. Given/When/Then comments are optional for complex cases. No BDD framework is required.
 
-Prefer one primary behavioral reason to fail. Test through stable public seams when practical, while allowing focused private-helper tests for otherwise unreachable parsing or transformation logic.
+Prefer one behavioral reason to fail. Test public interfaces first. Exercise private helpers for otherwise unreachable parsing or transformation logic.
 
 ## Assertions
 

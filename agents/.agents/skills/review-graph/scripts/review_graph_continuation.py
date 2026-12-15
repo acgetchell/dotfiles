@@ -1,10 +1,30 @@
-"""Typed machine actions and limitations at the repair continuation boundary."""
+"""Typed machine actions and limitations for review continuations."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, TypedDict
 
 from review_graph_results import OUTCOME_SCHEMA
 from review_graph_schema import require_schema_definition
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcileValidationAction:
+    """Route a completed execution to metadata reconciliation before journal acceptance."""
+
+    kind: Literal["reconcile-transition"] = field(default="reconcile-transition", init=False)
+    operation: Literal["resume-after-external-metadata"] = field(default="resume-after-external-metadata", init=False)
+    automatic_retry: Literal[False] = field(default=False, init=False)
+
+
+class ValidationRecoveryAction(TypedDict, closed=True):
+    """Report the disposition of the original evidence without authorizing a launch."""
+
+    node_id: str
+    kind: Literal["continue-review", "revalidate", "recover-validation-launch"]
+    automatic_retry: Literal[False]
+    evidence: dict[str, str]
+    scheduling_gate: Literal["historical-source-pass"] | None
+    formal_reuse: Literal["unproven"] | None
 
 
 def _valid_command(raw: object) -> bool:

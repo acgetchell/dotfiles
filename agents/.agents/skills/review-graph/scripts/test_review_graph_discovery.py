@@ -4,6 +4,7 @@ import json
 import shlex
 import shutil
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ from review_graph_reuse import source_snapshot
 from review_graph_runtime import compile_review
 from test_support_review_graph_evidence import _compact_audit_payload
 from test_support_review_graph_sessions import _cli, _frozen_run
+
+type DiscoveryAudit = tuple[Path, dict[str, Any], dict[str, Any], str]
 
 
 def _shell(command: str, repository: Path) -> bytes:
@@ -119,8 +122,7 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
     assert all(path.read_bytes() == content for path, content in protected.items())
 
 
-@pytest.fixture
-def discovered_audit(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str, Any], str]:
+def _prepare_audit(tmp_path: Path) -> DiscoveryAudit:
     """Prepare exact captures and bound commands without claiming an accepted audit."""
     _git, repository, _bundle, dispatches, _frozen, _path = _frozen_run(tmp_path, early=False, checkout="with-instructions")
     entry = next(item for item in dispatches["dispatches"] if item["dispatch"].get("skill_id") == "python-cli-review")
@@ -131,10 +133,22 @@ def discovered_audit(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str, An
     return repository, dispatch, payload, command
 
 
+@pytest.fixture(scope="module")
+def frozen_audit(tmp_path_factory: pytest.TempPathFactory) -> DiscoveryAudit:
+    """Share the frozen checkout only among tests that read its evidence."""
+    return _prepare_audit(tmp_path_factory.mktemp("discovery"))
+
+
+@pytest.fixture
+def discovered_audit(frozen_audit: DiscoveryAudit) -> DiscoveryAudit:
+    """Give each case independent dispatch and payload data."""
+    return deepcopy(frozen_audit)
+
+
 @pytest.mark.parametrize(
     "suffix", [" --unknown yes", " --path", " && true", "; true", " | cat", "\npython -c 'pass'", " --glob '*.rs' --hidden", " --glob *.py"]
 )
-def test_unknown_or_compound_operations_remain_in_original_ledger(discovered_audit: tuple[Path, dict[str, Any], dict[str, Any], str], suffix: str) -> None:
+def test_unknown_or_compound_operations_remain_in_original_ledger(discovered_audit: DiscoveryAudit, suffix: str) -> None:
     repository, dispatch, payload, command = discovered_audit
     command += suffix
     payload["commands_executed"] = [command]
@@ -147,9 +161,7 @@ def test_unknown_or_compound_operations_remain_in_original_ledger(discovered_aud
 
 @pytest.mark.parametrize("selector", [("--path", "../outside"), ("--path", "tests//src"), ("--path", "*.py"), ("--glob", r"bad\pattern"), ("--glob", "")])
 @pytest.mark.parametrize("status", ["blocked", "no-findings"])
-def test_failed_discovery_preserves_compilable_ledger(
-    discovered_audit: tuple[Path, dict[str, Any], dict[str, Any], str], selector: tuple[str, str], status: str
-) -> None:
+def test_failed_discovery_preserves_compilable_ledger(discovered_audit: DiscoveryAudit, selector: tuple[str, str], status: str) -> None:
     repository, dispatch, payload, successful = discovered_audit
     arguments = [*dispatch["source_discovery"]["command"], *selector]
     failed = shlex.join(arguments)
@@ -168,7 +180,7 @@ def test_failed_discovery_preserves_compilable_ledger(
     assert diagnostic["blockers"][0]["command"] == failed
 
 
-def test_mixed_protocol_reads_preserve_hidden_external_dependencies(discovered_audit: tuple[Path, dict[str, Any], dict[str, Any], str], tmp_path: Path) -> None:
+def test_mixed_protocol_reads_preserve_hidden_external_dependencies(discovered_audit: DiscoveryAudit, tmp_path: Path) -> None:
     repository, dispatch, payload, command = discovered_audit
     outside = tmp_path / "unbound.txt"
     outside.write_text("external evidence\n")
@@ -179,7 +191,7 @@ def test_mixed_protocol_reads_preserve_hidden_external_dependencies(discovered_a
     assert diagnostic["blockers"][0]["path"] == str(outside)
 
 
-def test_changed_bound_arguments_remain_unclassified(discovered_audit: tuple[Path, dict[str, Any], dict[str, Any], str], tmp_path: Path) -> None:
+def test_changed_bound_arguments_remain_unclassified(discovered_audit: DiscoveryAudit, tmp_path: Path) -> None:
     _repository, dispatch, payload, command = discovered_audit
     other = "/unbound/protocol.json"
     context = dispatch["instruction_context"]
@@ -198,8 +210,8 @@ def test_changed_bound_arguments_remain_unclassified(discovered_audit: tuple[Pat
 
 
 @pytest.mark.parametrize("artifact", ["capture", "receipt", "contract", "execution", "payload"])
-def test_changed_protocol_artifacts_fail_binding(discovered_audit: tuple[Path, dict[str, Any], dict[str, Any], str], artifact: str) -> None:
-    _repository, dispatch, payload, command = discovered_audit
+def test_changed_protocol_artifacts_fail_binding(tmp_path: Path, artifact: str) -> None:
+    _repository, dispatch, payload, command = _prepare_audit(tmp_path)
     observation = dispatch["audit_observations"]["before"]
     paths = {
         "capture": observation["capture_path"],
@@ -222,7 +234,7 @@ def test_changed_protocol_artifacts_fail_binding(discovered_audit: tuple[Path, d
         bind_runtime_reads(dispatch, payload)
 
 
-def test_discovery_empty_selection_and_literal_roots(discovered_audit: tuple[Path, dict[str, Any], dict[str, Any], str]) -> None:
+def test_discovery_empty_selection_and_literal_roots(discovered_audit: DiscoveryAudit) -> None:
     _repository, dispatch, _payload, _command = discovered_audit
     base = dispatch["source_discovery"]["command"]
     command = shlex.join([*base, "--path", "missing directory", "--glob", "*.py"])

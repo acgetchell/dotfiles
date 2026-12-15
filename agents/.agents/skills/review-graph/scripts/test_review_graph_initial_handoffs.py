@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +19,19 @@ from review_graph_isolation import IsolationPublicationError
 from review_graph_plan import plan_from_document
 from review_graph_schema import require_schema_definition
 from review_graph_session import _check_portable_references, freeze_runtime, verify_snapshot
-from review_graph_timing import timing_blocker, timing_documents
-from test_support_review_graph import SKILL_ROOT, _run_test_git, _sparse_plan_document, _worker_input_document, _worker_input_fixture
-from test_support_review_graph_evidence import _compact_audit_payload
+from review_graph_timing import _seconds, completed_timing, timing_blocker, timing_documents
+from test_support_review_graph import (
+    SKILL_ROOT,
+    _prepare_all_fixture_timing,
+    _publish,
+    _run_test_git,
+    _sparse_plan_document,
+    _worker_input_document,
+    _worker_input_fixture,
+)
+from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload
+from test_support_review_graph_handoffs import _external, _staging_fixture
+from test_support_review_graph_lifecycle import _continuation_fixture
 from test_support_review_graph_sessions import _fixture, _invoke
 
 
@@ -109,6 +120,221 @@ def test_starter_to_grouped_schedule_and_continuation_without_plan_transcription
     )
 
 
+def test_validation_log_stream_verifies_every_chunk_before_publication(tmp_path: Path) -> None:
+    log = tmp_path / "ci.log"
+    archive = tmp_path / "saved.log"
+    payload = b"step complete\r\n" * 160_000 + b"\x00\xffend"
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    log.write_bytes(payload[:-1] + b"!")
+    with log.open("rb") as stream, pytest.raises(ValueError, match="log changed before archival"):
+        runtime._publish_log_stream(stream, archive, digest)
+    assert list(tmp_path.iterdir()) == [log]
+    log.write_bytes(payload)
+    with log.open("rb") as stream:
+        runtime._publish_log_stream(stream, archive, digest)
+    assert archive.read_bytes() == payload
+    assert runtime._archived_log_digest(archive) == digest
+
+
+@pytest.mark.parametrize("during_append", [False, True])
+def test_validation_publication_rolls_back_late_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], during_append: bool
+) -> None:
+    lifecycle, dispatches, paths = _continuation_fixture(tmp_path)
+    _prepare_all_fixture_timing(dispatches)
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "validation")
+    dispatch = entry["dispatch"]
+    observations = dispatch["validation_observations"]
+    capture = {**json.loads(paths["current-capture"].read_bytes()), "index_fingerprint": "original"}
+    capture["capture_mode"] = "staged" if during_append else "worktree"
+    monkeypatch.setattr(runtime, "live_index_fingerprint", lambda _root: "original")
+    for name, phase in observations.items():
+        Path(phase["capture_path"]).write_text(json.dumps(capture))
+        if during_append:
+            args = Namespace(
+                dispatches=paths["dispatches"], node_id=entry["node_id"], current_capture=Path(phase["capture_path"]), output=Path(phase["workspace_path"])
+            )
+            workspace = runtime._snapshot_workspace_from_files(lifecycle, args)
+            assert workspace["capture_digest"] == runtime.digest_json(capture)
+            assert ("validation_log_archives" in workspace) == (name == "after")
+            runtime._publish_workspace_observation(Path(phase["workspace_path"]), json.dumps(workspace).encode())
+        else:
+            Path(phase["workspace_path"]).write_text(json.dumps(runtime.capture_workspace_snapshot(dispatch)))
+    # Both legacy and sealed captures can be supplied from a different path.
+    after_capture = tmp_path / "after-copy.json"
+    after_capture.write_bytes(Path(observations["after"]["capture_path"]).read_bytes())
+    _publish(entry, _execution_payload(entry, "passed", 0, "0s"))
+    output, journal = tmp_path / "ordinary.json", paths["journal"]
+    runtime.append_journal_event(journal, lifecycle, runtime.JournalEventRequest(entry["node_id"], "in-flight"))
+    original = journal.read_bytes()
+    observed = []
+
+    def index(_repository: Path) -> str:
+        """Simulate external staging only once the indicated writes are visible."""
+        changed = journal.read_bytes() != original if during_append else output.exists()
+        observed.append(changed)
+        return "staged" if changed else "original"
+
+    monkeypatch.setattr(runtime, "live_index_fingerprint", index)
+    arguments = [
+        "compile-node",
+        "--input",
+        str(paths["input"]),
+        "--dispatches",
+        str(paths["dispatches"]),
+        "--journal",
+        str(journal),
+        "--node-id",
+        entry["node_id"],
+        "--before-capture",
+        observations["before"]["capture_path"],
+        "--after-capture",
+        str(after_capture),
+        "--workspace-before",
+        observations["before"]["workspace_path"],
+        "--workspace-after",
+        observations["after"]["workspace_path"],
+        "--output",
+        str(output),
+    ]
+    assert runtime.main(arguments) == 2
+    diagnostic = capsys.readouterr().err
+    if during_append:
+        assert "recapture-source" in diagnostic
+        assert "resume-after-external-metadata" not in diagnostic
+    else:
+        assert "resume-after-external-metadata" in diagnostic
+    assert observed[0] is False
+    assert observed[-1] is True
+    assert journal.read_bytes() == original
+    assert not output.exists()
+    assert not Path(entry["metadata_path"]).exists()
+    assert not Path(entry["artifact_path"]).exists()
+    assert Path(entry["worker_payload_path"]).exists()
+    if during_append:
+        after_capture.write_text(json.dumps({**capture, "repository_state_fingerprint": "restaged"}))
+        assert runtime.main(arguments) == 2
+        assert "recapture-source" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", ["index", "parent journal", "external edit"])
+def test_resume_checks_for_changes_after_archival_even_without_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    if change == "external edit":
+        request, _validator, repository, entries = _external(tmp_path)
+        audit = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    else:
+        git, repository, request, audit, _entries = _staging_fixture(tmp_path)
+    archive = runtime._archive_metadata_validation_logs
+    journal = Path(request["journal_path"])
+    original = journal.read_bytes()
+
+    def change_after_archive(*args: Any) -> list[dict[str, str]]:
+        result = archive(*args)
+        if change == "index":
+            _run_test_git(git, "-C", str(repository), "add", "state.rs")
+        else:
+            runtime.append_journal_event(journal, request, runtime.JournalEventRequest(audit["node_id"], "invalidated", reason="Review invalidated."))
+        return result
+
+    monkeypatch.setattr(runtime, "_archive_metadata_validation_logs", change_after_archive)
+    resume = runtime.resume_after_external_source if change == "external edit" else runtime.resume_after_external_metadata
+    with pytest.raises(ValueError, match="index changed" if change == "index" else "parent journal changed"):
+        resume(request)
+    assert not (Path(request["artifact_store"]) / "execution.jsonl").exists()
+    if change == "index":
+        assert journal.read_bytes() == original
+        assert not (Path(request["artifact_store"]) / "dispatches.json").exists()
+    else:
+        assert json.loads(journal.read_bytes().splitlines()[-1])["status"] == "invalidated"
+
+
+def test_interrupted_workspace_publication_allows_a_changed_retry_until_the_snapshot_exists(tmp_path: Path) -> None:
+    args = Namespace(operation="snapshot-workspace")
+    path = tmp_path / "workspace.json"
+    seal = runtime._workspace_seal(path)
+    # An interruption left the first seal, then the index changed before the retry.
+    seal.write_bytes((runtime.digest_bytes(b"{}\n") + "\n").encode())
+    changed = {"next_action": {"kind": "reconcile-transition", "operation": "resume-after-external-metadata", "automatic_retry": False}}
+    runtime._write_json_operation_result(args, path, changed)
+    assert runtime._read_workspace_observation(path, require_seal=True) == changed
+    published = path.read_bytes(), seal.read_bytes()
+    with pytest.raises(ValueError, match="non-identical"):
+        runtime._write_json_operation_result(args, path, {})
+    assert (path.read_bytes(), seal.read_bytes()) == published
+    invalid = tmp_path / "incomplete.json"
+    runtime._write_json_operation_result(args, invalid, {"next_action": {}})
+    with pytest.raises(ValueError, match="invalid workspace recovery action"):
+        runtime._read_workspace_observation(invalid)
+
+
+def test_unreadable_log_cannot_be_reported_as_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "ci.log"
+    assert runtime._workspace_content_digest(log, log=True)[0] is False
+    original = Path.lstat
+
+    def denied(path: Path) -> os.stat_result:
+        if path == log:
+            raise PermissionError(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    with pytest.raises(PermissionError):
+        runtime._workspace_content_digest(log, log=True)
+
+
+def test_legacy_link_archives_exact_spelling_only_for_revalidation(tmp_path: Path) -> None:
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    link = repository / "log"
+    link.symlink_to("./ci.log")
+    _, digest, mode = runtime._workspace_content_digest(link)
+    artifact = runtime.ArtifactIdentity(link.name, digest, mode, "log", "ignored")
+    with pytest.raises(ValueError, match="log changed before archival"):
+        runtime._archive_validation_log(tmp_path / "proof", repository, artifact, ("validator", "current"))
+    archive = runtime._archive_validation_log(tmp_path / "proof", repository, artifact, ("validator", "old"), allow_legacy=True)
+    assert archive["original_content"] == "unproven"
+    assert archive["original_digest"] == digest
+    assert archive["observed_digest"] == runtime.digest_bytes(b"symlink:./ci.log")
+    assert Path(archive["path"]).read_bytes() == b"./ci.log"
+
+
+@pytest.mark.parametrize("name", ["build", "logs"])
+def test_directory_log_binds_bytes_under_pruned_subtrees(tmp_path: Path, name: str) -> None:
+    repository = tmp_path / "repo"
+    directory = repository / name
+    log = directory / "target" / "nested" / "ci.log"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"before")
+    (log.parent / "linked").symlink_to("./ci.log")
+    exists, digest, mode = runtime._workspace_content_digest(directory, log=True)
+    assert exists
+    assert mode == "recursive-content-sha256-v2"
+    _, old_digest, old_mode = runtime._workspace_content_digest(directory)
+    legacy = runtime.ArtifactIdentity(name, old_digest, old_mode, "log", "ignored")
+    migrated = runtime._archive_validation_log(tmp_path / "proof", repository, legacy, ("validator", "legacy"), allow_legacy=True)
+    assert (migrated["original_digest"], migrated["original_digest_mode"]) == (old_digest, old_mode)
+    assert migrated["original_content"] == "unproven"
+    with Path(migrated["path"]).open("rb") as stream:
+        assert runtime._archived_directory_identity(stream) == digest
+    artifact = runtime.ArtifactIdentity(name, digest, mode, "log", "ignored")
+    log.write_bytes(b"after!")
+    assert runtime._workspace_content_digest(directory, log=True)[1] != digest
+    with pytest.raises(ValueError, match="log changed before archival"):
+        runtime._archive_validation_log(tmp_path / "proof", repository, artifact, ("validator", "attempt"))
+    log.write_bytes(b"before")
+    archive = runtime._archive_validation_log(tmp_path / "proof", repository, artifact, ("validator", "attempt"))
+    with Path(archive["path"]).open("rb") as stream:
+        assert runtime._archived_directory_identity(stream) == digest
+
+
+def test_timing_duration_comparison_preserves_all_significant_digits() -> None:
+    assert _seconds("1000ms") == _seconds("1.0s") == _seconds(1)
+    assert _seconds("1.00000000000000000000000000001s") != _seconds(1)
+    assert _seconds("60m") == _seconds("1h") == _seconds(3600)
+    with pytest.raises(ValueError, match="unsupported elapsed duration"):
+        _seconds("1e-999999999999999999999999999999s")
+
+
 def _prepare_timing(entry: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
     """Run timing preparation with the fixture shell policy and load its manifest."""
     policy = tmp_path / "shell.json"
@@ -172,6 +398,49 @@ def test_timing_requires_shell_execute_permission_at_preparation_and_dispatch(tm
     assert blocker is not None
     assert "executable" in blocker["reason"]
     assert all(not Path(launch["receipt_path"]).exists() for launch in manifest["launches"])
+
+
+def test_blocked_prefix_cannot_hide_started_commands(tmp_path: Path) -> None:
+    dispatch = {
+        "mode": "validation",
+        "node_id": "blocked",
+        "source_state": ["scope", "worktree", "repository"],
+        "skill_path": str(SKILL_ROOT / "review-validator/SKILL.md"),
+        "timing_prerequisite": {"manifest_path": str(tmp_path / "timing.json")},
+        "validation_unit": {"commands": ["printf first", "printf second"], "working_directories": [str(tmp_path)] * 2},
+    }
+    shell = tmp_path / "approved-shell"
+    shell.symlink_to("/bin/sh")
+    writes, manifest = timing_documents(dispatch, {"shell_argv": [str(shell), "-c"]})
+    for path, raw in writes.items():
+        path.write_bytes(raw)
+    with pytest.raises(ValueError, match="every execution"):
+        completed_timing(dispatch, [])
+    first, second = manifest["launches"]
+    subprocess.run(first["execute_command"], check=True, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
+    with pytest.raises(ValueError, match="cannot discard a recorded validation attempt"):
+        completed_timing(dispatch, [], blocked=True)
+    first_receipt = Path(first["receipt_path"])
+    elapsed = json.loads(first_receipt.read_bytes().splitlines()[-1])["elapsed_seconds"]
+    execution = {"command": first["command"], "working_directory": first["working_directory"], "result": "passed", "exit_code": 0, "elapsed": elapsed}
+    with pytest.raises(ValueError, match="cannot discard a recorded validation attempt"):
+        completed_timing(dispatch, [{**execution, "result": "blocked", "exit_code": None, "elapsed": None}], blocked=True)
+    original = first_receipt.read_bytes()
+    interrupted = original.replace(b'"completed"', b'"interrupted"')
+    first_receipt.write_bytes(interrupted)
+    with pytest.raises(ValueError, match="differs from its execution"):
+        completed_timing(dispatch, [execution], blocked=True)
+    timing = completed_timing(dispatch, [{**execution, "result": "blocked"}], blocked=True)
+    assert timing["receipts"][0]["jsonl"].encode() == interrupted
+    assert "launch_blocked" not in timing
+    first_receipt.write_bytes(original)
+    shell.unlink()
+    attempt = subprocess.run(second["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
+    assert attempt.returncode == 2
+    assert len(completed_timing(dispatch, [execution], blocked=True)["receipts"]) == 2
+    first_receipt.rename(tmp_path / "missing-first")
+    with pytest.raises(ValueError, match="gap"):
+        completed_timing(dispatch, [], blocked=True)
 
 
 def test_timing_launches_preserve_command_directory_pairs(tmp_path: Path) -> None:

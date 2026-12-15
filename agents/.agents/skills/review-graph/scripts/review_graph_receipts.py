@@ -180,6 +180,7 @@ def stage_receipt(operation: str, output_path: Path, output: dict[str, Any]) -> 
         "recheck_reason_counts",
         "audit_reuse_counts",
         "validation_log_archives",
+        "validation_recovery",
         "phase_accounting",
         "review_lifecycle",
         "repair_epoch",

@@ -72,7 +72,11 @@ Validator dispatches include `validation_observations.before` and `.after`.
 Run each generated `capture_command`, then its `workspace_command`, before and
 after the timed launches. These commands bind the node through its own immutable
 publication contract; workers need not reconstruct lifecycle or dispatch-set
-paths. Pass the returned capture/workspace paths to `compile-node`.
+paths. The coordinator form archives the same logs when both after paths
+match the dispatch. If the after workspace returns `reconcile-transition`
+or `recapture-source`, or compilation detects later staging, retain the timed attempt and follow
+[staging recovery](state-transitions.md#staging-at-the-end-of-a-timed-validation).
+Otherwise pass the returned capture and workspace paths to `compile-node`.
 
 The read-only review command returns `native_size_preflight`: generated result
 and section byte counts, their limits, and `scope_rendering` (`inline` or

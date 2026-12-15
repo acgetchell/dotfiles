@@ -30,6 +30,23 @@ and reviews still gate merge. Follow
 [issue-planning-to-release](skills/issue-planning-to-release/SKILL.md) when
 reconciling completion boundaries or handing work to a release tracker.
 
+## Rust Crate README Badges
+
+Keep all badges, including the license, together directly below the README
+title for a quick visual scan. Use one Markdown paragraph with one badge per
+source line. Let badges wrap naturally without blank lines, trailing spaces,
+or explicit line breaks between them.
+
+Use this order, skipping services the crate does not use.
+
+1. Distribution — DOI, crates.io, downloads, license, docs.rs
+2. Quality — CI, Codecov, Codacy, Clippy
+3. Security — CodeQL, Semgrep, dependency audit, OSV-Scanner, Gitleaks, zizmor
+
+Prefer reference-style links for long URLs, with definitions near the bottom
+of the README. Preserve badge images, link destinations, and any inline syntax
+required by release checks.
+
 ## Required Python Portability Skill
 
 Always load and apply `$python-build-portability` before changing Python runtime

@@ -1,9 +1,10 @@
-"""Permission failures after partial aggregate execution retain exact attempt history."""
+"""Recoverable failures after partial aggregate execution retain exact attempt history."""
 
 import json
 import shlex
 import sys
 from argparse import Namespace
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,14 @@ import pytest
 from review_graph_executor import executor_permissions
 from review_graph_plan import plan_from_document
 from review_graph_runtime import (
+    JournalEventRequest,
+    _finalize_document_from_files,
     _graph_plan,
     _planned_validation_digest,
     _validation_reconciliation,
+    _verify_probe_timeout,
+    _write_json_operation_result,
+    append_journal_event,
     main,
     materialize_dispatches,
     next_ready_nodes,
@@ -21,6 +27,7 @@ from review_graph_runtime import (
     read_execution_journal,
     recover_validation_execution,
     recover_validation_launch,
+    report_delivery,
 )
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _prepare_all_fixture_timing, _sparse_plan_document
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry
@@ -28,6 +35,17 @@ from test_support_review_graph_recovery import DENIAL, _compile_aggregate, _reco
 
 TAPLO_PANIC = "thread 'main' panicked at /build/registry/system-configuration-0.5.1/src/dynamic_store.rs:154:9:\nAttempted to create a NULL object."
 TAPLO_ENVIRONMENT = {"platform": "aarch64-apple-darwin", "toolchain": "Rust 1.99.1, Taplo 0.10.0", "environment": "native macOS workspace-write"}
+PROBE_TIMEOUT = "command timed out after 30 seconds: /tmp/fixture tools/bin/semgrep --disable-version-check --version"
+PROBE_PYTEST_FAILURE = (
+    '>       assert main(["semgrep", "check-fixtures", "--rust-docs"]) == 0\n'
+    "\x1b[31mE       AssertionError: assert 1 == 0\x1b[0m\n"
+    "---------------- Captured stderr call ----------------\n"
+    f"research-repo-tools: Semgrep scanner verification failed: {PROBE_TIMEOUT}; "
+    "request research-repo-tools[semgrep], adopt its shared override, and sync the locked dev environment\n"
+    "FAILED tests/tooling/test_semgrep_rustdoc.py::test_mixed_native_fixture_assertions - assert 1 == 0\n"
+    "================ 1 failed, 2 passed =================\n"
+    "error: recipe `test-python` failed on line 50 with exit code 1"
+)
 
 
 def _ready(lifecycle: dict[str, Any], args: Namespace) -> dict[str, Any]:
@@ -41,9 +59,10 @@ def _ready(lifecycle: dict[str, Any], args: Namespace) -> dict[str, Any]:
 def _fixture(
     tmp_path: Path, *, extra_command: bool = False, non_utf8_output: bool = False, diagnostic: str = DENIAL, unit_overrides: dict[str, Any] | None = None
 ) -> tuple[dict[str, Any], Namespace, dict[str, Any], dict[str, Any]]:
-    """Create a validation failure and the request to retry it with different executor permissions."""
+    """Run an aggregate failure and prepare a permission recovery request by default."""
     script = tmp_path / "aggregate.py"
-    fault = 'raise PermissionError(1, "Operation not permitted")' if diagnostic == DENIAL else f"print({diagnostic!r}, flush=True); raise SystemExit(101)"
+    message = PROBE_PYTEST_FAILURE if diagnostic == PROBE_TIMEOUT else diagnostic
+    fault = 'raise PermissionError(1, "Operation not permitted")' if diagnostic == DENIAL else f"print({message!r}, flush=True); raise SystemExit(101)"
     script.write_text(
         ('import sys\nsys.stdout.buffer.write(b"\\xff\\n")\n' if non_utf8_output else "")
         + 'import os\nassert 1 + 1 == 2\nassert len([1, 2]) == 2\nprint("2 checks passed", flush=True)\n'
@@ -98,6 +117,22 @@ def _fixture(
         "executor_permissions": "require_escalated",
         "failure_evidence": failure,
     }
+    return request, args, failed, successful
+
+
+def _probe_fixture(tmp_path: Path, diagnostic: str = PROBE_TIMEOUT) -> tuple[dict[str, Any], Namespace, dict[str, Any], dict[str, Any]]:
+    """A real failed aggregate with two completed checks and a deterministic probe diagnostic."""
+    artifacts = [{"path": str(tmp_path / name), "kind": "log", "repository_status": "outside-repository"} for name in ("ci.log", "probe.log")]
+    request, args, failed, successful = _fixture(tmp_path, diagnostic=diagnostic, unit_overrides={"allowed_artifacts": artifacts})
+    request.update(
+        failure_kind="tool-probe-timeout",
+        retry_authorized=True,
+        reason="Semgrep version verification expired before the scanner started.",
+        remedy="reduce-host-contention",
+        environment="same locked host after competing builds finished",
+        permission_change="none",
+        executor_permissions="use_default",
+    )
     return request, args, failed, successful
 
 
@@ -195,6 +230,163 @@ def test_executed_permission_recovery_releases_early_gate_only_after_success(tmp
         ],
     )
     assert not reconciliation["blockers"]
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_authorized_probe_retry_keeps_both_outcomes_and_requires_the_whole_aggregate(tmp_path: Path, passed: bool) -> None:
+    request, args, failed, successful = _probe_fixture(tmp_path)
+    assert not _ready(request, args)["ready_node_ids"]
+    original = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    result = recover_validation_execution(request, args)
+    assert result["retained_node_ids"] == [successful["node_id"]]
+    lifecycle, retry_args = _continuation(result)
+    ready = _ready(lifecycle, retry_args)
+    assert ready["ready_node_ids"] == [failed["node_id"]]
+    (retry,) = ready["ready_dispatches"]
+    prior, replacement = failed["dispatch"], retry["dispatch"]
+    assert replacement["evidence_id"] != prior["evidence_id"]
+    assert replacement["artifact_id"] != prior["artifact_id"]
+    assert replacement["validation_unit"] == {**prior["validation_unit"], "environment": request["environment"]}
+    assert replacement["executor_requirements"] == prior["executor_requirements"]
+    (history,) = lifecycle["plan"]["validation_recoveries"]
+    assert history["retry_authorized"] is True
+    archived = {Path(item["path"]).name: Path(item["path"]) for item in history["preserved_files"]}
+    assert archived["execution.jsonl"].read_bytes() == original[args.journal]
+    assert all(path.read_bytes() == content for path, content in original.items())
+    failure = _compile_aggregate(lifecycle, retry_args, retry, tmp_path / "retry", permitted=passed, diagnostic=PROBE_TIMEOUT)
+    assert bool(_ready(lifecycle, retry_args)["ready_node_ids"]) is passed
+    delivery = report_delivery(_finalize_document_from_files(lifecycle, retry_args, for_delivery=True))
+    row = next(item for item in delivery["local_validation"] if item["node_id"] == failed["node_id"])
+    attempt = row["execution_recovery"]
+    assert attempt["previous_status"] == "failed"
+    assert attempt["previous_evidence_id"] == prior["evidence_id"]
+    assert attempt["replacement_status"] == row["status"] == ("passed" if passed else "failed")
+    assert attempt["replacement_evidence_id"] == replacement["evidence_id"]
+    assert archived["failure.log"].read_bytes() == original[Path(request["failure_evidence"]["log_path"])]
+    if not passed:
+        assert delivery["repository_readiness"] == "blocked"
+        with pytest.raises(ValueError, match="budget exhausted"):
+            recover_validation_execution({**request, **lifecycle, "failure_evidence": failure}, retry_args)
+
+
+def _assert_retained_continuation(result: dict[str, Any], conflict: Path, request: dict[str, Any], args: Namespace) -> None:
+    """A conflicting CLI output must leave the retry accessible and the other file intact."""
+    conflict.write_bytes(b"reserved")
+    with pytest.raises(ValueError, match="published continuation") as rejected:
+        _write_json_operation_result(Namespace(operation="recover-validation-execution"), conflict, result)
+    assert result["continuation_path"] in str(rejected.value)
+    assert conflict.read_bytes() == b"reserved"
+    lifecycle, child = _continuation(result)
+    append_journal_event(child.journal, lifecycle, JournalEventRequest(request["node_id"], "in-flight"))
+    advanced = child.journal.read_bytes()
+    assert recover_validation_execution(request, args) == result
+    assert child.journal.read_bytes() == advanced
+
+
+def test_probe_retry_requires_authorization_and_cannot_fork_or_substitute_work(
+    tmp_path: Path, subtests: pytest.Subtests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request, args, failed, _successful = _probe_fixture(tmp_path)
+    for changes, message in (
+        ({"retry_authorized": False}, "retry_authorized"),
+        ({"remedy": "try again"}, "remedy"),
+        ({"executor_permissions": "require_escalated"}, "executor permissions"),
+        ({"environment": failed["dispatch"]["validation_unit"]["environment"]}, "changed environment"),
+        ({"commands": ["pytest -k semgrep"]}, "commands"),
+        ({"failure_evidence": {**request["failure_evidence"], "diagnostic": PROBE_TIMEOUT.replace("30", "60")}}, "log differs"),
+    ):
+        with subtests.test(change=message), pytest.raises(ValueError, match=message):
+            recover_validation_execution({**request, **changes}, args)
+    with pytest.raises(ValueError, match="retry_authorized"):
+        recover_validation_execution({key: value for key, value in request.items() if key != "retry_authorized"}, args)
+    changed = tmp_path / "changed.json"
+    changed.write_text(json.dumps({**json.loads(args.current_capture.read_bytes()), "captured_worktree_fingerprint": "different"}))
+    with pytest.raises(ValueError, match="unchanged source"):
+        recover_validation_execution(request, Namespace(**{**vars(args), "current_capture": changed}))
+    extra_log = tmp_path / "probe.log"
+    extra_log.write_bytes(b"new workspace state")
+    with pytest.raises(ValueError, match="post-execution workspace"):
+        recover_validation_execution(request, args)
+    extra_log.unlink()
+    assert not Path(request["artifact_store"]).exists()
+    with pytest.raises(NotADirectoryError):
+        recover_validation_execution({**request, "artifact_store": str(args.current_capture)}, args)
+    hardlink = Path.hardlink_to
+
+    def interrupt_history(path: Path, target: Path) -> None:
+        """Fail after the history directory and earlier snapshots already exist."""
+        if path.name == "execution.jsonl" and path.parent.name.startswith("execution-history-"):
+            msg = "interrupted history publication"
+            raise OSError(msg)
+        hardlink(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "hardlink_to", interrupt_history)
+        with pytest.raises(OSError, match="interrupted history publication"):
+            recover_validation_execution(request, args)
+    control = Path(request["plan"]["review_lifecycle"]["run_control"]["identity"]["path"]).parent
+    assert not list(control.glob("probe-*.json"))
+    recovered = recover_validation_execution(request, args)
+    (marker,) = control.glob("probe-*.json")
+    assert marker == Path(recovered["continuation_path"])
+    assert recover_validation_execution(request, args) == recovered
+    _assert_retained_continuation(recovered, tmp_path / "result.json", request, args)
+    lifecycle, _retry_args = _continuation(recovered)
+    copied = tmp_path / "copied.jsonl"
+    copied.write_bytes(args.journal.read_bytes())
+    with pytest.raises(ValueError, match="immutable artifact"):
+        recover_validation_execution({**request, "artifact_store": str(tmp_path / "other")}, Namespace(**{**vars(args), "journal": copied}))
+    Path(request["failure_evidence"]["log_path"]).write_bytes(b"rotated")
+    with pytest.raises(ValueError, match="log differs") as stale:
+        recover_validation_execution(request, args)
+    assert str(marker) in str(stale.value)
+    assert json.loads(marker.read_bytes()) == recovered["continuation"]
+    for key, value in (("commands", ["pytest -k semgrep"]), ("requested_scope", "worktree"), ("working_directories", [str(tmp_path.parent)])):
+        altered = deepcopy(lifecycle)
+        unit = next(item for item in altered["plan"]["coalesced_validation_units"] if item["node_id"] == failed["node_id"])
+        unit[key] = value
+        with subtests.test(field=key), pytest.raises(ValueError, match="original command, target"):
+            materialize_dispatches({**altered, "artifact_store": str(tmp_path / "substituted")})
+
+
+def test_probe_diagnostic_requires_an_attributed_version_deadline_and_no_independent_failure(subtests: pytest.Subtests) -> None:
+    planning = _sparse_plan_document()
+    planning["validation_requirements"][0]["toolchain"] = "Ruff 0.15.0"
+    plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
+    (unit,) = plan.coalesced_validation_units
+    direct = "command timed out after 2.5 seconds: /tools/ruff --version"
+    _verify_probe_timeout(direct, direct.encode(), unit)
+    for failure in (
+        "failed to compile an independent target",
+        "AssertionError: independent violation",
+        "E   ValueError: unrelated",
+        "1 failed, 1 error",
+        "error: recipe `lint` failed on line 20 with exit code 1",
+    ):
+        with subtests.test(failure=failure), pytest.raises(ValueError, match="original log"):
+            _verify_probe_timeout(PROBE_TIMEOUT, f"{failure}\n{PROBE_PYTEST_FAILURE}".encode(), unit)
+    for diagnostic, message in (
+        ("AssertionError: wrong answer", "timed-out version command"),
+        ("test deadline exceeded after 30 seconds", "timed-out version command"),
+        (PROBE_TIMEOUT.replace("30 seconds", "0 seconds"), "positive deadline"),
+        (PROBE_TIMEOUT.replace("--version", "scan"), "timed-out version command"),
+        (direct.replace("ruff", "unknown"), "identified executable"),
+        (direct.replace("ruff", "ruff check"), "identified executable"),
+    ):
+        with subtests.test(diagnostic=diagnostic), pytest.raises(ValueError, match=message):
+            _verify_probe_timeout(diagnostic, diagnostic.encode(), unit)
+    for log in (
+        direct + " --extra",
+        "AssertionError: " + direct,
+        direct + "\nE   assert answer == expected",
+        direct + "\n2 failed, 12 passed",
+        direct + "\n1 failed, 1 error",
+        direct + "\n1 failed, 2 errors",
+        "src/main.rs:4: error: type mismatch\n" + direct,
+        direct + "\nfailed to compile an independent target",
+    ):
+        with subtests.test(log=log), pytest.raises(ValueError, match="original log"):
+            _verify_probe_timeout(direct, log.encode(), unit)
 
 
 @pytest.mark.parametrize("platform", ["macOS", "aarch64-apple-darwin"])

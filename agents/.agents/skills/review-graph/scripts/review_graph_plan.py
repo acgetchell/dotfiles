@@ -677,6 +677,7 @@ class ExecutionRecovery(_ValidationRecovery):
     checks_started: Literal[True]
     previous_evidence_id: str
     failure_evidence: dict[str, str]
+    retry_authorized: NotRequired[Literal[True]]
 
 
 type ValidationRecovery = LaunchRecovery | ExecutionRecovery
@@ -1858,9 +1859,10 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
         elif selected_independent:
             default_surface = normalized_paths
         review_surface = texts(override.get("review_surface", default_surface), "review_surface") if override is not None else default_surface
-        entry_instruction_paths = tuple(instruction_paths)
+        focused_instructions: tuple[str, ...] = ()
         if override is not None and disposition in {"selected", "exact-evidence-reused"}:
-            entry_instruction_paths = texts(override.get("instruction_paths", instruction_paths), "instruction_paths")
+            focused_instructions = texts(override.get("instruction_paths", ()), "instruction_paths")
+        entry_instruction_paths = tuple(dict.fromkeys((*instruction_paths, *focused_instructions)))
         extra_references = texts(override.get("static_references", ()), "static_references") if override is not None else ()
         static_references = tuple(dict.fromkeys((*entry.required_static_references, *extra_references)))
         default_owner = "repository" if entry.target_kind == "independent" else entry.surface

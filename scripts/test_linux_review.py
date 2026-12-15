@@ -46,6 +46,10 @@ def release_fixture(directory: Path, asset: str, member: str, body: str, sums: s
 
 @pytest.fixture
 def linux_boundary(tmp_path: Path) -> dict[str, str]:
+    return _linux_boundary(tmp_path)
+
+
+def _linux_boundary(tmp_path: Path) -> dict[str, str]:
     """Provide fake host identity and transport with real archive bytes and computed checksums."""
     binaries = tmp_path / "base"
     releases = tmp_path / "releases"
@@ -210,93 +214,101 @@ def test_pinned_site_module_without_rustup(linux_boundary: dict[str, str], tmp_p
     assert run_installer(linux_boundary, "check").returncode == 2
 
 
-@pytest.mark.parametrize("tool", ["rustc", "cargo"])
-@pytest.mark.parametrize("mode", ["setup", "check"])
-def test_missing_rust_tool_is_installed_only_during_setup(linux_boundary: dict[str, str], tool: str, mode: str) -> None:
-    """Setup repairs missing prerequisites while offline checks report them."""
-    if mode == "check":
-        setup = run_installer(linux_boundary)
-        assert setup.returncode == 0, setup.stderr
-    logs = [Path(linux_boundary[name]) for name in ("DOWNLOAD_LOG", "CALL_LOG")]
-    before = {path: path.read_bytes() if path.exists() else None for path in logs}
-    (Path(linux_boundary["PATH"]) / tool).unlink()
-    result = run_installer(linux_boundary, mode)
-    if mode == "setup":
-        assert result.returncode == 0, result.stderr
-        assert (Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "cargo/bin" / tool).is_file()
-        assert "rustup-init" in Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
-        assert run_installer(linux_boundary, "check").returncode == 0
-        return
-    assert result.returncode == 2
-    assert f"Expected rustc {RUST_PIN} and cargo 1.85.0 (fixture)" in result.stderr
-    assert "setup complete" not in result.stdout
-    assert {path: path.read_bytes() if path.exists() else None for path in logs} == before
+@pytest.fixture(scope="module")
+def installed_linux_tools(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Run setup once per worker for offline checks of the provisioned tools."""
+    root = tmp_path_factory.mktemp("installed-linux-tools")
+    result = run_installer(_linux_boundary(root))
+    assert result.returncode == 0, result.stderr
+    return root
+
+
+@pytest.fixture
+def offline_boundary(linux_boundary: dict[str, str], installed_linux_tools: Path) -> dict[str, str]:
+    """Give each offline probe its own tools, skill links, logs and report directory."""
+    prefix = Path(linux_boundary["DOTFILES_REVIEW_PREFIX"])
+    shutil.copytree(installed_linux_tools / "install/bin", prefix / "bin")
+    shutil.copytree(installed_linux_tools / "skills", linux_boundary["DOTFILES_REVIEW_SKILLS_DIR"], symlinks=True)
+    (prefix / "recipe-tmp").mkdir()
+    linux_boundary.update(JUST_TEMPDIR=str(prefix / "recipe-tmp"), UV_PROJECT_ENVIRONMENT=str(prefix / "venv"))
+    return linux_boundary
 
 
 @pytest.mark.parametrize("tool", ["rustc", "cargo"])
-def test_direct_check_records_missing_rust_tool_without_launching_ci(linux_boundary: dict[str, str], tool: str) -> None:
-    setup = run_installer(linux_boundary)
-    assert setup.returncode == 0, setup.stderr
-    linux_boundary["JUST_TEMPDIR"] = str(Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "recipe-tmp")
-    linux_boundary["UV_PROJECT_ENVIRONMENT"] = str(Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "venv")
+def test_setup_installs_missing_rust_tool(linux_boundary: dict[str, str], tool: str) -> None:
     (Path(linux_boundary["PATH"]) / tool).unlink()
-    calls = Path(linux_boundary["CALL_LOG"])
-    before = calls.read_bytes()
-    result = subprocess.run(  # noqa: S603 - real launcher with isolated host tools and artifact storage.
-        [sys.executable, str(REPOSITORY / "scripts/linux_review.py"), "check"], env=linux_boundary, capture_output=True, text=True, check=False, timeout=30
-    )
-    assert result.returncode == 2
-    report_path = next(Path(linux_boundary["DOTFILES_REVIEW_ARTIFACTS"]).glob("check-*/environment.json"))
-    report = json.loads(report_path.read_text())
-    assert report["status"] == "unavailable"
-    assert tool in report["diagnostic"]
-    assert not (report_path.parent / "launch.json").exists()
-    assert calls.read_bytes() == before
+    result = run_installer(linux_boundary)
+    assert result.returncode == 0, result.stderr
+    assert (Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "cargo/bin" / tool).is_file()
+    assert "rustup-init" in Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
+    assert run_installer(linux_boundary, "check").returncode == 0
 
 
-@pytest.mark.parametrize("mode", ["setup", "check", "direct-check"])
+RUST_PROBES = [
+    ("rustc 1.84.1 (old fixture)", 0, False),
+    (f"rustc {RUST_PIN} (fixture)", 0, True),
+    (f"rustc {RUST_PIN}-beta.1 (fixture)", 0, False),
+    (f"rustc {RUST_PIN}-nightly (fixture)", 0, False),
+    ("rustc 1.85.0 (fixture)", 0, False),
+    ("rustc 1.84.0-nightly (old fixture)", 0, False),
+    ("rustc 2.0.0 (fixture)", 0, False),
+    ("rustc unknown", 0, False),
+    ("rustc 1.85.0oops", 0, False),
+    pytest.param(f"rustc {RUST_PIN} (fixture)", 7, False, id="failed_probe"),
+]
+
+
+@pytest.mark.parametrize(("identity", "compiler_exit", "supported"), RUST_PROBES)
+def test_setup_repairs_unsupported_compiler(linux_boundary: dict[str, str], identity: str, compiler_exit: int, *, supported: bool) -> None:
+    executable(Path(linux_boundary["PATH"]) / "rustc", f"echo {shlex.quote(identity)}\nexit {compiler_exit}")
+    result = run_installer(linux_boundary)
+    assert result.returncode == 0, result.stderr
+    downloads = Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
+    assert ("rustup-init" in downloads) is not supported
+
+
+@pytest.mark.parametrize("mode", ["check", "direct-check"])
 @pytest.mark.parametrize(
     ("identity", "compiler_exit", "supported"),
-    [
-        ("rustc 1.84.1 (old fixture)", 0, False),
-        (f"rustc {RUST_PIN} (fixture)", 0, True),
-        (f"rustc {RUST_PIN}-beta.1 (fixture)", 0, False),
-        (f"rustc {RUST_PIN}-nightly (fixture)", 0, False),
-        ("rustc 1.85.0 (fixture)", 0, False),
-        ("rustc 1.84.0-nightly (old fixture)", 0, False),
-        ("rustc 2.0.0 (fixture)", 0, False),
-        ("rustc unknown", 0, False),
-        ("rustc 1.85.0oops", 0, False),
-        pytest.param("rustc 1.85.0 (fixture)", 7, False, id="failed_probe"),
-    ],
+    [*RUST_PROBES, pytest.param("rustc", None, False, id="missing-rustc"), pytest.param("cargo", None, False, id="missing-cargo")],
 )
-def test_rust_pin_is_checked_before_work(linux_boundary: dict[str, str], mode: str, identity: str, compiler_exit: int, *, supported: bool) -> None:
-    """Provision a mismatched compiler before builds, and reject drift offline."""
-    if mode != "setup":
-        setup = run_installer(linux_boundary)
-        assert setup.returncode == 0, setup.stderr
-    executable(Path(linux_boundary["PATH"]) / "rustc", f"echo {shlex.quote(identity)}\nexit {compiler_exit}")
-    logs = [Path(linux_boundary[name]) for name in ("DOWNLOAD_LOG", "CALL_LOG")]
-    before = {path: path.read_bytes() if path.exists() else None for path in logs}
-    linux_boundary["JUST_TEMPDIR"] = str(Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "recipe-tmp")
-    linux_boundary["UV_PROJECT_ENVIRONMENT"] = str(Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "venv")
-    argv = (
-        [sys.executable, str(REPOSITORY / "scripts/linux_review.py"), "check"]
-        if mode == "direct-check"
-        else ["/bin/bash", str(REPOSITORY / "bin/linux-review.sh"), mode]
-    )
-    result = subprocess.run(argv, env=linux_boundary, capture_output=True, text=True, check=False, timeout=30)  # noqa: S603 - isolated host boundary.
-    assert result.returncode == (0 if mode == "setup" or supported else 2), result.stderr
-    if mode == "setup":
-        downloads = Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
-        assert ("rustup-init" in downloads) is not supported
-    elif not supported:
-        assert "rustc" in result.stderr
-        assert {path: path.read_bytes() if path.exists() else None for path in logs} == before
-        if mode == "direct-check":
-            report_path = next(Path(linux_boundary["DOTFILES_REVIEW_ARTIFACTS"]).glob("check-*/environment.json"))
-            assert json.loads(report_path.read_text())["status"] == "unavailable"
-            assert not (report_path.parent / "launch.json").exists()
+def test_rust_pin_is_checked_before_work(offline_boundary: dict[str, str], mode: str, identity: str, compiler_exit: int | None, *, supported: bool) -> None:
+    tools = Path(offline_boundary["PATH"])
+    if compiler_exit is None:
+        (tools / identity).unlink()
+    else:
+        executable(tools / "rustc", f"echo {shlex.quote(identity)}\nexit {compiler_exit}")
+    if mode == "check":
+        result = run_installer(offline_boundary, "check")
+    else:
+        result = subprocess.run(  # noqa: S603 - real launcher with isolated host tools and artifact storage.
+            [sys.executable, str(REPOSITORY / "scripts/linux_review.py"), "check"],
+            env=offline_boundary,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    assert not Path(offline_boundary["DOWNLOAD_LOG"]).exists()
+    if supported:
+        assert result.returncode == 0, result.stderr
+        assert "ci" in Path(offline_boundary["CALL_LOG"]).read_text().splitlines()
+        return
+    assert result.returncode == 2, result.stderr
+    assert not Path(offline_boundary["CALL_LOG"]).exists()
+    if mode == "check":
+        assert f"Expected rustc {RUST_PIN} and cargo 1.85.0 (fixture)" in result.stderr
+        assert "setup complete" not in result.stdout
+    else:
+        tool = identity if compiler_exit is None else "rustc"
+        assert tool in result.stderr
+        (report_path,) = Path(offline_boundary["DOTFILES_REVIEW_ARTIFACTS"]).glob("check-*/environment.json")
+        report = json.loads(report_path.read_text())
+        assert report["status"] == "unavailable"
+        assert tool in report["diagnostic"]
+        assert not report["tools"][tool]["pin_matches"]
+        assert report["tools"][tool]["available"] is (compiler_exit == 0)
+        assert not (report_path.parent / "launch.json").exists()
 
 
 def test_artifact_root_collision_preserves_file_and_reports_failure(

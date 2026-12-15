@@ -60,12 +60,36 @@ def _cli(script: Path, *arguments: str, stdin: bytes | None = None) -> subproces
     )
 
 
-def _frozen_run(
+def _custom_materialization(tmp_path: Path, bundle: dict[str, Any]) -> Path:
+    """Use the same complete capture through a custom command emitting JSON on stdout."""
+    materialization = tmp_path / "custom-capture.json"
+    request = dict(bundle["materialization_input"])
+    request["state_verification_command"] = "env " + request["state_verification_command"]
+    materialization.write_text(json.dumps(request))
+    return materialization
+
+
+def _additional_validation_outputs(requirement: dict[str, Any], isolation: Path, *, second_command: bool, report: bool) -> None:
+    """Exercise partial launch and independent output verification on the same validator."""
+    if second_command:
+        requirement["commands"].append("printf second")
+        requirement["working_directories"].append(str(isolation))
+    if report:
+        output = isolation / "report.txt"
+        requirement["commands"][0] += " && printf report > " + shlex.quote(str(output))
+        requirement["allowed_artifacts"].append({"path": str(output), "kind": "report", "repository_status": "outside-repository"})
+
+
+def _frozen_run(  # noqa: PLR0913 - independent execution, logging and repository fixture choices.
     tmp_path: Path,
     *,
     early: bool,
     input_selection: bool = False,
+    custom_capture: bool = False,
     log_kind: str = "file",
+    second_command: bool = False,
+    report: bool = False,
+    exit_code: int = 0,
     checkout: Literal["minimal", "large", "with-instructions"] = "minimal",
 ) -> tuple[str, Path, dict[str, Any], dict[str, Any], Path, Path]:
     """Prepare a Git repository and materialize its workers with a frozen copy of the runtime."""
@@ -105,13 +129,14 @@ def _frozen_run(
         artifact = isolation / "log-link"
         artifact.symlink_to(log.name)
     requirement.update(
-        commands=["printf passed > " + shlex.quote(str(log))],
+        commands=[f"printf failed > {shlex.quote(str(log))}; exit {exit_code}" if exit_code else "printf passed > " + shlex.quote(str(log))],
         canonical_recipe=None,
         requires_isolation=True,
         isolation_root=str(isolation),
         working_directories=[str(isolation)],
         allowed_artifacts=[{"path": str(artifact), "kind": "log", "repository_status": "outside-repository"}],
     )
+    _additional_validation_outputs(requirement, isolation, second_command=second_command, report=report)
     if input_selection:
         (repository / "enumerate.sh").write_text('git -C "$1" ls-files --cached --others --exclude-standard -z\n')
         template["routing_overrides"].append(
@@ -151,7 +176,8 @@ def _frozen_run(
     assert bundle["validation_reuse_prerequisite"]["registry_present"] is False
     frozen_runtime = Path(bundle["runtime_snapshot"]["path"]).parent / "skills/review-graph/scripts/review_graph_runtime.py"
     dispatch_path = tmp_path / "dispatches.json"
-    _cli(frozen_runtime, "materialize-dispatches", "--input", str(bundle_path), "--output", str(dispatch_path))
+    materialization = _custom_materialization(tmp_path, bundle) if custom_capture else bundle_path
+    _cli(frozen_runtime, "materialize-dispatches", "--input", str(materialization), "--output", str(dispatch_path))
     return git, repository, bundle, json.loads(dispatch_path.read_bytes()), frozen_runtime, dispatch_path
 
 

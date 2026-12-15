@@ -11,16 +11,531 @@ import pytest
 from capture_scope import _scope_data
 from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM
 from test_support_review_graph import _run_test_git
-from test_support_review_graph_evidence import _compact_audit_payload, _compact_independent_payload
+from test_support_review_graph_evidence import _compact_audit_payload, _compact_independent_payload, _execution_payload
 from test_support_review_graph_sessions import _cli, _compile, _frozen_run
 
 
 def _observe(entry: dict[str, Any], phase: str) -> dict[str, Any]:
     """Execute the capture commands for one validation phase and return its observation descriptor."""
     observation = entry["dispatch"]["validation_observations"][phase]
-    subprocess.run(["/bin/sh", "-c", observation["capture_command"]], check=True)  # noqa: S603 - runtime-generated fixture capture only.
-    subprocess.run(observation["workspace_command"], check=True, capture_output=True)  # noqa: S603 - runtime-owned fixture snapshot.
+    subprocess.run(["/bin/sh", "-c", observation["capture_command"]], check=True, timeout=60)  # noqa: S603 - runtime-generated fixture capture only.
+    subprocess.run(observation["workspace_command"], check=True, capture_output=True, timeout=60)  # noqa: S603 - runtime-owned fixture snapshot.
     return observation
+
+
+def _stage_index_only(git: str, repository: Path, value: int) -> None:
+    """Model a maintainer staging a distinct index version while keeping worktree bytes."""
+    path = repository / "tool.py"
+    original = path.read_bytes()
+    path.write_text(f"value = {value}\n")
+    _run_test_git(git, "-C", str(repository), "add", "tool.py")
+    path.write_bytes(original)
+
+
+def _reject_old_journal(frozen: Path, journal: Path, node: str, evidence: dict[str, str]) -> None:
+    """A history-only attempt cannot be accepted through the old plan."""
+    original = journal.read_bytes()
+    with pytest.raises(subprocess.CalledProcessError) as rejected:
+        _cli(
+            frozen,
+            "journal-append",
+            "--input",
+            str(journal.parent / "bootstrap.json"),
+            "--journal",
+            str(journal),
+            "--node-id",
+            node,
+            "--status",
+            "accepted",
+            "--artifact",
+            evidence["artifact_path"],
+            "--metadata",
+            evidence["metadata_path"],
+        )
+    assert b"preserving metadata continuation" in rejected.value.stderr
+    assert journal.read_bytes() == original
+    original_plan = json.loads(journal.with_name("bootstrap.json").read_bytes())["lifecycle_input"]
+    supplied = journal.with_name("old-plan.json")
+    supplied.write_text(json.dumps({**original_plan, "sources": [evidence]}))
+    output = journal.with_name("old-bundle.json")
+    with pytest.raises(subprocess.CalledProcessError) as rejected:
+        _cli(frozen, "synthesis-bundle", "--input", str(supplied), "--output", str(output))
+    assert b"preserving metadata continuation" in rejected.value.stderr
+    assert not output.exists()
+
+
+def _verify_recovered_schedule(frozen: Path, result: dict[str, Any], node: str) -> tuple[str, ...]:
+    """Recheck the admitted gate and return its exact scheduling inputs."""
+    ready = Path(result["journal_path"]).parent / "ready.json"
+    args = (
+        "--input",
+        result["lifecycle_input_path"],
+        "--dispatches",
+        result["dispatches_path"],
+        "--journal",
+        result["journal_path"],
+        "--current-capture",
+        result["capture_path"],
+    )
+    _cli(frozen, "next-ready", *args, "--output", str(ready))
+    schedule = json.loads(ready.read_bytes())
+    assert node in schedule["lifecycle"]["accepted_node_ids"]
+    assert schedule["ready_node_ids"]
+    assert node not in schedule["ready_node_ids"]
+    assert any("validation-contract-unavailable" in blocker for blocker in schedule["blockers"])
+    report = ready.with_name("report.json")
+    _cli(frozen, "report-delivery", *args, "--output", str(report))
+    delivery = json.loads(report.read_bytes())
+    assert delivery["repository_readiness"] == "blocked"
+    assert any("validation-contract-unavailable" in blocker for blocker in delivery["blockers"])
+    planning = ready.with_name("reconcile.json")
+    _cli(frozen, "reconcile-validation-requirements", *args, "--output", str(planning))
+    assert json.loads(planning.read_bytes())["status"] == "resolved"
+    return tuple(map(str, args))
+
+
+def _reject_timing_tamper(frozen: Path, result: dict[str, Any], args: tuple[str, ...]) -> None:
+    path = Path(result["validation_recovery"][0]["evidence"]["metadata_path"])
+    metadata = json.loads(path.read_bytes())
+    metadata["validation_boundary"]["timing"]["receipts"][0]["jsonl"] = "replacement"
+    path.chmod(0o600)
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(subprocess.CalledProcessError) as rejected:
+        _cli(frozen, "next-ready", *args, "--output", str(path.with_name("tampered.json")))
+    assert b"timed validation observations differ" in rejected.value.stderr
+
+
+def _restage(git: str, repository: Path, result: dict[str, Any]) -> tuple[Path, Path]:
+    """Stage again after the first continuation journaled the validator's outcome."""
+    previous = Path(result["journal_path"])
+    _stage_index_only(git, repository, 4)
+    request = {
+        **result["lifecycle_input"],
+        "previous_capture": json.loads(Path(result["capture_path"]).read_bytes()),
+        "new_capture": _scope_data(git, repository, "baseline", None, ()),
+        "journal_path": str(previous),
+        "dispatches_path": result["dispatches_path"],
+        "artifact_store": str(previous.parent / "restaged"),
+    }
+    input_path, output = previous.with_name("repeat.json"), previous.with_name("repeated.json")
+    input_path.write_text(json.dumps(request))
+    return input_path, output
+
+
+def _recheck_after_rotation(git: str, repository: Path, frozen: Path, result: dict[str, Any], log: Path) -> None:
+    """Staging a second time after log rotation must reuse the first archive."""
+    previous = Path(result["journal_path"])
+    prior_journal = previous.read_bytes()
+    original = log.read_bytes()
+    log.write_bytes(b"rotated")
+    input_path, output = _restage(git, repository, result)
+    index = (repository / ".git/index").read_bytes()
+    archive = Path(result["validation_log_archives"][0]["path"])
+    moved = archive.with_suffix(".saved")
+    archive.rename(moved)
+    command = ("resume-after-external-metadata", "--input", str(input_path), "--output", str(output))
+    with pytest.raises(subprocess.CalledProcessError) as missing:
+        _cli(frozen, *command)
+    assert b"obtain-evidence" in missing.value.stderr
+    assert not output.exists()
+    moved.rename(archive)
+    receipt = json.loads(_cli(frozen, *command).stdout)
+    assert receipt["validation_recovery"][0]["kind"] == "revalidate"
+    assert result["validation_recovery"][0]["node_id"] in json.loads(output.read_bytes())["recheck_node_ids"]
+    assert Path(receipt["validation_log_archives"][0]["path"]).read_bytes() == original
+    assert previous.read_bytes() == prior_journal
+    assert log.read_bytes() == b"rotated"
+    assert (repository / ".git/index").read_bytes() == index
+
+
+def _reject_stale_compile(frozen: Path, dispatch_path: Path, journal: Path, entry: dict[str, Any]) -> None:
+    """Ordinary compilation must not accept a stale index or consume the worker's output paths."""
+    before, after = (entry["dispatch"]["validation_observations"][phase] for phase in ("before", "after"))
+    output = journal.parent / "ordinary.json"
+    original = journal.read_bytes()
+    with pytest.raises(subprocess.CalledProcessError) as rejected:
+        _compile(
+            frozen,
+            journal.parent / "bootstrap.json",
+            dispatch_path,
+            journal,
+            entry,
+            before["capture_path"],
+            after["capture_path"],
+            output,
+            "--workspace-before",
+            before["workspace_path"],
+            "--workspace-after",
+            after["workspace_path"],
+        )
+    assert rejected.value.returncode == 2
+    assert b"reconcile-transition" in rejected.value.stderr
+    assert journal.read_bytes() == original
+    assert not output.exists()
+    assert not Path(entry["artifact_path"]).exists()
+    assert not Path(entry["metadata_path"]).exists()
+
+
+def _observe_staging(entry: dict[str, Any], git: str, repository: Path, case: str) -> bytes:
+    """Interleave staging with successive phases of the worker handoff."""
+    if case not in {"late", "post-workspace"}:
+        _stage_index_only(git, repository, 2)
+    after = entry["dispatch"]["validation_observations"]["after"]
+    capture = shlex.split(after["capture_command"]) if "receipt_path" in after else ["/bin/sh", "-c", after["capture_command"]]
+    subprocess.run(capture, check=True, capture_output=True, timeout=60)  # noqa: S603 - frozen capture.
+    if case in {"late", "repeated"}:
+        _stage_index_only(git, repository, 3)
+    index = repository / ".git/index"
+    staged = index.read_bytes()
+    workspace = list(after["workspace_command"])
+    if case == "index":
+        workspace[workspace.index("--output") + 1] = Path(after["workspace_path"]).name
+    observed = subprocess.run(workspace, cwd=Path(after["workspace_path"]).parent, check=True, capture_output=True, timeout=60)  # noqa: S603 - frozen observation.
+    assert index.read_bytes() == staged
+    if case == "post-workspace":
+        assert "next_action" not in json.loads(observed.stdout)
+        _stage_index_only(git, repository, 3)
+        return index.read_bytes()
+    assert json.loads(observed.stdout)["next_action"] == {
+        "kind": "reconcile-transition",
+        "operation": "resume-after-external-metadata",
+        "automatic_retry": False,
+    }
+    return staged
+
+
+def _simulate_drift(case: str, dispatch: dict[str, Any], log: Path, shell: Path, receipt_path: Path) -> None:
+    """Change one live prerequisite or evidence source after the completed execution."""
+    if case == "drift":
+        log.write_bytes(b"unexpected replacement")
+    if case == "directory":
+        log.parent.rename(log.parent.with_name("retired-validator"))
+    if case == "shell":
+        shell.unlink()
+    if case == "timing":
+        receipt_path.write_bytes(receipt_path.read_bytes().splitlines(keepends=True)[0])
+    if case == "digest":
+        path = Path(dispatch["validation_observations"]["after"]["workspace_path"])
+        snapshot = json.loads(path.read_bytes())
+        report = next(item for item in snapshot["records"] if item["path"].endswith("report.txt"))
+        report["digest"] = "sha256:" + "a" * 64
+        path.write_text(json.dumps(snapshot))
+    if case == "workspace":
+        for observation in dispatch["validation_observations"].values():
+            path = Path(observation["workspace_path"])
+            snapshot = json.loads(path.read_bytes())
+            snapshot["records"].append({**snapshot["records"][0], "path": "undeclared"})
+            path.write_text(json.dumps(snapshot))
+
+
+def _simulate_interrupted_compile(case: str, frozen: Path, dispatch_path: Path, journal: Path, entry: dict[str, Any]) -> None:
+    """Reject a stale compile and model the two links left if ordinary rollback never ran."""
+    if case in {"late", "post-workspace"}:
+        _reject_stale_compile(frozen, dispatch_path, journal, entry)
+    if case == "post-workspace":
+        for key in ("artifact_path", "metadata_path"):
+            Path(entry[key]).write_bytes(b"interrupted publication")
+
+
+def _timed_payload(entry: dict[str, Any], case: str, exit_code: int, receipt: bytes, log: Path) -> dict[str, Any]:
+    elapsed = json.loads(receipt.splitlines()[-1])["elapsed_seconds"]
+    payload = _execution_payload(entry, "failed" if exit_code else "passed", exit_code, f"{elapsed}s")
+    if exit_code:
+        payload["failure_kind"] = "source"
+    execution = payload["executions"][0]
+    execution["artifact_paths"] = [str(log)]
+    payload["git_dependencies"] = []
+    if case in {"input-selection", "index"}:
+        dependency = {"command": execution["command"], "reason": "This gate inspects Git inputs.", "kind": case}
+        if case == "input-selection":
+            dependency["selection_algorithm"] = WORKTREE_SELECTION_ALGORITHM
+        payload["git_dependencies"].append(dependency)
+    if case == "prefix":
+        payload.update(status="blocked", limitations=["Second command could not start"])
+    return payload
+
+
+def _blocked_launch_receipt(tmp_path: Path, frozen: Path, entry: dict[str, Any], *, spawn_failed: bool) -> bytes | None:
+    """Observe the workspace and optionally trigger an actual shell spawn failure."""
+    policy = tmp_path / "shell.json"
+    shell = tmp_path / "approved-shell"
+    shell.symlink_to("/bin/sh")
+    policy.write_text(json.dumps({"shell_argv": [str(shell), "-c"]}))
+    _cli(frozen, "prepare-validation-timing", "--input", entry["worker_payload_contract_path"], "--shell-policy", str(policy))
+    _observe(entry, "before")
+    receipt = None
+    if spawn_failed:
+        shell.unlink()
+        launch = json.loads(Path(entry["dispatch"]["timing_prerequisite"]["manifest_path"]).read_bytes())["launches"][0]
+        attempt = subprocess.run(launch["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - frozen fixture launch.
+        assert attempt.returncode == 2
+        receipt = Path(launch["receipt_path"]).read_bytes()
+        assert json.loads(receipt.splitlines()[-1])["command_started"] is False
+    return receipt
+
+
+@pytest.mark.parametrize(
+    ("spawn_failed", "early", "ledger"),
+    [
+        (False, True, "empty"),
+        (True, True, "empty"),
+        (True, False, "empty"),
+        (True, True, "not-run"),
+        (True, True, "blocked"),
+        (False, True, "not-run"),
+        (False, True, "drift"),
+    ],
+)
+def test_staged_blocked_launch_preserves_denial_for_bounded_recovery(tmp_path: Path, spawn_failed: bool, early: bool, ledger: str) -> None:
+    git, repo, bundle, dispatches, frozen, dispatch_path = _frozen_run(tmp_path, early=early)
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "validation")
+    journal = tmp_path / "execution.jsonl"
+    node = entry["node_id"]
+    _cli(frozen, "journal-append", "--input", str(tmp_path / "bootstrap.json"), "--journal", str(journal), "--node-id", node, "--status", "in-flight")
+    receipt = _blocked_launch_receipt(tmp_path, frozen, entry, spawn_failed=spawn_failed)
+    _stage_index_only(git, repo, 2)
+    log = Path(entry["dispatch"]["validation_unit"]["allowed_artifacts"][0]["path"])
+    if ledger == "drift":
+        log.write_bytes(b"unexpected output before launch")
+    _observe(entry, "after")
+    reason = "shell missing before launch" if spawn_failed else "cache permission denied before launch"
+    payload = {"schema_version": 4, "status": "blocked", "executions": [], "limitations": [reason]}
+    if ledger != "empty":
+        payload["executions"] = _execution_payload(entry, "blocked" if ledger == "blocked" else "not-run", None, None)["executions"]
+    _cli(frozen, "publish-worker-payload", "--input", entry["worker_payload_contract_path"], stdin=json.dumps(payload).encode())
+    request = {
+        **bundle["lifecycle_input"],
+        "previous_capture": bundle["capture"],
+        "new_capture": _scope_data(git, repo, "baseline", None, ()),
+        "journal_path": str(journal),
+        "dispatches_path": str(dispatch_path),
+        "artifact_store": str(tmp_path / "continued"),
+    }
+    path, output = tmp_path / "resume.json", tmp_path / "resumed.json"
+    path.write_text(json.dumps(request))
+    if ledger == "drift":
+        prior = journal.read_bytes()
+        with pytest.raises(subprocess.CalledProcessError) as rejected:
+            _cli(frozen, "resume-after-external-metadata", "--input", str(path), "--output", str(output))
+        assert b"blocked launch requires an unchanged validation workspace" in rejected.value.stderr
+        assert journal.read_bytes() == prior
+        assert not output.exists()
+        assert log.read_bytes() == b"unexpected output before launch"
+        return
+    _cli(frozen, "resume-after-external-metadata", "--input", str(path), "--output", str(output))
+    result = json.loads(output.read_bytes())
+    assert result["validation_recovery"][0]["kind"] == "recover-validation-launch"
+    assert result["validation_recovery"][0]["node_id"] == node
+    child = Path(result["journal_path"]).read_bytes()
+    event = json.loads(child.splitlines()[-1])
+    assert event["status"] == "blocked"
+    assert reason in event["reason"]
+    if receipt is not None:
+        metadata = json.loads(Path(result["validation_recovery"][0]["evidence"]["metadata_path"]).read_bytes())
+        assert metadata["validation_boundary"]["timing"]["receipts"][0]["jsonl"].encode() == receipt
+    output.unlink()
+    _cli(frozen, "resume-after-external-metadata", "--input", str(path), "--output", str(output))
+    assert json.loads(output.read_bytes()) == result
+    assert Path(result["journal_path"]).read_bytes() == child
+    if ledger == "not-run" and not spawn_failed:
+        path, output = _restage(git, repo, result)
+        _cli(frozen, "resume-after-external-metadata", "--input", str(path), "--output", str(output))
+        result = json.loads(output.read_bytes())
+        (action,) = result["validation_recovery"]
+        assert (action["kind"], action["node_id"], action["automatic_retry"]) == ("recover-validation-launch", node, False)
+    _recover_blocked_launch(tmp_path, result, frozen, reason, spawn_failed=spawn_failed)
+    assert not log.exists()
+
+
+def _recover_blocked_launch(tmp_path: Path, result: dict[str, Any], frozen: Path, reason: str, *, spawn_failed: bool) -> None:
+    """Use the preserved blocked outcome to request an explicit launch remedy."""
+    remedy = {
+        **result["lifecycle_input"],
+        "artifact_store": str(tmp_path / "remedy"),
+        "node_id": result["validation_recovery"][0]["node_id"],
+        "failure_kind": "command-launch" if spawn_failed else "cache-access",
+        "checks_started": False,
+        "reason": reason,
+        "remedy": "Use an available shell" if spawn_failed else "Use an accessible cache",
+        "environment": "SHELL=/bin/sh" if spawn_failed else "UV_CACHE_DIR=.uv-cache",
+        "permission_change": "none",
+    }
+    retry = tmp_path / "remedy.json"
+    retry.write_text(json.dumps(remedy))
+    recovered = tmp_path / "recovered.json"
+    _cli(
+        frozen,
+        "recover-validation-launch",
+        "--input",
+        str(retry),
+        "--journal",
+        result["journal_path"],
+        "--dispatches",
+        result["dispatches_path"],
+        "--current-capture",
+        result["capture_path"],
+        "--output",
+        str(recovered),
+    )
+    assert json.loads(recovered.read_bytes())["status"] == "recovered"
+
+
+def _verify_recovered_boundary(metadata: dict[str, Any], before: dict[str, Any], after: dict[str, Any], receipt: bytes, case: str) -> None:
+    """Require original observations and distinguish a completed prefix from a successful gate."""
+    boundary = metadata["validation_boundary"]
+    assert boundary["timing"]["receipts"][0]["jsonl"].encode() == receipt
+    for phase, observation in (("before", before), ("after", after)):
+        assert boundary["captures"][phase] == json.loads(Path(observation["capture_path"]).read_bytes())
+        assert boundary["workspaces"][phase] == json.loads(Path(observation["workspace_path"]).read_bytes())
+        assert metadata["evidence"]["fingerprints"][phase] == boundary["workspaces"][phase]["observed_source_state"]
+    if case == "prefix":
+        assert metadata["evidence"]["status"] == "blocked"
+        assert len(boundary["timing"]["manifest"]["launches"]) == 2
+        assert len(boundary["timing"]["receipts"]) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "source",
+        "input-selection",
+        "late",
+        "post-workspace",
+        "repeated",
+        "index",
+        "drift",
+        "directory",
+        "shell",
+        "workspace",
+        "digest",
+        "timing",
+        "failed",
+        "custom",
+        "prefix",
+    ],
+)
+def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_path: Path, case: str) -> None:  # noqa: PLR0915 - one real, timed execution.
+    exit_code = 37 if case == "failed" else 0
+    git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(
+        tmp_path,
+        early=True,
+        input_selection=case == "input-selection",
+        custom_capture=case == "custom",
+        exit_code=exit_code,
+        second_command=case == "prefix",
+        report=case == "digest",
+    )
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "validation")
+    node, dispatch = entry["node_id"], entry["dispatch"]
+    journal = tmp_path / "execution.jsonl"
+    _cli(frozen, "journal-append", "--input", str(tmp_path / "bootstrap.json"), "--journal", str(journal), "--node-id", node, "--status", "in-flight")
+    prior_journal = journal.read_bytes()
+    policy = tmp_path / "shell.json"
+    shell = tmp_path / "temporary-shell"
+    if case == "shell":
+        shell.symlink_to("/bin/sh")
+    policy.write_text(json.dumps({"shell_argv": [str(shell) if case == "shell" else "/bin/sh", "-c"]}))
+    _cli(frozen, "prepare-validation-timing", "--input", entry["worker_payload_contract_path"], "--shell-policy", str(policy))
+    launch = json.loads(Path(dispatch["timing_prerequisite"]["manifest_path"]).read_bytes())["launches"][0]
+    before = _observe(entry, "before")
+    run = subprocess.run(launch["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - frozen fixture command.
+    assert run.returncode == exit_code
+    receipt_path = Path(launch["receipt_path"])
+    receipt = receipt_path.read_bytes()
+    log = Path(dispatch["validation_unit"]["allowed_artifacts"][0]["path"])
+    original = log.read_bytes()
+    index = _observe_staging(entry, git, repository, case)
+    after = dispatch["validation_observations"]["after"]
+    if case == "custom":
+        assert "receipt_path" not in before
+        assert "receipt_path" not in after
+    payload = _timed_payload(entry, case, exit_code, receipt, log)
+    _cli(frozen, "publish-worker-payload", "--input", entry["worker_payload_contract_path"], stdin=json.dumps(payload).encode())
+    _simulate_interrupted_compile(case, frozen, dispatch_path, journal, entry)
+    _simulate_drift(case, dispatch, log, shell, receipt_path)
+    request = {
+        **bundle["lifecycle_input"],
+        "previous_capture": bundle["capture"],
+        "new_capture": _scope_data(git, repository, "baseline", None, ()),
+        "journal_path": str(journal),
+        "dispatches_path": str(dispatch_path),
+        "artifact_store": str(tmp_path / "continued"),
+    }
+    request_path, output = tmp_path / "resume.json", tmp_path / "resumed.json"
+    request_path.write_text(json.dumps(request))
+    command = ("resume-after-external-metadata", "--input", str(request_path), "--output", str(output))
+    if case in {"timing", "workspace", "digest"}:
+        with pytest.raises(subprocess.CalledProcessError) as rejected:
+            _cli(frozen, *command)
+        assert b"obtain-evidence" in rejected.value.stderr
+        if case in {"workspace", "digest"}:
+            assert b"workspace snapshot differs from its original observation" in rejected.value.stderr
+        assert not output.exists()
+        assert journal.read_bytes() == prior_journal
+        assert (repository / ".git/index").read_bytes() == index
+        assert log.read_bytes() == original
+        return
+    recovery = json.loads(_cli(frozen, *command).stdout)["validation_recovery"][0]
+    result = json.loads(output.read_bytes())
+    assert journal.read_bytes() == prior_journal
+    assert (repository / ".git/index").read_bytes() == index
+    assert receipt_path.read_bytes() == receipt
+    assert recovery["automatic_retry"] is False
+    metadata = json.loads(Path(recovery["evidence"]["metadata_path"]).read_bytes())
+    if case == "post-workspace":
+        _verify_recovered_paths(entry, recovery, result)
+    _verify_recovered_boundary(metadata, before, after, receipt, case)
+    assert metadata["normalized_record"]["executions"] == payload["executions"]
+    if case in {"index", "drift", "directory", "shell", "failed", "prefix"}:
+        assert recovery["kind"] == "revalidate"
+        assert node in result["recheck_node_ids"]
+        _reject_old_journal(frozen, journal, node, recovery["evidence"])
+        if case == "directory":
+            assert "validation-directory-unavailable" in result["recheck_reason_counts"]
+            log.parent.mkdir()
+        log.write_text("rerun")
+        assert Path(result["validation_log_archives"][0]["path"]).read_bytes() == original
+        return
+    assert recovery["kind"] == "continue-review"
+    assert recovery["scheduling_gate"] == "historical-source-pass"
+    assert recovery["formal_reuse"] == "unproven"
+    args = _verify_recovered_schedule(frozen, result, node)
+    if case == "source":
+        child = Path(result["journal_path"]).read_bytes()
+        _cli(frozen, *command)
+        assert Path(result["journal_path"]).read_bytes() == child
+        _verify_historical_fallback(frozen, result, args)
+    if case == "repeated":
+        _recheck_after_rotation(git, repository, frozen, result, log)
+        with pytest.raises(subprocess.CalledProcessError) as stale:
+            _cli(frozen, "next-ready", *args, "--output", str(tmp_path / "stale.json"))
+        assert b"index changed" in stale.value.stderr
+    _reject_timing_tamper(frozen, result, args)
+
+
+def _verify_historical_fallback(frozen: Path, result: dict[str, Any], args: tuple[str, ...]) -> None:
+    """A ready audit can move to the coordinator while formal readiness remains blocked."""
+    root = Path(result["journal_path"]).parent
+    ready = json.loads((root / "ready.json").read_bytes())
+    node = next(item["node_id"] for item in ready["ready_dispatches"] if item["dispatch"]["mode"] == "audit")
+    request = {**result["lifecycle_input"], "artifact_store": str(root / "fallback"), "node_id": node, "worker_created": False, "reason": "No worker slot."}
+    path, output = root / "fallback.json", root / "transition.json"
+    path.write_text(json.dumps(request))
+    _cli(frozen, "fallback-to-coordinator", "--input", str(path), *args[2:], "--output", str(output))
+    fallback = json.loads(output.read_bytes())
+    assert (fallback["node_id"], fallback["execution_location"]) == (node, "coordinator")
+
+
+def _verify_recovered_paths(entry: dict[str, Any], recovery: dict[str, Any], result: dict[str, Any]) -> None:
+    """The child consumes the recovered pair while ordinary compiler files remain untouched."""
+    preserved = next(item for item in result["dispatch_set"]["dispatches"] if item["node_id"] == entry["node_id"])
+    for key in ("artifact_path", "metadata_path"):
+        assert Path(entry[key]).read_bytes() == b"interrupted publication"
+        assert preserved[key] == recovery["evidence"][key]
+        assert preserved[key] != entry[key]
+    for key in ("worker_input_path", "worker_execution_path"):
+        assert preserved[key] != entry[key]
+    assert json.loads(Path(entry["worker_input_path"]).read_bytes()) == entry
 
 
 @pytest.mark.parametrize(
@@ -50,41 +565,18 @@ def test_frozen_validator_handoffs_release_source_review_without_metadata_ci_rep
     _cli(frozen, "prepare-validation-timing", "--input", validator["worker_payload_contract_path"], "--shell-policy", str(policy))
     launch = json.loads(Path(validator["dispatch"]["timing_prerequisite"]["manifest_path"]).read_bytes())["launches"][0]
     before = _observe(validator, "before")
-    subprocess.run(launch["execute_command"], check=True, capture_output=True)  # noqa: S603 - explicit runtime-owned fixture launch.
+    subprocess.run(launch["execute_command"], check=True, capture_output=True, timeout=60)  # noqa: S603 - explicit runtime-owned fixture launch.
     after = _observe(validator, "after")
     receipt_path = Path(launch["receipt_path"])
     receipt_bytes = receipt_path.read_bytes()
-    timing = json.loads(receipt_bytes.splitlines()[-1])
-    payload = {
-        "schema_version": 4,
-        "status": "passed",
-        "limitations": [],
-        "git_dependencies": [],
-        "executions": [
-            {
-                "command": launch["command"],
-                "working_directory": launch["working_directory"],
-                "executor": validator["node_id"],
-                "result": "passed",
-                "exit_code": 0,
-                "elapsed": f"{timing['elapsed_seconds']}s",
-                "evidence": "Observed timed fixture pass",
-                "artifact_paths": [validator["dispatch"]["validation_unit"]["allowed_artifacts"][0]["path"]],
-            }
-        ],
-    }
-    if dependency_kind != "none":
-        payload["git_dependencies"] = [
-            {
-                "kind": dependency_kind,
-                "command": launch["command"],
-                "reason": "Fixture Git dependency",
-                **({"selection_algorithm": WORKTREE_SELECTION_ALGORITHM} if dependency_kind == "input-selection" else {}),
-            }
-        ]
+    log = Path(validator["dispatch"]["validation_unit"]["allowed_artifacts"][0]["path"])
+    payload = _timed_payload(validator, dependency_kind, 0, receipt_bytes, log)
+    execution = payload["executions"][0]
+    assert execution["command"] == launch["command"]
+    assert execution["working_directory"] == launch["working_directory"]
     _cli(frozen, "publish-worker-payload", "--input", validator["worker_payload_contract_path"], stdin=json.dumps(payload).encode())
     journal = tmp_path / "execution.jsonl"
-    _compile(
+    compile_args = (
         frozen,
         tmp_path / "bootstrap.json",
         dispatch_path,
@@ -93,15 +585,16 @@ def test_frozen_validator_handoffs_release_source_review_without_metadata_ci_rep
         before["capture_path"],
         after["capture_path"],
         tmp_path / "validated.json",
-        "--workspace-before",
-        before["workspace_path"],
-        "--workspace-after",
-        after["workspace_path"],
     )
-    # Stage different index bytes while leaving exactly the captured worktree.
-    (repository / "tool.py").write_text("value = 2\n")
-    _run_test_git(git, "-C", str(repository), "add", "tool.py")
-    (repository / "tool.py").write_text("value = 1\n")
+    if (dependency_kind, log_kind) == ("none", "file"):
+        with pytest.raises(subprocess.CalledProcessError) as rejected:
+            _compile(*compile_args, "--workspace-before", before["workspace_path"], "--workspace-after", before["workspace_path"])
+        assert b"after workspace must use its dispatched artifact path" in rejected.value.stderr
+        assert not journal.exists()
+    _compile(*compile_args, "--workspace-before", before["workspace_path"], "--workspace-after", after["workspace_path"])
+    if dependency_kind == "index" and log_kind == "file":
+        log.write_bytes(b"rotated before staging")
+    _stage_index_only(git, repository, 2)
     request = {
         **bundle["lifecycle_input"],
         "previous_capture": bundle["capture"],
@@ -203,7 +696,7 @@ def test_frozen_audit_repair_reuse_and_range_read_commit_continuation(tmp_path: 
         payload["nearby_contract_owners"].append(str(external))
     payload["commands_executed"] = [shlex.join(["cat", path]) for path in payload["nearby_contract_owners"]]
     for command in payload["commands_executed"]:
-        subprocess.run(shlex.split(command), check=True, capture_output=True)  # noqa: S603 - exact fixture instruction reads.
+        subprocess.run(shlex.split(command), check=True, capture_output=True, timeout=60)  # noqa: S603 - exact fixture instruction reads.
     _cli(frozen, "publish-worker-payload", "--input", audit["worker_payload_contract_path"], stdin=json.dumps(payload).encode())
     journal = tmp_path / "execution.jsonl"
     _compile(frozen, tmp_path / "bootstrap.json", dispatch_path, journal, audit, bundle["capture_path"], bundle["capture_path"], tmp_path / "audited.json")
@@ -274,12 +767,12 @@ def test_frozen_audit_repair_reuse_and_range_read_commit_continuation(tmp_path: 
     commands = [shlex.join(["sed", "-n", "1,600p", path]) for path in dispatch["owned_paths"]]
     commands += [shlex.join(["cat", path]) for path in payload["nearby_contract_owners"]]
     for command in commands:
-        subprocess.run(shlex.split(command), cwd=repository, check=True, capture_output=True)  # noqa: S603 - bounded fixture reads.
+        subprocess.run(shlex.split(command), cwd=repository, check=True, capture_output=True, timeout=60)  # noqa: S603 - bounded fixture reads.
     captures = []
     for phase in ("before", "after"):
         capture = tmp_path / f"independent-{phase}.json"
         command = dispatch["state_verification_command"] + " > " + shlex.quote(str(capture))
-        subprocess.run(["/bin/sh", "-c", command], check=True)  # noqa: S603 - exact generated fixture capture.
+        subprocess.run(["/bin/sh", "-c", command], check=True, timeout=60)  # noqa: S603 - exact generated fixture capture.
         captures.append(str(capture))
         commands.append(command)
     commands.append(shlex.join(dispatch["worker_payload_persistence"]["publish_command"]))

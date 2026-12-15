@@ -323,9 +323,8 @@ def test_standard_source_only_record_survives_metadata_handoff_without_rerunning
     assert entry["node_id"] not in {item["node_id"] for item in ready["ready_dispatches"]}
 
 
-@pytest.mark.parametrize("dependencies", [[{"kind": "head", "reason": "The recipe checks HEAD."}]])
-def test_declared_git_input_is_compared_with_the_current_context(tmp_path: Path, dependencies: list[dict[str, str]] | None) -> None:
-    lifecycle, entry, capture, git, repository, _metadata = _handoff(tmp_path, dependencies=dependencies)
+def test_declared_git_input_is_compared_with_the_current_context(tmp_path: Path) -> None:
+    lifecycle, entry, capture, git, repository, _metadata = _handoff(tmp_path, dependencies=[{"kind": "head", "reason": "The recipe checks HEAD."}])
     _run_test_git(git, "-C", str(repository), "commit", "--allow-empty", "-m", "New HEAD")
     current = _scope_data(git, repository, "baseline", None, ())
     result = runtime.resume_after_external_metadata(
@@ -340,21 +339,35 @@ def test_declared_git_input_is_compared_with_the_current_context(tmp_path: Path,
     assert entry["node_id"] not in result["preserved_node_ids"]
 
 
+@pytest.fixture(scope="module")
+def compiled_metadata(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, bytes]:
+    """Compile one real handoff and let each parser case decode its own copy."""
+    _lifecycle, entry, _capture, _git, _repository, _metadata = _handoff(tmp_path_factory.mktemp("handoff"), dependencies=[])
+    path = Path(entry["metadata_path"])
+    return path, path.read_bytes()
+
+
 @pytest.mark.parametrize(
-    ("field", "value"),
-    [("status", "unknown"), ("command_identity_digest", "wrong"), ("observed_source_state", []), ("git_dependencies", [{}]), ("executions", [{}])],
+    ("field", "value", "diagnostic"),
+    [
+        ("status", "unknown", "status: unknown value"),
+        ("command_identity_digest", "wrong", "command_digest must be a SHA-256 digest"),
+        ("observed_source_state", [], "source_state requires three fingerprints"),
+        ("git_dependencies", [{}], r"git_dependencies\[0\]\.kind: missing required field"),
+        ("executions", [{}], r"executions\[0\].*missing required field"),
+    ],
 )
-def test_reader_rejects_malformed_standard_record_before_using_it(tmp_path: Path, field: str, value: object) -> None:
-    _lifecycle, entry, _capture, _git, _repository, metadata = _handoff(tmp_path, dependencies=[])
-    before = Path(entry["metadata_path"]).read_bytes()
-    with pytest.raises((ValueError, TypeError)):
-        ValidationRecord.from_raw({**metadata["normalized_record"], field: value})
-    assert Path(entry["metadata_path"]).read_bytes() == before
+def test_reader_rejects_malformed_standard_record_before_using_it(compiled_metadata: tuple[Path, bytes], field: str, value: object, diagnostic: str) -> None:
+    path, before = compiled_metadata
+    record = json.loads(before)["normalized_record"]
+    with pytest.raises(ValueError, match=diagnostic):
+        ValidationRecord.from_raw({**record, field: value})
+    assert path.read_bytes() == before
 
 
-def test_parsed_record_is_immutable_and_replacements_preserve_invariants(tmp_path: Path) -> None:
-    _lifecycle, _entry, _capture, _git, _repository, metadata = _handoff(tmp_path, dependencies=[])
-    record = ValidationRecord.from_raw(metadata["normalized_record"])
+def test_parsed_record_is_immutable_and_replacements_preserve_invariants(compiled_metadata: tuple[Path, bytes]) -> None:
+    _path, before = compiled_metadata
+    record = ValidationRecord.from_raw(json.loads(before)["normalized_record"])
     field = "status"
     with pytest.raises(FrozenInstanceError):
         setattr(record, field, ValidationStatus.FAILED)
@@ -364,26 +377,55 @@ def test_parsed_record_is_immutable_and_replacements_preserve_invariants(tmp_pat
         replace(record, executions=list(record.executions))
 
 
-@pytest.mark.parametrize("invalid", ["git-command", "unknown-dependency", "contradictory-result", "null-dependencies"])
-def test_invalid_validation_is_rejected_before_payload_publication(tmp_path: Path, invalid: str) -> None:
+@pytest.mark.parametrize(
+    ("invalid", "diagnostic"),
+    [
+        ("git-command", "source-only validation cannot execute an unclassified Git command"),
+        ("unknown-dependency", r"git_dependencies\[0\]\.kind: unknown value"),
+        ("contradictory-result", "failed validation requires a failed execution"),
+        ("null-dependencies", "git_dependencies: observed null"),
+        ("command", "exact dispatched commands and working directories"),
+        ("working_directory", "exact dispatched commands and working directories"),
+        ("executor", "requires a concrete executor"),
+        ("reported-root", "reported artifacts must match permitted roots"),
+        ("reused", "status: unknown value 'reused'"),
+    ],
+)
+def test_invalid_validation_is_rejected_before_payload_publication(tmp_path: Path, invalid: str, diagnostic: str) -> None:
     _git, _repository, _template, capture, plan = _baseline_mutation_fixture(tmp_path)
     _lifecycle, entries, _dispatches = _materialize(tmp_path, capture, plan)
     entry = next(item for item in entries["dispatches"] if item["result_contract"] == "compact-validation")
-    payload: dict[str, Any] = {**_execution_payload(entry, "passed", 0, "1s"), "git_dependencies": []}
+    payload = _execution_payload(entry, "passed", 0, "1s")
     if invalid == "git-command":
+        payload["git_dependencies"] = []
         payload["executions"][0]["command"] = "git diff --cached --exit-code"
     elif invalid == "unknown-dependency":
         payload["git_dependencies"] = [{"kind": "unknown", "reason": "unsupported"}]
     elif invalid == "contradictory-result":
-        payload["status"] = "failed"
-    else:
+        payload.update(status="failed", git_dependencies=[])
+    elif invalid == "null-dependencies":
         payload["git_dependencies"] = None
+    elif invalid == "reused":
+        payload.update(status="reused", executions=[])
+    elif invalid == "reported-root":
+        payload["artifacts"] = [
+            {
+                "path": "unknown-root",
+                "kind": "log",
+                "repository_status": "outside-repository",
+                "artifact_digest": "sha256:" + "0" * 64,
+                "artifact_digest_mode": "content-sha256-v1",
+            }
+        ]
+    else:
+        payload["executions"][0][invalid] = "none" if invalid == "executor" else "incorrect"
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-    with pytest.raises((ValueError, TypeError)):
+    before = {path: path.read_bytes() for path in Path(entry["worker_payload_path"]).parent.iterdir() if path.is_file()}
+    with pytest.raises(ValueError, match=diagnostic):
         runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
-    assert not Path(entry["worker_payload_path"]).exists()
-    assert not Path(entry["metadata_path"]).exists()
-    assert not Path(entry["artifact_path"]).exists()
+    assert {path: path.read_bytes() for path in before} == before
+    for key in ("worker_payload_path", "metadata_path", "artifact_path"):
+        assert not Path(entry[key]).exists()
 
 
 def test_another_reviewers_requirement_binds_to_the_existing_exact_execution(tmp_path: Path) -> None:
@@ -549,34 +591,6 @@ def test_historical_gate_never_waives_changed_or_unproven_validation_inputs(tmp_
         assert path in capture["captured_scope_paths"]
         (repository / path).write_text("Changed review input\n")
     assert not _verified(entry).historical_source_gate(source_snapshot(_scope_data(git, repository, "baseline", None, ())))
-
-
-@pytest.mark.parametrize("invalid", ["command", "directory", "executor", "reported-root", "reused"])
-def test_dispatch_mismatch_never_writes_a_payload(tmp_path: Path, invalid: str) -> None:
-    _git, _repository, _template, capture, plan = _baseline_mutation_fixture(tmp_path)
-    _lifecycle, entries, _dispatches = _materialize(tmp_path, capture, plan)
-    entry = next(item for item in entries["dispatches"] if item["result_contract"] == "compact-validation")
-    payload = _execution_payload(entry, "passed", 0, "1s")
-    if invalid == "reused":
-        payload.update(status="reused", executions=[])
-    elif invalid == "reported-root":
-        payload["artifacts"] = [
-            {
-                "path": "unknown-root",
-                "kind": "log",
-                "repository_status": "outside-repository",
-                "artifact_digest": "sha256:" + "0" * 64,
-                "artifact_digest_mode": "content-sha256-v1",
-            }
-        ]
-    else:
-        field = {"command": "command", "directory": "working_directory", "executor": "executor"}[invalid]
-        payload["executions"][0][field] = "none" if invalid == "executor" else "incorrect"
-    before = {path: path.read_bytes() for path in Path(entry["worker_payload_path"]).parent.iterdir() if path.is_file()}
-    with pytest.raises((ValueError, TypeError)):
-        runtime.publish_worker_payload_bytes(json.loads(Path(entry["worker_payload_contract_path"]).read_bytes()), json.dumps(payload).encode())
-    assert {path: path.read_bytes() for path in before} == before
-    assert not Path(entry["worker_payload_path"]).exists()
 
 
 def test_accepted_journal_collection_loads_each_incoming_record_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

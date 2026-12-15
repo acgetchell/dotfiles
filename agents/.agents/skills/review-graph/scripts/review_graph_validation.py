@@ -23,7 +23,7 @@ from review_graph_plan import (
     validation_execution_result_blockers,
 )
 from review_graph_results import parse_json_object
-from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM, ReviewSourceSnapshot, source_snapshot
+from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM, ExternalMetadataTransition, ReviewSourceSnapshot, source_snapshot
 from review_graph_schema import require_schema
 from review_graph_validation_contracts import CONTRACT_PATH, ContractBinding, ContractGitInput, object_fields
 
@@ -483,6 +483,15 @@ class ValidationRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class RetainedExecution:
+    """Sealed launch and workspace observations needed on subsequent metadata changes."""
+
+    shell: str
+    after_workspace_json: str
+    launch_blocked: bool
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedValidationRecord:
     """A parsed result bound to verified artifact bytes and its exact dispatch.
 
@@ -494,6 +503,8 @@ class VerifiedValidationRecord:
     expectation: ValidationEvidenceExpectation
     evidence: ValidationEvidence
     artifact_bytes: bytes
+    retained: RetainedExecution | None = None
+    archived_workspace_json: str | None = None
     record: ValidationRecord = field(init=False)
 
     def __post_init__(self) -> None:
@@ -548,12 +559,44 @@ class VerifiedValidationRecord:
         """Serialize passive report data without exposing mutable trusted state."""
         return _object(json.loads(self.report_json), "validation report")
 
+    @property
+    def blocked_before_start(self) -> bool:
+        """A retained blocked attempt with no started command supports only launch recovery."""
+        return self.retained is not None and self.retained.launch_blocked and self.record.status is ValidationStatus.BLOCKED
+
+    def _staging_blockers(self) -> list[dict[str, str]]:
+        """Never infer execution against the final index from a later observation of it."""
+        fingerprints = self.evidence.fingerprints
+        if fingerprints.before == fingerprints.after:
+            return []
+        if not fingerprints.metadata_transitions or self.record.status != ValidationStatus.PASSED:
+            return [{"reason_code": "validation-retry", "reason": "Only a verified pass across staging can release the gate."}]
+        transition = fingerprints.metadata_transitions[-1]
+        record = self.record
+        if (
+            not isinstance(transition, ExternalMetadataTransition)
+            or transition.before.source_state != fingerprints.before
+            or transition.after.source_state != fingerprints.after
+            or transition.before.branch != transition.after.branch
+            or transition.before.capture_mode == "staged"
+            or record.git_dependencies is None
+            or any(dependency.kind != GitDependencyKind.INPUT_SELECTION for dependency in record.git_dependencies)
+            or (record.contract_binding and record.contract_binding.contract.git_inputs)
+            or record.native_ci_heads
+        ):
+            return [{"reason_code": "validation-git-input-changed", "reason": "Validation crossed staging without proof of source-only Git inputs."}]
+        if record.git_dependencies and transition.before.repository_selection_paths != transition.after.repository_selection_paths:
+            return [{"reason_code": "validation-selection-changed", "reason": "Tracked/nonignored membership changed during validation."}]
+        return []
+
     def applicability_reasons(  # noqa: C901, PLR0911 - distinct source, selection, Git and artifact applicability gates.
         self, target: ReviewSourceSnapshot, *, current_unit: ValidationUnit, observe_artifact: Callable[[ArtifactIdentity], tuple[str, str]]
     ) -> list[dict[str, str]]:
         """Check current applicability once, without parsing or executing again."""
         target.verify()
         record = self.record
+        if blockers := self._staging_blockers():
+            return blockers
         if (validation_command_identity_digest(current_unit), validation_environment_digest(current_unit)) != (
             record.command_digest,
             record.environment_digest,
@@ -621,6 +664,7 @@ class VerifiedValidationRecord:
         record, origin = self.record, self.record.source_inputs
         if (
             origin is None
+            or self._staging_blockers()
             or record.contract_binding is not None
             or record.git_dependencies is None
             or any(dependency.kind != GitDependencyKind.INPUT_SELECTION for dependency in record.git_dependencies)

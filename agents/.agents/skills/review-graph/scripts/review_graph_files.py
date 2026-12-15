@@ -90,7 +90,7 @@ def sync_artifact_tree(directory: Path) -> None:
 
 
 @contextmanager
-def publish_bytes_once(path: Path, content: bytes, *, mode: int, before_link: Callable[[], None] | None = None) -> Generator[bool]:
+def publish_bytes_once(path: Path, content: bytes | Callable[[BinaryIO], None], *, mode: int, before_link: Callable[[], None] | None = None) -> Generator[bool]:
     """Link complete bytes at an absent path and roll back a new link if the caller fails.
 
     A false result leaves the existing entry untouched for the caller to verify.
@@ -108,7 +108,10 @@ def publish_bytes_once(path: Path, content: bytes, *, mode: int, before_link: Ca
         created = False
         try:
             with os.fdopen(descriptor, "wb") as stream:
-                stream.write(content)
+                if isinstance(content, bytes):
+                    stream.write(content)
+                else:
+                    content(stream)
                 stream.flush()
                 os.fchmod(stream.fileno(), mode)
                 os.fsync(stream.fileno())
