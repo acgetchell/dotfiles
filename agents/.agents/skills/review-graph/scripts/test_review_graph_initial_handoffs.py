@@ -22,6 +22,7 @@ from review_graph_session import _check_portable_references, freeze_runtime, ver
 from review_graph_timing import _seconds, completed_timing, timing_blocker, timing_documents
 from test_support_review_graph import (
     SKILL_ROOT,
+    _fixture_receipts,
     _prepare_all_fixture_timing,
     _publish,
     _run_test_git,
@@ -166,7 +167,9 @@ def test_validation_publication_rolls_back_late_staging(
     # Both legacy and sealed captures can be supplied from a different path.
     after_capture = tmp_path / "after-copy.json"
     after_capture.write_bytes(Path(observations["after"]["capture_path"]).read_bytes())
-    _publish(entry, _execution_payload(entry, "passed", 0, "0s"))
+    payload = _execution_payload(entry, "passed", 0, "0s")
+    _fixture_receipts(entry, payload)
+    _publish(entry, payload)
     output, journal = tmp_path / "ordinary.json", paths["journal"]
     runtime.append_journal_event(journal, lifecycle, runtime.JournalEventRequest(entry["node_id"], "in-flight"))
     original = journal.read_bytes()
@@ -293,7 +296,8 @@ def test_interrupted_workspace_publication_allows_a_changed_retry_until_the_snap
 
 def test_unreadable_log_cannot_be_reported_as_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log = tmp_path / "ci.log"
-    assert runtime._workspace_content_digest(log, log=True)[0] is False
+    absent = runtime.ArtifactIdentity(log.name, runtime.digest_bytes(b"absent"), "absent-v1", "log", "outside-repository")
+    assert runtime._live_artifact_identity(absent, tmp_path) == (absent.digest, absent.digest_mode)
     original = Path.lstat
 
     def denied(path: Path) -> os.stat_result:
@@ -304,6 +308,7 @@ def test_unreadable_log_cannot_be_reported_as_absent(tmp_path: Path, monkeypatch
     monkeypatch.setattr(Path, "lstat", denied)
     with pytest.raises(PermissionError):
         runtime._workspace_content_digest(log, log=True)
+    assert runtime._live_artifact_identity(absent, tmp_path) is None
 
 
 def test_legacy_link_archives_exact_spelling_only_for_revalidation(tmp_path: Path) -> None:
@@ -349,6 +354,18 @@ def test_directory_log_binds_bytes_under_pruned_subtrees(tmp_path: Path, name: s
     archive = runtime._archive_validation_log(tmp_path / "proof", repository, artifact, ("validator", "attempt"))
     with Path(archive["path"]).open("rb") as stream:
         assert runtime._archived_directory_identity(stream) == digest
+
+
+def test_log_snapshot_rejects_unarchivable_special_files(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("Requires POSIX filesystem named pipes")
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    for path in (pipe, tmp_path):
+        with pytest.raises(ValueError, match=r"unsupported special file.*pipe"):
+            runtime._workspace_content_digest(path, log=True)
+        artifact = runtime.ArtifactIdentity(str(path), runtime.digest_bytes(b"original"), "content-sha256-v1", "log", "outside-repository")
+        assert runtime._live_artifact_identity(artifact, tmp_path) is None
 
 
 def test_timing_duration_comparison_preserves_all_significant_digits() -> None:
@@ -424,23 +441,52 @@ def test_timing_requires_shell_execute_permission_at_preparation_and_dispatch(tm
     assert all(not Path(launch["receipt_path"]).exists() for launch in manifest["launches"])
 
 
-def test_blocked_prefix_cannot_hide_started_commands(tmp_path: Path) -> None:
+def _two_launch_fixture(tmp_path: Path, policy: str = "stop-on-failure") -> tuple[dict[str, Any], Path, dict[str, Any], dict[str, Any]]:
     dispatch = {
         "mode": "validation",
         "node_id": "blocked",
         "source_state": ["scope", "worktree", "repository"],
         "skill_path": str(SKILL_ROOT / "review-validator/SKILL.md"),
         "timing_prerequisite": {"manifest_path": str(tmp_path / "timing.json")},
-        "validation_unit": {"commands": ["printf first", "printf second"], "working_directories": [str(tmp_path)] * 2},
+        "validation_unit": {"commands": ["printf first", "printf second"], "working_directories": [str(tmp_path)] * 2, "dependency_policy": policy},
     }
     shell = tmp_path / "approved-shell"
     shell.symlink_to("/bin/sh")
     writes, manifest = timing_documents(dispatch, {"shell_argv": [str(shell), "-c"]})
     for path, raw in writes.items():
         path.write_bytes(raw)
+    first, second = manifest["launches"]
+    return dispatch, shell, first, second
+
+
+@pytest.mark.parametrize("policy", ["stop-on-failure", "continue-independent"])
+def test_launch_failure_allows_only_independent_work_to_continue(tmp_path: Path, policy: str) -> None:
+    dispatch, shell, first, second = _two_launch_fixture(tmp_path, policy)
+    shell.unlink()
+    attempt = subprocess.run(first["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
+    assert attempt.returncode == 2
+    shell.symlink_to("/bin/sh")
+    subprocess.run(second["execute_command"], check=True, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
+    elapsed = json.loads(Path(second["receipt_path"]).read_bytes().splitlines()[-1])["elapsed_seconds"]
+    rows = [
+        {"command": first["command"], "working_directory": str(tmp_path), "result": "blocked", "exit_code": None, "elapsed": None},
+        {"command": second["command"], "working_directory": str(tmp_path), "result": "passed", "exit_code": 0, "elapsed": elapsed},
+    ]
+    if policy == "stop-on-failure":
+        with pytest.raises(ValueError, match="earlier launch failure"):
+            completed_timing(dispatch, rows, blocked=True)
+        return
+    with pytest.raises(ValueError, match="dispatch order"):
+        completed_timing(dispatch, rows[1:], blocked=True)
+    timing = completed_timing(dispatch, rows, blocked=True)
+    assert [item["path"] for item in timing["receipts"]] == [first["receipt_path"], second["receipt_path"]]
+    assert "launch_blocked" not in timing
+
+
+def test_blocked_prefix_cannot_hide_started_commands(tmp_path: Path) -> None:
+    dispatch, shell, first, second = _two_launch_fixture(tmp_path)
     with pytest.raises(ValueError, match="every execution"):
         completed_timing(dispatch, [])
-    first, second = manifest["launches"]
     subprocess.run(first["execute_command"], check=True, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
     with pytest.raises(ValueError, match="cannot discard a recorded validation attempt"):
         completed_timing(dispatch, [], blocked=True)
@@ -461,6 +507,14 @@ def test_blocked_prefix_cannot_hide_started_commands(tmp_path: Path) -> None:
     shell.unlink()
     attempt = subprocess.run(second["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
     assert attempt.returncode == 2
+    second_receipt = Path(second["receipt_path"])
+    started, finished = map(json.loads, second_receipt.read_bytes().splitlines())
+    for field in ("exit_code", "errno"):
+        incomplete = {key: value for key, value in finished.items() if key != field}
+        second_receipt.write_bytes((json.dumps(started) + "\n" + json.dumps(incomplete) + "\n").encode())
+        with pytest.raises(ValueError, match="cannot discard"):
+            completed_timing(dispatch, [execution], blocked=True)
+    second_receipt.write_bytes((json.dumps(started) + "\n" + json.dumps({**finished, "errno": None}) + "\n").encode())
     assert len(completed_timing(dispatch, [execution], blocked=True)["receipts"]) == 2
     first_receipt.rename(tmp_path / "missing-first")
     with pytest.raises(ValueError, match="gap"):

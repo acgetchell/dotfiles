@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_executor import executor_permissions
 from review_graph_plan import plan_from_document
@@ -17,6 +18,7 @@ from review_graph_runtime import (
     _finalize_document_from_files,
     _graph_plan,
     _planned_validation_digest,
+    _snapshot_workspace_from_files,
     _validation_reconciliation,
     _verify_probe_timeout,
     _write_json_operation_result,
@@ -245,6 +247,20 @@ def test_executed_permission_recovery_releases_early_gate_only_after_success(tmp
     assert not reconciliation["blockers"]
 
 
+def _assert_probe_admission(tmp_path: Path, lifecycle: dict[str, Any], args: Namespace, retry: dict[str, Any]) -> None:
+    """A rotation between scheduling and launch cannot consume the retry or become its starting observation."""
+    output = tmp_path / "validator/probe.log"
+    output.write_text("rotated after scheduling")
+    journal = args.journal.read_bytes()
+    with pytest.raises(ValueError, match="post-execution workspace"):
+        append_journal_event(args.journal, lifecycle, JournalEventRequest(retry["node_id"], "in-flight"))
+    assert args.journal.read_bytes() == journal
+    before = retry["dispatch"]["validation_observations"]["before"]
+    with pytest.raises(ValueError, match="post-execution workspace"):
+        _snapshot_workspace_from_files(lifecycle, Namespace(**vars(args), node_id=retry["node_id"], output=Path(before["workspace_path"])))
+    output.unlink()
+
+
 @pytest.mark.parametrize("passed", [True, False])
 def test_authorized_probe_retry_keeps_both_outcomes_and_requires_the_whole_aggregate(tmp_path: Path, passed: bool) -> None:
     request, args, failed, successful = _probe_fixture(tmp_path)
@@ -253,10 +269,24 @@ def test_authorized_probe_retry_keeps_both_outcomes_and_requires_the_whole_aggre
     result = recover_validation_execution(request, args)
     assert result["retained_node_ids"] == [successful["node_id"]]
     lifecycle, retry_args = _continuation(result)
+    if passed:
+        source = Path(json.loads(retry_args.current_capture.read_bytes())["repository_root"]) / "tool.py"
+        saved = source.read_bytes()
+        source.write_bytes(b"value = 42\n")
+        with pytest.raises(ValueError, match="source changed"):
+            _ready(lifecycle, retry_args)
+        source.write_bytes(saved)
+        output = tmp_path / "validator/probe.log"
+        output.write_text("rotated")
+        with pytest.raises(ValueError, match="post-execution workspace"):
+            _ready(lifecycle, retry_args)
+        output.unlink()
     ready = _ready(lifecycle, retry_args)
     assert ready["ready_node_ids"] == [failed["node_id"]]
     (retry,) = ready["ready_dispatches"]
     prior, replacement = failed["dispatch"], retry["dispatch"]
+    if passed:
+        _assert_probe_admission(tmp_path, lifecycle, retry_args, retry)
     assert replacement["evidence_id"] != prior["evidence_id"]
     assert replacement["artifact_id"] != prior["artifact_id"]
     assert replacement["validation_unit"] == {**prior["validation_unit"], "environment": request["environment"]}
@@ -278,8 +308,9 @@ def test_authorized_probe_retry_keeps_both_outcomes_and_requires_the_whole_aggre
     assert archived["failure.log"].read_bytes() == original[Path(request["failure_evidence"]["log_path"])]
     if not passed:
         assert delivery["repository_readiness"] == "blocked"
-        with pytest.raises(ValueError, match="budget exhausted"):
+        with pytest.raises(ValueError, match="budget exhausted") as exhausted:
             recover_validation_execution({**request, **lifecycle, "failure_evidence": failure}, retry_args)
+        assert result["continuation_path"] in str(exhausted.value)
 
 
 def _assert_retained_continuation(result: dict[str, Any], conflict: Path, request: dict[str, Any], args: Namespace) -> None:
@@ -308,7 +339,47 @@ def _assert_live_probe_source(request: dict[str, Any], args: Namespace, control:
     assert list(control.glob("probe-*.json")) == expected
     if marker is not None:
         assert str(marker) in str(stale.value)
+        changed = args.current_capture.with_name("recaptured.json")
+        changed.write_text(json.dumps(_scope_data("git", source.parent, "baseline", None, ())))
+        with pytest.raises(ValueError, match="unchanged source") as recaptured:
+            recover_validation_execution(request, Namespace(**{**vars(args), "current_capture": changed}))
+        assert str(marker) in str(recaptured.value)
     source.write_bytes(original)
+
+
+def _assert_probe_publication_faults(request: dict[str, Any], args: Namespace, extra_log: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Interrupt the history and change a late log, then return the unreserved control directory."""
+    hardlink = Path.hardlink_to
+
+    def interrupt_history(path: Path, target: Path) -> None:
+        """Fail after the history directory and earlier snapshots already exist."""
+        if path.name == "execution.jsonl" and path.parent.name.startswith("execution-history-"):
+            msg = "interrupted history publication"
+            raise OSError(msg)
+        hardlink(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "hardlink_to", interrupt_history)
+        with pytest.raises(OSError, match="interrupted history publication"):
+            recover_validation_execution(request, args)
+    control = Path(request["plan"]["review_lifecycle"]["run_control"]["identity"]["path"]).parent
+
+    def rotate_before_reservation(path: Path, target: Path) -> None:
+        """Change an ignored log after the last child input has been published."""
+        hardlink(path, target)
+        if path.name == "capture.json" and path.parent.name.startswith("validation-recovered-"):
+            extra_log.write_bytes(b"late output")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "hardlink_to", rotate_before_reservation)
+        with pytest.raises(ValueError, match="post-execution workspace"):
+            recover_validation_execution(request, args)
+    assert not list(control.glob("probe-*.json"))
+    assert (
+        next(Path(request["artifact_store"]).glob("execution-history-*/failure.log")).read_bytes() == Path(request["failure_evidence"]["log_path"]).read_bytes()
+    )
+    extra_log.unlink()
+    return control
 
 
 def test_probe_retry_requires_authorization_and_cannot_fork_or_substitute_work(
@@ -340,20 +411,7 @@ def test_probe_retry_requires_authorization_and_cannot_fork_or_substitute_work(
     assert not Path(request["artifact_store"]).exists()
     with pytest.raises(NotADirectoryError):
         recover_validation_execution({**request, "artifact_store": str(args.current_capture)}, args)
-    hardlink = Path.hardlink_to
-
-    def interrupt_history(path: Path, target: Path) -> None:
-        """Fail after the history directory and earlier snapshots already exist."""
-        if path.name == "execution.jsonl" and path.parent.name.startswith("execution-history-"):
-            msg = "interrupted history publication"
-            raise OSError(msg)
-        hardlink(path, target)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "hardlink_to", interrupt_history)
-        with pytest.raises(OSError, match="interrupted history publication"):
-            recover_validation_execution(request, args)
-    control = Path(request["plan"]["review_lifecycle"]["run_control"]["identity"]["path"]).parent
+    control = _assert_probe_publication_faults(request, args, extra_log, monkeypatch)
     _assert_live_probe_source(request, args, control)
     recovered = recover_validation_execution(request, args)
     marker = Path(recovered["continuation_path"])
@@ -479,6 +537,7 @@ def test_taplo_recovery_requires_bound_signature_and_executor_context(tmp_path: 
         ("ordinary-failure", "permission-denial diagnostic"),
         ("log-tamper", "log differs"),
         ("snapshot-tamper", "artifact identities"),
+        ("before-tamper", "original workspace audit"),
         ("source-change", "unchanged source"),
         ("no-remedy", "explicit permission remedy"),
         ("successful-node", "one failed command"),
@@ -492,10 +551,11 @@ def test_execution_recovery_rejects_unproven_or_ineligible_attempt_without_write
         request["failure_evidence"]["diagnostic"] = "AssertionError: wrong value"
     elif defect == "log-tamper":
         Path(request["failure_evidence"]["log_path"]).write_text(DENIAL)
-    elif defect == "snapshot-tamper":
-        path = Path(request["failure_evidence"]["workspace_after"])
+    elif defect in {"snapshot-tamper", "before-tamper"}:
+        path = Path(request["failure_evidence"]["workspace_before" if defect == "before-tamper" else "workspace_after"])
         snapshot = json.loads(path.read_bytes())
-        snapshot["records"][0]["digest"] = "sha256:" + "0" * 64
+        # A different initial log still yields the same changed paths and final modes.
+        snapshot["records"][0].update(digest="sha256:" + "0" * 64, exists=True, snapshot_mode="content-sha256-v1")
         path.write_text(json.dumps(snapshot))
     elif defect == "source-change":
         capture = json.loads(args.current_capture.read_bytes())
@@ -573,6 +633,34 @@ def test_execution_recovery_cli_is_idempotent(tmp_path: Path) -> None:
     saved = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
     assert main(argv) == 0
     assert all(path.read_bytes() == content for path, content in saved.items())
+
+
+def test_interrupted_command_cannot_use_launch_recovery(tmp_path: Path) -> None:
+    request, args, _failed = _recovery_fixture(tmp_path, interrupted=True)
+    with pytest.raises(ValueError, match="verified evidence that no command started"):
+        recover_validation_launch(request, args)
+    assert not Path(request["artifact_store"]).exists()
+
+
+def test_ordinary_launch_recovery_requires_the_original_denial_without_a_receipt(tmp_path: Path) -> None:
+    request, args, entry = _recovery_fixture(tmp_path, receipt=False)
+    with pytest.raises(ValueError, match="verified evidence that no command started"):
+        recover_validation_launch(request, args)
+    first = json.loads(Path(entry["dispatch"]["timing_prerequisite"]["manifest_path"]).read_bytes())["launches"][0]
+    denial = {
+        "node_id": entry["node_id"],
+        "command_started": False,
+        "receipt_path": first["receipt_path"],
+        "launch_digest": first["launch"]["digest"],
+        "diagnostic": "uv cache permission denied before checks started",
+    }
+    for field, error in (("diagnostic", "exact diagnostic"), ("launch_digest", "exact launch")):
+        with pytest.raises(ValueError, match=error):
+            recover_validation_launch({**request, "prelaunch_denial": {**denial, field: "different"}}, args)
+    assert not Path(request["artifact_store"]).exists()
+    result = recover_validation_launch({**request, "prelaunch_denial": denial}, args)
+    assert result["lifecycle_input"]["plan"]["validation_recoveries"][0]["prelaunch_denial"] == denial
+    assert entry["node_id"] in _ready(*_continuation(result))["ready_node_ids"]
 
 
 def test_launch_permission_remedy_binds_the_replacement_executor(tmp_path: Path) -> None:

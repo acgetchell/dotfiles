@@ -506,6 +506,7 @@ class VerifiedValidationRecord:
     artifact_bytes: bytes
     retained: RetainedExecution | None = None
     archived_workspace_json: str | None = None
+    ordinary_launch_blocked: bool = False
     record: ValidationRecord = field(init=False)
 
     def __post_init__(self) -> None:
@@ -563,7 +564,8 @@ class VerifiedValidationRecord:
     @property
     def blocked_before_start(self) -> bool:
         """A retained blocked attempt with no started command supports only launch recovery."""
-        return self.retained is not None and self.retained.launch_blocked and self.record.status is ValidationStatus.BLOCKED
+        proven = self.retained.launch_blocked if self.retained is not None else self.ordinary_launch_blocked
+        return proven and self.record.status is ValidationStatus.BLOCKED
 
     def _staging_blockers(self) -> list[dict[str, str]]:
         """Never infer execution against the final index from a later observation of it."""
@@ -591,13 +593,18 @@ class VerifiedValidationRecord:
             or (record.contract_binding and record.contract_binding.contract.git_inputs)
             or record.native_ci_heads
         ):
-            return [{"reason_code": "validation-git-input-changed", "reason": "Validation crossed staging without proof of source-only Git inputs."}]
+            return [
+                {
+                    "reason_code": "validation-git-input-changed",
+                    "reason": "Validation crossed a branch change or lacks proof of source-only Git inputs across staging.",
+                }
+            ]
         if record.git_dependencies and transition.before.repository_selection_paths != transition.after.repository_selection_paths:
             return [{"reason_code": "validation-selection-changed", "reason": "Tracked/nonignored membership changed during validation."}]
         return []
 
     def applicability_reasons(  # noqa: C901, PLR0911 - distinct source, selection, Git and artifact applicability gates.
-        self, target: ReviewSourceSnapshot, *, current_unit: ValidationUnit, observe_artifact: Callable[[ArtifactIdentity], tuple[str, str]]
+        self, target: ReviewSourceSnapshot, *, current_unit: ValidationUnit, observe_artifact: Callable[[ArtifactIdentity], tuple[str, str] | None]
     ) -> list[dict[str, str]]:
         """Check current applicability once, without parsing or executing again."""
         target.verify()

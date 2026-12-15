@@ -32,13 +32,14 @@ from test_support_review_graph import (
     SCHEMA_ROOT,
     SKILL_ROOT,
     _complete_structural_fixture_routing,
+    _fixture_receipts,
     _materialize,
     _prepare_all_fixture_timing,
     _run_test_git,
     _set_fixture_routing,
     _sparse_plan_document,
 )
-from test_support_review_graph_evidence import _compact_independent_payload, _payload, _publish_worker_bytes, _synthesis_payload
+from test_support_review_graph_evidence import _compact_independent_payload, _payload, _publish_worker_bytes, _synthesis_payload, _validation_payload
 from test_support_review_graph_handoffs import _staging_fixture
 from test_support_review_graph_lifecycle import _baseline_mutation_fixture, _baseline_planning_inputs
 
@@ -251,25 +252,8 @@ def test_external_staging_between_dispatch_and_compile_completes_without_rollbac
             dispatch = entry["dispatch"]
             workspace_args = []
             if entry["result_contract"] == "compact-validation":
-                unit = dispatch["validation_unit"]
-                payload = {
-                    "schema_version": 4,
-                    "status": "passed",
-                    "limitations": [],
-                    "executions": [
-                        {
-                            "command": command,
-                            "working_directory": directory,
-                            "executor": "fixture",
-                            "result": "passed",
-                            "exit_code": 0,
-                            "elapsed": "0s",
-                            "evidence": "true completed",
-                            "artifact_paths": [],
-                        }
-                        for command, directory in zip(unit["commands"], unit["working_directories"], strict=True)
-                    ],
-                }
+                payload = _validation_payload(entry)
+                _fixture_receipts(entry, payload)
                 for phase in ("before", "after"):
                     snapshot = tmp_path / f"{entry['node_id']}-{phase}.json"
                     assert (

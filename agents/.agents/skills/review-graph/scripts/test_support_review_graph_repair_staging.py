@@ -10,7 +10,15 @@ import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _finalize_fixture_proof, _materialize, _prepare_all_fixture_timing, _run_test_git
+from test_support_review_graph import (
+    ROUTING_CATALOG,
+    SKILL_ROOT,
+    _complete_structural_fixture_routing,
+    _finalize_fixture_proof,
+    _materialize,
+    _prepare_all_fixture_timing,
+    _run_test_git,
+)
 from test_support_review_graph_evidence import _compact_independent_payload, _discovery_payload, _payload, _publish_worker_bytes
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry
 
@@ -18,10 +26,21 @@ from test_support_review_graph_lifecycle import _baseline_planning_inputs, _comp
 def _staged_repair(tmp_path: Path, dependency: str = "source") -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[Path, bytes]]:
     """Build a repair request with staged changes and retain historical evidence for comparison."""
     git, repository, template, capture = _baseline_planning_inputs(tmp_path)
+    if dependency == "guidance":
+        guidance = repository / "docs/architecture/prelude_reference.md"
+        guidance.parent.mkdir(parents=True)
+        guidance.write_text("Review the public API.\n")
+        capture = _scope_data(git, repository, "baseline", None, ())
+        template["consulted_routers"].append("docs-review-orchestrator")
+        _complete_structural_fixture_routing(template, ["docs/architecture/prelude_reference.md"])
+        for override in template["routing_overrides"]:
+            if override.get("review_surface") == ["tool.py"]:
+                override["instruction_paths"] = [str(guidance)]
     template.update(concrete_change_target=True, change_target="fixture repair")
     template["validation_requirements"][0].update(commands=["just check-fast > ci-final.log"], canonical_recipe=None)
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
-    lifecycle, entries, _dispatches = _materialize(tmp_path, capture, plan)
+    assert plan.dispatch_allowed, plan.blockers
+    lifecycle, entries, dispatches = _materialize(tmp_path, capture, plan)
     audit = next(item for item in entries["dispatches"] if item["dispatch"].get("mode") == "audit" and item["dispatch"]["owned_paths"] == ["tool.py"])
     payload = _discovery_payload(audit) if dependency == "source-discovery" else _payload(["tool.py"], dispatch=audit["dispatch"])
     if dependency == "index":
@@ -92,6 +111,7 @@ def _staged_repair(tmp_path: Path, dependency: str = "source") -> tuple[str, Pat
             "repair_epoch": 1,
             "changed_paths": ["state.rs"],
             "sources": sources,
+            **({"dispatches_path": str(dispatches), "journal_path": str(journal)} if dependency == "guidance" else {}),
             "artifact_store": str(tmp_path / "repair"),
             "state_verification_command": "capture_scope.py --mode baseline",
         },

@@ -223,6 +223,92 @@ def _save_captured_report(record: dict[str, Any], capture: dict[str, Any], rows:
     record["captured_doi_inputs"] = captured_doi_inputs(record, capture)
 
 
+def _publisher_title_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+    """Bind the failed bibliography and passing README to separate outputs in one validator."""
+    doi = "10.1016/S0195-6698(13)80080-7"
+    title = "PL Homeomorphic Manifolds Are Equivalent by Elementary Shellings"
+    deposited = "P.L. Homeomorphic Manifolds are Equivalent by Elementary 5hellingst"
+    original, _, resolution, capture = _scholarly_fixture(tmp_path, first_doi=doi)
+    check = resolution["checks"][0]
+    occurrence = check["occurrences"][0]
+    check["occurrences"] = [occurrence]
+    occurrence.update(field="title", resolver_value=deposited, disposition="retain-local-title", reason="Publisher confirms the printed title.")
+    primary = occurrence["primary_record"]
+    excerpt = f"Udo Pachner. {title}. Publication year 1991. DOI {doi}."
+    Path(primary["path"]).write_text(excerpt)
+    primary.update(
+        authority="publisher",
+        url="https://www.sciencedirect.com/science/article/pii/S0195669813800807",
+        title=title,
+        authors=["Udo Pachner"],
+        publication_year="1991",
+        excerpt=excerpt,
+        digest=fixture_digest(excerpt.encode()),
+    )
+    text = f'- Pachner, U. "{title}." *European Journal of Combinatorics* 12, no. 2 (1991): 129-145. DOI: [{doi}](https://doi.org/{doi})'
+    source = {"path": str(tmp_path / "REFERENCES.md"), "digest": fixture_digest(text.encode()), "content_base64": base64.b64encode(text.encode()).decode()}
+    rows = _checker_report(text, [{"doi": doi, "resolved_title": deposited, "resolved_authors": ["Pachner"], "resolved_year": "1991"}], source, monkeypatch)
+    (row,) = rows
+    assert row["status"] == "INSUFFICIENT_CONTEXT"
+    assert "author/title boundary" in row["message"]
+    capture["repository_path_fingerprints"]["REFERENCES.md"] = regular_file_fingerprint("REFERENCES.md", text.encode())
+    capture["repository_selection_paths"].append("REFERENCES.md")
+    capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
+    original["observed_source_state"] = list(source_snapshot(capture).source_state)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    bibliography = Path(check["original_report"])
+    readme = tmp_path / "readme.json"
+    readme_rows = _report_fixture_rows(bibliography)
+    readme_source = readme_rows[0]["source"]
+    for item in readme_rows:
+        year = item["local_years"][0]
+        item.update(status="OK", mismatched_fields=[], resolved_year=year, date_provenance={"issued": year})
+    original["artifacts"] = [_save_report(bibliography, rows), _save_report(readme, readme_rows)]
+    failed = original["executions"][0]
+    failed["command"] = f"uv run --locked python -B validate_reference_dois.py REFERENCES.md --json > '{bibliography}'"
+    original["executions"].append(
+        {**failed, "command": f"validate_reference_dois.py README.md --json > '{readme}'", "artifact_paths": [str(readme)], "result": "passed", "exit_code": 0}
+    )
+    original["captured_doi_inputs"] = captured_doi_inputs(original, capture)
+    assert original["captured_doi_inputs"] == {source["path"]: source["digest"], readme_source["path"]: readme_source["digest"]}
+    return original, resolution, row, text
+
+
+def test_publisher_title_disposition_binds_only_the_failed_bibliography(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original, resolution, row, text = _publisher_title_fixture(tmp_path, monkeypatch)
+    check = resolution["checks"][0]
+    occurrence = check["occurrences"][0]
+    primary = occurrence["primary_record"]
+    bibliography, readme = (Path(item["path"]) for item in original["artifacts"])
+    before = deepcopy(original)
+    review = delivery_doi_review(original, resolution, {})
+    assert review["reconciled"], review
+    assert review["checks"][0]["original_report"] == str(bibliography)
+    assert original == before
+    check["original_report"] = str(readme)
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+    check["original_report"] = str(bibliography)
+    for change in ({"authority": "author"}, {"doi": "10.1016/other"}, {"authors": ["Other"]}, {"publication_year": "1992"}):
+        occurrence["primary_record"] = {**primary, **change}
+        assert not delivery_doi_review(original, resolution, {})["reconciled"]
+    abbreviated = tmp_path / "abbreviated.txt"
+    abbreviated.write_text(primary["excerpt"].replace("Udo", "U"))
+    occurrence["primary_record"] = {
+        **primary,
+        "authors": ["U Pachner"],
+        "path": str(abbreviated),
+        "digest": fixture_digest(abbreviated.read_bytes()),
+        "excerpt": abbreviated.read_text(),
+    }
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+    occurrence["primary_record"] = primary
+    for change in ({"resolved_authors": ["Other"]}, {"resolved_year": None}, {"local_claims": "Other, A. and " + text}, {"resolved_title": primary["title"]}):
+        with pytest.raises(ValueError, match="author disposition"):
+            _verify_primary({**row, "local_claims": text, **change}, occurrence)
+    bibliography.write_text("{}")
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+
+
 @pytest.mark.parametrize("first_doi", ["10.1007/example", "10.12345/paper.2018"])
 @pytest.mark.parametrize("adjacent", [False, True])
 def test_checker_output_reconciles_doi_digits_and_adjacent_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_doi: str, adjacent: bool) -> None:

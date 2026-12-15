@@ -149,9 +149,11 @@ def _verify_attempt(raw: bytes, argv: list[str], directory: str, execution: dict
         if (
             finished.get("status") != "launch-failed"
             or finished.get("command_started") is not False
+            or "exit_code" not in finished
             or finished["exit_code"] is not None
             or not isinstance(finished.get("error_type"), str)
             or not finished["error_type"]
+            or "errno" not in finished
             or (finished["errno"] is not None and type(finished["errno"]) is not int)
         ):
             msg = "a blocked launch cannot discard a recorded validation attempt"
@@ -193,7 +195,13 @@ def _timing_result(manifest: dict[str, Any], receipts: list[dict[str, str]], den
 def completed_timing(
     dispatch: dict[str, Any], executions: list[dict[str, Any]], *, blocked: bool = False, prelaunch_denial: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Bind a completed attempt to the original shell, argv, directory, exit and elapsed time."""
+    """Reconciliation requires separate proof before authorizing launch recovery."""
+    expected, receipts, command_started = verify_timing_receipts(dispatch, executions, blocked=blocked)
+    return _timing_result(expected, receipts, prelaunch_denial, blocked_before_start=blocked and not command_started)
+
+
+def verify_timing_receipts(dispatch: dict[str, Any], executions: list[dict[str, Any]], *, blocked: bool) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
+    """Bind reported attempts to the original shell, argv, directory, exit and elapsed time."""
     path = Path(dispatch["timing_prerequisite"]["manifest_path"])
     manifest = parse_json_object(_timing_bytes(path))
     files, expected = _timing_documents(dispatch, manifest.get("policy"), fresh=False)
@@ -205,6 +213,7 @@ def completed_timing(
         msg = "validation timing requires every execution unless blocked at an ordered prefix"
         raise ValueError(msg)
     receipts = []
+    independent = dispatch["validation_unit"].get("dependency_policy") == "continue-independent"
     stopped = False
     command_started = False
     for index, launch in enumerate(launches):
@@ -213,6 +222,10 @@ def completed_timing(
         if execution is not None and (execution["command"], execution["working_directory"]) != (launch["command"], launch["working_directory"]):
             msg = "validation timing requires the original command and directory in dispatch order"
             raise ValueError(msg)
+        if blocked and execution is not None and execution["result"] == "blocked" and execution["exit_code"] is None and execution["elapsed"] is None:
+            # A receipt must prove a failed spawn. Without one, only a
+            # matching coordinator denial can establish a prelaunch block.
+            execution = None
         if execution is None or execution["result"] == "not-run":
             if not path.exists(follow_symlinks=False):
                 stopped = True
@@ -226,14 +239,13 @@ def completed_timing(
             msg = "a blocked launch cannot discard a gap or an earlier launch failure in the timing receipts"
             raise ValueError(msg)
         raw = _timing_bytes(path)
-        if blocked and execution is not None and execution["result"] == "blocked" and execution["exit_code"] is None and execution["elapsed"] is None:
-            # Only a present launch-failed receipt can prove this blocked row never started.
-            execution = None
         _verify_attempt(raw, [*expected["policy"]["shell_argv"], launch["command"]], launch["working_directory"], execution, blocked=blocked)
         receipts.append({"path": launch["receipt_path"], "digest": digest_bytes(raw), "jsonl": raw.decode("utf-8")})
-        stopped = execution is None
+        # A verified spawn failure occupies its dispatch position. Only an
+        # independent command may follow it. A missing receipt always stops.
+        stopped = execution is None and not independent
         command_started |= execution is not None
-    return _timing_result(expected, receipts, prelaunch_denial, blocked_before_start=blocked and not command_started)
+    return expected, receipts, command_started
 
 
 def timing_blocker(dispatch: dict[str, Any]) -> dict[str, Any] | None:

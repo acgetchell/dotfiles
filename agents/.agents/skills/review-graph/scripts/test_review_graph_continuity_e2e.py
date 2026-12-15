@@ -183,7 +183,9 @@ def _reject_stale_compile(frozen: Path, dispatch_path: Path, journal: Path, entr
 
 def _observe_staging(entry: dict[str, Any], git: str, repository: Path, case: str) -> bytes:
     """Interleave staging with successive phases of the worker handoff."""
-    if case not in {"late", "restored", "post-workspace"}:
+    if case == "branch":
+        _run_test_git(git, "-C", str(repository), "switch", "-c", "review-validation")
+    elif case not in {"late", "restored", "post-workspace"}:
         _stage_index_only(git, repository, 2)
     after = entry["dispatch"]["validation_observations"]["after"]
     if case == "custom":
@@ -305,6 +307,7 @@ def _blocked_launch_receipt(tmp_path: Path, frozen: Path, entry: dict[str, Any],
         (True, False, "empty"),
         (True, True, "not-run"),
         (True, True, "blocked"),
+        (False, True, "blocked"),
         (False, True, "not-run"),
         (False, True, "drift"),
     ],
@@ -447,6 +450,7 @@ def _verify_recovered_boundary(metadata: dict[str, Any], before: dict[str, Any],
         "late",
         "restored",
         "post-workspace",
+        "branch",
         "repeated",
         "index",
         "drift",
@@ -535,7 +539,7 @@ def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_pa
         _verify_recovered_paths(entry, recovery, result)
     _verify_recovered_boundary(metadata, before, after, receipt, case)
     assert metadata["normalized_record"]["executions"] == payload["executions"]
-    if case in {"index", "drift", "directory", "shell", "failed", "prefix", "selection-drift"}:
+    if case in {"branch", "index", "drift", "directory", "shell", "failed", "prefix", "selection-drift"}:
         assert recovery["kind"] == "revalidate"
         assert node in result["recheck_node_ids"]
         _reject_old_journal(frozen, journal, node, recovery["evidence"])
@@ -550,9 +554,21 @@ def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_pa
     assert recovery["formal_reuse"] == "unproven"
     args = _verify_recovered_schedule(frozen, result, node)
     if case == "source":
+        _verify_current_gate_request(tmp_path, frozen, request, entry, result)
         child = Path(result["journal_path"]).read_bytes()
         _cli(frozen, *command)
         assert Path(result["journal_path"]).read_bytes() == child
+        log.write_bytes(b"rotated")
+        rotated = tmp_path / "rotated.json"
+        _cli(frozen, "next-ready", *args, "--output", str(rotated))
+        held = json.loads(rotated.read_bytes())
+        assert not held["ready_dispatches"]
+        audit = next(item["node_id"] for item in held["waiting"] if node in item.get("pre_review_validation_blockers", []))
+        with pytest.raises(subprocess.CalledProcessError) as refused:
+            _cli(frozen, "journal-append", *args[:2], "--journal", result["journal_path"], "--node-id", audit, "--status", "in-flight")
+        assert b"pre-review validation has not passed" in refused.value.stderr
+        assert Path(result["journal_path"]).read_bytes() == child
+        log.write_bytes(original)
         _verify_historical_fallback(frozen, result, args)
         tool = repository / "tool.py"
         previous = tool.read_bytes()
@@ -567,6 +583,38 @@ def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_pa
             _cli(frozen, "next-ready", *args, "--output", str(tmp_path / "stale.json"))
         assert b"index changed" in stale.value.stderr
     _reject_timing_tamper(frozen, result, args)
+
+
+def _verify_current_gate_request(tmp_path: Path, frozen: Path, request: dict[str, Any], entry: dict[str, Any], historical: dict[str, Any]) -> None:
+    """Request current proof from the same parent without changing the checkout or the first continuation."""
+    path, output = tmp_path / "formal-request.json", tmp_path / "formal.json"
+    path.write_text(json.dumps({**request, "artifact_store": str(tmp_path / "formal"), "require_current_validation": True}))
+    _cli(frozen, "resume-after-external-metadata", "--input", str(path), "--output", str(output))
+    result = json.loads(output.read_bytes())
+    assert result["validation_recovery"][0]["kind"] == "revalidate"
+    assert result["validation_log_archives"] == historical["validation_log_archives"]
+    unit = next(item for item in result["dispatch_set"]["dispatches"] if item["node_id"] == entry["node_id"])
+    _cli(frozen, "prepare-validation-timing", "--input", unit["worker_payload_contract_path"], "--shell-policy", str(tmp_path / "shell.json"))
+    ready = tmp_path / "formal-ready.json"
+    _cli(
+        frozen,
+        "next-ready",
+        "--input",
+        result["lifecycle_input_path"],
+        "--dispatches",
+        result["dispatches_path"],
+        "--journal",
+        result["journal_path"],
+        "--current-capture",
+        result["capture_path"],
+        "--output",
+        str(ready),
+    )
+    (replacement,) = json.loads(ready.read_bytes())["ready_dispatches"]
+    assert replacement["node_id"] == entry["node_id"]
+    for key in ("worker_payload_path", "artifact_path", "metadata_path"):
+        assert replacement[key] != entry[key]
+        assert not Path(replacement[key]).exists()
 
 
 def _verify_historical_fallback(frozen: Path, result: dict[str, Any], args: tuple[str, ...]) -> None:
@@ -647,6 +695,17 @@ def test_frozen_validator_handoffs_release_source_review_without_metadata_ci_rep
             _compile(*compile_args, "--workspace-before", before["workspace_path"], "--workspace-after", before["workspace_path"])
         assert b"after workspace must use its dispatched artifact path" in rejected.value.stderr
         assert not journal.exists()
+        tool = repository / "tool.py"
+        saved = tool.read_bytes()
+        tool.write_text("value = 42\n")
+        with pytest.raises(subprocess.CalledProcessError) as stale:
+            _compile(*compile_args, "--workspace-before", before["workspace_path"], "--workspace-after", after["workspace_path"])
+        assert b"source changed" in stale.value.stderr
+        assert not journal.exists()
+        assert not Path(validator["artifact_path"]).exists()
+        assert not Path(validator["metadata_path"]).exists()
+        assert not tuple(Path(validator["worker_payload_path"]).parent.glob("*.sealed.json"))
+        tool.write_bytes(saved)
     _compile(*compile_args, "--workspace-before", before["workspace_path"], "--workspace-after", after["workspace_path"])
     if dependency_kind == "index" and log_kind == "file":
         log.write_bytes(b"rotated before staging")
@@ -698,6 +757,8 @@ def test_frozen_validator_handoffs_release_source_review_without_metadata_ci_rep
     assert decision["scheduling_gate"] == "historical-source-pass"
     assert decision["formal_reuse"] == "unproven"
     lifecycle = result["lifecycle_input"]
+    journal_path = Path(result["journal_path"])
+    prefix = journal_path.read_bytes()
     for entry in result["dispatch_set"]["dispatches"]:
         if entry["dispatch"]["mode"] not in {"audit", "independent-review"}:
             continue
@@ -715,6 +776,13 @@ def test_frozen_validator_handoffs_release_source_review_without_metadata_ci_rep
             result["capture_path"],
             tmp_path / (entry["node_id"] + ".compiled.json"),
         )
+    if (dependency_kind, log_kind) == ("none", "file"):
+        progressed = journal_path.read_bytes()
+        assert len(progressed) > len(prefix)
+        replay = tmp_path / "replayed.json"
+        _cli(frozen, "resume-after-external-metadata", "--input", str(request_path), "--output", str(replay))
+        assert json.loads(replay.read_bytes()) == result
+        assert journal_path.read_bytes() == progressed
     assert receipt_path.read_bytes() == receipt_bytes
     report = tmp_path / "delivery.json"
     _cli(

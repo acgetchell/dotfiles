@@ -184,6 +184,8 @@ def stage_receipt(operation: str, output_path: Path, output: dict[str, Any]) -> 
         "phase_accounting",
         "review_lifecycle",
         "repair_epoch",
+        "protected_inputs",
+        "rebound_instructions",
         "transition_kind",
         "proof_limitations",
         "next_command",

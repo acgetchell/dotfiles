@@ -137,6 +137,7 @@ def test_selection_capture_preserves_union_across_staging_and_detects_ignore_cha
     (repo / "new.txt").write_text("new\n")
     git = shutil.which("git") or "git"
     before = source_snapshot(_scope_data(git, repo, "baseline", None, ()))
+    assert before.repository_selection_paths == ("new.txt", "tracked.txt")
     _git(repo, "add", "new.txt")
     staged = source_snapshot(_scope_data(git, repo, "baseline", None, ()))
     assert staged.repository_selection_paths == before.repository_selection_paths

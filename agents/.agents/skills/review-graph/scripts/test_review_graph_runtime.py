@@ -1291,7 +1291,11 @@ def test_validation_workspace_audit_rejects_successful_run_with_unexpected_outpu
         _validation_workspace_audit(dispatch, unit)
 
     dispatch["workspace_after"] = [{"digest": digest, "path": "dist/package.whl", "snapshot_mode": "content-sha256-v1", "status": "ignored"}]
-    assert _validation_workspace_audit(dispatch, unit)["changed_paths"] == ["dist/package.whl"]
+    audit = _validation_workspace_audit(dispatch, unit)
+    assert audit["changed_paths"] == ["dist/package.whl"]
+    replacement = {"digest": "sha256:" + "b" * 64, "path": "dist/package.whl", "snapshot_mode": "content-sha256-v1", "status": "ignored"}
+    changed = _validation_workspace_audit({**dispatch, "workspace_after": [replacement]}, unit)
+    assert changed["after_records_digest"] != audit["after_records_digest"]
 
     dispatch["workspace_after"] = [{"digest": digest, "exists": False, "path": "dist/package.whl", "snapshot_mode": "content-sha256-v1", "status": "ignored"}]
     with pytest.raises(ValueError, match="inconsistent existence and snapshot identity"):

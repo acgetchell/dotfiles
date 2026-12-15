@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 import review_graph_runtime as runtime
 from review_graph_plan import plan_from_document, validation_command_identity_digest
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _publish, _sparse_plan_document
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _fixture_receipts, _json_plan, _prepare_fixture_timing, _publish, _sparse_plan_document
 from test_support_review_graph_evidence import _compile_cli_paths, _execution_payload
 
 
@@ -152,6 +152,11 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
         pytest.fail("Saved validation evidence must compile without executing commands")
 
     monkeypatch.setattr(runtime, "run_command_bytes", forbid_execution)
+    _prepare_fixture_timing(entry)
+    assert runtime.main(arguments) == 2
+    assert not journal.exists()
+    assert not Path(entry["artifact_path"]).exists()
+    _fixture_receipts(entry, payload)
     assert runtime.main(arguments) == 0
     result = json.loads(output.read_bytes())
     assert result["journal_event"]["status"] == "accepted"

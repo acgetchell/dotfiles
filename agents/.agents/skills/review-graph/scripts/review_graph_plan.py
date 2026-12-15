@@ -669,6 +669,7 @@ class LaunchRecovery(_ValidationRecovery):
     """Retry a validator that never started its checks."""
 
     checks_started: Literal[False]
+    prelaunch_denial: NotRequired[dict[str, str | bool]]
 
 
 class ExecutionRecovery(_ValidationRecovery):

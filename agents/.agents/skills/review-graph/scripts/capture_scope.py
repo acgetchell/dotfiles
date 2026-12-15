@@ -550,14 +550,14 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
 @timed_phase("repository_state")
 def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, captured_paths: Sequence[str]) -> tuple[dict[str, str], bytes, list[str]]:
     """Capture path identities, retained index bytes and selection membership."""
-    tracked = _decode_zlist(_run_git(git, repo, ("ls-files", "-z")))
-    untracked = _decode_zlist(_run_git(git, repo, ("ls-files", "--others", "--exclude-standard", "-z")))
+    # A path can move from untracked to tracked between two separate queries.
+    selection = _decode_zlist(_run_git(git, repo, ("ls-files", "--cached", "--others", "--exclude-standard", "-z")))
     path_fingerprints: dict[str, str] = {}
     _worktree_fingerprint(
         git=git,
         identity=(("head", head.encode()), ("branch", branch.encode()), ("mode", b"repository-state")),
         pathspecs=(),
-        paths=(*tracked, *untracked),
+        paths=selection,
         repo=repo,
         path_fingerprints=path_fingerprints,
     )
@@ -567,7 +567,7 @@ def _repository_state_snapshot(*, git: str, repo: Path, head: str, branch: str, 
         path_digest = hashlib.sha256()
         algorithm = _decode(_run_git(git, repo, ("rev-parse", "--show-object-format")))
         path_fingerprints[relative] = _update_worktree_path(path_digest, git, repo, relative, algorithm)
-    return path_fingerprints, index_entries, sorted(set(tracked) | set(untracked))
+    return path_fingerprints, index_entries, sorted(set(selection))
 
 
 def _branch_paths(git: str, repo: Path, head: str, merge_base: str, pathspecs: Sequence[str]) -> list[str]:

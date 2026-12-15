@@ -5,7 +5,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -29,7 +28,15 @@ from review_graph_runtime import (
     resume_after_external_metadata,
 )
 from review_graph_scheduling import select_execution_lanes
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _prepare_all_fixture_timing, _run_test_git, _sparse_plan_document
+from test_support_review_graph import (
+    ROUTING_CATALOG,
+    SKILL_ROOT,
+    _json_plan,
+    _prepare_all_fixture_timing,
+    _run_fixture_launch,
+    _run_test_git,
+    _sparse_plan_document,
+)
 from test_support_review_graph_evidence import _publish_worker_bytes
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _mutation_request, _mutation_with_audit_source
 
@@ -229,11 +236,7 @@ def _run_early_check(result: dict[str, Any], tmp_path: Path) -> dict[str, str]:
     append_journal_event(journal, lifecycle, JournalEventRequest(entry["node_id"], "in-flight"))
     before = capture_workspace_snapshot(dispatch)
     unit = dispatch["validation_unit"]
-    started = time.monotonic()
-    command = subprocess.run(  # noqa: S603 - exact fixture-owned argv, no shell or external input.
-        shlex.split(unit["commands"][0]), cwd=unit["working_directories"][0], capture_output=True, check=False
-    )
-    elapsed = time.monotonic() - started
+    command, elapsed = _run_fixture_launch(entry, 0)
     after = capture_workspace_snapshot(dispatch)
     status = "passed" if command.returncode == 0 else "failed"
     payload = {
@@ -247,7 +250,7 @@ def _run_early_check(result: dict[str, Any], tmp_path: Path) -> dict[str, str]:
                 "executor": entry["node_id"],
                 "result": status,
                 "exit_code": command.returncode,
-                "elapsed": f"{elapsed}s",
+                "elapsed": elapsed,
                 "artifact_paths": [],
                 "evidence": " | ".join((command.stdout.decode() + command.stderr.decode()).splitlines()),
             }

@@ -12,7 +12,7 @@ import review_graph_runtime as runtime
 from review_graph_independent import CHECK_LABELS, SCHEMA
 from review_graph_replay import _read_worker_sources, benchmark_fixture
 from review_graph_schema import require_schema
-from test_support_review_graph import _prepare_all_fixture_timing, _publish
+from test_support_review_graph import _fixture_receipts, _prepare_all_fixture_timing, _publish
 from test_support_review_graph_evidence import _compact_audit_payload, _compact_independent_payload, _execution_payload
 from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _continuation_fixture
@@ -307,7 +307,9 @@ def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Pa
         if compact:
             snapshot["capture_digest"] = runtime.digest_json(json.loads(paths["current-capture"].read_bytes()))
         runtime._publish_workspace_observation(Path(phase["workspace_path"]), json.dumps(snapshot).encode())
-    _publish(entry, _execution_payload(entry, "passed", 0, "0s"))
+    payload = _execution_payload(entry, "passed", 0, "0s")
+    _fixture_receipts(entry, payload)
+    _publish(entry, payload)
     command = ready["compile_command"]
     if compact:
         capture = Path(entry["dispatch"]["validation_observations"]["after"]["capture_path"])

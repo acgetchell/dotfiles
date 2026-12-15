@@ -15,7 +15,7 @@ from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
 from review_graph_reuse import source_snapshot
 from review_graph_runtime import JournalEventRequest, append_journal_event
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _fixture_receipts, _materialize, _run_test_git
 from test_support_review_graph_evidence import (
     _accept,
     _compact_independent_payload,
@@ -273,6 +273,7 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
         payload["failure_kind"] = failure_kind
     if dependencies is not None:
         payload["git_dependencies"] = dependencies
+    _fixture_receipts(entry, payload)
     _publish_worker_bytes(entry, json.dumps(payload).encode())
     before, after = tmp_path / "before.json", tmp_path / "after.json"
     before.write_text(json.dumps(capture))

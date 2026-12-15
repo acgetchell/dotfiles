@@ -26,9 +26,10 @@ Missing fields require `blocked`. Never switch to standalone discovery.
 3. Require approved tool permissions or report `blocked`. Execute commands once
    in order under `stop-on-failure` or `continue-independent`. Keep isolated
    working directories and external artifacts beneath the isolation root.
-4. Copy `elapsed_seconds` exactly for started commands. Retain a `launch-failed`
-   receipt and omit its unstarted row or set both `elapsed` and `exit_code` to
-   JSON `null`. Report actual platform and native/emulated mode. Explain unexecuted
+4. Copy `elapsed_seconds` exactly for started commands. Retain `launch-failed`
+   receipts. Omit only trailing unstarted commands. Before later independent
+   commands, keep failed launches in place as `blocked` with `null` for
+   `elapsed` and `exit_code`. Report platform and native/emulated mode. Explain unexecuted
    targets and emulation limits in `limitations`.
    Use `git_dependencies: []` only for verified Git-independent commands.
    Otherwise follow [dependency examples](git-dependencies.md) before execution.

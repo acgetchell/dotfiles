@@ -14,6 +14,11 @@ from review_graph_isolation import ISOLATION_INSTRUCTIONS
 from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY
 from review_graph_results import parse_json_object
 
+TIMING_LEDGER_INSTRUCTIONS = (
+    "Copy elapsed_seconds exactly for started commands only. Retain launch-failed receipts. "
+    "Omit only an unstarted suffix. Before later independent commands, keep a blocked row with exit_code and elapsed set to null. "
+)
+
 _EXECUTION_FIELDS = (
     "node_id",
     "mode",
@@ -181,7 +186,7 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             " Apply executor permissions; report blocked if unavailable. Omit artifacts (runtime owns snapshots/digests). "
             "Before execution, run validation_observations.before.capture_command then its workspace_command. "
             "Read the prepared timing manifest. Execute its exact launches in the dispatched environment and retain receipts. "
-            "Copy elapsed_seconds exactly for started commands only. For launch-failed, omit the unstarted row or set exit_code and elapsed to null. "
+            f"{TIMING_LEDGER_INSTRUCTIONS}"
             "An existing receipt is an execution attempt: recover it without rerunning. "
             "After execution, run validation_observations.after.capture_command then its workspace_command before publishing. "
             "For reconcile-transition or recapture-source, publish once and return the action to the coordinator without rerunning the check. "

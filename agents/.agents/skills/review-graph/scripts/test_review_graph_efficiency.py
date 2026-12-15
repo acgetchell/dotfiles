@@ -164,6 +164,46 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize(("suffix", "blocked"), [("--json", True), ("--json 2>err", True), ("--json '>' file", True), ("", False)])
+def test_graph_doi_check_requires_bound_stdout_before_launch(tmp_path: Path, suffix: str, blocked: bool) -> None:
+    request = _preflight_request(tmp_path)
+    command = f"uv run --locked python -B /audit/validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff {suffix}"
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(commands=[command], canonical_recipe=None, allowed_artifacts=[])
+    request["command_policy"][0]["command"] = command
+    raw = _sparse_plan_document()["validation_requirements"][0]
+    raw.update(commands=[command], working_directories=[str(tmp_path)], canonical_recipe=None, allowed_artifacts=[])
+    (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, tmp_path)
+    late = runtime._late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only")
+    report = runtime.preflight_validation(request)
+    assert report["units"][0]["configuration_errors"] == list(late)
+    assert report["status"] == ("blocked" if blocked else "ready")
+    if blocked:
+        assert "single terminal stdout redirect" in late[0]
+        assert "kind: report" in late[0]
+    assert not list(tmp_path.iterdir())
+
+
+def test_doi_reports_cannot_share_a_destination_across_commands(tmp_path: Path) -> None:
+    request = _preflight_request(tmp_path)
+    root = tmp_path.parent / f"{tmp_path.name}-isolated"
+    paths = [root / "references.json", root / "readme.json"]
+    artifacts = [asdict(ValidationArtifact(str(path), "report", "outside-repository", "isolated-output-directory")) for path in paths]
+    commands = [f"validate_reference_dois.py {name}.md --json > '{path}'" for name, path in zip(("REFERENCES", "README"), paths, strict=True)]
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(commands=commands, working_directories=[str(tmp_path)] * 2, canonical_recipe=None, allowed_artifacts=artifacts, isolation_root=str(root))
+    request["command_policy"] = [{**request["command_policy"][0], "command": item} for item in commands]
+    assert runtime.preflight_validation(request)["status"] == "ready"
+    duplicate = commands[1].replace("readme.json", "references.json")
+    example = f"cat <<'DOC'\nexample > '{paths[0]}'\nDOC\n"
+    commands[1] = request["command_policy"][1]["command"] = example
+    assert runtime.preflight_validation(request)["status"] == "ready"
+    for other in (duplicate, f"echo done > '{paths[0]}'", f"true 2>>'{paths[0]}'", example + f"echo done > '{paths[0]}'"):
+        commands[1] = other
+        request["command_policy"][1]["command"] = other
+        assert "distinct path" in runtime.preflight_validation(request)["units"][0]["configuration_errors"][0]
+
+
 @pytest.mark.parametrize(("option", "kind", "blocked"), [("--json", "log", True), ("--json", "report", False), ("", "log", False)])
 @pytest.mark.parametrize("redirect", [" 1> ", " 1>", " >", ">", " 2>checker.err >"])
 def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: Path, option: str, kind: str, blocked: bool, redirect: str) -> None:

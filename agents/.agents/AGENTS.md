@@ -1,5 +1,18 @@
 # Shared Agent Instructions
 
+## Research Confidentiality
+
+Treat unpublished research as confidential until the user explicitly
+confirms publication.
+
+- Do not disclose unpublished research to third parties.
+- Keep unpublished material out of external searches, public issues,
+  pull requests, and third-party review tools.
+- Obtain explicit authorization before transmitting unpublished research
+  outside the user's private workspace.
+- Offer critique and structural guidance on academic manuscripts.
+  Do not generate manuscript prose.
+
 ## Local Worktrees
 
 On Adam's computer, make all code changes and run builds, tests, and benchmarks

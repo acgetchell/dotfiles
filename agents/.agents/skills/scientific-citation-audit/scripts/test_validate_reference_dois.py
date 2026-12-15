@@ -46,7 +46,38 @@ def test_metadata_cannot_turn_nontext_titles_into_identity(title: object) -> Non
         MODULE.CslMetadata.parse(raw)
 
 
-@pytest.mark.parametrize("field", ["family", "literal"])
+def test_compact_subscript_matches_without_joining_unrelated_words() -> None:
+    title = "<i>L</i>\n  <sub>\n    <i>p</i>\n  </sub> Centroidal Voronoi Tessellation and its applications"
+    entry = MODULE.DoiEntry(
+        MODULE.Doi.parse("10.1145/1778765.1778856"), 1, 'Lévy, Bruno, and Yang Liu. "Lp Centroidal Voronoi Tessellation and Its Applications." (2010).'
+    )
+    raw = {**metadata(title, year=2010), "author": [{"family": "Lévy"}, {"family": "Liu"}]}
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: raw)
+    assert result.status == "OK"
+    assert result.author_score == 1.0
+    assert MODULE.plain_text("Large<sub>p</sub> <i>two</i><i>words</i>") == "Large p two words"
+
+
+@pytest.mark.parametrize(
+    ("organization", "status"), [("FORCE11 Software Citation Working Group", "OK"), ("Other group", "MISMATCH"), (" ", "INSUFFICIENT_CONTEXT")]
+)
+def test_organization_contributes_one_required_author(organization: str, status: str) -> None:
+    entry = MODULE.DoiEntry(
+        MODULE.Doi.parse("10.7717/peerj-cs.86"),
+        1,
+        'Smith, A. M., Katz, D. S., Niemeyer, K. E., and the FORCE11 Software Citation Working Group. "Software Citation Principles." (2016).',
+    )
+    people = [{"family": family} for family in ("Smith", "Katz", "Niemeyer")]
+    raw = {**metadata("Software citation principles", year=2016), "author": [*people, {"name": organization}]}
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: raw)
+    assert result.status == status
+    if organization.strip():
+        assert result.resolved_authors == ("Smith", "Katz", "Niemeyer", organization)
+    else:
+        assert "incomplete resolver authors" in result.message
+
+
+@pytest.mark.parametrize("field", ["family", "literal", "name"])
 @pytest.mark.parametrize("family", [{"text": "Shewchuk"}, True, 1997, ["Shewchuk"]])
 def test_metadata_cannot_turn_nontext_authors_into_complete_identity(field: str, family: object) -> None:
     raw = metadata("Robust predicates")

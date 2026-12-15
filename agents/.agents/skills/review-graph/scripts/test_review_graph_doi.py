@@ -695,6 +695,7 @@ def test_canonical_followup_expands_only_validation_and_finalizes_with_failed_hi
 ) -> None:
     """Bind a later DOI check to its original failed report and verify that both records survive finalization."""
     original, verified, resolution = _fixture(tmp_path)
+    verified["executions"][0]["command"] += " > " + shlex.quote(verified["artifacts"][0]["path"])
     planning, later = _followup_planning(original, verified, early=early, later_check=later_check)
     plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
     lifecycle = {"plan": _json_plan(plan), "source_state": original["observed_source_state"]}

@@ -2,10 +2,7 @@
 
 import json
 import os
-import shlex
-import subprocess
 import tempfile
-import time
 from argparse import Namespace
 from pathlib import Path
 from typing import IO, Any
@@ -23,16 +20,36 @@ from review_graph_runtime import (
     main,
     materialize_dispatches,
 )
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _sparse_plan_document
-from test_support_review_graph_evidence import _compact_audit_payload, _publish_worker_bytes
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _fixture_launches, _fixture_receipts, _json_plan, _run_fixture_launch, _sparse_plan_document
+from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload, _publish_worker_bytes
 from test_support_review_graph_lifecycle import _continuation_fixture, _late_validation_requirement
 lazy import pytest
 
 
-def _block_validator(entry: dict[str, Any], lifecycle: dict[str, Any], journal: Path) -> None:
+def _block_staged_validator(entry: dict[str, Any], result: dict[str, Any], *, receipt: bool = True) -> None:
+    """Report a pre-launch denial against the current staging state and workspace."""
+    lifecycle = {**result["lifecycle_input"], "current_source_state": result["current_source_state"]}
+    records = capture_workspace_snapshot(entry["dispatch"])["records"]
+    dispatch = {**entry["dispatch"], "workspace_before": records, "workspace_after": records}
+    _block_validator({**entry, "dispatch": dispatch}, lifecycle, Path(result["journal_path"]), receipt=receipt)
+
+
+def _block_validator(entry: dict[str, Any], lifecycle: dict[str, Any], journal: Path, *, interrupted: bool = False, receipt: bool = True) -> None:
     """Compile a blocked validation result and retain its limitation in the journal."""
-    dispatch = {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]}
-    payload = {"schema_version": 4, "executions": [], "status": "blocked", "limitations": ["uv cache permission denied before checks started"]}
+    state = lifecycle.get("current_source_state", lifecycle["source_state"])
+    dispatch = {**entry["dispatch"], "before_state": state, "after_state": state}
+    payload = _execution_payload(entry, "blocked", -2 if interrupted else None, "1s" if interrupted else None)
+    if receipt:
+        _fixture_receipts(entry, payload)
+    else:
+        _fixture_launches(entry)
+    if interrupted:
+        payload["limitations"] = ["interrupted after the command started"]
+    else:
+        payload["executions"] = []
+        payload["limitations"] = [
+            "Permission denied before launch." if "current_source_state" in lifecycle else "uv cache permission denied before checks started"
+        ]
     content, metadata = compile_validation({"dispatch": dispatch, "payload": payload})
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata))
@@ -45,7 +62,9 @@ def _block_validator(entry: dict[str, Any], lifecycle: dict[str, Any], journal: 
     )
 
 
-def _recovery_fixture(tmp_path: Path, *, late: bool = False, extra_validator: bool = False) -> tuple[dict[str, Any], Namespace, dict[str, Any]]:
+def _recovery_fixture(
+    tmp_path: Path, *, late: bool = False, extra_validator: bool = False, interrupted: bool = False, receipt: bool = True
+) -> tuple[dict[str, Any], Namespace, dict[str, Any]]:
     """Prepare a runnable recovery request and identify the validator it targets."""
     lifecycle, dispatches, paths = _continuation_fixture(tmp_path)
     if extra_validator:
@@ -90,7 +109,7 @@ def _recovery_fixture(tmp_path: Path, *, late: bool = False, extra_validator: bo
                 lifecycle,
                 JournalEventRequest(entry["node_id"], "accepted", source={key: entry[key] for key in ("artifact_path", "metadata_path")}),
             )
-    _block_validator(validation, lifecycle, paths["journal"])
+    _block_validator(validation, lifecycle, paths["journal"], interrupted=interrupted, receipt=receipt)
     request = {
         **lifecycle,
         "artifact_store": str(tmp_path / "recovery"),
@@ -176,10 +195,8 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
     unit = entry["dispatch"]["validation_unit"]
     preceding = []
     if len(unit["commands"]) > 1:
-        started = time.monotonic()
-        passed = subprocess.run(  # noqa: S603 - fixture-owned independent command, before the failing aggregate.
-            shlex.split(unit["commands"][0]), cwd=unit["working_directories"][0], capture_output=True, check=True
-        )
+        passed, duration = _run_fixture_launch(entry, 0)
+        passed.check_returncode()
         preceding.append(
             {
                 "command": unit["commands"][0],
@@ -187,20 +204,12 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
                 "executor": entry["node_id"],
                 "result": "passed",
                 "exit_code": passed.returncode,
-                "elapsed": f"{time.monotonic() - started}s",
+                "elapsed": duration,
                 "evidence": "separate fixture command passed",
                 "artifact_paths": [],
             }
         )
-    started = time.monotonic()
-    run = subprocess.run(  # noqa: S603 - fixture-owned aggregate models a denied capability without requiring actual socket access.
-        shlex.split(unit["commands"][-1]),
-        cwd=unit["working_directories"][-1],
-        env={**os.environ, "FIXTURE_SOCKET_ACCESS": "permitted" if permitted else "denied"},
-        capture_output=True,
-        check=False,
-    )
-    elapsed = time.monotonic() - started
+    run, elapsed = _run_fixture_launch(entry, -1, env={**os.environ, "FIXTURE_SOCKET_ACCESS": "permitted" if permitted else "denied"})
     output = run.stdout + run.stderr
     assert b"2 checks passed" in output
     assert (b"build completed" in output) == permitted
@@ -227,7 +236,7 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
                 "executor": entry["node_id"],
                 "result": status,
                 "exit_code": run.returncode,
-                "elapsed": f"{elapsed}s",
+                "elapsed": elapsed,
                 "evidence": "2 checks passed; build completed" if permitted else f"2 checks passed; {fault_evidence}; build not reached",
                 "artifact_paths": [str(log)],
             },

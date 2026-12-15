@@ -15,7 +15,7 @@ from review_graph_plan import plan_from_document
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _materialize, _run_test_git
 from test_support_review_graph_evidence import _payload
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _late_validation_plan, _late_validation_requirement
-from test_support_review_graph_recovery import _compile_aggregate, _interrupt_recovery_write
+from test_support_review_graph_recovery import _block_staged_validator, _compile_aggregate, _interrupt_recovery_write
 from test_support_review_graph_repair_staging import _continuation_args, _finish_repair, _recovery_request, _run_continuation, _staged_repair
 
 
@@ -233,7 +233,7 @@ def test_metadata_continuations_reject_stale_validator_evidence(tmp_path: Path, 
     result["current_source_state"] = result["new_source_state"]
     validator = next(item for item in result["dispatch_set"]["dispatches"] if item["result_contract"] == "compact-validation")
     if operation == "recover-validation-launch":
-        _block_staged_validator(validator, result)
+        _block_staged_validator(validator, result, receipt=False)
     else:
         _compile_repair_fixture_entry(validator, result["lifecycle_input"], Path(result["journal_path"]))
     _run_test_git(git, "-C", str(repository), "add", "state.rs")
@@ -273,23 +273,6 @@ def test_staged_repair_can_fallback_and_finish(tmp_path: Path) -> None:
     assert changed["dispatch"]["external_metadata_transitions"] == result["lifecycle_input"]["external_metadata_transitions"]
     assert entry["node_id"] in _finish_repair(tmp_path, fallback)
     assert all(path.read_bytes() == content for path, content in history.items())
-
-
-def _block_staged_validator(entry: dict[str, Any], result: dict[str, Any]) -> None:
-    """Compile blocked validator evidence and journal the pre-launch permission denial."""
-    content, metadata = runtime.compile_validation(
-        {
-            "dispatch": {**entry["dispatch"], "before_state": result["current_source_state"], "after_state": result["current_source_state"]},
-            "payload": {"schema_version": 4, "executions": [], "status": "blocked", "limitations": ["Permission denied before launch."]},
-        }
-    )
-    Path(entry["artifact_path"]).write_bytes(content)
-    Path(entry["metadata_path"]).write_text(json.dumps(metadata))
-    runtime.append_journal_event(
-        Path(result["journal_path"]),
-        result["lifecycle_input"],
-        runtime.JournalEventRequest(entry["node_id"], "blocked", source=entry, reason="Permission denied before launch."),
-    )
 
 
 @pytest.mark.parametrize("checks_started", [False, True])
