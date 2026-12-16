@@ -94,7 +94,18 @@ base64-encoded bytes. To reconstruct either file, look up its digest, decode
 the value and verify SHA-256 before using the bytes.
 A successful canonical check is a new execution; it never rewrites an earlier
 nonzero result. In review-graph, preserve both reports as declared validation
-artifacts and follow
+artifacts: append a single terminal stdout redirect to an absolute path outside
+the repository under the run's proof/artifact store, distinct per DOI command,
+and declare that exact path in `allowed_artifacts` with `kind: report` when
+planned or expanded (interactive runs outside review-graph may omit the
+redirect):
+
+```bash
+uv run --locked python -B "$skill_dir/scripts/validate_reference_dois.py" REFERENCES.md --json > /proof-store/references.json
+uv run --locked python -B "$skill_dir/scripts/validate_reference_dois.py" README.md --citation-cff CITATION.cff --json > /proof-store/readme.json
+```
+
+Follow
 [software DOI reconciliation](../../review-graph/references/software-doi-reconciliation.md)
 to reconcile readiness without deleting badges or duplicating citation metadata.
 For year-only scholarly disagreements supported by primary publication records,

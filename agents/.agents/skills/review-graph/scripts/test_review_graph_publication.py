@@ -748,3 +748,97 @@ def test_coverage_keeps_recipe_diagnostics_when_another_field_is_malformed(dispa
         _publish(entry, payload)
     assert "recipe dependencies must uniquely name inspected dependency paths" in str(failure.value)
     assert not Path(entry["worker_payload_path"]).exists()
+
+
+@pytest.mark.parametrize(
+    ("requirement_id", "base_command", "report_name"),
+    [
+        ("late-doi-references", "validate_reference_dois.py REFERENCES.md --json", "references.json"),
+        ("late-doi-cff", "validate_reference_dois.py README.md --citation-cff CITATION.cff --json", "readme.json"),
+    ],
+)
+def test_late_doi_requirement_rejects_unredirected_publication_and_expands_with_exact_identity(
+    tmp_path: Path, requirement_id: str, base_command: str, report_name: str
+) -> None:
+    lifecycle, dispatches = _worker_input_fixture(tmp_path)
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "audit")
+    dispatch = entry["dispatch"]
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    repo_root = dispatch["repository_root"]
+    proof_store = tmp_path / "proof-store"
+    proof_store.mkdir()
+    report_path = proof_store / report_name
+    unredirected = {
+        "requirement_id": requirement_id,
+        "owner": "citation-specialist",
+        "reason": "Verify DOI metadata against external resolver",
+        "expected_evidence": "DOI JSON report",
+        "commands": [base_command],
+        "working_directory": repo_root,
+        "environment": "isolated",
+        "dependency_policy": "repo-locked",
+    }
+    payload = {**_compact_audit_payload(entry), "status": "completed", "validation_requirements": [unredirected]}
+    with pytest.raises(ValueError, match="single terminal stdout redirect"):
+        runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
+    assert not Path(entry["worker_payload_path"]).exists()
+
+    redirected_command = f"{base_command} > {report_path}"
+    unredirected["commands"] = [redirected_command]
+    receipt = runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
+    assert receipt["status"] == "published"
+    content, metadata = runtime.compile_review(
+        {"dispatch": {**dispatch, "before_state": dispatch["source_state"], "after_state": dispatch["source_state"]}, "payload": payload}
+    )
+
+    artifact_store = Path(entry["artifact_path"]).parent
+    artifact_store.mkdir(parents=True, exist_ok=True)
+    Path(entry["artifact_path"]).write_bytes(content)
+    Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")
+    journal = tmp_path / "execution.jsonl"
+    runtime._append_journal_event(
+        journal,
+        {
+            "event": "node_accepted",
+            "node_id": dispatch["node_id"],
+            "mode": "audit",
+            "evidence_id": metadata["evidence_id"],
+            "artifact_path": entry["artifact_path"],
+            "metadata_path": entry["metadata_path"],
+        },
+    )
+    dispatches_path = tmp_path / "dispatches.json"
+    dispatches_path.write_text(json.dumps(dispatches), encoding="utf-8")
+    capture_path = tmp_path / "capture.json"
+    capture_path.write_text(json.dumps({"source_state": lifecycle["source_state"]}), encoding="utf-8")
+    args = Namespace(dispatches=dispatches_path, current_capture=capture_path, journal=journal)
+    expansion_requirement = {
+        "requirement_id": requirement_id,
+        "selection_reason": unredirected["reason"],
+        "request": unredirected["reason"],
+        "expected_evidence": unredirected["expected_evidence"],
+        "commands": [redirected_command],
+        "working_directories": [repo_root],
+        "environment": "isolated",
+        "dependency_policy": "repo-locked",
+        "allowed_artifacts": [
+            {
+                "path": str(report_path),
+                "kind": "report",
+                "location": "outside-repository",
+                "reason": "DOI JSON report",
+            }
+        ],
+    }
+    request = {
+        "plan": lifecycle["plan"],
+        "source_state": lifecycle["source_state"],
+        "artifact_store": str(artifact_store),
+        "validation_requirements": [expansion_requirement],
+    }
+    expanded = runtime.reconcile_validation_requirements(request, args)
+    assert any(requirement_id in unit["requirement_ids"] for unit in expanded["plan"]["coalesced_validation_units"])
+
+    mismatched = {**expansion_requirement, "commands": [f"{base_command} > {proof_store / 'other.json'}"]}
+    with pytest.raises(ValueError, match="identity"):
+        runtime.reconcile_validation_requirements({**request, "validation_requirements": [mismatched]}, args)

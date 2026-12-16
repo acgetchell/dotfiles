@@ -498,14 +498,13 @@ def invokes_doi_checker(command: str) -> bool:
     return next(_checker_invocations(command), None) is not None
 
 
-def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None, *, planned_outputs: set[Path] | None = None) -> str | None:
-    """Diagnose a redirected JSON report without inferring evidence from its extension."""
-    planning = planned_outputs is not None
-    redirected = next((stdout for args, stdout in _checker_invocations(command) if "--json" in args and (stdout or planning)), None)
+def _doi_redirect_target(command: str, directory: str, *, require_redirect: bool) -> tuple[str | None, str | None]:
+    """Return the bound stdout redirect target or a diagnostic error for a DOI JSON command."""
+    redirected = next((stdout for args, stdout in _checker_invocations(command) if "--json" in args and (stdout or require_redirect)), None)
     if redirected is None:
-        return None
+        return None, None
     if not redirected:
-        return (
+        return None, (
             "DOI JSON has no bound stdout destination. Use a single terminal stdout redirect such as "
             "> /proof-store/references.json and declare that exact path in allowed_artifacts with kind: report."
         )
@@ -515,10 +514,24 @@ def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root:
     except ValueError:
         output = None
     if output is None:
-        return (
+        return None, (
             "Cannot bind DOI JSON output. Invoke validate_reference_dois.py directly or through Python or uv run. "
             "Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
         )
+    return output, None
+
+
+def proposed_doi_command_error(command: str, directory: str) -> str | None:
+    """Reject unplannable DOI JSON commands before a specialist seals a late requirement."""
+    _, error = _doi_redirect_target(command, directory, require_redirect=True)
+    return error
+
+
+def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None, *, planned_outputs: set[Path] | None = None) -> str | None:
+    """Diagnose a redirected JSON report without inferring evidence from its extension."""
+    output, error = _doi_redirect_target(command, directory, require_redirect=planned_outputs is not None)
+    if error is not None or output is None:
+        return error
     matching = [kind for path, kind in kinds.items() if _matches_output(path, root, output)]
     if matching == ["report"]:
         if planned_outputs is not None:

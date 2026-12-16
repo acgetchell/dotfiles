@@ -2,7 +2,7 @@
 
 Load only when an executed DOI validator needs canonical software metadata, or
 when synthesizing that validator and its canonical follow-up. Prefer planning
-`validate_reference_dois.py <Markdown> --citation-cff <CITATION.cff> --json`
+`validate_reference_dois.py <Markdown> --citation-cff <CITATION.cff> --json > /proof-store/<report>.json`
 initially when auditing project software links. See the
 [checker contract](../../scientific-citation-audit/references/doi-validation.md).
 

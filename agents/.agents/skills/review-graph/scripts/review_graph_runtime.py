@@ -73,6 +73,7 @@ from review_graph_doi import (
     doi_output_blockers,
     inspect_canonical_recheck,
     invokes_doi_checker,
+    proposed_doi_command_error,
 )
 from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resolved_records
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
@@ -545,6 +546,18 @@ def _finding_records(payload: dict[str, Any], node_id: str) -> tuple[tuple[str, 
     return tuple(records)
 
 
+def _validate_proposed_validation_requirements(validations: _IdentifiedRecords) -> None:
+    """Reject unplannable DOI JSON commands before a specialist seals a late requirement."""
+    for requirement_id, requirement in validations:
+        if "planned_validation_digest" in requirement:
+            continue
+        directory = requirement["working_directory"]
+        for command in requirement["commands"]:
+            if (error := proposed_doi_command_error(command, directory)) is not None:
+                msg = f"validation requirement {requirement_id} has unplannable DOI command {command}: {error}"
+                raise ValueError(msg)
+
+
 def _validation_records(payload: dict[str, Any]) -> tuple[tuple[str, dict[str, Any]], ...]:
     """Parse requested validations, distinguishing planned references from new requirements and rejecting duplicate IDs."""
     records: list[tuple[str, dict[str, Any]]] = []
@@ -576,6 +589,18 @@ def _validation_records(payload: dict[str, Any]) -> tuple[tuple[str, dict[str, A
     return tuple(records)
 
 
+def _validate_proposed_validation_requirements(validations: _IdentifiedRecords) -> None:
+    """Reject unplannable DOI JSON commands before a specialist seals a late requirement."""
+    for requirement_id, requirement in validations:
+        if "planned_validation_digest" in requirement:
+            continue
+        directory = requirement["working_directory"]
+        for command in requirement["commands"]:
+            if (error := proposed_doi_command_error(command, directory)) is not None:
+                msg = f"validation requirement {requirement_id} has unplannable DOI command {command}: {error}"
+                raise ValueError(msg)
+
+
 def _handoff_records(payload: dict[str, Any], node_id: str) -> tuple[tuple[str, dict[str, Any]], ...]:
     """Assign node-scoped IDs to handoffs and validate each destination, trigger, reason, and scope."""
     records: list[tuple[str, dict[str, Any]]] = []
@@ -585,6 +610,18 @@ def _handoff_records(payload: dict[str, Any], node_id: str) -> tuple[tuple[str, 
         _text_list(handoff, "scope", required=True)
         records.append((f"{node_id}-handoff-{ordinal}", handoff))
     return tuple(records)
+
+
+def _validate_proposed_validation_requirements(validations: _IdentifiedRecords) -> None:
+    """Reject unplannable DOI JSON commands before a specialist seals a late requirement."""
+    for requirement_id, requirement in validations:
+        if "planned_validation_digest" in requirement:
+            continue
+        directory = requirement["working_directory"]
+        for command in requirement["commands"]:
+            if (error := proposed_doi_command_error(command, directory)) is not None:
+                msg = f"validation requirement {requirement_id} has unplannable DOI command {command}: {error}"
+                raise ValueError(msg)
 
 
 def _review_header(expectation: ReviewEvidenceExpectation, evidence: ReviewEvidence) -> str:
@@ -1005,6 +1042,18 @@ def _scope_limitation_records(payload: dict[str, Any]) -> tuple[tuple[str, str],
     return tuple(records)
 
 
+def _validate_proposed_validation_requirements(validations: _IdentifiedRecords) -> None:
+    """Reject unplannable DOI JSON commands before a specialist seals a late requirement."""
+    for requirement_id, requirement in validations:
+        if "planned_validation_digest" in requirement:
+            continue
+        directory = requirement["working_directory"]
+        for command in requirement["commands"]:
+            if (error := proposed_doi_command_error(command, directory)) is not None:
+                msg = f"validation requirement {requirement_id} has unplannable DOI command {command}: {error}"
+                raise ValueError(msg)
+
+
 def _review_scope_coverage_blockers(dispatch: dict[str, Any], payload: dict[str, Any], *, status: str) -> tuple[str, ...]:
     """Bind audit completion claims to the exact paths owned by the dispatch."""
     mode = _required_text(dispatch, "mode")
@@ -1219,6 +1268,7 @@ def compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  #
     planned_paths = _text_list(dispatch, "planned_paths") if mode == "fix" else ()
     changed_paths = _text_list(dispatch, "changed_paths") if source_mutated else ()
     contributions = _ReviewContributions.from_payload(payload, node_id, coverage_reuse)
+    _validate_proposed_validation_requirements(contributions.validations)
     policy_blockers = _review_command_policy_blockers(dispatch, payload)
     validation_requirement_blockers = _review_validation_requirement_blockers(dispatch, contributions.validations)
     handoff_blockers = _review_handoff_catalog_blockers(dispatch, contributions.handoffs)
