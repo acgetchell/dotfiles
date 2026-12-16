@@ -309,6 +309,45 @@ def test_publisher_title_disposition_binds_only_the_failed_bibliography(tmp_path
     assert not delivery_doi_review(original, resolution, {})["reconciled"]
 
 
+@pytest.mark.parametrize(
+    ("byline", "resolved", "publisher", "supported"),
+    [
+        ("Doe, Jane", ["Doe"], ["Jane Doe"], True),
+        ("García Márquez, Gabriel", ["GARCÍA MÁRQUEZ"], ["Gabriel García Márquez"], True),
+        ("García Márquez, Gabriel", ["Márquez"], ["Gabriel García Márquez"], False),
+        ("García Márquez, Gabriel", ["García Márquez"], ["Gabriel Márquez"], False),
+        ("García Márquez, Gabriel", ["García", "Márquez"], ["Gabriel García Márquez"], False),
+        ("Doe and Roe, Jane", ["Doe and Roe"], ["Jane Doe and Roe"], False),
+        ("Doe et al, Jane", ["Doe et al"], ["Jane Doe et al"], False),
+    ],
+)
+def test_title_disposition_requires_one_complete_family_name(byline: str, resolved: list[str], publisher: list[str], supported: bool) -> None:
+    title = "An example of a corrected title"
+    deposited = "An example of a corected title"
+    occurrence = {
+        "field": "title",
+        "disposition": "retain-local-title",
+        "resolver_value": deposited,
+        "primary_record": {"authors": publisher, "title": title, "publication_year": "2020"},
+    }
+    row = {
+        "local_claims": f'{byline}. "{title}." Journal, 2020.',
+        "resolved_authors": resolved,
+        "resolved_title": deposited,
+        "resolved_year": "2020",
+        "local_years": ["2020"],
+        "title_score": 0.9,
+        "author_score": None,
+        "mismatched_fields": [],
+        "status": "INSUFFICIENT_CONTEXT",
+    }
+    if supported:
+        _verify_primary_author(row, occurrence)
+    else:
+        with pytest.raises(ValueError, match="author disposition"):
+            _verify_primary_author(row, occurrence)
+
+
 @pytest.mark.parametrize("first_doi", ["10.1007/example", "10.12345/paper.2018"])
 @pytest.mark.parametrize("adjacent", [False, True])
 def test_checker_output_reconciles_doi_digits_and_adjacent_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_doi: str, adjacent: bool) -> None:

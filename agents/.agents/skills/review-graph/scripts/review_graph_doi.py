@@ -392,6 +392,8 @@ def _command_segments(command: str) -> Iterator[tuple[list[str], list[tuple[str,
         if not operator:
             if redirects and not redirects[-1][1]:
                 redirects[-1] = (redirects[-1][0], token)
+            elif not words and not redirects and token in {"if", "then", "elif", "else", "while", "until", "do"}:
+                continue  # An unquoted control keyword introduces a command, not its executable.
             else:
                 words.append(token)
         elif ">" in token or "<" in token:
@@ -404,7 +406,9 @@ def _command_segments(command: str) -> Iterator[tuple[list[str], list[tuple[str,
 
 def _after_directory_change(directory: Path | None, words: list[str]) -> Path | None:
     """Trust a literal cd target only on its success path. Never evaluate shell expansions."""
-    if not words or shlex.split(words[0])[0] not in {"cd", "pushd", "popd"}:
+    # Look through negation and assignments to detect changes, but only resolve a plain cd.
+    executable = next((word for word in words if word != "!" and not re.match(r"[A-Za-z_]\w*=", word)), None)
+    if executable is None or shlex.split(executable)[0] not in {"cd", "pushd", "popd"}:
         return directory
     try:
         command, *args = literal_command_words(" ".join(words))
@@ -417,6 +421,9 @@ def _after_directory_change(directory: Path | None, words: list[str]) -> Path | 
     target = Path(args[0])
     if target.is_absolute():
         return target
+    # Only an explicit "." or ".." bypasses CDPATH for relative operands. Path drops "./".
+    if args[0].partition("/")[0] not in {".", ".."}:
+        return None
     return directory / target if directory is not None else None
 
 
@@ -864,15 +871,18 @@ def _title_disposition(row: dict[str, Any], occurrence: dict[str, Any], author: 
     """Require a single explicit family-first author, matching publisher byline and unambiguous date."""
     primary = occurrence["primary_record"]
     year = primary["publication_year"]
-    byline = re.fullmatch(r"([^\W\d_]+),\s*([^\W\d_]+)", author)
-    if byline is None or row["resolved_authors"] != [byline[1]]:
+    byline = re.fullmatch(r"([^\W\d_]+(?:[ \t]+[^\W\d_]+)*),\s*([^\W\d_]+)", author)
+    if byline is None:
+        return False
+    local_family = _identity(byline[1])
+    if re.search(r"\b(?:and|et al)\b", local_family) or list(map(_identity, row["resolved_authors"])) != [local_family]:
         return False
     given, _, family = _identity(primary["authors"][0]).partition(" ")
     local = _identity(byline[2])
     return bool(
         len(given) > 1
         and given.isalpha()
-        and family == _identity(byline[1])
+        and family == local_family
         and (local == given or (len(local) == 1 and given.startswith(local)))
         and occurrence["disposition"] == "retain-local-title"
         and occurrence["resolver_value"] == row["resolved_title"]
