@@ -28,8 +28,10 @@ Read the returned discovery artifact. It lists root and applicable nested
 `unmatched_captured_paths` outside every consulted leaf's candidate patterns.
 Root instructions become global; materialization discovers nested instructions
 for each leaf's owned and declared dependency paths. Inspect these instructions
-for transitive required files and declare them in global or leaf `instruction_paths`;
-discovery does not infer references from prose. Restricted `--path` captures are rejected.
+for transitive required files. Declare shared guides in global `instruction_paths`
+and add specialist guides in the leaf override. Each leaf keeps the global
+guides, with duplicate paths removed. Discovery does not infer references from
+prose. Restricted `--path` captures are rejected.
 Discovery does not select semantic specialist dispositions or infer permission.
 
 Edit `operator.json` with the authorized mode, actual environment/toolchain and

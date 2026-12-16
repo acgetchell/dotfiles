@@ -14,9 +14,17 @@ from research_repo_tools.process import ExecutableNotFoundError
 from review_graph_metrics import projected_waves, source_demand
 from review_graph_plan import ValidationArtifact, validation_requirements_from_document
 from review_graph_replay import benchmark_fixture, replay_trial
-from test_support_review_graph import SKILL_ROOT, _captured_rust_repository, _sparse_plan, _sparse_plan_document, _worker_input_document, _worker_input_fixture
+from test_support_review_graph import (
+    SKILL_ROOT,
+    _captured_rust_repository,
+    _json_plan,
+    _sparse_plan,
+    _sparse_plan_document,
+    _worker_input_document,
+    _worker_input_fixture,
+)
 from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload
-from test_support_review_graph_lifecycle import _late_validation_fixture, _late_validation_plan
+from test_support_review_graph_lifecycle import _late_validation_fixture, _late_validation_plan, _late_validation_requirement
 from test_support_review_graph_scheduling import _preflight_request
 
 
@@ -162,6 +170,162 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
     assert report["units"][0]["repository_findings"] == []
     assert report["units"][0]["configuration_errors"] == []
     assert not list(tmp_path.iterdir())
+
+
+_DOI_CHECK = "uv run --locked python -B /audit/validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff"
+
+
+@pytest.mark.parametrize(
+    ("command", "blocked"),
+    [
+        (f"{_DOI_CHECK} --json", True),
+        (f'{_DOI_CHECK} --"json"', True),
+        (f"{_DOI_CHECK} --json 2>err", True),
+        (f"{_DOI_CHECK} --json '>' file", True),
+        (f"{_DOI_CHECK} \\\n  --json", True),
+        (f"{_DOI_CHECK} --j\\\nson", True),
+        (f"{_DOI_CHECK} '--j\\\nson'", False),
+        (f"{_DOI_CHECK} \n echo --json", False),
+        (_DOI_CHECK, False),
+        ('python /audit/validate_reference_"dois.py" REFERENCES.md --json', True),
+        (f"< /dev/null {_DOI_CHECK} --json > result.json", True),
+        (f"0<&3 {_DOI_CHECK} --json", True),
+        (f"exec {_DOI_CHECK} --json > result.json", True),
+        (f"MODE=check command -p -- {_DOI_CHECK} --json", True),
+        (f"if true; then {_DOI_CHECK} --json; fi", True),
+        (f"if false; then true; else {_DOI_CHECK} --json > report.json; fi", True),
+        (f"if true; then echo {_DOI_CHECK} --json; fi", False),
+        ("make docs > build/log.txt", False),
+    ],
+)
+def test_graph_doi_check_requires_bound_stdout_before_launch(tmp_path: Path, command: str, blocked: bool) -> None:
+    request = _preflight_request(tmp_path)
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(commands=[command], canonical_recipe=None, allowed_artifacts=[])
+    request["command_policy"][0]["command"] = command
+    raw = _sparse_plan_document()["validation_requirements"][0]
+    raw.update(commands=[command], working_directories=[str(tmp_path)], canonical_recipe=None, allowed_artifacts=[])
+    (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, tmp_path)
+    late = runtime._late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only")
+    report = runtime.preflight_validation(request)
+    assert report["units"][0]["configuration_errors"] == list(late)
+    assert report["status"] == ("blocked" if blocked else "ready")
+    if blocked:
+        assert "single terminal stdout redirect" in late[0]
+        assert "kind: report" in late[0]
+    assert not list(tmp_path.iterdir())
+
+
+def test_doi_reports_cannot_share_a_destination_across_commands(tmp_path: Path, subtests: pytest.Subtests) -> None:
+    request = _preflight_request(tmp_path)
+    root = tmp_path.parent / f"{tmp_path.name}-isolated"
+    paths = [root / "references.json", root / "readme.json"]
+    artifacts = [asdict(ValidationArtifact(str(path), "report", "outside-repository", "isolated-output-directory")) for path in paths]
+    commands = [f"validate_reference_dois.py {name}.md --json > '{path}'" for name, path in zip(("REFERENCES", "README"), paths, strict=True)]
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(commands=commands, working_directories=[str(tmp_path)] * 2, canonical_recipe=None, allowed_artifacts=artifacts, isolation_root=str(root))
+    request["command_policy"] = [{**request["command_policy"][0], "command": item} for item in commands]
+    assert runtime.preflight_validation(request)["status"] == "ready"
+    duplicate = commands[1].replace("readme.json", "references.json")
+    write = f"echo done > '{paths[0]}'"
+
+    def preflight(other: str, *, collision: bool) -> None:
+        commands[1] = request["command_policy"][1]["command"] = other
+        report = runtime.preflight_validation(request)
+        assert report["status"] == ("blocked" if collision else "ready")
+        if collision:
+            assert "distinct path" in report["units"][0]["configuration_errors"][0]
+
+    for marker in ("'DOC'", "DO\\\nC", " \\\n  DOC"):
+        with subtests.test(marker=marker):
+            example = f"cat <<{marker}\nexample > '{paths[0]}'\nDOC\n"
+            preflight(example, collision=False)
+            preflight(example + write, collision=True)
+    continued = f"DO\\\nC\n{write}\nDOC\n"
+    preflight("cat <<DOC\n" + continued, collision=True)
+    preflight("cat <<'DOC'\n" + continued, collision=False)
+    change = f"cd '../{root.name}' && echo done"
+    preflight(f"{change} > summary.txt", collision=False)
+    nested = tmp_path / "elsewhere" / "child"
+    nested.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(nested, target_is_directory=True)
+    preflight(f"cd './link/../../{root.name}' && echo done > references.json", collision=True)
+    preflight(f"cd '{root}' && echo done > summary.txt", collision=False)
+    preflight(f"cd '{root}' && echo done > references.json", collision=True)
+    preflight("cd ./reports && echo done > summary.txt", collision=False)
+    preflight(f"cd reports && echo done > '{paths[1]}'", collision=False)
+    preflight("command -v cd && echo done > summary.txt", collision=False)
+    preflight(f"builtin cd '{root}' && echo done > '{paths[1]}'", collision=False)
+    preflight(f"(cd '../{root.name}' && true) && echo done > references.json", collision=False)
+    for other in (duplicate, write, f"true 2>>'{paths[0]}'", f"({write})", f"{change} > references.json"):
+        with subtests.test(command=other):
+            preflight(other, collision=True)
+
+    for uncertain in (
+        f"command cd '{root}' && echo done > references.json",
+        f"builtin cd '{root}' && echo done > references.json",
+        "command -p -- builtin pushd ./reports && echo done > references.json",
+        "builtin -- popd && echo done > references.json",
+        "CDPATH=/proof; cd reports && echo done > references.json",
+        "CDPATH=/proof cd reports && echo done > references.json",
+        "! cd ./reports || echo done > references.json",
+        "! pushd ./reports || echo done > references.json",
+        "! popd || echo done > references.json",
+        'cd "$REPORTS" && echo done > references.json',
+        f"out='{paths[0]}'; echo done > \"$out\"",
+        f"cd '../{root.name}' && cd missing && true; echo done > references.json",
+    ):
+        with subtests.test(command=uncertain):
+            commands[1] = request["command_policy"][1]["command"] = uncertain
+            report = runtime.preflight_validation(request)
+            assert report["status"] == "blocked"
+            assert "absolute" in report["units"][0]["configuration_errors"][0]
+
+
+def test_doi_reports_cannot_collide_with_another_validator(tmp_path: Path) -> None:
+    request = _preflight_request(tmp_path)
+    root = tmp_path.parent / f"{tmp_path.name}-isolated"
+    path = root / "report.json"
+    artifact = ValidationArtifact(str(path), "report", "outside-repository", "isolated-output-directory")
+    baseline = request["plan"]["coalesced_validation_units"][0]
+    command = f"validate_reference_dois.py REFERENCES.md --json > '{path}'"
+    baseline.update(commands=[command], canonical_recipe=None, isolation_root=str(root), allowed_artifacts=[asdict(artifact)])
+    request["command_policy"][0]["command"] = command
+    plan = runtime._graph_plan(request["plan"])
+    late = _late_validation_plan()
+    discovery = {**_late_validation_requirement(), "working_directory": str(tmp_path)}
+    record = {"status": "completed", "evidence_id": "audit", "validation_requirements": [discovery]}
+
+    def expand(output: Path) -> runtime.GraphPlan:
+        second = f"validate_reference_dois.py README.md --json > '{root}/./{output.name}'"
+        discovery["commands"] = [second]
+        late.update(commands=[second], working_directories=[str(tmp_path)], isolation_root=str(root))
+        late["allowed_artifacts"] = [{"path": str(output), "kind": "report", "repository_status": "outside-repository"}]
+        additions = {"source_state": late["source_state"], "validation_requirements": [late]}
+        return runtime._expanded_validation_plan(additions, plan, [record], tmp_path, authorization="review-only")
+
+    expanded = expand(root / "readme.json")
+    request["plan"] = _json_plan(expanded)
+    planned = request["plan"]["coalesced_validation_units"]
+    assert isinstance(planned, list)
+    added = planned[-1]
+    assert isinstance(added, dict)
+    request["execution_prerequisites"].append({**request["execution_prerequisites"][0], "node_id": added["node_id"]})
+    request["command_policy"].append({**request["command_policy"][0], "command": added["commands"][0]})
+    assert runtime.preflight_validation(request)["status"] == "ready"
+    with pytest.raises(ValueError, match="distinct path"):
+        expand(path)
+    added["commands"] = late["commands"]
+    added["allowed_artifacts"] = baseline["allowed_artifacts"]
+    request["command_policy"][-1]["command"] = added["commands"][0]
+    units = runtime.preflight_validation(request)["units"]
+    assert len(units) == 2
+    for unit in units:
+        (error,) = unit["configuration_errors"]
+        assert "distinct path" in error
+        assert str(path) in error
+        assert all(item["node_id"] in error for item in units)
+    assert not root.exists()
 
 
 @pytest.mark.parametrize(("option", "kind", "blocked"), [("--json", "log", True), ("--json", "report", False), ("", "log", False)])

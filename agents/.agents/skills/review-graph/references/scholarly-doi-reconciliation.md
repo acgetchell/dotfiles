@@ -1,6 +1,6 @@
 # Scholarly DOI Reconciliation
 
-Use this workflow for three discrepancies in completed DOI checks. A conflicting
+Use this workflow for discrepancies in completed DOI checks. A conflicting
 publication year requires matching title and authors. A deposited family-name
 error requires a primary author or publisher record confirming the complete
 local title and author. Missing issuer and year for a standard requires
@@ -18,7 +18,14 @@ External paths must be absolute. Ignored outputs may be relative to the reposito
 root. The shell resolves a relative redirect from its working directory.
 Use the exact declared spelling in the execution's `artifact_paths` and
 in the resolution. Use `kind: log` for separate
-text logs. The same rule applies to late validation requests. A completed
+text logs. Give each command its own destination, such as `references.json`
+and `readme.json`. Keep all other redirects away from both reports.
+Use literal output paths, with absolute paths if the shell's working
+directory is uncertain. A literal `cd reports && command > log.txt` writes
+to `reports/log.txt`.
+Initial preflight and late validation requests reject
+unbound JSON output. Interactive use outside the graph can still print JSON
+to stdout. A completed
 check with a misclassified report cannot be relabeled for reconciliation.
 
 Keep the exit-1 validator and its original JSON artifact intact. Both delivery
@@ -125,6 +132,15 @@ title, author name, DOI, conference name or page range cannot support the date.
 the bibliography but other resolver publication fields conflict, name the
 disagreeing `issued`, `published-print`, `published`, or `published-online` field
 and its retained value. The selected resolver field must contain the disputed year. The local and disputed years must differ.
+
+For a publisher-confirmed typo in a deposited title, use `field: title` and
+`disposition: retain-local-title`. Copy the exact deposited title to
+`resolver_value`. Set `authority: publisher` and retain one listing with
+the DOI, full author name, correct title and publication date. This manual
+case requires a single family-first author, a quoted local title, matching
+publication years and an `INSUFFICIENT_CONTEXT` result with no other conflict.
+Only one similar word in a title of at least five words can differ after
+normalizing punctuation and dotted initials. Other disagreements stay open.
 
 For an author-only mismatch caused by a deposited family name containing
 part of the given name, use `field: family-name` and

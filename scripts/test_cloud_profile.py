@@ -22,15 +22,14 @@ PROFILE_UV_PIN = tomllib.loads((cloud_profile.ROOT / "pyproject.toml").read_text
 
 
 @pytest.fixture
-def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Create a disposable repository; never mutate the user's repository index."""
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Prepare a project directory with an observable stand-in for uv."""
     root = tmp_path / "checkout with spaces"
     root.mkdir()
     pin = PROFILE_UV_PIN
     (root / "pyproject.toml").write_text(f'[project]\nname="fixture"\nversion="1.0.0"\n[tool.uv]\nrequired-version="=={pin}"\n')
     (root / "uv.lock").write_text('version=1\n[[package]]\nname="fixture"\nversion="1.0.0"\n[package.source]\neditable="."\n')
     (root / ".gitignore").write_text(".venv/\n")
-    commit_fixture(root, ".", monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     binaries = tmp_path / "bin"
     binaries.mkdir()
@@ -63,6 +62,13 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
+def checkout(project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Commit the project only for tests that observe checkout identity."""
+    commit_fixture(project, ".", monkeypatch)
+    return project
+
+
+@pytest.fixture
 def mixed_inventory(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
     """Two separate checkouts with different owning pins and recipe selections."""
     second = tmp_path / "another checkout"
@@ -86,11 +92,11 @@ def mixed_inventory(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     return inventory, second, prefix / "uv/0.13.7/uv"
 
 
-def test_command_receipt_keeps_the_arguments_that_were_executed(checkout: Path, tmp_path: Path) -> None:
+def test_command_receipt_keeps_the_arguments_that_were_executed(project: Path, tmp_path: Path) -> None:
     uv = tmp_path / "bin/uv"
     arguments = [str(uv), "--version"]
     results: list[dict[str, object]] = []
-    cloud_profile.execute(arguments, cloud_profile.RepositoryProfile("fixture", checkout), "startup", results, uv=uv)
+    cloud_profile.execute(arguments, cloud_profile.RepositoryProfile("fixture", project), "startup", results, uv=uv)
     arguments.clear()
     assert results[0]["argv"] == [str(uv), "--version"]
 
@@ -315,11 +321,18 @@ def test_source_mutation_is_reported_and_never_rolled_back(checkout: Path, monke
 
 
 @pytest.mark.parametrize(
-    "fields", [{"name": "bad name"}, {"groups": [False]}, {"tools": [["update", "check", "extra"]]}, {"review-environment": "yes"}, {"unknown": 1}]
+    ("fields", "error", "message"),
+    [
+        ({"name": "bad name"}, ValueError, "Repository name must be a simple identifier"),
+        ({"groups": [False]}, ValueError, "groups must be an array of simple names"),
+        ({"tools": [["update", "check", "extra"]]}, ValueError, "Each tool family needs a provision and a read-only check recipe"),
+        ({"review-environment": "yes"}, TypeError, "review-environment must be a boolean"),
+        ({"unknown": 1}, ValueError, "only supported inventory fields"),
+    ],
 )
-def test_invalid_inventory_is_rejected_before_commands(checkout: Path, tmp_path: Path, fields: dict[str, object]) -> None:
-    raw = {"name": "fixture", "path": str(checkout), **fields}
-    with pytest.raises((ValueError, TypeError)):
+def test_invalid_inventory_is_rejected_before_commands(project: Path, tmp_path: Path, fields: dict[str, object], error: type[Exception], message: str) -> None:
+    raw = {"name": "fixture", "path": str(project), **fields}
+    with pytest.raises(error, match=message):
         cloud_profile.parse_repository(raw, tmp_path)
     assert not (tmp_path / "observations.jsonl").exists()
 
@@ -348,10 +361,10 @@ def test_interruption_preserves_source_and_releases_environment_lock(checkout: P
 
 
 @pytest.mark.parametrize("metadata", ['tool="bad"', '[tool]\nuv="bad"', "[tool.uv]\nrequired-version=12"])
-def test_invalid_uv_pin_is_a_boundary_error(checkout: Path, tmp_path: Path, metadata: str) -> None:
-    (checkout / "pyproject.toml").write_text(metadata)
+def test_invalid_uv_pin_is_a_boundary_error(project: Path, tmp_path: Path, metadata: str) -> None:
+    (project / "pyproject.toml").write_text(metadata)
     with pytest.raises(ValueError, match=r"exact.*required-version"):
-        cloud_profile.run_repository(cloud_profile.RepositoryProfile("fixture", checkout), "startup", {})
+        cloud_profile.run_repository(cloud_profile.RepositoryProfile("fixture", project), "startup", {})
     assert not (tmp_path / "observations.jsonl").exists()
 
 

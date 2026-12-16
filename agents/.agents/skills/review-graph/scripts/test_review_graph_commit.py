@@ -15,7 +15,15 @@ from review_graph_commit import _unchanged_comparison, verify_live_commit
 from review_graph_integrity import digest_bytes
 from review_graph_plan import plan_from_document
 from review_graph_reuse import metadata_transition, source_snapshot
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _prepare_fixture_timing, _run_test_git
+from test_support_review_graph import (
+    ROUTING_CATALOG,
+    SKILL_ROOT,
+    _complete_structural_fixture_routing,
+    _fixture_receipts,
+    _materialize,
+    _prepare_fixture_timing,
+    _run_test_git,
+)
 from test_support_review_graph_evidence import _compact_independent_payload, _payload, _publish_worker_bytes, _save, _synthesis_payload, _validation_payload
 from test_support_review_graph_handoffs import _commit_fixture
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _baseline_repository, _captured_baseline_repository
@@ -166,6 +174,7 @@ def test_commit_handoff_preserves_evidence_and_finalizes_exact_commit(  # noqa: 
                 payload["native_ci"] = [
                     {"name": "CI", "target": "linux", "head_sha": request["new_capture"]["head"], "conclusion": "success", "url": "https://example.com/runs/1"}
                 ]
+                _fixture_receipts(entry, payload)
                 _publish_worker_bytes(entry, json.dumps(payload).encode())
                 workspace_arguments = []
                 for phase in ("before", "after"):

@@ -1,5 +1,6 @@
 """Behavioral tests for the review-graph scope capture helper."""
 
+import json
 import os
 import shlex
 import shutil
@@ -136,6 +137,7 @@ def test_selection_capture_preserves_union_across_staging_and_detects_ignore_cha
     (repo / "new.txt").write_text("new\n")
     git = shutil.which("git") or "git"
     before = source_snapshot(_scope_data(git, repo, "baseline", None, ()))
+    assert before.repository_selection_paths == ("new.txt", "tracked.txt")
     _git(repo, "add", "new.txt")
     staged = source_snapshot(_scope_data(git, repo, "baseline", None, ()))
     assert staged.repository_selection_paths == before.repository_selection_paths
@@ -490,6 +492,91 @@ def test_captured_line_bounds_cover_base_deletions_and_no_final_newline(tmp_path
     assert modified["captured_path_line_bounds"] == {"tracked.txt": 3}
     assert deleted["captured_path_line_bounds"] == {"tracked.txt": 3}
     assert no_final_newline["captured_path_line_bounds"] == {"untracked.txt": 2}
+
+
+def test_after_capture_retries_staging_during_initial_untracked_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    (repo / "new.txt").write_bytes(b"new file\n")
+    untracked = capture_scope._untracked_paths
+    index = repo / ".git/index"
+    staged = []
+
+    def stage_after_listing(git: str, repository: Path, paths: Sequence[str]) -> list[str]:
+        observed = untracked(git, repository, paths)
+        if not staged:
+            assert observed == ["new.txt"]
+            _git(repository, "add", "new.txt")
+            staged.append(index.read_bytes())
+        return observed
+
+    output = tmp_path / "capture.json"
+    args = capture_scope._parser().parse_args(["--repo", str(repo), "--mode", "baseline", "--retry-index-race", "--output", str(output)])
+    with monkeypatch.context() as patch:
+        patch.setattr(capture_scope, "_untracked_paths", stage_after_listing)
+        assert capture_scope._capture_main(args) == 0
+    assert index.read_bytes() == staged[0]
+    assert json.loads(output.read_bytes()) == _scope_data("git", repo, "baseline", None, ())
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_after_capture_retries_one_index_race_without_touching_staged_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], repeated: bool
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    path = repo / "source.txt"
+    path.write_text("base\n")
+    _commit_all(repo)
+    path.write_text("worktree\n")
+    status = capture_scope._status
+    index = repo / ".git/index"
+    staged = []
+
+    def restage(repository: Path, paths: Sequence[str]) -> list[str]:
+        if not staged or repeated:
+            path.write_text(f"version {len(staged)}\n")
+            _git(repository, "add", path.name)
+            path.write_text("worktree\n")
+        staged.append(index.read_bytes())
+        return status(repository, paths)
+
+    monkeypatch.setattr(capture_scope, "_status", restage)
+    output = tmp_path / "capture.json"
+    args = capture_scope._parser().parse_args(["--repo", str(repo), "--mode", "baseline", "--retry-index-race", "--output", str(output)])
+    result = capture_scope._capture_main(args)
+    assert len(staged) == 2
+    assert index.read_bytes() == staged[-1]
+    if repeated:
+        assert result == 2
+        error = json.loads(capsys.readouterr().err)
+        assert error["rejection"]["recovery"]["kind"] == "recapture-source"
+        assert not output.exists()
+    else:
+        assert result == 0
+        monkeypatch.setattr(capture_scope, "_status", status)
+        assert json.loads(output.read_bytes()) == _scope_data("git", repo, "baseline", None, ())
+
+
+def test_staged_addition_during_membership_requires_recapture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "base")
+    path = repo / "new.txt"
+    path.write_text("first\n")
+    select = capture_scope._scope_members
+
+    def add_file(*args: Any, **kwargs: Any) -> tuple[list[str], list[str]]:
+        _git(repo, "add", path.name)
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(capture_scope, "_scope_members", add_file)
+    args = capture_scope._parser().parse_args(["--repo", str(repo), "--mode", "staged", "--retry-index-race"])
+    assert capture_scope._capture_main(args) == 2
+    assert json.loads(capsys.readouterr().err)["rejection"]["recovery"]["kind"] == "recapture-source"
+    monkeypatch.setattr(capture_scope, "_scope_members", select)
+    assert _scope_data("git", repo, "staged", None, ())["captured_path_line_bounds"] == {path.name: 1}
 
 
 def test_staged_capture_rejects_index_change_after_deriving_line_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

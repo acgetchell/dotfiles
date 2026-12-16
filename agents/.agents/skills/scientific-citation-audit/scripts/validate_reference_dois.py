@@ -415,7 +415,9 @@ def plain_text(value: object) -> str:
         value = value[0] if value else ""
     if not isinstance(value, str):
         return ""
-    text = value
+    # Preserve compact mathematical symbols even when the deposited XML
+    # puts italic elements on separate lines. Never collapse adjacent words.
+    text = re.sub(r"(?<!\w)(?:<i>)?([A-Za-z])(?:</i>)?\s*<sub>\s*(?:<i>)?([A-Za-z0-9])(?:</i>)?\s*</sub>(?!\w)", r"\1\2", value, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]+>", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -453,7 +455,7 @@ def author_families(value: object) -> tuple[str, ...]:
     for item in value:
         if not isinstance(item, dict):
             continue
-        family = item.get("family") or item.get("literal")
+        family = item.get("family") or item.get("literal") or item.get("name")
         normalized = plain_text(family) if isinstance(family, str) else ""
         if identity_text(normalized):
             families.append(normalized)
@@ -574,6 +576,20 @@ def _audit_entry(
     )
 
 
+def _incomplete_context(metadata: CslMetadata, score: float | None, local_years: tuple[str, ...]) -> list[str]:
+    """Distinguish missing resolver fields from ambiguous local citation boundaries."""
+    missing = []
+    if not metadata.authors_complete:
+        missing.append("incomplete resolver authors")
+    elif score is None:
+        missing.append("ambiguous local author/title boundary or author assignment")
+    if metadata.year is None:
+        missing.append("missing resolver publication year")
+    if not local_years:
+        missing.append("missing local publication year")
+    return missing
+
+
 def _validate_destination(
     entry: DoiEntry, timeout: float, min_title_score: float, fetcher: Callable[[Doi, float], dict[str, Any]], citation: SoftwareCitation | None
 ) -> DoiResult:
@@ -632,9 +648,9 @@ def _validate_destination(
 
     status = AuditStatus.OK if not problems else AuditStatus.MISMATCH
     message = "metadata matches local entry" if not problems else "; ".join(problems)
-    if not problems and (resolved_author_score is None or not metadata.authors_complete or metadata.year is None or not eligible_years):
+    if not problems and (missing := _incomplete_context(metadata, resolved_author_score, eligible_years)):
         status = AuditStatus.INSUFFICIENT_CONTEXT
-        message = "citation or resolved metadata lacks complete authors or publication year; manual verification required"
+        message = "; ".join([*missing, "manual verification required"])
     return _ResolvedDoi(
         doi=entry.doi.value,
         line=entry.line,

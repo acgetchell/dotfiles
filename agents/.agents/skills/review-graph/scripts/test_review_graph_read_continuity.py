@@ -115,15 +115,6 @@ def test_independent_multiline_read_execution_preserves_all_operands() -> None:
         "cat tool.py\n$(cat other.py)",
         "cat tool.py\ncat other.py > output",
         "cat tool.py\nif true; then cat other.py; fi",
-    ],
-)
-def test_multiline_classification_rejects_unknown_or_dependent_commands(command: str) -> None:
-    assert source_read_operands(command) is None
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
         "rg --pre processor pattern tool.py",
         "rg -Ainvalid pattern tool.py",
         "rg --unknown pattern tool.py",
@@ -146,7 +137,7 @@ def test_multiline_classification_rejects_unknown_or_dependent_commands(command:
         "sed -n '1,$p;3w output' tool.py",
     ],
 )
-def test_ambiguous_readers_remain_unclassified(command: str) -> None:
+def test_ambiguous_or_dependent_readers_remain_unclassified(command: str) -> None:
     assert source_read_operands(command) is None
 
 

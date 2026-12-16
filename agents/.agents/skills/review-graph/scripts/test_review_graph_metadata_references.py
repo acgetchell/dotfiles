@@ -12,7 +12,7 @@ from review_graph_integrity import canonical_json, digest_bytes
 from review_graph_plan import MAX_NATIVE_EVIDENCE_BLOCK_BYTES, MAX_NATIVE_SECTION_BYTES, _native_json_block
 from review_graph_provenance import metadata_transition_reference
 from review_graph_reuse import CommitHandoffTransition
-from test_support_review_graph import _prepare_all_fixture_timing, _run_test_git
+from test_support_review_graph import _fixture_receipts, _prepare_all_fixture_timing, _run_test_git
 from test_support_review_graph_evidence import _compact_independent_payload, _payload, _save, _synthesis_payload, _validation_payload
 
 
@@ -180,6 +180,7 @@ def test_saved_failed_validation_payload_compiles_without_republication_or_execu
     payload["status"] = "failed"
     for execution in payload["executions"]:
         execution.update(result="failed", exit_code=1, elapsed=17.204975416, evidence="Recorded native command failure; retry compilation only.")
+    _fixture_receipts(entry, payload)
     payload_bytes = (json.dumps(payload) + "\n").encode()
     Path(entry["worker_payload_path"]).write_bytes(payload_bytes)
     snapshots: list[str] = []

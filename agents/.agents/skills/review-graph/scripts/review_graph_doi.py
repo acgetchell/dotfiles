@@ -3,23 +3,27 @@
 import base64
 import getopt
 import html
+import os
 import re
 import runpy
 import shlex
 from datetime import date
+from difflib import SequenceMatcher
 from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, override
 
 from review_graph_git_objects import GitPathIdentity
-from review_graph_handoffs import literal_stdout
+from review_graph_handoffs import literal_command_words, literal_stdout
 from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes
 from review_graph_results import EvaluationBoundaryError, RejectionKind, parse_json_value
 from review_graph_reuse import ReviewSourceSnapshot, regular_file_fingerprint, source_snapshot
 from review_graph_schema import require_schema_definition
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
     from review_graph_plan import ValidationRequirement, ValidationUnit
 
     from bibliography_context import SoftwareCitation
@@ -109,7 +113,7 @@ def _checker_arguments(command: str) -> tuple[list[str], Path]:
     words = literal_stdout(command)[0] if ">" in command else shlex.split(command)
     invocation = _invoked_checker(words)
     if invocation is None or any(Path(word).name == "validate_reference_dois.py" for word in invocation[0]):
-        msg = "execution must invoke validate_reference_dois.py"
+        msg = "execution must invoke validate_reference_dois.py directly or through Python or uv run"
         raise _reject(msg)
     return invocation
 
@@ -320,46 +324,205 @@ def _matches_output(path: str, root: Path | None, output: str) -> bool:
     return location is not None and location.resolve() == Path(output)
 
 
-def _unresolved_output_error(command: str) -> str | None:
-    """Detect unbound stdout for diagnostics only. Never derive an evidence path from this scan."""
+_SHELL_PIECE = r"""[^\s'"\\<>|;&()]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]"""
+
+
+def _join_continued_word(word: str) -> str:
+    """Remove escaped newlines in shell words and here-document delimiters."""
+    if "\\\n" not in word:
+        return word
+    # Preserve single-quoted bytes and escaped pairs such as two backslashes.
+    return "".join(part[0] if part[0].startswith("'") else re.sub(r"(\\.)|\\\n", r"\1", part[0]) for part in re.finditer(_SHELL_PIECE, word))
+
+
+def _after_here_document(command: str, offset: int, marker: str, *, strip_tabs: bool, quoted: bool) -> int:
+    """Unquoted bodies join backslash-newline pairs before matching a complete delimiter."""
+    parts: list[str] = []
+    while (end := command.find("\n", offset)) >= 0:
+        line = command[offset:end]
+        offset = end + 1
+        if not quoted and (len(line) - len(line.rstrip("\\"))) % 2:
+            parts.append(line[:-1])
+            continue
+        parts.append(line)
+        logical = "".join(parts)
+        if (logical.lstrip("\t") if strip_tabs else logical) == marker:
+            return offset
+        parts.clear()
+    return len(command)
+
+
+def _redirect_tokens(command: str) -> Iterator[tuple[str, bool]]:
+    """Scan shell words and operators for preflight diagnostics, never for binding evidence."""
     # Keep quoted or escaped operators in their words. A pipeline's next
     # command owns its own redirects, and 2> and 2>&1 only redirect stderr.
-    word = r"""(?:[^\s'"\\<>|;&]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
-    operator = r"[0-9]*>>?[&|]?|&>>?|[|;&\n]"
-    words: list[str] = []
-    stdout = operand = False
+    word = rf"(?:{_SHELL_PIECE})+"
+    operator = r"[0-9]*(?:<<<|<[&>]?|>>?[&|]?)|&>>?|&&|\|\||[|;&()\n]"
+    # Consume leading whitespace and continuations before taking a word.
+    # They cannot become the delimiter even when the command is incomplete.
+    here = rf"(?<!<)[0-9]*<<(?!<)(?P<strip>-?)(?:[ \t]|\\\n)*+(?P<marker>{word})"
     # The word branch consumes embedded hashes. Only a new word can start a comment.
-    for token in re.finditer(rf"#[^\n]*|(?P<operator>{operator})|{word}", command + "\n"):
-        if token[0].startswith("#"):
+    scanner = re.compile(rf"#[^\n]*|\\\n|{here}|(?P<operator>{operator})|{word}")
+    command += "\n"
+    pending: list[tuple[str, bool, bool]] = []
+    offset = 0
+    while token := scanner.search(command, offset):
+        offset = token.end()
+        if token[0].startswith("#") or token[0] == "\\\n":
             continue
-        if token["operator"] is None:
-            if not operand:
-                words.extend(shlex.split(token[0]))
-            operand = False
-        elif ">" in token[0]:
-            stdout |= token[0].startswith((">", "1>", "&>"))
-            operand = True
+        if token["marker"] is not None:
+            raw = _join_continued_word(token["marker"])
+            (marker,) = shlex.split(raw)
+            pending.append((marker, bool(token["strip"]), raw != marker))
+            continue
+        value = _join_continued_word(token[0])
+        yield value, token["operator"] is not None
+        if value == "\n" and pending:
+            # Bodies start after the complete command line, including any
+            # redirects following the delimiter. Resume after the last body.
+            for marker, strip_tabs, quoted in pending:
+                offset = _after_here_document(command, offset, marker, strip_tabs=strip_tabs, quoted=quoted)
+            pending.clear()
+
+
+def _command_segments(command: str) -> Iterator[tuple[list[str], list[tuple[str, str]], str]]:
+    """Separate shell words, redirects and command boundaries before removing quotes."""
+    words: list[str] = []
+    redirects: list[tuple[str, str]] = []
+    for token, operator in _redirect_tokens(command):
+        if not operator:
+            if redirects and not redirects[-1][1]:
+                redirects[-1] = (redirects[-1][0], token)
+            elif not words and not redirects and token in {"if", "then", "elif", "else", "while", "until", "do"}:
+                continue  # An unquoted control keyword introduces a command, not its executable.
+            else:
+                words.append(token)
+        elif ">" in token or "<" in token:
+            redirects.append((token, ""))
         else:
-            if stdout and (checker := _invoked_checker(words)) is not None and "--json" in checker[0]:
-                return "Cannot bind DOI JSON output. Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
-            words.clear()
-            stdout = operand = False
-    return None
+            yield words, redirects, token
+            words = []
+            redirects = []
 
 
-def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None) -> str | None:
-    """Diagnose a redirected JSON report without inferring evidence from its extension."""
-    if "validate_reference_dois.py" not in command or "--json" not in command or ">" not in command:
+def _after_directory_change(directory: Path | None, words: list[str]) -> Path | None:
+    """Trust a literal cd target only on its success path. Never evaluate shell expansions."""
+    executable = _diagnostic_executable(words)
+    if not executable or executable[0] not in {"cd", "pushd", "popd"}:
+        return directory
+    # Parse the original words so only a plain cd can establish a known directory.
+    try:
+        command, *args = literal_command_words(" ".join(words))
+    except ValueError:
         return None
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if command != "cd" or len(args) != 1 or not args[0] or args[0].startswith("-"):
+        return None
+    target = Path(args[0])
+    if not target.is_absolute():
+        # Only an explicit "." or ".." bypasses CDPATH for relative operands. Path drops "./".
+        if directory is None or args[0].partition("/")[0] not in {".", ".."}:
+            return None
+        target = directory / target
+    # Logical cd collapses ".." before the filesystem follows symlinks in a redirect.
+    return Path(os.path.normpath(target))
+
+
+def _redirect_directories(command: str, directory: str) -> Iterator[tuple[Path | None, list[tuple[str, str]]]]:
+    """Keep cd's successful directory only within the same conditional chain and subshell."""
+    current: Path | None = Path(directory)
+    parents: list[Path | None] = [current]
+    previous = ""
+    for words, redirects, separator in _command_segments(command):
+        yield current, redirects
+        if not words and not redirects and separator == "\n" and previous in {"&&", "||", "|"}:
+            continue
+        changed = _after_directory_change(current, words)
+        if previous == "||" and changed != current:
+            changed = None  # A successful left operand skips this cd.
+        current = changed
+        if separator == "(":
+            parents.append(current)
+        elif separator == ")" and len(parents) > 1:
+            current = parents.pop()
+        elif separator != "&&" and current != parents[-1]:
+            current = None  # A failed cd can rejoin the sequence here.
+        previous = separator
+
+
+def _literal_writes(command: str, directory: str) -> Iterator[Path | None]:
+    """Resolve each output in the shell directory before executing the command."""
+    for current, redirects in _redirect_directories(command, directory):
+        for operator, value in redirects:
+            if ">" not in operator or (operator.endswith("&") and (value.isdigit() or value == "-")):
+                continue
+            try:
+                (path,) = literal_command_words(value)
+            except ValueError:
+                yield None  # An expansion can name a planned report.
+                continue
+            if Path(path).is_absolute():
+                yield Path(path).resolve()
+            else:
+                yield (current / path).resolve() if current is not None else None
+
+
+def _diagnostic_executable(words: list[str]) -> list[str]:
+    """Look through shell builtins for diagnostics without accepting wrapped commands as evidence."""
+    words = [shlex.split(word)[0] for word in words]
+    options = {"exec": "a:cl", "command": "p", "builtin": ""}
+    while words:
+        if words[0] in options:
+            try:
+                _, words = getopt.getopt(words[1:], options[words[0]])
+            except getopt.GetoptError:
+                return []
+        elif words[0] == "!" or re.match(r"[A-Za-z_]\w*=", words[0]):
+            words = words[1:]
+        else:
+            break
+    return words
+
+
+def _checker_invocations(command: str) -> Iterator[tuple[list[str], bool]]:
+    """Yield decoded checker arguments and whether that command redirects stdout, never an evidence path."""
+    for words, redirects, _ in _command_segments(command):
+        checker = _invoked_checker(_diagnostic_executable(words))
+        if checker is not None:
+            yield checker[0], any(operator.startswith((">", "1>", "&>")) for operator, _ in redirects)
+
+
+def invokes_doi_checker(command: str) -> bool:
+    """Recognize the same executable during compilation and delivery as during planning."""
+    return next(_checker_invocations(command), None) is not None
+
+
+def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None, *, planned_outputs: set[Path] | None = None) -> str | None:
+    """Diagnose a redirected JSON report without inferring evidence from its extension."""
+    planning = planned_outputs is not None
+    redirected = next((stdout for args, stdout in _checker_invocations(command) if "--json" in args and (stdout or planning)), None)
+    if redirected is None:
+        return None
+    if not redirected:
+        return (
+            "DOI JSON has no bound stdout destination. Use a single terminal stdout redirect such as "
+            "> /proof-store/references.json and declare that exact path in allowed_artifacts with kind: report."
+        )
     try:
         _command_inputs({"command": command, "working_directory": directory})
         output = _redirected_output(command, directory)
     except ValueError:
-        return _unresolved_output_error(command)
+        output = None
     if output is None:
-        return None
+        return (
+            "Cannot bind DOI JSON output. Invoke validate_reference_dois.py directly or through Python or uv run. "
+            "Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
+        )
     matching = [kind for path, kind in kinds.items() if _matches_output(path, root, output)]
     if matching == ["report"]:
+        if planned_outputs is not None:
+            planned_outputs.add(Path(output))
         return None
     if len(matching) > 1:
         return f"DOI JSON output {output} matches multiple allowed artifacts. Declare one path with kind: report."
@@ -367,14 +530,45 @@ def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root:
     return f"DOI JSON output {output} has {declaration}. Declare this exact path in allowed_artifacts with kind: report."
 
 
-def doi_output_blockers(unit: ValidationRequirement | ValidationUnit, repository_root: Path) -> list[str]:
-    """Apply the same report contract before initial and late validator execution."""
-    kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
-    return [
-        error
-        for command, directory in zip(unit.commands, unit.working_directories, strict=True)
-        if (error := _doi_output_error(command, directory, kinds, repository_root)) is not None
-    ]
+def _report_writers(units: Mapping[str, ValidationRequirement | ValidationUnit], destinations: set[Path]) -> dict[Path | None, list[str]]:
+    """Count writes to each report and retain any whose destination cannot be proven."""
+    writers: dict[Path | None, list[str]] = {path: [] for path in sorted(destinations)}
+    writers[None] = []
+    for node, unit in units.items():
+        for command, directory in zip(unit.commands, unit.working_directories, strict=True):
+            for path in _literal_writes(command, directory):
+                if path in writers:
+                    writers[path].append(node)
+    return writers
+
+
+def doi_output_blockers(units: Mapping[str, ValidationRequirement | ValidationUnit], repository_root: Path) -> dict[str, list[str]]:
+    """Bind each report to one writer across the complete set of validation units."""
+    reports: dict[str, set[Path]] = {}
+    blockers: dict[str, list[str]] = {}
+    for node, unit in units.items():
+        kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
+        reports[node] = set()
+        blockers[node] = [
+            f"{command}: {error}"
+            for command, directory in zip(unit.commands, unit.working_directories, strict=True)
+            if (error := _doi_output_error(command, directory, kinds, repository_root, planned_outputs=reports[node])) is not None
+        ]
+    destinations = {path for paths in reports.values() for path in paths}
+    if not destinations:
+        return blockers
+    writers = _report_writers(units, destinations)
+    for writer in sorted(set(writers.pop(None))):
+        message = f"Cannot resolve a redirect in {writer}. Use a literal absolute path distinct from every DOI report."
+        for node in {writer} | {owner for owner, paths in reports.items() if paths}:
+            blockers[node].append(message)
+    for path, nodes in writers.items():
+        if len(nodes) > 1:
+            owners = sorted(set(nodes))
+            message = f"DOI JSON output {path} is shared by {', '.join(owners)}. Give each check a distinct path with kind: report."
+            for node in owners:
+                blockers[node].append(message)
+    return blockers
 
 
 def _canonical_report_path(record: dict[str, Any], execution: dict[str, Any]) -> str | None:
@@ -444,7 +638,7 @@ def captured_software_inputs(record: dict[str, Any], capture: dict[str, Any]) ->
 
 def captured_doi_inputs(record: dict[str, Any], capture: dict[str, Any]) -> dict[str, str]:
     """Bind retained bibliography bytes to the validator's immutable source capture."""
-    if not any("validate_reference_dois.py" in execution.get("command", "") for execution in record["executions"]):
+    if not any(invokes_doi_checker(execution.get("command", "")) for execution in record["executions"]):
         return {}
     snapshot = source_snapshot(capture)
     snapshot.verify()
@@ -612,7 +806,7 @@ def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
         msg = "primary evidence requires a recorded resolver identity"
         raise _reject(msg)
     primary = occurrence["primary_record"]
-    authorities = {"year": {"publisher", "journal-archive"}, "family-name": {"publisher", "author"}, "issuer-year": {"standards-body"}}
+    authorities = {"year": {"publisher", "journal-archive"}, "family-name": {"publisher", "author"}, "issuer-year": {"standards-body"}, "title": {"publisher"}}
     require_schema_definition(primary["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
     if primary["authority"] not in authorities.get(occurrence["field"], set()):
         msg = "primary evidence requires an authority appropriate to the disputed field"
@@ -622,7 +816,9 @@ def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
     reported = doi(row["doi"])
     # Retained primary records can contain the exact resolver spelling copied from the report.
     primary_name = reported.name if primary["doi"] == reported.value else primary["doi"]
-    if doi.parse(primary_name).identity != reported.identity or _identity(primary["title"]) != _identity(row["resolved_title"]):
+    if doi.parse(primary_name).identity != reported.identity or (
+        occurrence["field"] != "title" and _identity(primary["title"]) != _identity(row["resolved_title"])
+    ):
         msg = "primary evidence identifies a different DOI or title"
         raise _reject(msg)
     _primary_excerpt(primary, row=row, field=occurrence["field"])
@@ -654,6 +850,51 @@ def _after_citation_venue(text: str, container: str) -> str:
     return text[offset:]
 
 
+def _deposited_typo(deposited: str, title: str) -> bool:
+    """Limit a manual correction to one similar word in an otherwise matching title."""
+
+    def words(value: str) -> list[str]:
+        compact = re.sub(r"\b(?:[A-Za-z]\.){2,}", lambda match: match[0].replace(".", ""), value)
+        return _identity(compact).split()
+
+    before, after = words(deposited), words(title)
+    if len(before) != len(after) or len(before) < 5:
+        return False
+    differences = [(a, b) for a, b in zip(before, after, strict=True) if a != b]
+    if len(differences) != 1:
+        return False
+    old, new = differences[0]
+    return max(len(old), len(new)) <= 128 and new.isalpha() and SequenceMatcher(None, old, new).ratio() >= 0.75
+
+
+def _title_disposition(row: dict[str, Any], occurrence: dict[str, Any], author: str) -> bool:
+    """Require a single explicit family-first author, matching publisher byline and unambiguous date."""
+    primary = occurrence["primary_record"]
+    year = primary["publication_year"]
+    byline = re.fullmatch(r"([^\W\d_]+(?:[ \t]+[^\W\d_]+)*),\s*([^\W\d_]+)", author)
+    if byline is None:
+        return False
+    local_family = _identity(byline[1])
+    if re.search(r"\b(?:and|et al)\b", local_family) or list(map(_identity, row["resolved_authors"])) != [local_family]:
+        return False
+    given, _, family = _identity(primary["authors"][0]).partition(" ")
+    local = _identity(byline[2])
+    return bool(
+        len(given) > 1
+        and given.isalpha()
+        and family == local_family
+        and (local == given or (len(local) == 1 and given.startswith(local)))
+        and occurrence["disposition"] == "retain-local-title"
+        and occurrence["resolver_value"] == row["resolved_title"]
+        and row["status"] == "INSUFFICIENT_CONTEXT"
+        and row.get("mismatched_fields") == []
+        and row.get("author_score", False) is None
+        and row.get("resolved_year") == year
+        and row["local_years"] == [year]
+        and _deposited_typo(row["resolved_title"], primary["title"])
+    )
+
+
 def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
     """Corroborate the author position and title against the captured bibliography."""
     primary = occurrence["primary_record"]
@@ -670,7 +911,7 @@ def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> N
         len(primary["authors"]) != 1
         or publication is None
         or year not in publication.groups()
-        or _match_score(row, "title_score") < 0.8
+        or _match_score(row, "title_score") < (0.6 if occurrence["field"] == "title" else 0.8)
         or citation is None
         or _identity(citation[2] or citation[3]) != _identity(primary["title"])
         or year not in row["local_years"]
@@ -679,7 +920,9 @@ def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> N
         msg = "primary author disposition requires the same local title and publication year"
         raise _reject(msg)
     author, name = citation[1], primary["authors"][0]
-    if occurrence["field"] == "family-name":
+    if occurrence["field"] == "title":
+        supported = _title_disposition(row, occurrence, author)
+    elif occurrence["field"] == "family-name":
         family, separator, given = author.partition(",")
         deposited = row.get("resolved_authors")
         supported = (
@@ -1042,7 +1285,7 @@ def _scholarly_occurrences(check: dict[str, Any]) -> dict[tuple[str, int], dict[
 
 
 def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]]) -> None:
-    """Resolve primary-supported year, family-name and issuer/year discrepancies alongside optional software rows."""
+    """Resolve primary-supported scholarly discrepancies alongside optional software rows."""
     failed = {index for index, execution in enumerate(original["executions"]) if execution["result"] == "failed"}
     covered = [check["execution_index"] for check in resolution["checks"]]
     if original["status"] != "failed" or not failed or len(covered) != len(set(covered)) or set(covered) != failed:
@@ -1106,7 +1349,7 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
     results = []
     digests = {artifact["path"]: artifact["artifact_digest"] for artifact in original["artifacts"]}
     for index, execution in enumerate(original["executions"]):
-        if execution["result"] != "failed" or "validate_reference_dois.py" not in execution["command"]:
+        if execution["result"] != "failed" or not invokes_doi_checker(execution["command"]):
             continue
         result = {"execution_index": index, "exit_code": execution["exit_code"]}
         try:

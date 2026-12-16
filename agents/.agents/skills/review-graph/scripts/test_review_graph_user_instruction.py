@@ -16,6 +16,49 @@ from test_support_review_graph_evidence import _compact_audit_payload
 from test_support_review_graph_sessions import _cli, _compile, _fixture
 
 
+def test_focused_override_keeps_global_and_discovered_instructions_in_frozen_view(tmp_path: Path) -> None:
+    capture, choices = _fixture(tmp_path)
+    repo = Path(capture["repository_root"])
+    installed = tmp_path / "AGENTS.md"
+    ancestor = repo / "agents/AGENTS.md"
+    guide = repo / "guide.md"
+    common = repo / "common.md"
+    focused = repo / "rust.md"
+    for path in (installed, ancestor, guide, common, focused):
+        path.write_text(f"Required guidance from {path.name}\n")
+    capture = _scope_data("git", repo, "branch", capture["merge_base"], capture["requested_paths"])
+    choices["instruction_paths"] = ["AGENTS.md", guide.name, common.name]
+    override = next(item for item in choices["routing_overrides"] if item["catalog_id"] == "rust.build")
+    override["instruction_paths"] = [common.name, focused.name]
+    capture_file, config, bundle, dispatches = (tmp_path / name for name in ("capture.json", "starter.json", "bootstrap.json", "dispatches.json"))
+    capture_file.write_text(json.dumps(capture))
+    config.write_text(json.dumps(choices))
+    bootstrap = DEFAULT_SKILL_ROOT / "review-graph/scripts/review_graph_bootstrap.py"
+    _cli(bootstrap, "--capture", str(capture_file), "--starter-config", str(config), "--output", str(bundle), "--user-instruction", str(installed))
+    frozen = Path(json.loads(bundle.read_bytes())["runtime_snapshot"]["path"]).parent
+    _cli(frozen / "skills/review-graph/scripts/review_graph_runtime.py", "materialize-dispatches", "--input", str(bundle), "--output", str(dispatches))
+    entries = json.loads(dispatches.read_bytes())["dispatches"]
+    audit = next(entry for entry in entries if str(focused) in entry["dispatch"]["instruction_paths"])
+    view = json.loads(Path(audit["worker_execution_path"]).read_bytes())["dispatch"]
+    expected = sorted(map(str, (installed, repo / "AGENTS.md", ancestor, guide, common, focused)))
+    assert view["instruction_paths"] == expected
+    context = view["instruction_context"]
+    assert context["chunk_counts"] == [{"path": path, "chunk_count": 1} for path in expected]
+    guide.write_text("Revised global policy.\n")
+    with pytest.raises(subprocess.CalledProcessError) as stale:
+        subprocess.run([*context["read_command"], "--path", str(guide), "--chunk", "0"], capture_output=True, check=True, timeout=60)  # noqa: S603
+    assert b"required instruction identity changed" in stale.value.stderr
+    with pytest.raises(subprocess.CalledProcessError) as unpublished:
+        _cli(
+            frozen / "skills/review-graph/scripts/review_graph_runtime.py",
+            "publish-worker-payload",
+            "--input",
+            audit["worker_payload_contract_path"],
+            stdin=json.dumps(_compact_audit_payload(audit)).encode(),
+        )
+    assert b"audit instructions changed since materialization" in unpublished.value.stderr
+
+
 def test_installed_instruction_is_listed_once_when_also_discovered_as_an_ancestor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repository = tmp_path / "repository"
     nested = repository / "src"

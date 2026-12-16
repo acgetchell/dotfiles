@@ -223,6 +223,131 @@ def _save_captured_report(record: dict[str, Any], capture: dict[str, Any], rows:
     record["captured_doi_inputs"] = captured_doi_inputs(record, capture)
 
 
+def _publisher_title_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+    """Bind the failed bibliography and passing README to separate outputs in one validator."""
+    doi = "10.1016/S0195-6698(13)80080-7"
+    title = "PL Homeomorphic Manifolds Are Equivalent by Elementary Shellings"
+    deposited = "P.L. Homeomorphic Manifolds are Equivalent by Elementary 5hellingst"
+    original, _, resolution, capture = _scholarly_fixture(tmp_path, first_doi=doi)
+    check = resolution["checks"][0]
+    occurrence = check["occurrences"][0]
+    check["occurrences"] = [occurrence]
+    occurrence.update(field="title", resolver_value=deposited, disposition="retain-local-title", reason="Publisher confirms the printed title.")
+    primary = occurrence["primary_record"]
+    excerpt = f"Udo Pachner. {title}. Publication year 1991. DOI {doi}."
+    Path(primary["path"]).write_text(excerpt)
+    primary.update(
+        authority="publisher",
+        url="https://www.sciencedirect.com/science/article/pii/S0195669813800807",
+        title=title,
+        authors=["Udo Pachner"],
+        publication_year="1991",
+        excerpt=excerpt,
+        digest=fixture_digest(excerpt.encode()),
+    )
+    text = f'- Pachner, U. "{title}." *European Journal of Combinatorics* 12, no. 2 (1991): 129-145. DOI: [{doi}](https://doi.org/{doi})'
+    source = {"path": str(tmp_path / "REFERENCES.md"), "digest": fixture_digest(text.encode()), "content_base64": base64.b64encode(text.encode()).decode()}
+    rows = _checker_report(text, [{"doi": doi, "resolved_title": deposited, "resolved_authors": ["Pachner"], "resolved_year": "1991"}], source, monkeypatch)
+    (row,) = rows
+    assert row["status"] == "INSUFFICIENT_CONTEXT"
+    assert "author/title boundary" in row["message"]
+    capture["repository_path_fingerprints"]["REFERENCES.md"] = regular_file_fingerprint("REFERENCES.md", text.encode())
+    capture["repository_selection_paths"].append("REFERENCES.md")
+    capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
+    original["observed_source_state"] = list(source_snapshot(capture).source_state)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    bibliography = Path(check["original_report"])
+    readme = tmp_path / "readme.json"
+    readme_rows = _report_fixture_rows(bibliography)
+    readme_source = readme_rows[0]["source"]
+    for item in readme_rows:
+        year = item["local_years"][0]
+        item.update(status="OK", mismatched_fields=[], resolved_year=year, date_provenance={"issued": year})
+    original["artifacts"] = [_save_report(bibliography, rows), _save_report(readme, readme_rows)]
+    failed = original["executions"][0]
+    failed["command"] = f"uv run --locked python -B validate_reference_dois.py REFERENCES.md --json > '{bibliography}'"
+    original["executions"].append(
+        {**failed, "command": f"validate_reference_dois.py README.md --json > '{readme}'", "artifact_paths": [str(readme)], "result": "passed", "exit_code": 0}
+    )
+    original["captured_doi_inputs"] = captured_doi_inputs(original, capture)
+    assert original["captured_doi_inputs"] == {source["path"]: source["digest"], readme_source["path"]: readme_source["digest"]}
+    return original, resolution, row, text
+
+
+def test_publisher_title_disposition_binds_only_the_failed_bibliography(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original, resolution, row, text = _publisher_title_fixture(tmp_path, monkeypatch)
+    check = resolution["checks"][0]
+    occurrence = check["occurrences"][0]
+    primary = occurrence["primary_record"]
+    bibliography, readme = (Path(item["path"]) for item in original["artifacts"])
+    before = deepcopy(original)
+    review = delivery_doi_review(original, resolution, {})
+    assert review["reconciled"], review
+    assert review["checks"][0]["original_report"] == str(bibliography)
+    assert original == before
+    check["original_report"] = str(readme)
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+    check["original_report"] = str(bibliography)
+    for change in ({"authority": "author"}, {"doi": "10.1016/other"}, {"authors": ["Other"]}, {"publication_year": "1992"}):
+        occurrence["primary_record"] = {**primary, **change}
+        assert not delivery_doi_review(original, resolution, {})["reconciled"]
+    abbreviated = tmp_path / "abbreviated.txt"
+    abbreviated.write_text(primary["excerpt"].replace("Udo", "U"))
+    occurrence["primary_record"] = {
+        **primary,
+        "authors": ["U Pachner"],
+        "path": str(abbreviated),
+        "digest": fixture_digest(abbreviated.read_bytes()),
+        "excerpt": abbreviated.read_text(),
+    }
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+    occurrence["primary_record"] = primary
+    for change in ({"resolved_authors": ["Other"]}, {"resolved_year": None}, {"local_claims": "Other, A. and " + text}, {"resolved_title": primary["title"]}):
+        with pytest.raises(ValueError, match="author disposition"):
+            _verify_primary({**row, "local_claims": text, **change}, occurrence)
+    bibliography.write_text("{}")
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+
+
+@pytest.mark.parametrize(
+    ("byline", "resolved", "publisher", "supported"),
+    [
+        ("Doe, Jane", ["Doe"], ["Jane Doe"], True),
+        ("García Márquez, Gabriel", ["GARCÍA MÁRQUEZ"], ["Gabriel García Márquez"], True),
+        ("García Márquez, Gabriel", ["Márquez"], ["Gabriel García Márquez"], False),
+        ("García Márquez, Gabriel", ["García Márquez"], ["Gabriel Márquez"], False),
+        ("García Márquez, Gabriel", ["García", "Márquez"], ["Gabriel García Márquez"], False),
+        ("Doe and Roe, Jane", ["Doe and Roe"], ["Jane Doe and Roe"], False),
+        ("Doe et al, Jane", ["Doe et al"], ["Jane Doe et al"], False),
+    ],
+)
+def test_title_disposition_requires_one_complete_family_name(byline: str, resolved: list[str], publisher: list[str], supported: bool) -> None:
+    title = "An example of a corrected title"
+    deposited = "An example of a corected title"
+    occurrence = {
+        "field": "title",
+        "disposition": "retain-local-title",
+        "resolver_value": deposited,
+        "primary_record": {"authors": publisher, "title": title, "publication_year": "2020"},
+    }
+    row = {
+        "local_claims": f'{byline}. "{title}." Journal, 2020.',
+        "resolved_authors": resolved,
+        "resolved_title": deposited,
+        "resolved_year": "2020",
+        "local_years": ["2020"],
+        "title_score": 0.9,
+        "author_score": None,
+        "mismatched_fields": [],
+        "status": "INSUFFICIENT_CONTEXT",
+    }
+    if supported:
+        _verify_primary_author(row, occurrence)
+    else:
+        with pytest.raises(ValueError, match="author disposition"):
+            _verify_primary_author(row, occurrence)
+
+
 @pytest.mark.parametrize("first_doi", ["10.1007/example", "10.12345/paper.2018"])
 @pytest.mark.parametrize("adjacent", [False, True])
 def test_checker_output_reconciles_doi_digits_and_adjacent_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_doi: str, adjacent: bool) -> None:
@@ -981,11 +1106,14 @@ def _routine_report(command: list[str], submission: dict[str, Any], output: Path
     return json.loads(output.read_bytes())
 
 
-@pytest.mark.parametrize("unrelated", [False, True])
-def test_routine_reconciliation_is_local_to_the_failed_doi_validator(tmp_path: Path, unrelated: bool) -> None:
+@pytest.mark.parametrize("scenario", ["ordinary", "unrelated", "split-quoted"])
+def test_routine_reconciliation_is_local_to_the_failed_doi_validator(tmp_path: Path, scenario: str) -> None:
     reports = tmp_path / "reports"
     reports.mkdir()
     original, _, resolution, _ = _scholarly_fixture(reports)
+    if scenario == "split-quoted":
+        original["executions"][0]["command"] = 'uv run validate_reference_"dois.py" README.md --json'
+    unrelated = scenario == "unrelated"
     command = _routine_command(tmp_path, original, unrelated=unrelated)
     report_path = Path(resolution["checks"][0]["original_report"])
     journal = Path(command[command.index("--journal") + 1])
@@ -1043,9 +1171,18 @@ def test_routine_tracks_outstanding_occurrences(tmp_path: Path, routine_review: 
     assert check["unresolved_occurrences"] == [{"doi": second["doi"], "line": second["line"], "status": "MISMATCH", "mismatched_fields": ["year"]}]
 
 
-@pytest.mark.parametrize("defect", ["unknown", "digest", "duplicate", "stale-id", "wrong-report"])
-def test_routine_requires_exact_current_evidence(tmp_path: Path, routine_review: tuple[list[str], dict[str, Any]], defect: str) -> None:
-    command, submission = routine_review
+def test_routine_requires_exact_current_evidence(tmp_path: Path, routine_review: tuple[list[str], dict[str, Any]], subtests: pytest.Subtests) -> None:
+    """Check independent submissions against one immutable journal and original report."""
+    base_command, original = routine_review
+    for defect in ("unknown", "digest", "duplicate", "stale-id", "wrong-report"):
+        with subtests.test(defect=defect):
+            directory = tmp_path / defect
+            directory.mkdir()
+            command = [*base_command[:-1], str(directory / "resolutions.json")]
+            _assert_rejected_submission(directory, command, deepcopy(original), defect)
+
+
+def _assert_rejected_submission(tmp_path: Path, command: list[str], submission: dict[str, Any], defect: str) -> None:
     if defect == "unknown":
         submission["evidence_id"] = "another-validator"
     elif defect == "digest":
@@ -1053,7 +1190,9 @@ def test_routine_requires_exact_current_evidence(tmp_path: Path, routine_review:
     elif defect == "stale-id":
         lifecycle = Path(command[command.index("--input") + 1])
         data = json.loads(lifecycle.read_bytes())
-        lifecycle.write_text(json.dumps({**data, "stale_evidence_ids": [submission["evidence_id"]]}), encoding="utf-8")
+        stale = tmp_path / "lifecycle.json"
+        stale.write_text(json.dumps({**data, "stale_evidence_ids": [submission["evidence_id"]]}), encoding="utf-8")
+        command[command.index("--input") + 1] = str(stale)
     elif defect == "wrong-report":
         check = submission["scholarly_doi_resolution"]["checks"][0]
         copy = tmp_path / "other.json"

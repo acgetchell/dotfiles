@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import subprocess
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -31,6 +32,39 @@ def _prepare_fixture_timing(entry: dict[str, Any]) -> None:
     writes, _manifest = timing_documents(entry["dispatch"], {"shell_argv": ["/bin/sh", "-c"]})
     for path, content in writes.items():
         path.write_bytes(content)
+
+
+def _fixture_launches(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Load the timing transport for a test worker, preparing it if needed."""
+    path = Path(entry["dispatch"]["timing_prerequisite"]["manifest_path"])
+    if not path.exists():
+        _prepare_fixture_timing(entry)
+    return json.loads(path.read_bytes())["launches"]
+
+
+def _run_fixture_launch(entry: dict[str, Any], index: int, *, env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess[bytes], str]:
+    """Run the exact fixture command with the validator timer and report its measured duration."""
+    launch = _fixture_launches(entry)[index]
+    run = subprocess.run(launch["execute_command"], env=env, capture_output=True, check=False, timeout=60)  # noqa: S603 - test-owned launch.
+    finished = json.loads(Path(launch["receipt_path"]).read_bytes().splitlines()[-1])
+    assert finished["status"] == "completed"
+    assert finished["exit_code"] == run.returncode
+    return run, f"{finished['elapsed_seconds']}s"
+
+
+def _fixture_receipts(entry: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Model saved receipts for lifecycle fixtures whose commands and outcomes are synthetic."""
+    for launch, row in zip(_fixture_launches(entry), payload["executions"], strict=True):
+        spec = json.loads(Path(launch["launch"]["path"]).read_bytes())
+        started = {**spec, "event": "attempt-started"}
+        finished = {"event": "finished", "exit_code": row["exit_code"]}
+        if row["exit_code"] is None:
+            finished.update(status="launch-failed", command_started=False, elapsed_seconds=0, error_type="PermissionError", errno=1)
+        else:
+            status = "interrupted" if row["result"] == "blocked" else "completed"
+            finished.update(status=status, command_started=True, elapsed_seconds=float(str(row["elapsed"]).removesuffix("s")))
+        with Path(launch["receipt_path"]).open("xb") as stream:
+            stream.write((json.dumps(started) + "\n" + json.dumps(finished) + "\n").encode())
 
 
 def _prepare_all_fixture_timing(dispatch_set: dict[str, Any]) -> None:

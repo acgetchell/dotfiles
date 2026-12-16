@@ -1,8 +1,5 @@
-"""Native process and shell checks for validation timing without third-party packages."""
+"""Exercise the validation timer through native processes and executor shells."""
 
-# ruff: noqa: PT009, PT027 -- unittest also runs in the dependency-free Windows CI job.
-
-import io
 import json
 import os
 import shlex
@@ -10,17 +7,15 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
-import unittest
 from pathlib import Path
-from typing import TYPE_CHECKING, override
-from unittest.mock import patch
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
+import pytest
 import run_timed
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from typing import TextIO
 
 RUNNER = Path(run_timed.__file__).resolve()
@@ -32,309 +27,278 @@ sys.exit(23)
 """
 
 
-class TestTimingRunner(unittest.TestCase):
-    """Check timing records against real subprocess behavior."""
+class TimingRun:
+    """Own one launch specification and its receipt in a path containing spaces."""
 
-    @override
-    def setUp(self) -> None:
-        """Keep launch inputs and artifacts outside the repository."""
-        self.temporary = tempfile.TemporaryDirectory(prefix="validation timing ")
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).resolve()
-        self.source = self.root / "launch input.json"
-        self.receipt = self.root / "timing receipt.jsonl"
+    def __init__(self, root: Path) -> None:
+        """Keep launch inputs and receipts outside the repository."""
+        self.root = root
+        self.source = root / "launch input.json"
+        self.receipt = root / "timing receipt.jsonl"
 
-    def launch(self, code: str = "pass", *arguments: str) -> list[str]:
-        """Write an exact native Python command, including unusual arguments."""
-        self.source.write_text(
-            json.dumps({"schema_version": 1, "argv": [sys.executable, "-c", code, *arguments], "working_directory": str(self.root)}), encoding="utf-8"
-        )
+    def launch(self, code: str = "pass", *arguments: str, executable: str = sys.executable) -> list[str]:
+        """Write an exact native Python command and return the wrapper invocation."""
+        spec = {"schema_version": 1, "argv": [executable, "-c", code, *arguments], "working_directory": str(self.root)}
+        self.source.write_text(json.dumps(spec), encoding="utf-8")
         return [sys.executable, str(RUNNER), "--input", str(self.source), "--receipt", str(self.receipt)]
 
-    def test_direct_launch_requires_valid_arguments_and_directory(self) -> None:
-        """A caller constructing a launch directly has the same preconditions as the CLI."""
-        with self.assertRaisesRegex(ValueError, "argv"):
-            run_timed.Launch(("",), str(self.root))
-        with self.assertRaisesRegex(ValueError, "working_directory"):
-            run_timed.Launch((sys.executable,), str(self.root / "missing"))
-
     def events(self) -> list[dict[str, object]]:
-        """Read only complete lines from the bounded per-command receipt."""
-        return [json.loads(line) for line in self.receipt.read_text(encoding="utf-8").splitlines()]
+        return [json.loads(line) for line in self.receipt.read_bytes().splitlines()]
 
-    def run_cli(self, argv: list[str] | str) -> subprocess.CompletedProcess[str]:
-        """Bound test processes while retaining independent stdout and stderr."""
-        return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603 -- fixture-owned arguments
 
-    def test_success_has_execution_side_timing(self) -> None:
-        outcome = self.run_cli(self.launch("import time; time.sleep(0.1)"))
-        self.assertEqual(outcome.returncode, 0)
-        self.assertEqual(outcome.stdout, "")
-        start, finish = self.events()
-        self.assertEqual(start["event"], "attempt-started")
-        self.assertEqual(finish["status"], "completed")
-        self.assertEqual(finish["exit_code"], 0)
-        assert finish["command_started"] is True
-        elapsed = finish["elapsed_seconds"]
-        assert isinstance(elapsed, float)
-        self.assertGreaterEqual(elapsed, 0.1)
+@pytest.fixture
+def timing(tmp_path: Path) -> TimingRun:
+    root = tmp_path / "validation timing"
+    root.mkdir()
+    return TimingRun(root.resolve())
 
-    def test_nonzero_exit_preserves_arguments_directory_environment_and_streams(self) -> None:
-        arguments = ("", "two words", "quotes\"'", "$HOME; & | %PATH%", "café", "trailing\\")
-        argv = self.launch(PROBE, *arguments)
-        with patch.dict(os.environ, {"TIMING_TEST_VALUE": "inherited fixture value"}):
-            outcome = self.run_cli(argv)
-        self.assertEqual(outcome.returncode, 23)
-        self.assertEqual(json.loads(outcome.stdout), {"argv": list(arguments), "cwd": str(self.root), "env": "inherited fixture value"})
-        self.assertEqual(outcome.stderr, "child stderr\n")
-        self.assertEqual(self.events()[1]["exit_code"], 23)
-        self.assertNotIn("inherited fixture value", self.receipt.read_text(encoding="utf-8"))
 
-    def test_launch_failure_is_not_an_executed_command_failure(self) -> None:
-        argv = self.launch()
-        value = json.loads(self.source.read_text(encoding="utf-8"))
-        value["argv"] = [str(self.root / "nonexistent-executable")]
-        self.source.write_text(json.dumps(value), encoding="utf-8")
-        outcome = self.run_cli(argv)
-        self.assertEqual(outcome.returncode, 2)
-        finish = self.events()[1]
-        self.assertEqual(finish["status"], "launch-failed")
-        assert finish["command_started"] is False
-        self.assertIsNone(finish["exit_code"])
-        self.assertEqual(finish["error_type"], "FileNotFoundError")
+def _run_cli(argv: list[str] | str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603 -- fixture-owned arguments
 
-    @unittest.skipUnless(os.name == "posix", "POSIX encodes arguments before the OS call")
-    def test_unencodable_posix_argument_has_a_finished_launch_failure(self) -> None:
-        command = self.launch("from pathlib import Path; Path('child-started').touch()", "\ud800")
-        outcome = self.run_cli(command)
-        self.assertEqual(outcome.returncode, 2)
-        self.assertEqual(outcome.stderr, "")
-        self.assertFalse((self.root / "child-started").exists())
-        start, finish = self.events()
-        self.assertEqual(start["event"], "attempt-started")
-        self.assertEqual(finish["status"], "launch-failed")
-        self.assertEqual(finish["error_type"], "UnicodeEncodeError")
-        self.assertIsNone(finish["exit_code"])
-        self.assertIsNone(finish["errno"])
-        assert finish["command_started"] is False
 
-    def test_command_exit_two_is_still_an_executed_failure(self) -> None:
-        outcome = self.run_cli(self.launch("raise SystemExit(2)"))
-        self.assertEqual(outcome.returncode, 2)
-        self.assertEqual(self.events()[1]["status"], "completed")
-        assert self.events()[1]["command_started"] is True
-        self.assertEqual(self.events()[1]["exit_code"], 2)
+def test_direct_launch_requires_valid_arguments_and_directory(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="argv"):
+        run_timed.Launch(("",), str(tmp_path))
+    with pytest.raises(ValueError, match="working_directory"):
+        run_timed.Launch((sys.executable,), str(tmp_path / "missing"))
 
-    def test_preflight_rejects_invalid_specs_and_unsupported_wrappers(self) -> None:
-        argv = self.launch("from pathlib import Path; Path('child-started').touch()")
-        valid = json.loads(self.source.read_text(encoding="utf-8"))
-        invalid = [
-            {**valid, "timing_wrapper": "time -p"},
-            {**valid, "environment": {}},
-            {**valid, "schema_version": True},
-            {**valid, "argv": "just ci"},
-            {**valid, "argv": []},
-            {**valid, "argv": [""]},
-            {**valid, "argv": ["bad\0program"]},
-            {**valid, "working_directory": "."},
-            {**valid, "working_directory": str(self.root / "missing")},
-        ]
-        for value in invalid:
-            with self.subTest(value=value):
-                self.source.write_text(json.dumps(value), encoding="utf-8")
-                self.assertEqual(self.run_cli(argv).returncode, 2)
-                self.assertFalse((self.root / "child-started").exists())
-                self.assertFalse(self.receipt.exists())
-        self.source.write_text(json.dumps(valid).replace('"schema_version": 1', '"schema_version": 1, "schema_version": 1'), encoding="utf-8")
-        self.assertEqual(self.run_cli(argv).returncode, 2)
-        self.assertFalse(self.receipt.exists())
 
-    def test_excessively_nested_launch_fails_before_creating_a_receipt(self) -> None:
-        argv = self.launch()
-        self.source.write_text("[" * 1_000_000 + "]" * 1_000_000, encoding="utf-8")
-        outcome = self.run_cli(argv)
-        self.assertEqual(outcome.returncode, 2)
-        self.assertIn("invalid or unreadable launch", outcome.stderr)
-        self.assertNotIn("Traceback", outcome.stderr)
-        self.assertFalse(self.receipt.exists())
+def _shell_invocation(name: str, argv: list[str]) -> list[str] | str:
+    executable = shutil.which(name)
+    if executable is None:
+        if os.name == "nt":
+            pytest.fail(f"required native executor {name} unavailable")
+        pytest.skip(f"native {name} unavailable")
+    if name == "cmd":
+        # cmd consumes a raw command line. Avoid a second round of C runtime escaping.
+        return f'"{executable}" /d /s /c "{subprocess.list2cmdline(argv)}"'
+    if name in {"powershell", "pwsh"}:
+        command = "& " + " ".join("'" + argument.replace("'", "''") + "'" for argument in argv) + "; exit $LASTEXITCODE"
+        return [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+    return [executable, "-c", shlex.join(argv)]
 
-    def test_receipt_failure_prevents_execution_and_preserves_old_evidence(self) -> None:
-        argv = self.launch("from pathlib import Path; Path('child-started').touch()")
-        self.receipt.write_text("prior evidence\n", encoding="utf-8")
-        self.assertEqual(self.run_cli(argv).returncode, 74)
-        self.assertEqual(self.receipt.read_text(encoding="utf-8"), "prior evidence\n")
-        self.assertFalse((self.root / "child-started").exists())
-        argv[-1] = str(self.root / "absent" / "receipt.jsonl")
-        self.assertEqual(self.run_cli(argv).returncode, 74)
-        self.assertFalse((self.root / "child-started").exists())
 
-    def test_monotonic_clock_not_wall_clock_supplies_duration(self) -> None:
-        self.launch()
-        with (
-            patch.object(run_timed.time, "monotonic_ns", side_effect=[100_000_000_000, 102_500_000_000]),
-            patch.object(run_timed.time, "time", side_effect=AssertionError("Wall-clock time must not supply duration")),
-        ):
-            self.assertEqual(run_timed.main(["--input", str(self.source), "--receipt", str(self.receipt)]), 0)
-        self.assertEqual(self.events()[1]["elapsed_seconds"], 2.5)
+@pytest.mark.parametrize("executor", ["direct", *(("cmd", "powershell", "pwsh") if os.name == "nt" else ("bash", "zsh"))])
+def test_native_executor_preserves_exit_arguments_environment_and_streams(timing: TimingRun, monkeypatch: pytest.MonkeyPatch, executor: str) -> None:
+    arguments = ("", "two words", "quotes\"'", "$HOME; & | %PATH%", "café", "trailing\\") if executor == "direct" else ("", "literal $;&|%", "two words")
+    argv = timing.launch(PROBE, *arguments)
+    monkeypatch.setenv("TIMING_TEST_VALUE", "inherited fixture value")
+    outcome = _run_cli(argv if executor == "direct" else _shell_invocation(executor, argv))
+    assert outcome.returncode == 23, outcome.stderr
+    assert json.loads(outcome.stdout) == {"argv": list(arguments), "cwd": str(timing.root), "env": "inherited fixture value"}
+    assert outcome.stderr == "child stderr\n"
+    assert b"inherited fixture value" not in timing.receipt.read_bytes()
+    start, finish = timing.events()
+    assert start["event"] == "attempt-started"
+    assert finish["exit_code"] == 23
+    elapsed = finish["elapsed_seconds"]
+    assert isinstance(elapsed, float)
+    assert elapsed >= 0.1
 
-    def test_stdin_and_binary_output_are_not_reencoded(self) -> None:
-        argv = self.launch("import os; os.write(1, os.read(0, 4) + b'\\x00\\xff\\r\\n')")
-        outcome = subprocess.run(argv, input=b"data", capture_output=True, check=False, timeout=10)  # noqa: S603 -- fixture-owned arguments
-        self.assertEqual(outcome.returncode, 0)
-        self.assertEqual(outcome.stdout, b"data\x00\xff\r\n")
-        self.assertEqual(outcome.stderr, b"")
 
-    def test_late_receipt_failure_does_not_reclassify_or_repeat_execution(self) -> None:
-        self.launch("from pathlib import Path; Path('child-started').write_text('once')")
-        record = run_timed._record
+@pytest.mark.parametrize(
+    "failure", ["FileNotFoundError", pytest.param("UnicodeEncodeError", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX argv"))]
+)
+def test_launch_failure_is_not_an_executed_command_failure(timing: TimingRun, failure: str) -> None:
+    code = "from pathlib import Path; Path('child-started').touch()"
+    argv = timing.launch(code, executable=str(timing.root / "nonexistent-executable")) if failure == "FileNotFoundError" else timing.launch(code, "\ud800")
+    outcome = _run_cli(argv)
+    assert outcome.returncode == 2
+    assert outcome.stderr == ""
+    assert not (timing.root / "child-started").exists()
+    start, finish = timing.events()
+    assert start["event"] == "attempt-started"
+    assert finish["status"] == "launch-failed"
+    assert finish["error_type"] == failure
+    assert finish["exit_code"] is None
+    assert finish["command_started"] is False
+    if failure == "UnicodeEncodeError":
+        assert finish["errno"] is None
 
-        def fail_final_record(stream: TextIO, event: dict[str, object]) -> None:
-            if event["event"] == "finished":
-                message = "fixture exception text"
-                raise OSError(message)
-            record(stream, event)
 
-        stderr = io.StringIO()
-        with patch.object(run_timed, "_record", side_effect=fail_final_record), patch.object(sys, "stderr", stderr):
-            self.assertEqual(run_timed.main(["--input", str(self.source), "--receipt", str(self.receipt)]), 74)
-        self.assertEqual((self.root / "child-started").read_text(), "once")
-        self.assertEqual(len(self.events()), 1)
-        self.assertNotIn("fixture exception text", stderr.getvalue())
+def test_command_exit_two_is_still_an_executed_failure(timing: TimingRun) -> None:
+    outcome = _run_cli(timing.launch("raise SystemExit(2)"))
+    assert outcome.returncode == 2
+    finish = timing.events()[1]
+    assert finish["status"] == "completed"
+    assert finish["command_started"] is True
+    assert finish["exit_code"] == 2
 
-    def test_async_polling_does_not_finish_or_retime_the_command(self) -> None:
-        code = """from pathlib import Path
+
+def test_preflight_rejects_invalid_specs_before_launch(timing: TimingRun, subtests: pytest.Subtests, capsys: pytest.CaptureFixture[str]) -> None:
+    argv = timing.launch("from pathlib import Path; Path('child-started').touch()")[2:]
+    valid = json.loads(timing.source.read_bytes())
+    invalid = {
+        "wrapper": {"timing_wrapper": "time -p"},
+        "environment": {"environment": {}},
+        "boolean version": {"schema_version": True},
+        "string command": {"argv": "just ci"},
+        "empty argv": {"argv": []},
+        "empty program": {"argv": [""]},
+        "nul": {"argv": ["bad\0program"]},
+        "relative": {"working_directory": "."},
+        "missing": {"working_directory": str(timing.root / "missing")},
+    }
+    cases = {name: json.dumps({**valid, **changes}) for name, changes in invalid.items()}
+    cases["duplicate key"] = '{"schema_version": 1, ' + json.dumps(valid)[1:]
+    cases["deep nesting"] = "[" * 1_000_000 + "]" * 1_000_000
+    for name, content in cases.items():
+        with subtests.test(case=name):
+            timing.source.write_text(content, encoding="utf-8")
+            assert run_timed.main(argv) == 2
+            output = capsys.readouterr()
+            assert output.out == ""
+            assert output.err == "run_timed: invalid or unreadable launch specification; command not started\n"
+            assert not (timing.root / "child-started").exists()
+            assert not timing.receipt.exists()
+
+
+def test_receipt_failure_prevents_execution_and_preserves_old_evidence(timing: TimingRun) -> None:
+    argv = timing.launch("from pathlib import Path; Path('child-started').touch()")[2:]
+    timing.receipt.write_bytes(b"prior evidence\n")
+    assert run_timed.main(argv) == 74
+    assert timing.receipt.read_bytes() == b"prior evidence\n"
+    argv[-1] = str(timing.root / "absent" / "receipt.jsonl")
+    assert run_timed.main(argv) == 74
+    assert not (timing.root / "child-started").exists()
+
+
+def test_monotonic_clock_supplies_duration(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
+    readings = iter((100_000_000_000, 102_500_000_000))
+    monkeypatch.setattr(run_timed, "time", SimpleNamespace(monotonic_ns=readings.__next__))
+    assert run_timed.main(timing.launch()[2:]) == 0
+    assert timing.events()[1]["elapsed_seconds"] == 2.5
+
+
+def test_stdin_and_binary_output_are_not_reencoded(timing: TimingRun) -> None:
+    argv = timing.launch("import os; os.write(1, os.read(0, 4) + b'\\x00\\xff\\r\\n')")
+    outcome = subprocess.run(argv, input=b"data", capture_output=True, check=False, timeout=10)  # noqa: S603 -- fixture-owned arguments
+    assert outcome.returncode == 0
+    assert outcome.stdout == b"data\x00\xff\r\n"
+    assert outcome.stderr == b""
+
+
+def test_late_receipt_failure_does_not_reclassify_or_repeat_execution(
+    timing: TimingRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = timing.launch("with open('child-started', 'ab') as marker: marker.write(b'x')")[2:]
+    record = run_timed._record
+
+    def fail_final_record(stream: TextIO, event: dict[str, object]) -> None:
+        if event["event"] == "finished":
+            message = "fixture exception text"
+            raise OSError(message)
+        record(stream, event)
+
+    monkeypatch.setattr(run_timed, "_record", fail_final_record)
+    assert run_timed.main(argv) == 74
+    assert (timing.root / "child-started").read_bytes() == b"x"
+    assert len(timing.events()) == 1
+    assert capsys.readouterr().err == "run_timed: timing receipt unavailable; inspect existing evidence before retrying\n"
+
+
+def _wait_for(path: Path) -> None:
+    deadline = time.monotonic() + 5
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert path.exists(), "child did not reach the handshake"
+
+
+def test_polling_preserves_the_original_success_receipt(timing: TimingRun) -> None:
+    code = """from pathlib import Path
 import time
 Path('ready').touch()
 while not Path('release').exists():
     time.sleep(0.01)
 """
-        with subprocess.Popen(self.launch(code), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:  # noqa: S603 -- fixture-owned arguments
+    with subprocess.Popen(timing.launch(code), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:  # noqa: S603 -- fixture-owned arguments
+        try:
+            _wait_for(timing.root / "ready")
+            assert process.poll() is None
+            assert len(timing.events()) == 1
+            (timing.root / "release").touch()
+            assert process.communicate(timeout=5) == (b"", b"")
+            assert process.returncode == 0
+            recorded = timing.receipt.read_bytes()
+            process.poll()
+            process.wait()
+            assert timing.receipt.read_bytes() == recorded
+            start, finish = timing.events()
+            assert start["event"] == "attempt-started"
+            assert finish["status"] == "completed"
+            assert finish["command_started"] is True
+            assert finish["exit_code"] == 0
+        finally:
+            (timing.root / "release").touch()
             try:
-                self.wait_for(self.root / "ready")
-                self.assertIsNone(process.poll())
-                self.assertEqual(len(self.events()), 1)
-                (self.root / "release").touch()
-                process.communicate(timeout=5)
-                self.assertEqual(process.returncode, 0)
-                recorded = self.receipt.read_bytes()
-                # Observing the already-finished session never changes its evidence.
-                process.poll()
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal return codes")
+def test_signal_exit_retains_raw_code(timing: TimingRun) -> None:
+    outcome = _run_cli(timing.launch("import os, signal; os.kill(os.getpid(), signal.SIGTERM)"))
+    assert outcome.returncode == 128 + signal.SIGTERM
+    finish = timing.events()[1]
+    assert finish["exit_code"] == -signal.SIGTERM
+    assert finish["status"] == "completed"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX runner-only interrupt delivery")
+def test_interruption_is_not_success_or_not_run(timing: TimingRun) -> None:
+    argv = timing.launch("from pathlib import Path; import time; Path('ready').touch(); time.sleep(30)")
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:  # noqa: S603 -- fixture-owned arguments
+        try:
+            _wait_for(timing.root / "ready")
+            process.send_signal(signal.SIGINT)
+            process.communicate(timeout=10)
+            assert process.returncode == 130
+            finish = timing.events()[1]
+            assert finish["status"] == "interrupted"
+            assert finish["command_started"] is True
+            assert finish["exit_code"] != 0
+        finally:
+            if process.poll() is None:
+                process.kill()
                 process.wait()
-                self.assertEqual(self.receipt.read_bytes(), recorded)
-                self.assertEqual(self.events()[1]["status"], "completed")
-            finally:
-                (self.root / "release").touch()
-                process.wait(timeout=5)
-
-    def wait_for(self, path: Path) -> None:
-        """Wait for a subprocess handshake rather than assuming scheduling speed."""
-        deadline = time.monotonic() + 5
-        while not path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(path.exists(), "child did not reach the handshake")
-
-    @unittest.skipIf(os.name == "nt", "POSIX signal return codes")
-    def test_signal_exit_retains_raw_code(self) -> None:
-        outcome = self.run_cli(self.launch("import os, signal; os.kill(os.getpid(), signal.SIGTERM)"))
-        self.assertEqual(outcome.returncode, 128 + signal.SIGTERM)
-        self.assertEqual(self.events()[1]["exit_code"], -signal.SIGTERM)
-        self.assertEqual(self.events()[1]["status"], "completed")
-
-    @unittest.skipIf(os.name == "nt", "POSIX runner-only interrupt delivery")
-    def test_interruption_is_not_success_or_not_run(self) -> None:
-        argv = self.launch("from pathlib import Path; import time; Path('ready').touch(); time.sleep(30)")
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:  # noqa: S603 -- fixture-owned arguments
-            try:
-                self.wait_for(self.root / "ready")
-                process.send_signal(signal.SIGINT)
-                process.communicate(timeout=10)
-                self.assertEqual(process.returncode, 130)
-                finish = self.events()[1]
-                self.assertEqual(finish["status"], "interrupted")
-                assert finish["command_started"] is True
-                self.assertNotEqual(finish["exit_code"], 0)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-
-    def test_second_interrupt_reaps_child_and_records_completion(self) -> None:
-        self.launch("import time; time.sleep(30)")
-        launch = run_timed.read_launch(self.source)
-        with subprocess.Popen(launch.argv, cwd=launch.working_directory) as process:  # noqa: S603 -- fixture-owned arguments
-            wait = process.wait
-            interrupts = iter((True, True))
-
-            def interrupted_wait(timeout: float | None = None) -> int:
-                if next(interrupts, False):
-                    raise KeyboardInterrupt
-                return wait(timeout=timeout)
-
-            try:
-                with patch.object(run_timed.subprocess, "Popen", return_value=process), patch.object(process, "wait", side_effect=interrupted_wait):
-                    try:
-                        outcome = run_timed.main(["--input", str(self.source), "--receipt", str(self.receipt)])
-                    except KeyboardInterrupt:
-                        self.fail("a second interrupt escaped without recording completion")
-                self.assertEqual(outcome, 130)
-                self.assertIsNotNone(process.returncode)
-                start, finish = self.events()
-                self.assertEqual(start["event"], "attempt-started")
-                self.assertEqual(finish["event"], "finished")
-                self.assertEqual(finish["status"], "interrupted")
-                assert finish["command_started"] is True
-                self.assertEqual(finish["exit_code"], process.returncode)
-                self.assertNotEqual(finish["exit_code"], 0)
-                elapsed = finish["elapsed_seconds"]
-                assert isinstance(elapsed, float)
-                self.assertGreaterEqual(elapsed, 0)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                process.wait(timeout=5)
-
-    @unittest.skipIf(os.name == "nt", "native bash and zsh execution")
-    def test_posix_executor_shells(self) -> None:
-        for name in ("bash", "zsh"):
-            with self.subTest(shell=name):
-                executable = shutil.which(name)
-                if executable is None:
-                    self.skipTest(f"native {name} unavailable")
-                self.check_shell(executable, ["-c"], shlex.join)
-
-    @unittest.skipUnless(os.name == "nt", "native Windows executor shells; exercised by CI")
-    def test_windows_executor_shells(self) -> None:
-        for name in ("cmd", "powershell", "pwsh"):
-            with self.subTest(shell=name):
-                executable = shutil.which(name)
-                if executable is None:
-                    self.fail(f"required native executor {name} unavailable")
-                if name == "cmd":
-                    self.check_shell(executable, ["/d", "/s", "/c"], subprocess.list2cmdline)
-                else:
-                    self.check_shell(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"], powershell_command)
-
-    def check_shell(self, executable: str, flags: list[str], quote: Callable[[list[str]], str]) -> None:
-        """Execute the wrapper through a real shell while its child uses exact argv."""
-        self.receipt.unlink(missing_ok=True)
-        argv = self.launch(PROBE, "", "literal $;&|%", "two words")
-        # cmd consumes a raw command line; do not C-runtime-escape it a second time.
-        invocation = f'"{executable}" /d /s /c "{quote(argv)}"' if flags[0] == "/d" else [executable, *flags, quote(argv)]
-        outcome = self.run_cli(invocation)
-        self.assertEqual(outcome.returncode, 23, outcome.stderr)
-        self.assertEqual(json.loads(outcome.stdout)["argv"], ["", "literal $;&|%", "two words"])
-        self.assertEqual(json.loads(outcome.stdout)["cwd"], str(self.root))
-        self.assertEqual(outcome.stderr, "child stderr\n")
-        self.assertEqual(self.events()[1]["exit_code"], 23)
-        elapsed = self.events()[1]["elapsed_seconds"]
-        assert isinstance(elapsed, float)
-        self.assertGreaterEqual(elapsed, 0.1)
 
 
-def powershell_command(argv: list[str]) -> str:
-    """Retain the native helper's exit status through the PowerShell test transport."""
-    return "& " + " ".join("'" + argument.replace("'", "''") + "'" for argument in argv) + "; exit $LASTEXITCODE"
+def test_second_interrupt_reaps_child_and_records_completion(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
+    argv = timing.launch("import time; time.sleep(30)")
+    launch = run_timed.read_launch(timing.source)
+    with subprocess.Popen(launch.argv, cwd=launch.working_directory) as process:  # noqa: S603 -- fixture-owned arguments
+        wait = process.wait
+        interrupts = iter((True, True))
 
+        def interrupted_wait(timeout: float | None = None) -> int:
+            if next(interrupts, False):
+                raise KeyboardInterrupt
+            return wait(timeout=timeout)
 
-if __name__ == "__main__":
-    unittest.main()
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(run_timed.subprocess, "Popen", lambda *_args, **_kwargs: process)
+                patch.setattr(process, "wait", interrupted_wait)
+                try:
+                    outcome = run_timed.main(argv[2:])
+                except KeyboardInterrupt:
+                    pytest.fail("a second interrupt escaped without recording completion")
+            assert outcome == 130
+            assert process.returncode is not None
+            start, finish = timing.events()
+            assert start["event"] == "attempt-started"
+            assert finish["event"] == "finished"
+            assert finish["status"] == "interrupted"
+            assert finish["command_started"] is True
+            assert finish["exit_code"] == process.returncode != 0
+            elapsed = finish["elapsed_seconds"]
+            assert isinstance(elapsed, float)
+            assert elapsed >= 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)

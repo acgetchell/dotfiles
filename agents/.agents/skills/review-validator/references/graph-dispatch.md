@@ -6,49 +6,49 @@
 - expected source, worktree, and repository-state fingerprints
 - exact state-verification command
 - execution location and fresh-context identity
-- exact commands, corresponding working directories, environment, toolchain,
-  features, platform naming the actual executor, artifact owner, and mutation
-  lock; encode the target platform and native/emulated mode in the
-  digest-covered environment or features rather than only in narrative evidence
+- exact commands, matching working directories, environment, toolchain,
+  features, executor platform, artifact owner and mutation lock.
+  Bind target platform and native/emulated mode in digest-covered environment or features.
 - approved artifacts with status provenance; exact effects, absolute isolation
   root, and runtime snapshot policy
 - recursive required payload shape and the exact worker payload path
 - dependency policy and elapsed bounds
 - execution-tool `executor_requirements.sandbox_permissions` (default `use_default`)
 
-Missing fields mean `blocked`, not standalone discovery.
+Missing fields require `blocked`. Never switch to standalone discovery.
 
 ## Execution
 
 1. Run `validation_observations.before.capture_command`, then its
-   `workspace_command`. Without `validation_observations`, obtain before/after
-   source captures and workspace snapshots from the coordinator.
+   `workspace_command`. If absent, obtain both phases' captures and workspace
+   snapshots from the coordinator.
 2. Verify every command is non-mutating under repository policy.
-3. Apply required tool permissions; respect approvals. If unavailable, report
-   blocked. Execute each command exactly once in order. Respect `stop-on-failure` or
-   `continue-independent`. Isolated working directories and external artifacts
-   must remain beneath the dispatched isolation root.
-4. Record command, working directory, executor, result, exit code, elapsed time,
-   concise output evidence, actual platform and native/emulated mode, and
-   approved artifact paths. Put unexecuted target cells and the boundary of any
-   emulation in `limitations`.
-   For Git-dependent commands, read [dependency examples](git-dependencies.md) before execution.
+3. Require approved tool permissions or report `blocked`. Execute commands once
+   in order under `stop-on-failure` or `continue-independent`. Keep isolated
+   working directories and external artifacts beneath the isolation root.
+4. Copy `elapsed_seconds` exactly for started commands. Retain `launch-failed`
+   receipts. Omit only trailing unstarted commands. Before later independent
+   commands, keep failed launches in place as `blocked` with `null` for
+   `elapsed` and `exit_code`. Report platform and native/emulated mode. Explain unexecuted
+   targets and emulation limits in `limitations`.
+   Use `git_dependencies: []` only for verified Git-independent commands.
+   Otherwise follow [dependency examples](git-dependencies.md) before execution.
    For failures, classify `failure_kind` as source, infrastructure, timeout or inconclusive.
    macOS Taplo: [sandbox diagnostics](macos-taplo-sandbox.md).
 5. Run `validation_observations.after.capture_command`, then its
-   `workspace_command`, before publication. Follow `worker_prompt`: serialize the complete
-   payload once and stream it to `worker_payload_persistence.publish_command`,
-   which reviews and publishes identical bytes. Return its bound receipt without
-   echoing the payload.
+   `workspace_command`. For [staging races](../../review-graph/references/state-transitions.md#staging-at-the-end-of-a-timed-validation),
+   preserve the execution. Stream the payload once to
+   `worker_payload_persistence.publish_command` per `worker_prompt`. Return its
+   receipt and any recovery action without echoing the payload.
 
 Do not report artifact digests, snapshots, fingerprints, or compiler identities.
-When checks never started, leave `executions` empty and explain the observed
-blocker in `limitations`. Never create placeholder outputs; runtime snapshots
-record absence. For executed permission failures, report `failed`, quote the
-denial in `evidence`, and retain an approved log. Only coordinators request recovery.
+For unstarted checks leave `executions` empty and explain why in `limitations`.
+Never create placeholders. For executed permission failures or
+[probe timeouts](../../review-graph/references/state-transitions.md#authorized-retry-after-a-tool-probe-timeout),
+report `failed`, retain the approved log and quote the denial or exact timeout
+diagnostic (deadline, executable, arguments) in `evidence`. Only coordinators request recovery.
 
-Success covers only the dispatched environment; local/emulated runs cannot
-establish another platform's native behavior.
+Success covers only the dispatched environment.
 
 For strict Semgrep failures, including `0 findings`, follow
 [diagnostic guidance](../../project-tooling-review/references/static-analysis.md#validation).
@@ -59,12 +59,13 @@ measurement and recovery.
 
 ## ValidationPayload
 
-Publish version 4 JSON:
+Supply all applicable fields using version 4 JSON.
 
 ```json
 {
   "schema_version": 4,
   "status": "passed | failed | blocked",
+  "git_dependencies": [],
   "executions": [
     {
       "executor": "worker node-id | coordinator",

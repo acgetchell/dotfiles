@@ -49,6 +49,78 @@ def test_interleaved_repair_completes_once_preserving_actual_history(tmp_path: P
     assert request == original
 
 
+def _edit_during_inventory(monkeypatch: pytest.MonkeyPatch, path: Path, *, late: bool) -> None:
+    """Race the instruction snapshot or the later publication of verified bytes."""
+    if late:
+        verify = runtime._verify_guidance_binding
+
+        def late_edit(*args: Any, **kwargs: Any) -> None:
+            """Change live text after its dispatch bytes have been checked."""
+            verify(*args, **kwargs)
+            if kwargs.get("pending"):
+                path.write_text("Uncaptured edit after the inventory.\n")
+
+        monkeypatch.setattr(runtime, "_verify_guidance_binding", late_edit)
+        return
+    inventory = runtime.instruction_context
+
+    def concurrent_edit(paths: tuple[str, ...], store: Path) -> tuple[dict[str, Any], dict[Path, bytes]]:
+        """Change guidance just as the next dispatch snapshots it."""
+        if str(path) in paths:
+            path.write_text("Concurrent policy change.\n")
+        return inventory(paths, store)
+
+    monkeypatch.setattr(runtime, "instruction_context", concurrent_edit)
+
+
+@pytest.mark.parametrize("case", ["rebind", "missing-original", "dropped-binding", "concurrent-edit", "late-edit", "symlink"])
+def test_interleaved_scoped_instruction_requires_fresh_consumers(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    git, repository, request, audit, history = _interleaved(tmp_path, "guidance")
+    relative = "docs/architecture/prelude_reference.md"
+    path = repository / relative
+    owner = audit["node_id"]
+    plan = runtime._graph_plan(request["plan"])
+    protected = runtime._protected_repair_inputs(plan, repository)[relative]
+    assert owner in protected["consumers"]
+    assert protected["interleaved_policy"] == "verify-and-rebind"
+    path.write_text("Review the public API and migration guarantees.\n")
+    if case == "symlink":
+        path.unlink()
+        path.symlink_to(repository / "tool.py")
+    request["new_capture"] = _scope_data(git, repository, "baseline", None, ())
+    request["changed_paths"].append(relative)
+    if case == "missing-original":
+        manifest = json.loads(Path(audit["dispatch"]["instruction_context"]["manifest"]["path"]).read_bytes())
+        next(Path(item["snapshot_path"]) for item in manifest["files"] if item["path"] == str(path)).unlink()
+    if case == "dropped-binding":
+        for override in request["planning_template"]["routing_overrides"]:
+            override.pop("instruction_paths", None)
+    if case in {"concurrent-edit", "late-edit"}:
+        _edit_during_inventory(monkeypatch, path, late=case == "late-edit")
+    if case == "late-edit":
+        with pytest.raises(EvaluationBoundaryError, match="recapture") as stale:
+            runtime.advance_after_mutation(request)
+        assert stale.value.kind == RejectionKind.STALE_CAPTURE
+        assert not (Path(request["artifact_store"]) / "repair-epoch-001").exists()
+        return
+    if case != "rebind":
+        with pytest.raises(EvaluationBoundaryError, match=rf"prelude_reference\.md.*{owner}") as error:
+            runtime.advance_after_mutation(request)
+        assert error.value.kind == RejectionKind.UNSUPPORTED_TRANSITION
+        assert not Path(request["artifact_store"]).exists()
+        return
+    result = runtime.advance_after_mutation(request)
+    consumers = result["rebound_instructions"][relative]
+    assert set(consumers) <= {item["node_id"] for item in result["invalidated_nodes"]}
+    assert audit["dispatch"]["evidence_id"] in result["stale_evidence_ids"]
+    refreshed = [item["dispatch"] for item in result["dispatch_set"]["dispatches"] if str(path) in item["dispatch"]["instruction_paths"]]
+    assert len(refreshed) == len(consumers)
+    assert all("coverage_reuse" not in item and dict(item["instruction_digests"])[str(path)] == runtime.digest_bytes(path.read_bytes()) for item in refreshed)
+    assert result["new_plan"]["review_lifecycle"]["repairs_completed"] == 1
+    assert json.loads(Path(result["repair_transition_path"]).read_bytes())["missing_intermediate_capture"] is True
+    assert all(saved.read_bytes() == content for saved, content in history.items())
+
+
 @pytest.mark.parametrize(
     "change",
     [

@@ -70,8 +70,11 @@ schedulers return the exact preparation command in `waiting` before creating
 a validator. Write its operator-selected `shell_argv` policy (absolute shell and
 exact invocation flags), then execute `prepare-validation-timing`. This appends
 each dispatched command as one unchanged shell argument, writes immutable launch
-JSON and a manifest, and names fresh receipt paths. It never chooses a shell or
-splits command text. The worker reads that manifest and uses its `execute_command`
+JSON and a manifest, and names fresh receipt paths. Keep the separate
+`*.timing.approval.json` file with them. Scheduling and completion verify the
+launches against this original policy and validator identity.
+Preparation never chooses a shell or splits command text. The worker reads
+the manifest and uses its `execute_command`
 under the dispatched environment/permissions. Changed launch bytes and existing
 receipts hold scheduling; recover any started attempt instead of rerunning it.
 See [execution timing](../../review-validator/references/execution-timing.md).

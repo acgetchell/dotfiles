@@ -13,7 +13,7 @@ from capture_scope import _scope_data
 from test_support_review_graph import _prepare_all_fixture_timing, _run_test_git
 from test_support_review_graph_evidence import _payload
 from test_support_review_graph_lifecycle import _late_validation_plan, _late_validation_requirement
-from test_support_review_graph_recovery import _compile_aggregate
+from test_support_review_graph_recovery import _block_staged_validator, _compile_aggregate
 from test_support_review_graph_repair_staging import _continuation_args, _finish_repair, _recovery_request, _run_continuation, _staged_repair
 
 
@@ -101,28 +101,6 @@ def _expand(tmp_path: Path, result: dict[str, Any]) -> dict[str, Any]:
     return _run_continuation(tmp_path, "reconcile-validation-requirements", request, _continuation_args(result))
 
 
-def _block_gate(entry: dict[str, Any], result: dict[str, Any]) -> None:
-    """Record a permission denial at the gate before its worker launches."""
-    snapshot = runtime.capture_workspace_snapshot(entry["dispatch"])
-    dispatch = {
-        **entry["dispatch"],
-        "before_state": result["current_source_state"],
-        "after_state": result["current_source_state"],
-        "workspace_before": snapshot["records"],
-        "workspace_after": snapshot["records"],
-    }
-    content, metadata = runtime.compile_validation(
-        {"dispatch": dispatch, "payload": {"schema_version": 4, "executions": [], "status": "blocked", "limitations": ["Permission denied before launch."]}}
-    )
-    Path(entry["artifact_path"]).write_bytes(content)
-    Path(entry["metadata_path"]).write_text(json.dumps(metadata))
-    runtime.append_journal_event(
-        Path(result["journal_path"]),
-        result["lifecycle_input"],
-        runtime.JournalEventRequest(entry["node_id"], "blocked", source=entry, reason="Permission denied before launch."),
-    )
-
-
 def _assert_historical_attempt_cannot_be_promoted(result: dict[str, Any], gate: dict[str, Any]) -> None:
     """Check that replay rejects omission of the invalidation and tampering with the original passing evidence."""
     lifecycle = result["lifecycle_input"]
@@ -157,7 +135,7 @@ def test_metadata_continuation_preserves_barrier_history_and_owes_current_valida
             lifecycle = {**result["lifecycle_input"], "current_source_state": result["current_source_state"]}
             recovery["failure_evidence"] = _compile_aggregate(lifecycle, _continuation_args(result), gate, tmp_path / "denied", permitted=False)
         else:
-            _block_gate(gate, result)
+            _block_staged_validator(gate, result)
         operation_name = "recover-validation-execution" if checks_started else "recover-validation-launch"
         history.update({Path(result[key]): Path(result[key]).read_bytes() for key in ("journal_path", "dispatches_path", "lifecycle_input_path")})
         result = _run_continuation(tmp_path, operation_name, recovery, _continuation_args(result))
@@ -224,7 +202,7 @@ def _replacement_gate_fixture(tmp_path: Path, transition: str) -> tuple[dict[str
             lifecycle = {**result["lifecycle_input"], "current_source_state": result["current_source_state"]}
             request["failure_evidence"] = _compile_aggregate(lifecycle, _continuation_args(result), gate, tmp_path / "denied", permitted=False)
         else:
-            _block_gate(gate, result)
+            _block_staged_validator(gate, result)
         history.update({Path(result[key]): Path(result[key]).read_bytes() for key in ("journal_path", "dispatches_path", "lifecycle_input_path")})
         history.update({Path(gate[key]): Path(gate[key]).read_bytes() for key in ("artifact_path", "metadata_path")})
         operation = "recover-validation-execution" if checks_started else "recover-validation-launch"
@@ -306,7 +284,7 @@ def test_replacement_gate_fallback_rejects_unsafe_current_attempts(tmp_path: Pat
     elif case == "accepted":
         _compile_aggregate(lifecycle, args, gate, tmp_path / "already-passed", permitted=True)
     elif case == "blocked":
-        _block_gate(gate, result)
+        _block_staged_validator(gate, result)
     elif case == "not-ready":
         runtime.append_journal_event(args.journal, lifecycle, runtime.JournalEventRequest(audit["node_id"], "invalidated", reason="Fresh audit required."))
         request["node_id"] = audit["node_id"]

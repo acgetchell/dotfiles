@@ -1,5 +1,18 @@
 # Shared Agent Instructions
 
+## Research Confidentiality
+
+Treat unpublished research as confidential until the user explicitly
+confirms publication.
+
+- Do not disclose unpublished research to third parties.
+- Keep unpublished material out of external searches, public issues,
+  pull requests, and third-party review tools.
+- Obtain explicit authorization before transmitting unpublished research
+  outside the user's private workspace.
+- Offer critique and structural guidance on academic manuscripts.
+  Do not generate manuscript prose.
+
 ## Local Worktrees
 
 On Adam's computer, make all code changes and run builds, tests, and benchmarks
@@ -29,6 +42,23 @@ or hold the merge. Leave issue closure pending the handoff. Required PR checks
 and reviews still gate merge. Follow
 [issue-planning-to-release](skills/issue-planning-to-release/SKILL.md) when
 reconciling completion boundaries or handing work to a release tracker.
+
+## Rust Crate README Badges
+
+Keep all badges, including the license, together directly below the README
+title for a quick visual scan. Use one Markdown paragraph with one badge per
+source line. Let badges wrap naturally without blank lines, trailing spaces,
+or explicit line breaks between them.
+
+Use this order, skipping services the crate does not use.
+
+1. Distribution — DOI, crates.io, downloads, license, docs.rs
+2. Quality — CI, Codecov, Codacy, Clippy
+3. Security — CodeQL, Semgrep, dependency audit, OSV-Scanner, Gitleaks, zizmor
+
+Prefer reference-style links for long URLs, with definitions near the bottom
+of the README. Preserve badge images, link destinations, and any inline syntax
+required by release checks.
 
 ## Required Python Portability Skill
 

@@ -289,7 +289,8 @@ def test_contract_gate_collects_only_its_module(monkeypatch: pytest.MonkeyPatch)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_capture_fixture_is_independent_of_personal_commit_signing(tmp_path: Path) -> None:
+def test_capture_fixture_ignores_inherited_index_and_commit_signing(tmp_path: Path) -> None:
+    external_index = tmp_path / "external.index"
     config = tmp_path / "gitconfig"
     config.write_text("[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = missing-test-signing-program\n", encoding="utf-8")
     capture_test = (
@@ -301,6 +302,7 @@ def test_capture_fixture_is_independent_of_personal_commit_signing(tmp_path: Pat
         env={
             **os.environ,
             "GIT_CONFIG_SYSTEM": str(config),
+            "GIT_INDEX_FILE": str(external_index),
             "GIT_CONFIG_NOSYSTEM": "0",
             "GIT_CONFIG_GLOBAL": str(config),
             "GIT_CONFIG_COUNT": "2",
@@ -316,6 +318,7 @@ def test_capture_fixture_is_independent_of_personal_commit_signing(tmp_path: Pat
         check=False,
         timeout=30,
     )
+    assert not external_index.exists()
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 passed" in result.stdout
 

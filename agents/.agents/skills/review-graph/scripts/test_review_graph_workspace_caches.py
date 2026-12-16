@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, override
 import pytest
 from review_graph_plan import ValidationArtifact, _verified_artifact_status
 from review_graph_runtime import (
+    _require_unchanged_launch_workspace,
     _validation_artifacts_body,
     _validation_unit,
     _validation_workspace_audit,
@@ -406,6 +407,11 @@ def test_coverage_products_create_the_ignored_directory_in_a_clean_checkout(tmp_
     before = capture_workspace_snapshot(dispatch)["records"]
     assert not next(record for record in before if record["path"] == "coverage")["exists"]
     (coverage / "nested").mkdir(parents=True)
+    parents = capture_workspace_snapshot(dispatch)["records"]
+    audit = _validation_workspace_audit({**dispatch, "workspace_before": before, "workspace_after": parents}, unit)
+    assert audit["changed_paths"] == []
+    with pytest.raises(ValueError, match="unchanged validation workspace"):
+        _require_unchanged_launch_workspace(audit)
     for path in products:
         (repository / path).write_bytes(b"data")
     after = capture_workspace_snapshot(dispatch)["records"]

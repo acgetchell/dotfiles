@@ -545,9 +545,9 @@ test-review-contracts: _ensure-uv
 test-python *args: test-review-contracts python-sync
     uv run --locked pytest --ignore {{ review_contract_tests }} -n "${DOTFILES_TEST_WORKERS:-4}" --dist worksteal --max-worker-restart 0 "$@"
 
-# Standard-library tests also run on Windows without installing POSIX-only tools.
+# Native timing tests need only the locked pytest group on Linux and Windows.
 test-validation-timing: _ensure-uv
-    uv run --locked --no-default-groups --no-python-downloads python -m unittest discover -s agents/.agents/skills/review-validator/scripts -p test_run_timed.py -v
+    uv run --locked --only-group test --inexact --no-python-downloads pytest -v agents/.agents/skills/review-validator/scripts/test_run_timed.py
 
 toml-check: _ensure-uv
     uv run --locked --group dev research-repo-tools files run --include '*.toml' -- python -c 'import sys, tomllib; from pathlib import Path; [tomllib.loads(Path(path).read_text()) for path in sys.argv[1:]]'

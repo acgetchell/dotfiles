@@ -2,14 +2,16 @@
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import pytest
 from capture_scope import _scope_data
 from review_graph_integrity import digest_bytes
 from test_support_review_graph import SKILL_ROOT, _run_test_git
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_sessions import _cli
+
+if TYPE_CHECKING:
+    import pytest
 
 
 def _large_bootstrap(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
@@ -107,8 +109,7 @@ def _assert_launches(receipt: dict[str, Any], entries: list[dict[str, Any]]) -> 
     return manifest
 
 
-@pytest.mark.parametrize("worker_limit", [3, 64])
-def test_large_cli_launch_receipts(tmp_path: Path, worker_limit: int) -> None:
+def test_large_cli_launch_receipts(tmp_path: Path, subtests: pytest.Subtests) -> None:
     bundle_path, bundle = _large_bootstrap(tmp_path)
     nodes = bundle["plan"]["actual_worker_nodes"]
     assert len(nodes) >= 44
@@ -124,15 +125,34 @@ def test_large_cli_launch_receipts(tmp_path: Path, worker_limit: int) -> None:
     manifest = _assert_launches(receipt, dispatches["dispatches"])
     assert manifest["next_command"] == receipt["next_command"]
     assert json.loads(_cli(runtime, *arguments, "--full-output").stdout) == dispatches
+    metrics = {
+        "node_count": len(nodes),
+        "materialization_stdout_bytes": len(materialization.stdout),
+        "materialization_artifact_bytes": dispatches_path.stat().st_size,
+    }
+    assert metrics["materialization_stdout_bytes"] < 6000, metrics
+    for worker_limit in (3, 64):
+        with subtests.test(worker_limit=worker_limit):
+            _check_schedule_receipt(runtime, receipt, worker_limit, metrics)
+
+
+def _check_schedule_receipt(runtime: Path, receipt: dict[str, Any], worker_limit: int, materialization: dict[str, int]) -> None:
+    """Schedule the same immutable dispatch set with fresh capacity and output files."""
     capacity_path = Path(receipt["scheduler_prerequisite"]["path"])
-    capacity_path.write_text(json.dumps({"source": "fixture aggregate host capacity", "concurrent_worker_limit": worker_limit, "active_workers": 0}))
     schedule_arguments = receipt["next_command"][receipt["next_command"].index("schedule-ready") :]
+    if worker_limit == 64:
+        capacity_path = capacity_path.with_name("large.capacity.json")
+        schedule_arguments[schedule_arguments.index("--worker-capacity") + 1] = str(capacity_path)
+        schedule_arguments[schedule_arguments.index("--output") + 1] = str(capacity_path.with_name("large.schedule.json"))
+    capacity_path.write_text(json.dumps({"source": "fixture aggregate host capacity", "concurrent_worker_limit": worker_limit, "active_workers": 0}))
     scheduling = _cli(runtime, *schedule_arguments)
     schedule_receipt = json.loads(scheduling.stdout)
     scheduled = _read_reference(schedule_receipt["output"])
     assert scheduled["ready_dispatches"]
     if worker_limit == 64:
         assert len(scheduled["ready_dispatches"]) >= 40
+    else:
+        assert len(scheduled["worker_node_ids"]) <= worker_limit
     _assert_launches(schedule_receipt, scheduled["ready_dispatches"])
     for key in ("status", "blockers", "capacity_state", "waiting", "preflight_blocked_nodes"):
         assert schedule_receipt[key] == scheduled[key]
@@ -143,16 +163,13 @@ def test_large_cli_launch_receipts(tmp_path: Path, worker_limit: int) -> None:
     assert json.loads(_cli(runtime, *schedule_arguments, "--full-output").stdout) == scheduled
     # These measure serialized UTF-8 transport only, not tokens, cost or review quality.
     metrics = {
-        "node_count": len(nodes),
+        **materialization,
         "selected_node_count": len(scheduled["ready_dispatches"]),
-        "materialization_stdout_bytes": len(materialization.stdout),
         "scheduling_stdout_bytes": len(scheduling.stdout),
-        "materialization_artifact_bytes": dispatches_path.stat().st_size,
         "scheduling_artifact_bytes": Path(schedule_receipt["output"]["path"]).stat().st_size,
         "model_tokens": None,
         "provider_cost": None,
         "review_quality": None,
     }
-    assert metrics["materialization_stdout_bytes"] < 6000, metrics
     assert metrics["scheduling_stdout_bytes"] < 12000, metrics
     print(json.dumps(metrics, sort_keys=True))

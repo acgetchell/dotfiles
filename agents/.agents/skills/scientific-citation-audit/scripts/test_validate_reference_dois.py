@@ -1,12 +1,9 @@
-#!/usr/bin/env python3
 """Fixture tests for validate_reference_dois.py."""
 
 import base64
-import contextlib
 import io
 import json
 import sys
-import tempfile
 from dataclasses import replace
 from hashlib import sha256
 from http.client import IncompleteRead
@@ -49,7 +46,38 @@ def test_metadata_cannot_turn_nontext_titles_into_identity(title: object) -> Non
         MODULE.CslMetadata.parse(raw)
 
 
-@pytest.mark.parametrize("field", ["family", "literal"])
+def test_compact_subscript_matches_without_joining_unrelated_words() -> None:
+    title = "<i>L</i>\n  <sub>\n    <i>p</i>\n  </sub> Centroidal Voronoi Tessellation and its applications"
+    entry = MODULE.DoiEntry(
+        MODULE.Doi.parse("10.1145/1778765.1778856"), 1, 'Lévy, Bruno, and Yang Liu. "Lp Centroidal Voronoi Tessellation and Its Applications." (2010).'
+    )
+    raw = {**metadata(title, year=2010), "author": [{"family": "Lévy"}, {"family": "Liu"}]}
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: raw)
+    assert result.status == "OK"
+    assert result.author_score == 1.0
+    assert MODULE.plain_text("Large<sub>p</sub> <i>two</i><i>words</i>") == "Large p two words"
+
+
+@pytest.mark.parametrize(
+    ("organization", "status"), [("FORCE11 Software Citation Working Group", "OK"), ("Other group", "MISMATCH"), (" ", "INSUFFICIENT_CONTEXT")]
+)
+def test_organization_contributes_one_required_author(organization: str, status: str) -> None:
+    entry = MODULE.DoiEntry(
+        MODULE.Doi.parse("10.7717/peerj-cs.86"),
+        1,
+        'Smith, A. M., Katz, D. S., Niemeyer, K. E., and the FORCE11 Software Citation Working Group. "Software Citation Principles." (2016).',
+    )
+    people = [{"family": family} for family in ("Smith", "Katz", "Niemeyer")]
+    raw = {**metadata("Software citation principles", year=2016), "author": [*people, {"name": organization}]}
+    result = MODULE.validate_entry(entry, 1.0, 0.45, lambda *_: raw)
+    assert result.status == status
+    if organization.strip():
+        assert result.resolved_authors == ("Smith", "Katz", "Niemeyer", organization)
+    else:
+        assert "incomplete resolver authors" in result.message
+
+
+@pytest.mark.parametrize("field", ["family", "literal", "name"])
 @pytest.mark.parametrize("family", [{"text": "Shewchuk"}, True, 1997, ["Shewchuk"]])
 def test_metadata_cannot_turn_nontext_authors_into_complete_identity(field: str, family: object) -> None:
     raw = metadata("Robust predicates")
@@ -269,27 +297,21 @@ def test_only_rendered_line_breaks_are_pointer_context(claim: str, is_pointer: b
     assert entry.context_only is is_pointer
 
 
-def test_extracts_doi_label_with_parentheses_and_angle_tokens() -> None:
-    """DOI labels preserve full DOI text even when URLs are Markdown-hostile."""
-    markdown = (
-        "- Field. DOI: [10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H]"
-        "(https://doi.org/10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H)"
-    )
-
-    entries = MODULE.extract_entries(markdown)
-
-    assert len(entries) == 1
-    assert entries[0].doi.value == "10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H"
+PUNCTUATED_DOI = "10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H"
 
 
-def test_extracts_markdown_link_destination_with_balanced_parentheses() -> None:
-    """Markdown DOI links with balanced parentheses are parsed as one destination."""
-    markdown = "- Field. [doi](https://doi.org/10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H)"
-
-    entries = MODULE.extract_entries(markdown)
-
-    assert len(entries) == 1
-    assert entries[0].doi.value == "10.1002/(SICI)1097-0207(20000210)47:4<887::AID-NME804>3.0.CO;2-H"
+@pytest.mark.parametrize(
+    ("markdown", "value"),
+    [
+        (f"- Field. DOI: [{PUNCTUATED_DOI}](https://doi.org/{PUNCTUATED_DOI})", PUNCTUATED_DOI),
+        (f"- Field. [doi](https://doi.org/{PUNCTUATED_DOI})", PUNCTUATED_DOI),
+        ("- Shewchuk. https://doi.org/10.1007/PL00009321.", "10.1007/PL00009321"),
+    ],
+    ids=["punctuated-label", "balanced-destination", "trailing-period"],
+)
+def test_extracts_one_doi_with_its_original_punctuation(markdown: str, value: str) -> None:
+    (entry,) = MODULE.extract_entries(markdown)
+    assert entry.doi.value == value
 
 
 @pytest.mark.parametrize("reference_style", [False, True])
@@ -324,9 +346,17 @@ def test_equivalent_and_descriptive_labels_preserve_bibliographic_checks(label: 
     assert MODULE.validate_entry(entry, 1, 0.45, lambda *_: raw).status == MODULE.AuditStatus.OK
 
 
-def test_equivalent_structured_label_resolves_the_destination_spelling() -> None:
-    (entry,) = MODULE.extract_entries("DOI: [10.1234/Part(2)](https://doi.org/10.1234/part%282%29)")
-    assert entry.doi.value == "10.1234/part%282%29"
+@pytest.mark.parametrize(
+    ("link", "value"),
+    [
+        ("DOI: [10.1234/Part(2)](https://doi.org/10.1234/part%282%29)", "10.1234/part%282%29"),
+        ("[10.1234/caf&eacute;(2)](https://doi.org/10.1234/caf&eacute;%282%29)", "10.1234/caf%C3%A9%282%29"),
+    ],
+    ids=["equivalent-label", "entity-with-existing-escapes"],
+)
+def test_equivalent_label_preserves_destination_spelling(link: str, value: str) -> None:
+    (entry,) = MODULE.extract_entries(link)
+    assert entry.doi.value == value
     assert not entry.label_conflicts
 
 
@@ -341,9 +371,17 @@ def test_resolved_formatted_label_is_checked_once_alongside_standalone_doi(targe
     assert not entries[0].label_conflicts
 
 
-def test_unicode_lookalike_host_does_not_interrupt_destination_checks() -> None:
-    (entry,) = MODULE.extract_entries("[https://do\u0130.org/10.1234/other](https://doi.org/10.1234/caf%C3%A9)")
-    assert entry.doi.name == "10.1234/caf\u00e9"
+@pytest.mark.parametrize(
+    ("link", "name"),
+    [
+        ("[https://do\u0130.org/10.1234/other](https://doi.org/10.1234/caf%C3%A9)", "10.1234/caf\u00e9"),
+        ("[10.1234/a?b#c](https://doi.org/10.1234/a%3Fb%23c?download=1#page)", "10.1234/a?b#c"),
+    ],
+    ids=["lookalike-host", "literal-query-and-fragment"],
+)
+def test_resolver_destination_decodes_the_linked_doi_name(link: str, name: str) -> None:
+    (entry,) = MODULE.extract_entries(link)
+    assert entry.doi.name == name
     assert not entry.label_conflicts
 
 
@@ -427,12 +465,6 @@ def test_decoded_destination_preserves_the_full_doi_when_reporting_a_conflict(ta
     assert entries[0].label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper%20tail",)
 
 
-def test_character_reference_in_destination_preserves_existing_url_escapes() -> None:
-    (entry,) = MODULE.extract_entries("[10.1234/caf&eacute;(2)](https://doi.org/10.1234/caf&eacute;%282%29)")
-    assert entry.doi.value == "10.1234/caf%C3%A9%282%29"
-    assert not entry.label_conflicts
-
-
 @pytest.mark.parametrize(
     ("label", "displayed", "line"),
     [
@@ -508,16 +540,6 @@ def test_hidden_image_description_makes_no_displayed_doi_claim() -> None:
     doc = "Shewchuk. Robust predicates. (1997). ![See [doi:10.1234/other](https://doi.org/10.1234/paper)](figure.png)"
     (entry,) = MODULE.extract_entries(doc)
     assert MODULE.validate_entry(entry, 1, 0.45, lambda *_: metadata("Robust predicates")).status == MODULE.AuditStatus.OK
-
-
-def test_extracts_raw_url_with_trailing_period() -> None:
-    """Raw DOI URLs tolerate prose trailing punctuation."""
-    markdown = "- Shewchuk. https://doi.org/10.1007/PL00009321."
-
-    entries = MODULE.extract_entries(markdown)
-
-    assert len(entries) == 1
-    assert entries[0].doi.value == "10.1007/PL00009321"
 
 
 @pytest.mark.parametrize(
@@ -1572,14 +1594,15 @@ def test_code_span_brackets_do_not_hide_outer_reference(use: str) -> None:
     assert rows[0].local_years == ("2001",)
 
 
-def test_backticks_in_reference_identifier_remain_literal() -> None:
-    text = "[Shewchuk. Robust predicates. 1997.][`paper`]\n\n[`paper`]: https://doi.org/10.1234/paper"
-    assert [(entry.line, entry.doi.value) for entry in MODULE.extract_entries(text)] == [(1, "10.1234/paper"), (3, "10.1234/paper")]
-
-
-def test_backticks_in_reference_labels_cannot_hide_later_doi_uses() -> None:
-    """CommonMark labels are literal strings, independently of code-span syntax."""
-    text = "[x][`foo] [paper] `\n\n[paper]: https://doi.org/10.1234/paper\n[`foo]: https://example.org"
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Shewchuk. Robust predicates. 1997.][`paper`]\n\n[`paper`]: https://doi.org/10.1234/paper",
+        "[x][`foo] [paper] `\n\n[paper]: https://doi.org/10.1234/paper\n[`foo]: https://example.org",
+    ],
+    ids=["literal-identifier", "later-doi-use"],
+)
+def test_backticks_in_reference_labels_are_literal(text: str) -> None:
     assert [(entry.line, entry.doi.value) for entry in MODULE.extract_entries(text)] == [(1, "10.1234/paper"), (3, "10.1234/paper")]
 
 
@@ -1787,12 +1810,6 @@ def test_bare_displayed_doi_keeps_literal_percent_sequences() -> None:
     assert conflicting.label_conflicts == ("displayed DOI 10.1234/a%62 on line 1 differs from linked DOI 10.1234/ab",)
 
 
-def test_resolver_query_and_fragment_are_separate_from_literal_doi_punctuation() -> None:
-    (entry,) = MODULE.extract_entries("[10.1234/a?b#c](https://doi.org/10.1234/a%3Fb%23c?download=1#page)")
-    assert entry.doi.name == "10.1234/a?b#c"
-    assert not entry.label_conflicts
-
-
 @pytest.mark.parametrize("link", [*SOFTWARE_LINKS, *LA_STACK_POINTERS])
 def test_software_link_requires_context_then_matches_explicit_cff(software_citation: SoftwareCitation, link: str) -> None:
     entry = MODULE.extract_entries(link)[0]
@@ -1988,61 +2005,17 @@ def test_json_captures_each_input_once_for_three_software_occurrences(
         assert all(row[field]["digest"] == digest and row[field]["path"] == str(path) for row in rows)
 
 
-def test_empty_input_fails_without_allow_empty() -> None:
-    """Empty audits fail loudly unless the caller opts out."""
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as handle:
-        path = Path(handle.name)
-    stderr = io.StringIO()
-    try:
-        with contextlib.redirect_stderr(stderr):
-            code = MODULE.run([str(path)])
-    finally:
-        path.unlink()
-
-    assert code == 2
-    assert "no DOI references found" in stderr.getvalue()
+def test_empty_input_fails_without_allow_empty(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "empty.md"
+    path.touch()
+    assert MODULE.run([str(path)]) == 2
+    assert "no DOI references found" in capsys.readouterr().err
 
 
-def test_invalid_threshold_is_rejected_by_argparse() -> None:
-    """CLI parsing rejects non-finite title thresholds."""
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as handle:
-        path = Path(handle.name)
-        handle.write("- Shewchuk. https://doi.org/10.1007/PL00009321\n")
-    stderr = io.StringIO()
-    try:
-        with contextlib.redirect_stderr(stderr):
-            try:
-                MODULE.run(["--min-title-score", "nan", str(path)])
-            except SystemExit as exc:
-                code = exc.code if isinstance(exc.code, int) else 1
-            else:
-                code = 0
-    finally:
-        path.unlink()
-
-    assert code == 2
-    assert "threshold must be" in stderr.getvalue()
-
-
-TESTS = [
-    test_extracts_doi_label_with_parentheses_and_angle_tokens,
-    test_extracts_markdown_link_destination_with_balanced_parentheses,
-    test_extracts_raw_url_with_trailing_period,
-    test_validation_flags_author_mismatch,
-    test_validation_accepts_matching_title_author_and_year,
-    test_validation_reports_malformed_fetcher_response,
-    test_empty_input_fails_without_allow_empty,
-    test_invalid_threshold_is_rejected_by_argparse,
-]
-
-
-def main() -> int:
-    """Run the fixture tests without requiring pytest."""
-    for test in TESTS:
-        test()
-    print(f"Ran {len(TESTS)} tests: OK")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+def test_invalid_threshold_is_rejected_by_argparse(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "references.md"
+    path.write_text("- Shewchuk. https://doi.org/10.1007/PL00009321\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exit_info:
+        MODULE.run(["--min-title-score", "nan", str(path)])
+    assert exit_info.value.code == 2
+    assert "threshold must be" in capsys.readouterr().err

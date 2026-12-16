@@ -136,14 +136,46 @@ def test_link_collision_after_preflight_rolls_back_and_preserves_the_other_link(
     assert collision.samefile(nearby)
 
 
-@pytest.mark.parametrize("report", [[], {}, {"version": "0.0.0"}, "invalid JSON"])
-def test_helper_rejects_malformed_or_incomplete_origin_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: object) -> None:
+HELPER_REPORT = {
+    "executable": "python",
+    "prefix": "prefix",
+    "package": "research_repo_tools",
+    "distribution_root": "site-packages",
+    "record_digest": "a" * 64,
+    "version": "1.2.3",
+    "helper_version": "1.2.3",
+}
+
+
+@pytest.mark.parametrize(
+    ("report", "error", "message"),
+    [
+        ("invalid JSON", json.JSONDecodeError, "Expecting value"),
+        ([], TypeError, "Invalid isolated helper origin report"),
+        ({}, ValueError, "Incomplete isolated helper origin report"),
+        ({**HELPER_REPORT, "version": "0.0.0"}, ValueError, "incompatible version"),
+        ({**HELPER_REPORT, "helper_version": "0.0.0"}, ValueError, "incompatible version"),
+        (HELPER_REPORT, None, ""),
+    ],
+)
+def test_helper_origin_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: object, error: type[Exception] | None, message: str) -> None:
     helper = tmp_path / "helper"
     helper.touch()
     output = report if isinstance(report, str) else json.dumps(report)
-    monkeypatch.setattr(skills_install.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, output, ""))
-    with pytest.raises((ValueError, TypeError)):
-        skills_install.check_helper(helper)
+    interpreters: list[str] = []
+
+    def probe(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+        interpreters.append(argv[0])
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(skills_install, "locked_helper_versions", lambda: ("1.2.3", "4.5.6"))
+    monkeypatch.setattr(skills_install.subprocess, "run", probe)
+    if error is None:
+        assert skills_install.check_helper(helper) == report
+    else:
+        with pytest.raises(error, match=message):
+            skills_install.check_helper(helper)
+    assert interpreters == [str(helper)]
 
 
 def test_relative_review_prefix_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

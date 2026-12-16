@@ -111,6 +111,8 @@ def validation_observations(dispatch: dict[str, Any], contract: Path) -> dict[st
     """Allocate fresh captures and workspace snapshots in this dispatch generation."""
     result = source_observations(dispatch, contract)
     for phase, observation in result.items():
+        if phase == "after" and "receipt_path" in observation:
+            observation["capture_command"] += " --retry-index-race"
         workspace = contract.parent / f"{dispatch['node_id']}.{phase}.workspace.json"
         observation.update(
             {

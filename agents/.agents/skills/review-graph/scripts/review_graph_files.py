@@ -90,7 +90,7 @@ def sync_artifact_tree(directory: Path) -> None:
 
 
 @contextmanager
-def publish_bytes_once(path: Path, content: bytes, *, mode: int, before_link: Callable[[], None] | None = None) -> Generator[bool]:
+def publish_bytes_once(path: Path, content: bytes | Callable[[BinaryIO], None], *, mode: int, before_link: Callable[[], None] | None = None) -> Generator[bool]:
     """Link complete bytes at an absent path and roll back a new link if the caller fails.
 
     A false result leaves the existing entry untouched for the caller to verify.
@@ -103,12 +103,20 @@ def publish_bytes_once(path: Path, content: bytes, *, mode: int, before_link: Ca
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
+        # Streamed log archives can be large. Let the caller verify an existing
+        # archive under the same lock without allocating another temporary copy.
+        if callable(content) and before_link is None and path.exists(follow_symlinks=False):
+            yield False
+            return
         descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         temporary = Path(name)
         created = False
         try:
             with os.fdopen(descriptor, "wb") as stream:
-                stream.write(content)
+                if isinstance(content, bytes):
+                    stream.write(content)
+                else:
+                    content(stream)
                 stream.flush()
                 os.fchmod(stream.fileno(), mode)
                 os.fsync(stream.fileno())

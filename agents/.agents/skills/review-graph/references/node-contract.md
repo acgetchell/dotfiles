@@ -429,8 +429,12 @@ Publish the compact ValidationPayload through the dispatched helper and return
 its bound receipt.
 ```
 
-Persist the payload and compile it with `review_graph_runtime.py
-compile-validation`. The compiler renders the native compatibility artifact,
+Persist the payload and compile the materialized node with
+`review_graph_runtime.py compile-node`. Supply its dispatches, journal,
+both captures and the dispatched `--workspace-before` and `--workspace-after`
+observations. For input selection, plan the [required inventory logs](../../review-validator/references/git-dependencies.md)
+before executing any command. Direct `compile-validation` cannot verify those
+observations. The compiler renders the native compatibility artifact,
 creates `ValidationEvidence`, and runs the existing native and envelope gates.
 Treat `passed`, `failed`, `reused`, and `not-applicable` as accepted evidence
 states and `blocked` as an accepted blocked node state. A failed validation is

@@ -3,10 +3,12 @@
 import json
 import re
 import shlex
+from io import BytesIO
 from pathlib import Path
 from string import Template
 
 import pytest
+from capture_scope import _contains_python_fence
 from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import (
     EVIDENCE_SCHEMA_VERSION,
@@ -249,7 +251,6 @@ def test_partial_assessment_reports_the_remaining_candidate(path: str, router: s
         ("> - ~~~Python\n>   print(42)\n>   ~~~\n", "````text\n```python\n```\n````\n"),
         ("1.  Example\n\n    ```python\n    print(42)\n    ```\n", "Prose.\n\n    ```python\n    print(42)\n    ```\n"),
         ("<!--\n~~~text\n-->\n\n~~~python\nprint(42)\n~~~\n", "<!--\n~~~python\nprint(42)\n~~~\n-->\n"),
-        ("```sh\nuv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\ncat <<'PY'\nuv run python - <<'END'\nprint(42)\nEND\nPY\n```\n"),
         ("```sh\n \t\n  uv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\n \t\ncat <<'PY'\nprint(42)\nPY\n```\n"),
         ("```sh\ncd pkg && uv run python - <<'PY'\nprint(42)\nPY\n```\n", "```sh\ncd pkg && cat <<'PY'\nprint(42)\nPY\n```\n"),
         ("```sh\nuv run --locked python <<'PY'\nprint(42)\nPY\n```\n", "```sh\npython script.py <<'PY'\nprint(42)\nPY\n```\n"),
@@ -258,16 +259,21 @@ def test_partial_assessment_reports_the_remaining_candidate(path: str, router: s
         ("```sh\npython - <<-END\nprint(42)\nEND\n```\n", "```sh\npython - <<END\nprint(42)\n\tEND\n```\n"),
     ],
 )
-def test_markdown_only_capture_routes_fenced_python_to_style_review(tmp_path: Path, example: str, literal: str) -> None:
+def test_markdown_distinguishes_python_examples_from_literal_fences(example: str, literal: str) -> None:
+    assert _contains_python_fence(BytesIO(example.encode()))
+    assert not _contains_python_fence(BytesIO(literal.encode()))
+
+
+def test_markdown_only_capture_routes_fenced_python_to_style_review(tmp_path: Path) -> None:
     """Staged examples select style review while literal fence text in the worktree does not."""
     repo = tmp_path / "repo"
     _init_repo(repo)
     guide = repo / "guide.md"
     guide.write_text("Prose.\n")
     _commit_all(repo)
-    guide.write_text(example)
+    guide.write_text("```sh\nuv run python - <<'PY'\nprint(42)\nPY\n```\n")
     _git(repo, "add", "guide.md")
-    guide.write_text(literal)
+    guide.write_text("```sh\ncat <<'PY'\nuv run python - <<'END'\nprint(42)\nEND\nPY\n```\n")
     template = _sparse_plan_document()
     template.update(
         consulted_routers=["review-graph"],
@@ -329,10 +335,10 @@ def test_markdown_example_preserves_explicit_style_assessment_for_python_source(
         )
 
 
-@pytest.mark.parametrize("mode", ["branch", "staged", "worktree"])
-@pytest.mark.parametrize("quoted", [False, True])
-def test_generated_comparison_requires_the_entire_independent_surface(tmp_path: Path, mode: str, *, quoted: bool) -> None:
-    repo = tmp_path / "repo"
+@pytest.fixture(scope="module")
+def comparison_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Capture the same two-file change in each comparison mode."""
+    repo = tmp_path_factory.mktemp("comparison") / "repo"
     _init_repo(repo)
     for name in ("a.txt", "b.txt"):
         (repo / name).write_text("original\n")
@@ -340,7 +346,18 @@ def test_generated_comparison_requires_the_entire_independent_surface(tmp_path: 
     for name in ("a.txt", "b.txt"):
         (repo / name).write_text("changed\n")
     _git(repo, "add", ".")
-    capture = _capture(repo, mode, *(("--base", "HEAD") if mode == "branch" else ()))
+    return repo
+
+
+@pytest.mark.parametrize("mode", ["branch", "staged", "worktree"])
+def test_generated_comparison_requires_the_entire_independent_surface(comparison_repo: Path, mode: str, subtests: pytest.Subtests) -> None:
+    capture = _capture(comparison_repo, mode, *(("--base", "HEAD") if mode == "branch" else ()))
+    for quoted in (False, True):
+        with subtests.test(quoted=quoted):
+            _assert_independent_surface(comparison_repo, capture, quoted=quoted)
+
+
+def _assert_independent_surface(repo: Path, capture: dict[str, object], *, quoted: bool) -> None:
     decision = {"catalog_id": "repo.independent", "disposition": "selected", "reason": "Inspect both captured changes.", "review_surface": ["a.txt"]}
     decision.update(owners=["repository"], applicability_evidence=["Both text files have changed."])
     template = {**_sparse_plan_document(), "consulted_routers": ["review-graph"], "routing_overrides": [decision]}

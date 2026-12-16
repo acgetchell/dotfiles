@@ -15,7 +15,6 @@ from functools import partial
 from pathlib import Path
 from threading import Barrier
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 import review_graph_runtime as runtime
@@ -803,7 +802,7 @@ def test_synthesis_reports_missing_current_reuse_snapshot_without_key_error(tmp_
     assert not output_path.exists()
 
 
-def test_scheduler_verifies_each_reused_audit_once_per_call(tmp_path: Path) -> None:
+def test_scheduler_verifies_each_reused_audit_once_per_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     request, _entry, source = _mutation_with_audit_source(tmp_path)
     result = advance_after_mutation(request)
     lifecycle = result["lifecycle_input"]
@@ -819,15 +818,22 @@ def test_scheduler_verifies_each_reused_audit_once_per_call(tmp_path: Path) -> N
             "state_verification_command": request["state_verification_command"],
         }
     )
-    with patch.object(runtime, "_load_evidence_source", wraps=runtime._load_evidence_source) as load:
-        ready = next_ready_nodes(document, journal_events=(), dispatch_set=dispatch_set)
-        assert ready["reused_sources"] == [source]
-        assert [call.args[0] for call in load.call_args_list].count(source) == 1
+    load = runtime._load_evidence_source
+    loaded: list[dict[str, Any]] = []
 
-        Path(source["artifact_path"]).write_bytes(b"altered after the first scheduling decision")
-        with pytest.raises(ValueError, match="digest"):
-            next_ready_nodes(document, journal_events=(), dispatch_set=dispatch_set)
-        assert [call.args[0] for call in load.call_args_list].count(source) == 2
+    def track_source(raw: dict[str, Any], *, require_normalized: bool = False) -> runtime.LoadedEvidenceSource:
+        loaded.append(raw)
+        return load(raw, require_normalized=require_normalized)
+
+    monkeypatch.setattr(runtime, "_load_evidence_source", track_source)
+    ready = next_ready_nodes(document, journal_events=(), dispatch_set=dispatch_set)
+    assert ready["reused_sources"] == [source]
+    assert loaded.count(source) == 1
+
+    Path(source["artifact_path"]).write_bytes(b"altered after the first scheduling decision")
+    with pytest.raises(ValueError, match="digest"):
+        next_ready_nodes(document, journal_events=(), dispatch_set=dispatch_set)
+    assert loaded.count(source) == 2
 
 
 def test_repair_skips_unchanged_audit_through_scheduling_synthesis_and_final_proof(tmp_path: Path) -> None:
@@ -1285,7 +1291,11 @@ def test_validation_workspace_audit_rejects_successful_run_with_unexpected_outpu
         _validation_workspace_audit(dispatch, unit)
 
     dispatch["workspace_after"] = [{"digest": digest, "path": "dist/package.whl", "snapshot_mode": "content-sha256-v1", "status": "ignored"}]
-    assert _validation_workspace_audit(dispatch, unit)["changed_paths"] == ["dist/package.whl"]
+    audit = _validation_workspace_audit(dispatch, unit)
+    assert audit["changed_paths"] == ["dist/package.whl"]
+    replacement = {"digest": "sha256:" + "b" * 64, "path": "dist/package.whl", "snapshot_mode": "content-sha256-v1", "status": "ignored"}
+    changed = _validation_workspace_audit({**dispatch, "workspace_after": [replacement]}, unit)
+    assert changed["after_records_digest"] != audit["after_records_digest"]
 
     dispatch["workspace_after"] = [{"digest": digest, "exists": False, "path": "dist/package.whl", "snapshot_mode": "content-sha256-v1", "status": "ignored"}]
     with pytest.raises(ValueError, match="inconsistent existence and snapshot identity"):

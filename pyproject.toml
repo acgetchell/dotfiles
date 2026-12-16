@@ -181,6 +181,9 @@ ignore = [
 [tool.ruff.lint.mccabe]
 max-complexity = 10
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"unittest".msg = "Use pytest assertions, fixtures, and monkeypatch."
+
 [tool.ruff.lint.isort]
 known-first-party = [
   "skill_validate",
@@ -238,11 +241,11 @@ build = [
   "wheel==0.48.0",
 ]
 dev = [
+  { include-group = "test" },
   { include-group = "tooling" },
   "actionlint-py==1.7.12.25",
   "nbformat==5.11.1",
   "PyYAML>=6.0",
-  "pytest==9.2.0",
   "pytest-xdist==3.9.0",
   "research-repo-tools[semgrep]==0.3.7",
   "ruff==0.17.7",
@@ -250,6 +253,7 @@ dev = [
   "yamllint==1.38.0",
   "zizmor==1.33.1",
 ]
+test = ["pytest==9.2.0"]
 tooling = [
     "markdown-it-py==4.3.0",
     "research-repo-tools==0.3.7",

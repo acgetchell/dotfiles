@@ -559,6 +559,18 @@
         }
       }
     },
+    "prelaunchDenial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "receipt_path", "launch_digest", "command_started", "diagnostic"],
+      "properties": {
+        "node_id": {"type": "string", "minLength": 1},
+        "receipt_path": {"type": "string", "minLength": 1},
+        "launch_digest": {"type": "string", "minLength": 1},
+        "command_started": {"const": false},
+        "diagnostic": {"type": "string", "minLength": 1}
+      }
+    },
     "recover-validation-launch": {
       "type": "object",
       "additionalProperties": false,
@@ -605,6 +617,7 @@
         "checks_started": {
           "const": false
         },
+        "prelaunch_denial": {"$ref": "#/$defs/prelaunchDenial"},
         "executor_permissions": {
           "enum": [
             "use_default",
@@ -632,6 +645,24 @@
     "recover-validation-execution": {
       "type": "object",
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "failure_kind": {
+            "const": "tool-probe-timeout"
+          }
+        }
+      },
+      "then": {
+        "required": ["retry_authorized"],
+        "properties": {
+          "permission_change": {
+            "const": "none"
+          },
+          "remedy": {
+            "const": "reduce-host-contention"
+          }
+        }
+      },
       "required": [
         "artifact_store",
         "plan",
@@ -668,7 +699,10 @@
           "minLength": 1
         },
         "failure_kind": {
-          "const": "executor-permission"
+          "enum": ["executor-permission", "tool-probe-timeout"]
+        },
+        "retry_authorized": {
+          "const": true
         },
         "checks_started": {
           "const": true
@@ -738,6 +772,8 @@
     "resume-after-external-metadata": {
       "type": "object",
       "additionalProperties": false,
+      "if": {"required": ["git_context_authorization"]},
+      "then": {"properties": {"prelaunch_denials": {"const": []}}},
       "required": [
         "artifact_store",
         "dispatches_path",
@@ -781,6 +817,11 @@
         "git_context_authorization": {
           "type": "string",
           "minLength": 1
+        },
+        "require_current_validation": {"type": "boolean"},
+        "prelaunch_denials": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/prelaunchDenial"}
         }
       }
     },

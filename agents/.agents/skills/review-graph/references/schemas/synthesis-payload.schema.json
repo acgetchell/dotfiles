@@ -535,7 +535,7 @@
                           },
                           {
                             "properties": {
-                              "field": {"enum": ["year", "family-name"]},
+                              "field": {"enum": ["year", "family-name", "title"]},
                               "resolver_value": {"type": "string", "minLength": 1}
                             }
                           }
@@ -550,14 +550,14 @@
                             "minimum": 1
                           },
                           "field": {
-                            "enum": ["year", "family-name", "issuer-year"]
+                            "enum": ["year", "family-name", "issuer-year", "title"]
                           },
                           "resolver_value": {
                             "type": ["string", "null"],
                             "minLength": 1
                           },
                           "disposition": {
-                            "enum": ["retain-local-publication-year", "retain-local-family-name", "retain-local-issuer-year"]
+                            "enum": ["retain-local-publication-year", "retain-local-family-name", "retain-local-issuer-year", "retain-local-title"]
                           },
                           "reviewer": {
                             "type": "string",
