@@ -1067,11 +1067,14 @@ def _routine_report(command: list[str], submission: dict[str, Any], output: Path
     return json.loads(output.read_bytes())
 
 
-@pytest.mark.parametrize("unrelated", [False, True])
-def test_routine_reconciliation_is_local_to_the_failed_doi_validator(tmp_path: Path, unrelated: bool) -> None:
+@pytest.mark.parametrize("scenario", ["ordinary", "unrelated", "split-quoted"])
+def test_routine_reconciliation_is_local_to_the_failed_doi_validator(tmp_path: Path, scenario: str) -> None:
     reports = tmp_path / "reports"
     reports.mkdir()
     original, _, resolution, _ = _scholarly_fixture(reports)
+    if scenario == "split-quoted":
+        original["executions"][0]["command"] = 'uv run validate_reference_"dois.py" README.md --json'
+    unrelated = scenario == "unrelated"
     command = _routine_command(tmp_path, original, unrelated=unrelated)
     report_path = Path(resolution["checks"][0]["original_report"])
     journal = Path(command[command.index("--journal") + 1])

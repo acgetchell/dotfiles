@@ -49,12 +49,22 @@ conservative dependency categories. Additional HEAD/index/history dependencies
 apply to the whole unit without a `command`; this cannot weaken a repository
 contract. Do not classify a command as enumeration merely because it invokes Git.
 
-When staging interrupts a validation, including when the original index is
-restored before ordinary compilation, each selecting command
+Before execution, plan a log for each selection and confirm the coordinator
+will use `compile-node` with both sealed workspace observations. Direct
+`compile-validation` cannot verify these logs. If the observations are already
+available, use them with the persisted payload and both captures.
+
+The index can change and return to its original state between observations.
+To claim a passing input-selection result, each selecting command
 must record the NUL-delimited paths it actually consumed in a separate, fresh
 regular log listed in its `artifact_paths`. The archived list must match both
 captures. A missing, shared, unchanged or mismatched log requires revalidation.
-Do not reconstruct the list by running Git again after the check.
+For a reserved probe retry, a command can publish an identical inventory
+by atomically replacing the log with a new regular file during the attempt.
+Keep the reserved workspace intact until launch. Touching the old file or
+rewriting the same bytes in place cannot prove a new selection.
+Do not reconstruct the list by running Git again after the check. If the
+recipe cannot record its selection, declare an index dependency instead.
 
 Unchanged membership and complete source identities can preserve a historical
 passed early scheduling gate when no repository registry exists. That admission

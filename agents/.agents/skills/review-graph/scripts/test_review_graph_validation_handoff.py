@@ -217,14 +217,62 @@ def test_git_dependency_diagnostics_explain_metadata_only_correction(defect: str
     assert len(ValidationPayload.from_raw(payload).executions) == 1
 
 
+def _selection_handoff(tmp_path: Path, *, contract: bool = True, worktree: bool = False) -> tuple[dict[str, Any], dict[str, Any], str, Path, dict[str, Any]]:
+    command = "just check-fast"
+    dependency = {"kind": "input-selection", "command": command, "selection_algorithm": WORKTREE_SELECTION_ALGORITHM, "reason": "Worktree enumeration"}
+    _, entry, capture, git, repository, metadata = _handoff(tmp_path, dependencies=[dependency], command=command, contract=contract, worktree=worktree)
+    return entry, capture, git, repository, metadata
+
+
+def test_direct_selection_compilation_requests_the_existing_observations(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    entry, *_ = _selection_handoff(tmp_path)
+    dispatch = entry["dispatch"]
+    payload = Path(entry["worker_payload_path"]).read_bytes()
+    direct = tmp_path / "direct.json"
+    observed = {**dispatch, "before_state": dispatch["source_state"], "after_state": dispatch["source_state"]}
+    direct.write_text(json.dumps({"dispatch": observed, "payload": json.loads(payload)}))
+    artifact, metadata = tmp_path / "direct.md", tmp_path / "direct-metadata.json"
+    assert runtime.main(["compile-validation", "--input", str(direct), "--artifact", str(artifact), "--metadata", str(metadata)]) == 2
+    diagnostic = capsys.readouterr().err
+    assert "compile-node" in diagnostic
+    assert "--workspace-before" in diagnostic
+    assert "--workspace-after" in diagnostic
+    assert not artifact.exists()
+    assert not metadata.exists()
+    assert Path(entry["worker_payload_path"]).read_bytes() == payload
+
+
+def test_reserved_selection_retry_requires_a_new_log_with_the_same_inventory(tmp_path: Path) -> None:
+    entry, capture, _, _, metadata = _selection_handoff(tmp_path)
+    dispatch = entry["dispatch"]
+    before = runtime.capture_workspace_snapshot(dispatch)
+    dispatch["execution_recovery"] = {"reserved_workspace_digest": runtime.digest_json(before["records"])}
+    dispatch["workspace_before"] = before["records"]
+    dispatch["source_capture"] = capture
+    payload = metadata["normalized_record"]
+    log = Path(payload["executions"][0]["artifact_paths"][0])
+    after_path = Path(dispatch["validation_observations"]["after"]["workspace_path"])
+
+    def observe() -> dict[str, Any]:
+        after = runtime.capture_workspace_snapshot(dispatch)
+        after["validation_log_archives"] = runtime._snapshot_validation_logs(dispatch, after, after_path)
+        return after
+
+    log.touch()
+    with pytest.raises(ValueError, match="input selection"):
+        runtime._verify_ordinary_selection(dispatch, payload, observe())
+    replacement = log.with_suffix(".new")
+    replacement.write_bytes(log.read_bytes())
+    replacement.replace(log)
+    runtime._verify_ordinary_selection(dispatch, payload, observe())
+
+
 @pytest.mark.parametrize("contract", [False, True])
 def test_input_selection_binds_membership_and_keeps_staged_blobs_conservative(tmp_path: Path, contract: bool) -> None:
-    command = "just check-fast"
-    dependencies = [{"kind": "input-selection", "command": command, "selection_algorithm": WORKTREE_SELECTION_ALGORITHM, "reason": "Worktree enumeration"}]
-    _lifecycle, entry, capture, git, repository, metadata = _handoff(tmp_path, dependencies=dependencies, contract=contract, command=command)
+    entry, capture, git, repository, metadata = _selection_handoff(tmp_path, contract=contract)
     record = _verified(entry)
     assert metadata["normalized_record"]["input_selection_bindings"] == [
-        {"command": command, "algorithm": WORKTREE_SELECTION_ALGORITHM, "paths": capture["repository_selection_paths"]}
+        {"command": "just check-fast", "algorithm": WORKTREE_SELECTION_ALGORITHM, "paths": capture["repository_selection_paths"]}
     ]
     (repository / "tool.py").write_text("different staged blob\n")
     _run_test_git(git, "-C", str(repository), "add", "tool.py")
@@ -260,9 +308,7 @@ def test_input_selection_cannot_waive_other_git_commands(command: str) -> None:
 
 @pytest.mark.parametrize("contract", [False, True])
 def test_input_selection_rejects_membership_only_changes_with_identical_source(tmp_path: Path, contract: bool) -> None:
-    command = "just check-fast"
-    dependencies = [{"kind": "input-selection", "command": command, "selection_algorithm": WORKTREE_SELECTION_ALGORITHM, "reason": "Worktree enumeration"}]
-    _lifecycle, entry, capture, git, repository, _metadata = _handoff(tmp_path, dependencies=dependencies, contract=contract, command=command, worktree=True)
+    entry, capture, git, repository, _metadata = _selection_handoff(tmp_path, contract=contract, worktree=True)
     record = _verified(entry)
     origin = source_snapshot(capture)
     assert record.historical_source_gate(origin) is not contract

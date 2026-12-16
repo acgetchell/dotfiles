@@ -20,6 +20,9 @@ Use the exact declared spelling in the execution's `artifact_paths` and
 in the resolution. Use `kind: log` for separate
 text logs. Give each command its own destination, such as `references.json`
 and `readme.json`. Keep all other redirects away from both reports.
+Use literal output paths, with absolute paths if the shell's working
+directory is uncertain. A literal `cd reports && command > log.txt` writes
+to `reports/log.txt`.
 Initial preflight and late validation requests reject
 unbound JSON output. Interactive use outside the graph can still print JSON
 to stdout. A completed

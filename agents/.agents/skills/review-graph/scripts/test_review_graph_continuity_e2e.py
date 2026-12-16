@@ -185,9 +185,9 @@ def _reject_stale_compile(frozen: Path, dispatch_path: Path, journal: Path, entr
     assert not Path(entry["metadata_path"]).exists()
 
 
-def _compile_after_restore(frozen: Path, dispatch_path: Path, journal: Path, entry: dict[str, Any], *, selection_drift: bool) -> None:
+def _compile_after_restore(frozen: Path, dispatch_path: Path, journal: Path, entry: dict[str, Any], *, case: str) -> None:
     """A restored index permits ordinary acceptance only for a proven selection."""
-    if selection_drift:
+    if case in {"restored-selection-drift", "transient-index", "restored-index"}:
         _reject_stale_compile(frozen, dispatch_path, journal, entry, selection_drift=True)
         return
     output = journal.parent / "ordinary.json"
@@ -197,6 +197,13 @@ def _compile_after_restore(frozen: Path, dispatch_path: Path, journal: Path, ent
 
 def _observe_staging(entry: dict[str, Any], git: str, repository: Path, case: str) -> bytes:
     """Interleave staging with successive phases of the worker handoff."""
+    if case == "transient-index":
+        log = Path(entry["dispatch"]["validation_unit"]["allowed_artifacts"][0]["path"])
+        assert b"tool.py" not in log.read_bytes().split(b"\0")
+        _run_test_git(git, "-C", str(repository), "restore", "--staged", "tool.py")
+        observation = _observe(entry, "after")
+        assert "next_action" not in json.loads(Path(observation["workspace_path"]).read_bytes())
+        return (repository / ".git/index").read_bytes()
     if case.startswith("restored-"):
         case = "restored"
     if case == "branch":
@@ -263,14 +270,27 @@ def _simulate_interrupted_compile(case: str, frozen: Path, dispatch_path: Path, 
             Path(entry[key]).write_bytes(b"interrupted publication")
 
 
-def _run_observed_command(launch: dict[str, Any], repository: Path, case: str, exit_code: int) -> None:
+def _inflight_launch(entry: dict[str, Any], frozen: Path, shell: Path, case: str) -> dict[str, Any]:
+    """Use the approved shell until a test explicitly removes it after execution."""
+    policy = shell.with_name("shell.json")
+    if case == "shell":
+        shell.symlink_to("/bin/sh")
+    policy.write_text(json.dumps({"shell_argv": [str(shell) if case == "shell" else "/bin/sh", "-c"]}))
+    _cli(frozen, "prepare-validation-timing", "--input", entry["worker_payload_contract_path"], "--shell-policy", str(policy))
+    return json.loads(Path(entry["dispatch"]["timing_prerequisite"]["manifest_path"]).read_bytes())["launches"][0]
+
+
+def _run_observed_command(launch: dict[str, Any], repository: Path, case: str, exit_code: int, git: str) -> None:
     """Expose a transient input only while the real validator enumerates the worktree."""
     transient = repository / "transient.py"
-    if case == "selection-drift":
+    if case == "transient-index":
+        (repository / ".git/info/exclude").write_text("tool.py\n")
+        _run_test_git(git, "-C", str(repository), "rm", "--cached", "tool.py")
+    if case.endswith("selection-drift"):
         transient.touch()
     run = subprocess.run(launch["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - frozen fixture command.
     assert run.returncode == exit_code
-    if case == "selection-drift":
+    if case.endswith("selection-drift"):
         transient.unlink()
 
 
@@ -466,7 +486,9 @@ def _verify_recovered_boundary(metadata: dict[str, Any], before: dict[str, Any],
         "late",
         "restored",
         "restored-input-selection",
+        "restored-index",
         "restored-selection-drift",
+        "transient-index",
         "post-workspace",
         "branch",
         "repeated",
@@ -484,7 +506,7 @@ def _verify_recovered_boundary(metadata: dict[str, Any], before: dict[str, Any],
 )
 def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_path: Path, case: str) -> None:  # noqa: PLR0915 - one real, timed execution.
     exit_code = 37 if case == "failed" else 0
-    execution = case.removeprefix("restored-")
+    execution = "input-selection" if case == "transient-index" else case.removeprefix("restored-")
     git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(
         tmp_path,
         early=True,
@@ -499,15 +521,10 @@ def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_pa
     journal = tmp_path / "execution.jsonl"
     _cli(frozen, "journal-append", "--input", str(tmp_path / "bootstrap.json"), "--journal", str(journal), "--node-id", node, "--status", "in-flight")
     prior_journal = journal.read_bytes()
-    policy = tmp_path / "shell.json"
     shell = tmp_path / "temporary-shell"
-    if case == "shell":
-        shell.symlink_to("/bin/sh")
-    policy.write_text(json.dumps({"shell_argv": [str(shell) if case == "shell" else "/bin/sh", "-c"]}))
-    _cli(frozen, "prepare-validation-timing", "--input", entry["worker_payload_contract_path"], "--shell-policy", str(policy))
-    launch = json.loads(Path(dispatch["timing_prerequisite"]["manifest_path"]).read_bytes())["launches"][0]
+    launch = _inflight_launch(entry, frozen, shell, case)
     before = _observe(entry, "before")
-    _run_observed_command(launch, repository, execution, exit_code)
+    _run_observed_command(launch, repository, case, exit_code, git)
     receipt_path = Path(launch["receipt_path"])
     receipt = receipt_path.read_bytes()
     log = Path(dispatch["validation_unit"]["allowed_artifacts"][0]["path"])
@@ -516,9 +533,10 @@ def test_frozen_inflight_validation_survives_staging_at_final_observation(tmp_pa
     after = dispatch["validation_observations"]["after"]
     payload = _timed_payload(entry, execution, exit_code, receipt, log)
     _cli(frozen, "publish-worker-payload", "--input", entry["worker_payload_contract_path"], stdin=json.dumps(payload).encode())
-    if case.startswith("restored"):
-        _run_test_git(git, "-C", str(repository), "restore", "--staged", "tool.py")
-        _compile_after_restore(frozen, dispatch_path, journal, entry, selection_drift=execution == "selection-drift")
+    if case.startswith("restored") or case == "transient-index":
+        if case != "transient-index":
+            _run_test_git(git, "-C", str(repository), "restore", "--staged", "tool.py")
+        _compile_after_restore(frozen, dispatch_path, journal, entry, case=case)
         assert log.read_bytes() == original
         assert receipt_path.read_bytes() == receipt
         return

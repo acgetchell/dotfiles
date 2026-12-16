@@ -509,6 +509,39 @@ def test_launch_failure_allows_only_independent_work_to_continue(tmp_path: Path,
             completed_timing(dispatch, rows)
 
 
+def test_timing_preserves_exact_receipt_seconds(tmp_path: Path) -> None:
+    dispatch, shell, first, _ = _two_launch_fixture(tmp_path)
+    row = {"command": first["command"], "working_directory": str(tmp_path), "result": "passed", "exit_code": 0, "elapsed": "1000ms"}
+    receipt = Path(first["receipt_path"])
+
+    def record(seconds: str) -> None:
+        started = {"schema_version": 1, "event": "attempt-started", "argv": [str(shell), "-c", row["command"]], "working_directory": str(tmp_path)}
+        finished = '{"event":"finished","command_started":true,"status":"completed","exit_code":0,"elapsed_seconds":' + seconds + "}"
+        receipt.write_text(f"{json.dumps(started)}\n{finished}\n", encoding="utf-8")
+
+    record("1.0")
+    assert completed_timing(dispatch, [row], blocked=True)["receipts"][0]["path"] == str(receipt)
+    record("1.00000000000000000000000000001")
+    with pytest.raises(ValueError, match="differs from its execution"):
+        completed_timing(dispatch, [row], blocked=True)
+
+
+def test_replaced_launch_and_receipts_cannot_redefine_approved_shell(tmp_path: Path) -> None:
+    dispatch, _, first, second = _two_launch_fixture(tmp_path)
+    replacement, manifest = timing_documents(dispatch, {"shell_argv": ["/bin/sh", "-c"]})
+    for path in [Path(dispatch["timing_prerequisite"]["manifest_path"]), *(Path(item["launch"]["path"]) for item in manifest["launches"])]:
+        path.write_bytes(replacement[path])
+    blocker = timing_blocker(dispatch)
+    assert blocker is not None
+    assert "differs from its bound validator" in blocker["reason"]
+    rows = [
+        {"command": launch["command"], "working_directory": str(tmp_path), "result": "passed", "exit_code": 0, "elapsed": "1s"} for launch in (first, second)
+    ]
+    _fixture_receipts({"dispatch": dispatch}, {"executions": rows})
+    with pytest.raises(ValueError, match="differs from its dispatch"):
+        completed_timing(dispatch, rows)
+
+
 def test_blocked_prefix_cannot_hide_started_commands(tmp_path: Path) -> None:
     dispatch, shell, first, second = _two_launch_fixture(tmp_path)
     with pytest.raises(ValueError, match="every execution"):

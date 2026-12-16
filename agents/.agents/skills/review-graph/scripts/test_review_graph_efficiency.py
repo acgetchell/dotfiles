@@ -172,23 +172,30 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
     assert not list(tmp_path.iterdir())
 
 
+_DOI_CHECK = "uv run --locked python -B /audit/validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff"
+
+
 @pytest.mark.parametrize(
-    ("suffix", "blocked"),
+    ("command", "blocked"),
     [
-        ("--json", True),
-        ('--"json"', True),
-        ("--json 2>err", True),
-        ("--json '>' file", True),
-        ("\\\n  --json", True),
-        ("--j\\\nson", True),
-        ("'--j\\\nson'", False),
-        ("\n echo --json", False),
-        ("", False),
+        (f"{_DOI_CHECK} --json", True),
+        (f'{_DOI_CHECK} --"json"', True),
+        (f"{_DOI_CHECK} --json 2>err", True),
+        (f"{_DOI_CHECK} --json '>' file", True),
+        (f"{_DOI_CHECK} \\\n  --json", True),
+        (f"{_DOI_CHECK} --j\\\nson", True),
+        (f"{_DOI_CHECK} '--j\\\nson'", False),
+        (f"{_DOI_CHECK} \n echo --json", False),
+        (_DOI_CHECK, False),
+        ('python /audit/validate_reference_"dois.py" REFERENCES.md --json', True),
+        (f"< /dev/null {_DOI_CHECK} --json > result.json", True),
+        (f"0<&3 {_DOI_CHECK} --json", True),
+        (f"exec {_DOI_CHECK} --json > result.json", True),
+        ("make docs > build/log.txt", False),
     ],
 )
-def test_graph_doi_check_requires_bound_stdout_before_launch(tmp_path: Path, suffix: str, blocked: bool) -> None:
+def test_graph_doi_check_requires_bound_stdout_before_launch(tmp_path: Path, command: str, blocked: bool) -> None:
     request = _preflight_request(tmp_path)
-    command = f"uv run --locked python -B /audit/validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff {suffix}"
     unit = request["plan"]["coalesced_validation_units"][0]
     unit.update(commands=[command], canonical_recipe=None, allowed_artifacts=[])
     request["command_policy"][0]["command"] = command
@@ -230,9 +237,26 @@ def test_doi_reports_cannot_share_a_destination_across_commands(tmp_path: Path, 
             example = f"cat <<{marker}\nexample > '{paths[0]}'\nDOC\n"
             preflight(example, collision=False)
             preflight(example + write, collision=True)
-    for other in (duplicate, write, f"true 2>>'{paths[0]}'", f"({write})"):
+    continued = f"DO\\\nC\n{write}\nDOC\n"
+    preflight("cat <<DOC\n" + continued, collision=True)
+    preflight("cat <<'DOC'\n" + continued, collision=False)
+    change = f"cd '../{root.name}' && echo done"
+    preflight(f"{change} > summary.txt", collision=False)
+    preflight(f"(cd '../{root.name}' && true) && echo done > references.json", collision=False)
+    for other in (duplicate, write, f"true 2>>'{paths[0]}'", f"({write})", f"{change} > references.json"):
         with subtests.test(command=other):
             preflight(other, collision=True)
+
+    for uncertain in (
+        'cd "$REPORTS" && echo done > references.json',
+        f"out='{paths[0]}'; echo done > \"$out\"",
+        f"cd '../{root.name}' && cd missing && true; echo done > references.json",
+    ):
+        with subtests.test(command=uncertain):
+            commands[1] = request["command_policy"][1]["command"] = uncertain
+            report = runtime.preflight_validation(request)
+            assert report["status"] == "blocked"
+            assert "absolute" in report["units"][0]["configuration_errors"][0]
 
 
 def test_doi_reports_cannot_collide_with_another_validator(tmp_path: Path) -> None:

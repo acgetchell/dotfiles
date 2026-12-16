@@ -509,9 +509,13 @@ If both captures match the dispatch and the original index has since been
 restored, use ordinary compilation with the sealed observations. Ordinary
 compilation rechecks the live source against the full capture under the journal
 lock before and after appending the result, even without a staging signal.
-If the workspace signaled staging, a restored index still requires proof of
-the paths each input-selection command consumed. Keep the archived logs and
-revalidate if the selection is missing or differs from the captures.
+An index change can be reversed before the after observation. Require proof
+of the paths each input-selection command consumed even if neither capture
+indicates staging. Keep the archived logs and revalidate if the selection
+is missing or differs from the captures. If the workspace signaled staging,
+require revalidation for unknown or other Git dependencies, including index
+reads declared by a repository contract. Restoring the index cannot prove
+which staged bytes a command read.
 
 For a staged-only review the index is itself the target. If it changes, keep
 the execution evidence and follow `recapture-source`. Recapture the staged

@@ -88,14 +88,17 @@ def _timing_documents(dispatch: dict[str, Any], policy: object, *, fresh: bool) 
                 ),
             }
         )
-    manifest = {
+    approval = {
         "schema_version": 1,
         "node_id": dispatch["node_id"],
         "source_state": dispatch["source_state"],
         "validation_identity": digest_json(unit),
         "policy": policy,
-        "launches": launches,
     }
+    # Preparation publishes the operator's choice separately before the
+    # manifest. Neither the worker launch nor its receipt can redefine it.
+    writes[manifest_path.with_suffix(".approval.json")] = (canonical_json(approval) + "\n").encode()
+    manifest = {**approval, "launches": launches}
     writes[manifest_path] = (canonical_json(manifest) + "\n").encode()
     return writes, manifest
 
@@ -131,7 +134,8 @@ def _seconds(value: object) -> Decimal:
 
 def _verify_attempt(raw: bytes, argv: list[str], directory: str, execution: dict[str, Any] | None, *, blocked: bool) -> None:
     """Check the complete two-event receipt, including attempts where the shell never started."""
-    started, finished = (parse_json_object(line) for line in raw.splitlines())
+    start_line, finish_line = raw.splitlines()
+    started, finished = parse_json_object(start_line), parse_json_object(finish_line)
     if (
         not raw.endswith(b"\n")
         or started.get("event") != "attempt-started"
@@ -144,7 +148,9 @@ def _verify_attempt(raw: bytes, argv: list[str], directory: str, execution: dict
     ):
         msg = "validation timing receipt differs from its launch"
         raise ValueError(msg)
-    elapsed = _seconds(finished["elapsed_seconds"])
+    # The strict decoder above checks duplicates, numeric type and finiteness.
+    # Read the original decimal token for comparison before float rounding.
+    elapsed = _seconds(json.loads(finish_line, parse_float=str)["elapsed_seconds"])
     if execution is None:
         if (
             finished.get("status") != "launch-failed"
@@ -203,8 +209,8 @@ def completed_timing(
 def verify_timing_receipts(dispatch: dict[str, Any], executions: list[dict[str, Any]], *, blocked: bool) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
     """Bind reported attempts to the original shell, argv, directory, exit and elapsed time."""
     path = Path(dispatch["timing_prerequisite"]["manifest_path"])
-    manifest = parse_json_object(_timing_bytes(path))
-    files, expected = _timing_documents(dispatch, manifest.get("policy"), fresh=False)
+    approval = parse_json_object(_timing_bytes(path.with_suffix(".approval.json")))
+    files, expected = _timing_documents(dispatch, approval.get("policy"), fresh=False)
     if any(_timing_bytes(target) != content for target, content in files.items()):
         msg = "validation timing launch or manifest differs from its dispatch"
         raise ValueError(msg)
@@ -260,13 +266,14 @@ def timing_blocker(dispatch: dict[str, Any]) -> dict[str, Any] | None:
         if path.resolve() != path:
             msg = "timing manifest must not traverse symlinks"
             raise ValueError(msg)
-        manifest = json.loads(path.read_bytes())
-        writes, expected = timing_documents(dispatch, manifest["policy"])
+        approval = parse_json_object(_timing_bytes(path.with_suffix(".approval.json")))
+        manifest = parse_json_object(_timing_bytes(path))
+        writes, expected = timing_documents(dispatch, approval["policy"])
         if manifest != expected:
             msg = "timing manifest differs from its bound validator identity"
             raise ValueError(msg)
         for target, content in writes.items():
-            if target.resolve() != target or target.read_bytes() != content:
+            if _timing_bytes(target) != content:
                 msg = "timing launch bytes differ from the approved manifest"
                 raise ValueError(msg)
     except (OSError, ValueError, TypeError, KeyError) as error:

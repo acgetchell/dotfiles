@@ -112,7 +112,7 @@ def _checker_arguments(command: str) -> tuple[list[str], Path]:
     words = literal_stdout(command)[0] if ">" in command else shlex.split(command)
     invocation = _invoked_checker(words)
     if invocation is None or any(Path(word).name == "validate_reference_dois.py" for word in invocation[0]):
-        msg = "execution must invoke validate_reference_dois.py"
+        msg = "execution must invoke validate_reference_dois.py directly or through Python or uv run"
         raise _reject(msg)
     return invocation
 
@@ -334,95 +334,184 @@ def _join_continued_word(word: str) -> str:
     return "".join(part[0] if part[0].startswith("'") else re.sub(r"(\\.)|\\\n", r"\1", part[0]) for part in re.finditer(_SHELL_PIECE, word))
 
 
+def _after_here_document(command: str, offset: int, marker: str, *, strip_tabs: bool, quoted: bool) -> int:
+    """Unquoted bodies join backslash-newline pairs before matching a complete delimiter."""
+    parts: list[str] = []
+    while (end := command.find("\n", offset)) >= 0:
+        line = command[offset:end]
+        offset = end + 1
+        if not quoted and (len(line) - len(line.rstrip("\\"))) % 2:
+            parts.append(line[:-1])
+            continue
+        parts.append(line)
+        logical = "".join(parts)
+        if (logical.lstrip("\t") if strip_tabs else logical) == marker:
+            return offset
+        parts.clear()
+    return len(command)
+
+
 def _redirect_tokens(command: str) -> Iterator[tuple[str, bool]]:
     """Scan shell words and operators for preflight diagnostics, never for binding evidence."""
     # Keep quoted or escaped operators in their words. A pipeline's next
     # command owns its own redirects, and 2> and 2>&1 only redirect stderr.
     word = rf"(?:{_SHELL_PIECE})+"
-    operator = r"[0-9]*>>?[&|]?|&>>?|[|;&()\n]"
+    operator = r"[0-9]*(?:<<<|<[&>]?|>>?[&|]?)|&>>?|&&|\|\||[|;&()\n]"
     # Consume leading whitespace and continuations before taking a word.
     # They cannot become the delimiter even when the command is incomplete.
-    here = rf"(?<!<)<<(?!<)(?P<strip>-?)(?:[ \t]|\\\n)*+(?P<marker>{word})"
+    here = rf"(?<!<)[0-9]*<<(?!<)(?P<strip>-?)(?:[ \t]|\\\n)*+(?P<marker>{word})"
     # The word branch consumes embedded hashes. Only a new word can start a comment.
     scanner = re.compile(rf"#[^\n]*|\\\n|{here}|(?P<operator>{operator})|{word}")
     command += "\n"
-    pending: list[tuple[str, bool]] = []
+    pending: list[tuple[str, bool, bool]] = []
     offset = 0
     while token := scanner.search(command, offset):
         offset = token.end()
         if token[0].startswith("#") or token[0] == "\\\n":
             continue
         if token["marker"] is not None:
-            (marker,) = shlex.split(_join_continued_word(token["marker"]))
-            pending.append((marker, bool(token["strip"])))
+            raw = _join_continued_word(token["marker"])
+            (marker,) = shlex.split(raw)
+            pending.append((marker, bool(token["strip"]), raw != marker))
             continue
         value = _join_continued_word(token[0])
         yield value, token["operator"] is not None
         if value == "\n" and pending:
             # Bodies start after the complete command line, including any
             # redirects following the delimiter. Resume after the last body.
-            for marker, strip_tabs in pending:
-                prefix = r"^\t*" if strip_tabs else "^"
-                end = re.compile(prefix + re.escape(marker) + r"\n", re.MULTILINE).search(command, offset)
-                if end is None:
-                    return
-                offset = end.end()
+            for marker, strip_tabs, quoted in pending:
+                offset = _after_here_document(command, offset, marker, strip_tabs=strip_tabs, quoted=quoted)
             pending.clear()
 
 
-def _literal_writes(command: str, directory: str) -> Iterator[Path]:
-    """Identify other literal redirects that can overwrite a planned DOI report."""
-    redirect = ""
-    for value, operator in _redirect_tokens(command):
-        if operator:
-            redirect = value if ">" in value else ""
-        elif redirect:
-            descriptor = redirect.endswith("&") and (value.isdigit() or value == "-")
-            redirect = ""
-            if not descriptor:
-                try:
-                    (path,) = literal_command_words(value)
-                except ValueError:
-                    continue  # Expansions are not literal destinations.
-                yield (Path(directory) / path).resolve()
-
-
-def _unresolved_output_error(command: str, *, planning: bool = False) -> str | None:
-    """Detect unbound stdout for diagnostics only. Never derive an evidence path from this scan."""
+def _command_segments(command: str) -> Iterator[tuple[list[str], list[tuple[str, str]], str]]:
+    """Separate shell words, redirects and command boundaries before removing quotes."""
     words: list[str] = []
-    stdout = operand = False
+    redirects: list[tuple[str, str]] = []
     for token, operator in _redirect_tokens(command):
         if not operator:
-            if not operand:
-                words.extend(shlex.split(token))
-            operand = False
-        elif ">" in token:
-            stdout |= token.startswith((">", "1>", "&>"))
-            operand = True
+            if redirects and not redirects[-1][1]:
+                redirects[-1] = (redirects[-1][0], token)
+            else:
+                words.append(token)
+        elif ">" in token or "<" in token:
+            redirects.append((token, ""))
         else:
-            if (stdout or planning) and (checker := _invoked_checker(words)) is not None and "--json" in checker[0]:
-                if not stdout:
-                    return (
-                        "DOI JSON has no bound stdout destination. Use a single terminal stdout redirect such as "
-                        "> /proof-store/references.json and declare that exact path in allowed_artifacts with kind: report."
-                    )
-                return "Cannot bind DOI JSON output. Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
-            words.clear()
-            stdout = operand = False
-    return None
+            yield words, redirects, token
+            words = []
+            redirects = []
+
+
+def _after_directory_change(directory: Path | None, words: list[str]) -> Path | None:
+    """Trust a literal cd target only on its success path. Never evaluate shell expansions."""
+    if not words or shlex.split(words[0])[0] not in {"cd", "pushd", "popd"}:
+        return directory
+    try:
+        command, *args = literal_command_words(" ".join(words))
+    except ValueError:
+        return None
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if command != "cd" or len(args) != 1 or not args[0] or args[0].startswith("-"):
+        return None
+    target = Path(args[0])
+    if target.is_absolute():
+        return target
+    return directory / target if directory is not None else None
+
+
+def _redirect_directories(command: str, directory: str) -> Iterator[tuple[Path | None, list[tuple[str, str]]]]:
+    """Keep cd's successful directory only within the same conditional chain and subshell."""
+    current: Path | None = Path(directory)
+    parents: list[Path | None] = [current]
+    previous = ""
+    for words, redirects, separator in _command_segments(command):
+        yield current, redirects
+        if not words and not redirects and separator == "\n" and previous in {"&&", "||", "|"}:
+            continue
+        changed = _after_directory_change(current, words)
+        if previous == "||" and changed != current:
+            changed = None  # A successful left operand skips this cd.
+        current = changed
+        if separator == "(":
+            parents.append(current)
+        elif separator == ")" and len(parents) > 1:
+            current = parents.pop()
+        elif separator != "&&" and current != parents[-1]:
+            current = None  # A failed cd can rejoin the sequence here.
+        previous = separator
+
+
+def _literal_writes(command: str, directory: str) -> Iterator[Path | None]:
+    """Resolve each output in the shell directory before executing the command."""
+    for current, redirects in _redirect_directories(command, directory):
+        for operator, value in redirects:
+            if ">" not in operator or (operator.endswith("&") and (value.isdigit() or value == "-")):
+                continue
+            try:
+                (path,) = literal_command_words(value)
+            except ValueError:
+                yield None  # An expansion can name a planned report.
+                continue
+            if Path(path).is_absolute():
+                yield Path(path).resolve()
+            else:
+                yield (current / path).resolve() if current is not None else None
+
+
+def _diagnostic_executable(words: list[str]) -> list[str]:
+    """Look through shell builtins for diagnostics without accepting wrapped commands as evidence."""
+    while words:
+        if words[0] == "exec":
+            try:
+                _, words = getopt.getopt(words[1:], "a:cl")
+            except getopt.GetoptError:
+                return []
+        elif words[0] == "command":
+            words = words[2:] if words[1:2] == ["-p"] else words[1:]
+            if words[:1] == ["--"]:
+                words = words[1:]
+        elif words[0] == "!":
+            words = words[1:]
+        else:
+            break
+    return words
+
+
+def _checker_invocations(command: str) -> Iterator[tuple[list[str], bool]]:
+    """Yield decoded checker arguments and whether that command redirects stdout, never an evidence path."""
+    for words, redirects, _ in _command_segments(command):
+        checker = _invoked_checker(_diagnostic_executable([shlex.split(word)[0] for word in words]))
+        if checker is not None:
+            yield checker[0], any(operator.startswith((">", "1>", "&>")) for operator, _ in redirects)
+
+
+def invokes_doi_checker(command: str) -> bool:
+    """Recognize the same executable during compilation and delivery as during planning."""
+    return next(_checker_invocations(command), None) is not None
 
 
 def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root: Path | None, *, planned_outputs: set[Path] | None = None) -> str | None:
     """Diagnose a redirected JSON report without inferring evidence from its extension."""
-    if "validate_reference_dois.py" not in command and "\\\n" not in command:
+    planning = planned_outputs is not None
+    redirected = next((stdout for args, stdout in _checker_invocations(command) if "--json" in args and (stdout or planning)), None)
+    if redirected is None:
         return None
+    if not redirected:
+        return (
+            "DOI JSON has no bound stdout destination. Use a single terminal stdout redirect such as "
+            "> /proof-store/references.json and declare that exact path in allowed_artifacts with kind: report."
+        )
     try:
         _command_inputs({"command": command, "working_directory": directory})
         output = _redirected_output(command, directory)
     except ValueError:
         output = None
     if output is None:
-        return _unresolved_output_error(command, planning=planned_outputs is not None)
+        return (
+            "Cannot bind DOI JSON output. Invoke validate_reference_dois.py directly or through Python or uv run. "
+            "Use a single terminal stdout redirect to a literal path declared in allowed_artifacts with kind: report."
+        )
     matching = [kind for path, kind in kinds.items() if _matches_output(path, root, output)]
     if matching == ["report"]:
         if planned_outputs is not None:
@@ -434,25 +523,38 @@ def _doi_output_error(command: str, directory: str, kinds: dict[str, str], root:
     return f"DOI JSON output {output} has {declaration}. Declare this exact path in allowed_artifacts with kind: report."
 
 
-def doi_output_blockers(units: Mapping[str, ValidationRequirement | ValidationUnit], repository_root: Path) -> dict[str, list[str]]:
-    """Bind each report to one writer across the complete set of validation units."""
-    destinations: set[Path] = set()
-    blockers: dict[str, list[str]] = {}
-    for node, unit in units.items():
-        kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
-        blockers[node] = [
-            f"{command}: {error}"
-            for command, directory in zip(unit.commands, unit.working_directories, strict=True)
-            if (error := _doi_output_error(command, directory, kinds, repository_root, planned_outputs=destinations)) is not None
-        ]
-    if not destinations:
-        return blockers
-    writers: dict[Path, list[str]] = {path: [] for path in sorted(destinations)}
+def _report_writers(units: Mapping[str, ValidationRequirement | ValidationUnit], destinations: set[Path]) -> dict[Path | None, list[str]]:
+    """Count writes to each report and retain any whose destination cannot be proven."""
+    writers: dict[Path | None, list[str]] = {path: [] for path in sorted(destinations)}
+    writers[None] = []
     for node, unit in units.items():
         for command, directory in zip(unit.commands, unit.working_directories, strict=True):
             for path in _literal_writes(command, directory):
                 if path in writers:
                     writers[path].append(node)
+    return writers
+
+
+def doi_output_blockers(units: Mapping[str, ValidationRequirement | ValidationUnit], repository_root: Path) -> dict[str, list[str]]:
+    """Bind each report to one writer across the complete set of validation units."""
+    reports: dict[str, set[Path]] = {}
+    blockers: dict[str, list[str]] = {}
+    for node, unit in units.items():
+        kinds = {artifact.path: artifact.kind for artifact in unit.allowed_artifacts}
+        reports[node] = set()
+        blockers[node] = [
+            f"{command}: {error}"
+            for command, directory in zip(unit.commands, unit.working_directories, strict=True)
+            if (error := _doi_output_error(command, directory, kinds, repository_root, planned_outputs=reports[node])) is not None
+        ]
+    destinations = {path for paths in reports.values() for path in paths}
+    if not destinations:
+        return blockers
+    writers = _report_writers(units, destinations)
+    for writer in sorted(set(writers.pop(None))):
+        message = f"Cannot resolve a redirect in {writer}. Use a literal absolute path distinct from every DOI report."
+        for node in {writer} | {owner for owner, paths in reports.items() if paths}:
+            blockers[node].append(message)
     for path, nodes in writers.items():
         if len(nodes) > 1:
             owners = sorted(set(nodes))
@@ -529,7 +631,7 @@ def captured_software_inputs(record: dict[str, Any], capture: dict[str, Any]) ->
 
 def captured_doi_inputs(record: dict[str, Any], capture: dict[str, Any]) -> dict[str, str]:
     """Bind retained bibliography bytes to the validator's immutable source capture."""
-    if not any("validate_reference_dois.py" in execution.get("command", "") for execution in record["executions"]):
+    if not any(invokes_doi_checker(execution.get("command", "")) for execution in record["executions"]):
         return {}
     snapshot = source_snapshot(capture)
     snapshot.verify()
@@ -1237,7 +1339,7 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
     results = []
     digests = {artifact["path"]: artifact["artifact_digest"] for artifact in original["artifacts"]}
     for index, execution in enumerate(original["executions"]):
-        if execution["result"] != "failed" or "validate_reference_dois.py" not in execution["command"]:
+        if execution["result"] != "failed" or not invokes_doi_checker(execution["command"]):
             continue
         result = {"execution_index": index, "exit_code": execution["exit_code"]}
         try:

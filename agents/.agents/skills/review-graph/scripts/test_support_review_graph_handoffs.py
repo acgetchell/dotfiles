@@ -212,6 +212,36 @@ def _commit_fixture(  # noqa: PLR0915 - complete real-Git execution and handoff 
     return request, entries, sources
 
 
+def _handoff_log(template: dict[str, Any], early_log: Path | None, selection: Path | None) -> Path | None:
+    """Plan an inventory log without turning an ordinary validator into an early gate."""
+    requirement = template["validation_requirements"][0]
+    if selection is not None:
+        selection.parent.mkdir()
+    if early_log is not None:
+        template["pre_review_validation_requirement_ids"] = [requirement["requirement_id"]]
+    log = selection or early_log
+    if log is not None:
+        requirement["isolation_root"] = str(log.parent)
+        requirement["allowed_artifacts"] = [{"path": str(log), "kind": "log", "repository_status": "outside-repository"}]
+    return log
+
+
+def _observe_selection(entry: dict[str, Any], capture: dict[str, Any], git: str, log: Path) -> tuple[Path, Path]:
+    """Capture the fixture validator's real Git inventory between its two sealed observations."""
+    dispatch = entry["dispatch"]
+    observations = dispatch["validation_observations"]
+    before, after = (Path(observations[phase]["workspace_path"]) for phase in ("before", "after"))
+    for path in (before, after):
+        if path == after:
+            log.write_bytes(_run_git(git, Path(dispatch["repository_root"]), ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]))
+        snapshot = runtime.capture_workspace_snapshot(dispatch)
+        snapshot["capture_digest"] = runtime.digest_json(capture)
+        if path == after:
+            snapshot["validation_log_archives"] = runtime._snapshot_validation_logs(dispatch, snapshot, path)
+        runtime._publish_workspace_observation(path, json.dumps(snapshot).encode())
+    return before, after
+
+
 def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract controls.
     tmp_path: Path,
     *,
@@ -234,11 +264,8 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
         template["consulted_routers"].append("docs-review-orchestrator")
     if command is not None:
         template["validation_requirements"][0].update(commands=[command], canonical_recipe=None)
-    if early_log is not None:
-        requirement = template["validation_requirements"][0]
-        template["pre_review_validation_requirement_ids"] = [requirement["requirement_id"]]
-        requirement["isolation_root"] = str(early_log.parent)
-        requirement["allowed_artifacts"] = [{"path": str(early_log), "kind": "log", "repository_status": "outside-repository"}]
+    selection = tmp_path / "selection" / "paths.log" if any(item["kind"] == "input-selection" for item in dependencies or ()) else None
+    log = _handoff_log(template, early_log, selection)
     commands = template["validation_requirements"][0]["commands"]
     registry = {
         "schema_version": 1,
@@ -275,20 +302,22 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
     entry = next(item for item in entries["dispatches"] if item["result_contract"] == "compact-validation")
     exit_code = {"passed": 0, "failed": 1}.get(result)
     payload = _execution_payload(entry, result, exit_code, "1s" if exit_code is not None else None)
-    if early_log is not None:
-        payload["executions"][0]["artifact_paths"] = [str(early_log)]
+    if log is not None:
+        payload["executions"][0]["artifact_paths"] = [str(log)]
     if failure_kind is not None:
         payload["failure_kind"] = failure_kind
     if dependencies is not None:
         payload["git_dependencies"] = dependencies
     _fixture_receipts(entry, payload)
-    _publish_worker_bytes(entry, json.dumps(payload).encode())
     before, after = tmp_path / "before.json", tmp_path / "after.json"
     before.write_text(json.dumps(capture))
     after.write_text(json.dumps(capture))
-    workspace = runtime.capture_workspace_snapshot(entry["dispatch"])
-    workspace_path = tmp_path / "workspace.json"
-    workspace_path.write_text(json.dumps(workspace))
+    if selection is not None:
+        workspace_before, workspace_after = _observe_selection(entry, capture, git, selection)
+    else:
+        workspace_before = workspace_after = tmp_path / "workspace.json"
+        workspace_before.write_text(json.dumps(runtime.capture_workspace_snapshot(entry["dispatch"])))
+    _publish_worker_bytes(entry, json.dumps(payload).encode())
     runtime._compile_node_from_files(
         lifecycle,
         Namespace(
@@ -296,8 +325,8 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
             node_id=entry["node_id"],
             before_capture=before,
             after_capture=after,
-            workspace_before=workspace_path,
-            workspace_after=workspace_path,
+            workspace_before=workspace_before,
+            workspace_after=workspace_after,
             payload=None,
             status=None,
             limitation=None,

@@ -66,7 +66,14 @@ from review_graph_coverage import (
     validate_coverage_units,
 )
 from review_graph_discovery import SourceDiscovery, discovery_context
-from review_graph_doi import captured_doi_inputs, captured_software_inputs, delivery_doi_review, doi_output_blockers, inspect_canonical_recheck
+from review_graph_doi import (
+    captured_doi_inputs,
+    captured_software_inputs,
+    delivery_doi_review,
+    doi_output_blockers,
+    inspect_canonical_recheck,
+    invokes_doi_checker,
+)
 from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resolved_records
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
 from review_graph_executor import executor_permissions, remedied_features
@@ -2595,6 +2602,19 @@ def _coverage_inventory_records(unit: ValidationUnit, repository_root: Path, pat
     return records
 
 
+def _regular_log_record(path: Path) -> dict[str, object]:
+    """Bind file identity to the same open file as its bytes. Touching a log cannot establish a new attempt."""
+    with open_regular_file(path, requirement="expected a regular validation log") as stream:
+        info = os.fstat(stream.fileno())
+        digest = _hash_log(stream)
+    return {
+        "digest": digest,
+        "exists": True,
+        "snapshot_mode": "content-sha256-v1",
+        "log_instance": digest_json([info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", None)]),
+    }
+
+
 def capture_workspace_snapshot(dispatch: dict[str, Any]) -> dict[str, Any]:
     """Capture canonical digests for one materialized validation workspace policy."""
     raw_unit = dispatch.get("validation_unit")
@@ -2623,6 +2643,9 @@ def capture_workspace_snapshot(dispatch: dict[str, Any]) -> dict[str, Any]:
             if source.is_symlink() or (source.exists() and not source.is_file()):
                 msg = f"coverage product must be a regular file: {raw_path}"
                 raise ValueError(msg)
+        if artifact and artifact.kind == "log" and source.is_file(follow_symlinks=False):
+            records.append({"path": raw_path, "status": status, **_regular_log_record(source)})
+            continue
         exists, digest, snapshot_mode = _workspace_content_digest(source, declared_cache=declared_cache, log=artifact is not None and artifact.kind == "log")
         records.append({"digest": digest, "exists": exists, "path": raw_path, "snapshot_mode": snapshot_mode, "status": status})
     return {"node_id": unit.node_id, "records": records, "schema_version": 1, "source_state": list(unit.source_state)}
@@ -2851,17 +2874,13 @@ def compile_validation(  # noqa: C901, PLR0915
     if not isinstance(dispatch, dict) or not isinstance(payload, dict):
         msg = "compile-validation input requires dispatch and payload objects"
         raise TypeError(msg)
-    try:
-        parsed_payload = ValidationPayload.from_raw(payload)
-    except (ValueError, TypeError) as error:
-        msg = "compiled validation artifact failed verification: " + str(error)
-        raise ValueError(msg) from error
     raw_unit = dispatch.get("validation_unit")
     if not isinstance(raw_unit, dict):
         msg = "compile-validation dispatch requires validation_unit"
         raise TypeError(msg)
     unit = _validation_unit(raw_unit)
     try:
+        parsed_payload = ValidationPayload.from_raw(payload)
         bind_validation_payload(parsed_payload, unit)
     except (ValueError, TypeError) as error:
         msg = "compiled validation artifact failed verification: " + str(error)
@@ -2917,6 +2936,14 @@ def compile_validation(  # noqa: C901, PLR0915
     if status == "blocked" and not limitations:
         msg = "blocked validation payload requires a limitation"
         raise ValueError(msg)
+    capture = dispatch.get("source_capture")
+    binding = (
+        load_contract_binding(source_snapshot(capture), unit.commands, unit.working_directories)
+        if isinstance(capture, dict) and "repository_state_format" in capture
+        else None
+    )
+    if boundary is None:
+        _verify_ordinary_selection(dispatch, payload, archived_workspace, binding)
     workspace_audit = _validation_workspace_audit(dispatch, unit)
     if boundary is None:
         _audit_ordinary_execution(dispatch, payload, workspace_audit, workspace_digests)
@@ -3028,12 +3055,6 @@ def compile_validation(  # noqa: C901, PLR0915
     if blockers:
         msg = "compiled validation artifact failed verification: " + "; ".join(blockers)
         raise ValueError(msg)
-    capture = dispatch.get("source_capture")
-    binding = (
-        load_contract_binding(source_snapshot(capture), unit.commands, unit.working_directories)
-        if isinstance(capture, dict) and "repository_state_format" in capture
-        else None
-    )
     normalized = _validation_normalized_record(payload, evidence, capture, contract_binding=binding)
     if boundary_digest is not None:
         normalized["validation_boundary_digest"] = boundary_digest
@@ -4488,7 +4509,8 @@ def _worker_prompt(contract: str, dispatch: dict[str, Any]) -> str:
         "Correct metadata binding errors without rerunning commands; repository-owned contracts remain authoritative."
         " For worktree enumeration, declare kind=input-selection, the exact command, and "
         "selection_algorithm=git-ls-files-cached-others-exclude-standard-v1 only after confirming this selection algorithm; "
-        "the runtime binds captured membership. Declare staged-blob, HEAD and history inputs separately."
+        "record the actual NUL-delimited paths consumed in a fresh, separate declared log per command, even if both captures match. "
+        "Use kind=index when the recipe cannot prove its selection. Declare staged-blob, HEAD and history inputs separately."
         if contract == "compact-validation"
         else ""
     )
@@ -7299,7 +7321,24 @@ def _selection_log_matches(archive: dict[str, str], expected: set[bytes]) -> boo
     return set(data.split(b"\0")[:-1]) == expected
 
 
-def _observed_validation_selection(payload: dict[str, Any], archives: list[dict[str, str]], before: ReviewSourceSnapshot, workspace: dict[str, Any]) -> bool:
+def _replaced_retry_logs(dispatch: dict[str, Any], after: dict[str, Any]) -> set[str]:
+    """A reserved retry may atomically replace its inventory without changing its bytes."""
+    if not dispatch.get("execution_recovery", {}).get("reserved_workspace_digest"):
+        return set()
+    _verify_retry_start(dispatch, dispatch["workspace_before"])
+    previous = {item["path"]: item["log_instance"] for item in dispatch["workspace_before"] if "log_instance" in item}
+    return {
+        item["path"]
+        for item in _records(after, "records")
+        if "log_instance" in item
+        and item["path"] in previous
+        and parse_sha256_digest(item["log_instance"], "new log identity") != parse_sha256_digest(previous[item["path"]], "previous log identity")
+    }
+
+
+def _observed_validation_selection(
+    payload: dict[str, Any], archives: list[dict[str, str]], before: ReviewSourceSnapshot, dispatch: dict[str, Any], after: dict[str, Any]
+) -> bool:
     """Require each selecting execution to supply its own fresh, archived enumeration."""
     commands = {item.get("command") for item in payload.get("git_dependencies", []) if item["kind"] == "input-selection"}
     if not commands:
@@ -7307,7 +7346,8 @@ def _observed_validation_selection(payload: dict[str, Any], archives: list[dict[
     root = Path(before.repository_root)
     expected = {os.fsencode(name) for name in before.repository_selection_paths}
     logs = {item["original_path"]: item for item in archives}
-    previous = _workspace_snapshot(workspace, "records")
+    previous = _workspace_snapshot(dispatch, "workspace_before")
+    replaced = _replaced_retry_logs(dispatch, after)
     executions = [row for row in payload["executions"] if row["command"] in commands]
     counts = Counter(name for row in payload["executions"] for name in row.get("artifact_paths", []))
     return len(executions) == len(commands) and all(
@@ -7315,7 +7355,7 @@ def _observed_validation_selection(payload: dict[str, Any], archives: list[dict[
             counts[name] == 1
             and (archive := logs.get(str(root / name))) is not None
             and name in previous
-            and previous[name].digest != archive["digest"]
+            and (previous[name].digest != archive["digest"] or name in replaced)
             and _selection_log_matches(archive, expected)
             for name in row.get("artifact_paths", [])
         )
@@ -7323,17 +7363,37 @@ def _observed_validation_selection(payload: dict[str, Any], archives: list[dict[
     )
 
 
-def _verify_restored_selection(dispatch: dict[str, Any], payload: dict[str, Any], workspace: dict[str, Any]) -> None:
+def _verify_ordinary_selection(
+    dispatch: dict[str, Any], payload: dict[str, Any], workspace: dict[str, Any] | None, binding: ContractBinding | None = None
+) -> None:
     """Matching endpoint captures cannot prove what a command enumerated during staging."""
-    if payload["status"] != "passed" or not any(item["kind"] == "input-selection" for item in payload.get("git_dependencies", [])):
+    if payload["status"] != "passed":
+        return
+    dependencies = {item["kind"] for item in payload.get("git_dependencies", [])}
+    if (
+        workspace is not None
+        and "next_action" in workspace
+        and ("git_dependencies" not in payload or dependencies - {"input-selection"} or (binding and binding.contract.git_inputs) or payload.get("native_ci"))
+    ):
+        msg = "staging interrupted a Git-dependent validation. Its input selection is unproven. Retain the logs, recapture and revalidate"
+        raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)
+    if "input-selection" not in dependencies:
         return
     # Ordinary compilation requires equal before and after fingerprints,
     # including the captured selection. Use the same proof as recovery.
+    if workspace is None:
+        msg = (
+            "input selection requires sealed workspace observations. Direct compile-validation cannot verify them. "
+            "Use compile-node with the persisted payload, both captures and --workspace-before and --workspace-after. "
+            "Preserve the existing logs and timing receipts."
+        )
+        raise EvaluationBoundaryError(RejectionKind.MISSING_EVIDENCE, msg)
     expected = source_snapshot(dispatch["source_capture"])
     archives = list(_records(workspace, "validation_log_archives"))
-    if not _observed_validation_selection(payload, archives, expected, {"records": dispatch["workspace_before"]}):
-        msg = "input selection is unproven after staging. Retain the archived logs, recapture the source and revalidate"
-        raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)
+    if _observed_validation_selection(payload, archives, expected, dispatch, workspace):
+        return
+    msg = "input selection is unproven. Retain the archived logs, recapture the source and revalidate"
+    raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)
 
 
 def _recovered_validation_entry(original: dict[str, Any]) -> dict[str, Any]:
@@ -7384,7 +7444,7 @@ def _recover_staged_validation(
         msg = "coordinator denial must match the blocked worker's exact diagnostic"
         raise EvaluationBoundaryError(RejectionKind.MISSING_EVIDENCE, msg)
     timing = completed_timing(dispatch, payload["executions"], blocked=payload["status"] == "blocked", prelaunch_denial=denial)
-    if _observed_validation_selection(payload, archives, transition.before, workspaces["before"]):
+    if _observed_validation_selection(payload, archives, transition.before, dispatch, workspaces["after"]):
         timing["selection_verified"] = True
     if timing.get("launch_blocked") and dispatch["workspace_before"] != dispatch["workspace_after"]:
         msg = "a blocked launch requires an unchanged validation workspace"
@@ -11080,7 +11140,7 @@ def _delivery_validation_blockers(
         and snapshot is not None
         and item.record.source_inputs == snapshot
         and local[item.record.node_id]["status"] in {"passed", "failed"}
-        and any("validate_reference_dois.py" in execution.command for execution in item.record.executions)
+        and any(invokes_doi_checker(execution.command) for execution in item.record.executions)
     }
     blockers: list[str] = []
     resolutions = _delivery_doi_resolutions(document.get("scholarly_doi_resolutions"), records, blockers)
@@ -11500,7 +11560,12 @@ def _argument_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     independent_parser.add_argument("--input", type=Path, required=True)
     independent_parser.add_argument("--artifact", type=Path, required=True)
     independent_parser.add_argument("--metadata", type=Path, required=True)
-    validation_parser = _runtime_subparser(subparsers, "compile-validation", "compile a compact validation payload")
+    validation_parser = _runtime_subparser(
+        subparsers,
+        "compile-validation",
+        "compile a compact validation payload",
+        contract_text="For input-selection, plan a log per command before execution and use compile-node with both sealed workspace observations.",
+    )
     validation_parser.add_argument("--input", type=Path, required=True)
     validation_parser.add_argument("--artifact", type=Path, required=True)
     validation_parser.add_argument("--metadata", type=Path, required=True)
@@ -12168,8 +12233,6 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
     if contract in {"compact-review", "compact-validation"}:
         payload = parse_json_object(payload_bytes)
         require_schema(payload, _review_payload_schema(dispatch) if contract == "compact-review" else VALIDATION_PAYLOAD_SCHEMA)
-        if archived_workspace is not None and "next_action" in archived_workspace:
-            _verify_restored_selection(dispatch, payload, archived_workspace)
         if dispatch.get("mode") == "synthesis":
             events, _lifecycle, _head = _journal_snapshot(journal, plan, source_state)
             entries = _dispatches_by_node(read_json_object(args.dispatches), plan=plan, source_state=source_state)
