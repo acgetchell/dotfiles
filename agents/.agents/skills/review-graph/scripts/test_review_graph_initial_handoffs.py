@@ -509,6 +509,20 @@ def test_launch_failure_allows_only_independent_work_to_continue(tmp_path: Path,
             completed_timing(dispatch, rows)
 
 
+@pytest.mark.parametrize("result", ["failed", "blocked"])
+def test_stop_on_failure_rejects_a_later_launch_attempt(tmp_path: Path, result: str) -> None:
+    dispatch, _, first, second = _two_launch_fixture(tmp_path)
+    rows = [
+        {"command": first["command"], "working_directory": str(tmp_path), "result": result, "exit_code": 1, "elapsed": "1s"},
+        {"command": second["command"], "working_directory": str(tmp_path), "result": "not-run", "exit_code": None, "elapsed": None},
+    ]
+    _fixture_receipts({"dispatch": dispatch}, {"executions": rows})
+    with pytest.raises(ValueError, match="unsuccessful command"):
+        completed_timing(dispatch, rows, blocked=True)
+    Path(second["receipt_path"]).unlink()
+    assert [item["path"] for item in completed_timing(dispatch, rows, blocked=True)["receipts"]] == [first["receipt_path"]]
+
+
 def test_timing_preserves_exact_receipt_seconds(tmp_path: Path) -> None:
     dispatch, shell, first, _ = _two_launch_fixture(tmp_path)
     row = {"command": first["command"], "working_directory": str(tmp_path), "result": "passed", "exit_code": 0, "elapsed": "1000ms"}

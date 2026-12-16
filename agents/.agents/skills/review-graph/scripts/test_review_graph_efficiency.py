@@ -191,6 +191,7 @@ _DOI_CHECK = "uv run --locked python -B /audit/validate_reference_dois.py REFERE
         (f"< /dev/null {_DOI_CHECK} --json > result.json", True),
         (f"0<&3 {_DOI_CHECK} --json", True),
         (f"exec {_DOI_CHECK} --json > result.json", True),
+        (f"MODE=check command -p -- {_DOI_CHECK} --json", True),
         (f"if true; then {_DOI_CHECK} --json; fi", True),
         (f"if false; then true; else {_DOI_CHECK} --json > report.json; fi", True),
         (f"if true; then echo {_DOI_CHECK} --json; fi", False),
@@ -245,16 +246,26 @@ def test_doi_reports_cannot_share_a_destination_across_commands(tmp_path: Path, 
     preflight("cat <<'DOC'\n" + continued, collision=False)
     change = f"cd '../{root.name}' && echo done"
     preflight(f"{change} > summary.txt", collision=False)
+    nested = tmp_path / "elsewhere" / "child"
+    nested.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(nested, target_is_directory=True)
+    preflight(f"cd './link/../../{root.name}' && echo done > references.json", collision=True)
     preflight(f"cd '{root}' && echo done > summary.txt", collision=False)
     preflight(f"cd '{root}' && echo done > references.json", collision=True)
     preflight("cd ./reports && echo done > summary.txt", collision=False)
     preflight(f"cd reports && echo done > '{paths[1]}'", collision=False)
+    preflight("command -v cd && echo done > summary.txt", collision=False)
+    preflight(f"builtin cd '{root}' && echo done > '{paths[1]}'", collision=False)
     preflight(f"(cd '../{root.name}' && true) && echo done > references.json", collision=False)
     for other in (duplicate, write, f"true 2>>'{paths[0]}'", f"({write})", f"{change} > references.json"):
         with subtests.test(command=other):
             preflight(other, collision=True)
 
     for uncertain in (
+        f"command cd '{root}' && echo done > references.json",
+        f"builtin cd '{root}' && echo done > references.json",
+        "command -p -- builtin pushd ./reports && echo done > references.json",
+        "builtin -- popd && echo done > references.json",
         "CDPATH=/proof; cd reports && echo done > references.json",
         "CDPATH=/proof cd reports && echo done > references.json",
         "! cd ./reports || echo done > references.json",

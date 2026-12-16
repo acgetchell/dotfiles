@@ -55,7 +55,7 @@ will use `compile-node` with both sealed workspace observations. Direct
 available, use them with the persisted payload and both captures.
 
 The index can change and return to its original state between observations.
-To claim a passing input-selection result, each selecting command
+For a passed or failed input-selection result, each selecting command
 must record the NUL-delimited paths it actually consumed in a separate, fresh
 regular log listed in its `artifact_paths`. The archived list must match both
 captures. A missing, shared, unchanged or mismatched log requires revalidation.

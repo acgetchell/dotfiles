@@ -7367,9 +7367,10 @@ def _verify_ordinary_selection(
     dispatch: dict[str, Any], payload: dict[str, Any], workspace: dict[str, Any] | None, binding: ContractBinding | None = None
 ) -> None:
     """Matching endpoint captures cannot prove what a command enumerated during staging."""
-    if payload["status"] != "passed":
-        return
     dependencies = {item["kind"] for item in payload.get("git_dependencies", [])}
+    # Failed selectors need proof for reuse. Other failures remain available for recovery.
+    if payload["status"] != "passed" and not (payload["status"] == "failed" and "input-selection" in dependencies):
+        return
     if (
         workspace is not None
         and "next_action" in workspace
@@ -7572,7 +7573,7 @@ def _metadata_publication(document: dict[str, Any], transition: MetadataTransiti
 def _check_metadata_index(transition: MetadataTransition) -> None:
     """Detect further staging before publishing a continuation or admitting work from it."""
     if (
-        isinstance(transition, ExternalMetadataTransition)
+        isinstance(transition, (ExternalMetadataTransition, AuthorizedGitContextTransition))
         and live_index_fingerprint(Path(transition.after.repository_root)) != transition.after.index_fingerprint
     ):
         msg = "index changed during metadata reconciliation. Retain the evidence and recapture before resuming in a fresh artifact store"
@@ -9214,6 +9215,8 @@ def append_journal_event(path: Path, document: dict[str, Any], request: JournalE
         event, existing_size = _prepare_journal_event(path, plan=plan, source_state=source_state, request=request, content=content, admission=document)
         if in_flight:
             _verify_ready_probes(document, plan, None, [request.node_id])
+            if transitions := _records(document, "external_metadata_transitions"):
+                _check_metadata_index(metadata_transition(transitions[-1]))
         with path.open("ab") as journal_stream:
             _persist_journal_event(journal_stream, path, event, existing_size=existing_size)
         return event

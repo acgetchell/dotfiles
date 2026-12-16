@@ -244,14 +244,13 @@ def verify_timing_receipts(dispatch: dict[str, Any], executions: list[dict[str, 
             # A not-run row can describe a failed spawn, never a started process.
             execution = None
         if stopped:
-            msg = "a blocked launch cannot discard a gap or an earlier launch failure in the timing receipts"
+            msg = "timing receipts cannot continue after a gap, an earlier launch failure or an unsuccessful command"
             raise ValueError(msg)
         raw = _timing_bytes(path)
         _verify_attempt(raw, [*expected["policy"]["shell_argv"], launch["command"]], launch["working_directory"], execution, blocked=blocked)
         receipts.append({"path": launch["receipt_path"], "digest": digest_bytes(raw), "jsonl": raw.decode("utf-8")})
-        # A verified spawn failure occupies its dispatch position. Only an
-        # independent command may follow it. A missing receipt always stops.
-        stopped = execution is None and not independent
+        # Only independent work can follow a failed spawn or an unsuccessful command.
+        stopped = not independent and (execution is None or execution["result"] != "passed")
         command_started |= execution is not None
     return expected, receipts, command_started
 

@@ -3,6 +3,7 @@
 import base64
 import getopt
 import html
+import os
 import re
 import runpy
 import shlex
@@ -406,10 +407,10 @@ def _command_segments(command: str) -> Iterator[tuple[list[str], list[tuple[str,
 
 def _after_directory_change(directory: Path | None, words: list[str]) -> Path | None:
     """Trust a literal cd target only on its success path. Never evaluate shell expansions."""
-    # Look through negation and assignments to detect changes, but only resolve a plain cd.
-    executable = next((word for word in words if word != "!" and not re.match(r"[A-Za-z_]\w*=", word)), None)
-    if executable is None or shlex.split(executable)[0] not in {"cd", "pushd", "popd"}:
+    executable = _diagnostic_executable(words)
+    if not executable or executable[0] not in {"cd", "pushd", "popd"}:
         return directory
+    # Parse the original words so only a plain cd can establish a known directory.
     try:
         command, *args = literal_command_words(" ".join(words))
     except ValueError:
@@ -419,12 +420,13 @@ def _after_directory_change(directory: Path | None, words: list[str]) -> Path | 
     if command != "cd" or len(args) != 1 or not args[0] or args[0].startswith("-"):
         return None
     target = Path(args[0])
-    if target.is_absolute():
-        return target
-    # Only an explicit "." or ".." bypasses CDPATH for relative operands. Path drops "./".
-    if args[0].partition("/")[0] not in {".", ".."}:
-        return None
-    return directory / target if directory is not None else None
+    if not target.is_absolute():
+        # Only an explicit "." or ".." bypasses CDPATH for relative operands. Path drops "./".
+        if directory is None or args[0].partition("/")[0] not in {".", ".."}:
+            return None
+        target = directory / target
+    # Logical cd collapses ".." before the filesystem follows symlinks in a redirect.
+    return Path(os.path.normpath(target))
 
 
 def _redirect_directories(command: str, directory: str) -> Iterator[tuple[Path | None, list[tuple[str, str]]]]:
@@ -468,17 +470,15 @@ def _literal_writes(command: str, directory: str) -> Iterator[Path | None]:
 
 def _diagnostic_executable(words: list[str]) -> list[str]:
     """Look through shell builtins for diagnostics without accepting wrapped commands as evidence."""
+    words = [shlex.split(word)[0] for word in words]
+    options = {"exec": "a:cl", "command": "p", "builtin": ""}
     while words:
-        if words[0] == "exec":
+        if words[0] in options:
             try:
-                _, words = getopt.getopt(words[1:], "a:cl")
+                _, words = getopt.getopt(words[1:], options[words[0]])
             except getopt.GetoptError:
                 return []
-        elif words[0] == "command":
-            words = words[2:] if words[1:2] == ["-p"] else words[1:]
-            if words[:1] == ["--"]:
-                words = words[1:]
-        elif words[0] == "!":
+        elif words[0] == "!" or re.match(r"[A-Za-z_]\w*=", words[0]):
             words = words[1:]
         else:
             break
@@ -488,7 +488,7 @@ def _diagnostic_executable(words: list[str]) -> list[str]:
 def _checker_invocations(command: str) -> Iterator[tuple[list[str], bool]]:
     """Yield decoded checker arguments and whether that command redirects stdout, never an evidence path."""
     for words, redirects, _ in _command_segments(command):
-        checker = _invoked_checker(_diagnostic_executable([shlex.split(word)[0] for word in words]))
+        checker = _invoked_checker(_diagnostic_executable(words))
         if checker is not None:
             yield checker[0], any(operator.startswith((">", "1>", "&>")) for operator, _ in redirects)
 

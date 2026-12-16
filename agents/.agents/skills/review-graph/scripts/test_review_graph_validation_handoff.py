@@ -217,19 +217,39 @@ def test_git_dependency_diagnostics_explain_metadata_only_correction(defect: str
     assert len(ValidationPayload.from_raw(payload).executions) == 1
 
 
-def _selection_handoff(tmp_path: Path, *, contract: bool = True, worktree: bool = False) -> tuple[dict[str, Any], dict[str, Any], str, Path, dict[str, Any]]:
+def _selection_handoff(
+    tmp_path: Path, *, contract: bool = True, worktree: bool = False, result: str = "passed"
+) -> tuple[dict[str, Any], dict[str, Any], str, Path, dict[str, Any]]:
     command = "just check-fast"
     dependency = {"kind": "input-selection", "command": command, "selection_algorithm": WORKTREE_SELECTION_ALGORITHM, "reason": "Worktree enumeration"}
-    _, entry, capture, git, repository, metadata = _handoff(tmp_path, dependencies=[dependency], command=command, contract=contract, worktree=worktree)
+    _, entry, capture, git, repository, metadata = _handoff(
+        tmp_path,
+        dependencies=[dependency],
+        command=command,
+        contract=contract,
+        worktree=worktree,
+        result=result,
+        failure_kind="source" if result == "failed" else None,
+    )
     return entry, capture, git, repository, metadata
 
 
-def test_direct_selection_compilation_requests_the_existing_observations(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    entry, *_ = _selection_handoff(tmp_path)
+@pytest.mark.parametrize("result", ["passed", "failed"])
+def test_direct_selection_compilation_requests_the_existing_observations(tmp_path: Path, capsys: pytest.CaptureFixture[str], result: str) -> None:
+    entry, capture, *_ = _selection_handoff(tmp_path, result=result)
+    record = _verified(entry)
+    assert record.record.status.value == result
+    assert not _applicability(record, capture)
     dispatch = entry["dispatch"]
     payload = Path(entry["worker_payload_path"]).read_bytes()
     direct = tmp_path / "direct.json"
     observed = {**dispatch, "before_state": dispatch["source_state"], "after_state": dispatch["source_state"]}
+    if result == "failed":
+        # Matching endpoints alone cannot prove which paths the failing command saw.
+        observed["source_capture"] = capture
+        for phase in ("before", "after"):
+            path = Path(dispatch["validation_observations"][phase]["workspace_path"])
+            observed[f"workspace_{phase}"] = json.loads(path.read_bytes())["records"]
     direct.write_text(json.dumps({"dispatch": observed, "payload": json.loads(payload)}))
     artifact, metadata = tmp_path / "direct.md", tmp_path / "direct-metadata.json"
     assert runtime.main(["compile-validation", "--input", str(direct), "--artifact", str(artifact), "--metadata", str(metadata)]) == 2
@@ -367,6 +387,13 @@ def test_standard_source_only_record_survives_metadata_handoff_without_rerunning
         dispatch_set=json.loads(Path(result["dispatches_path"]).read_bytes()),
     )
     assert entry["node_id"] not in {item["node_id"] for item in ready["ready_dispatches"]}
+    if change == "stage":
+        journal = Path(result["journal_path"])
+        before = journal.read_bytes()
+        _run_test_git(git, "-C", str(repository), "add", "tool.py")
+        with pytest.raises(ValueError, match="index changed"):
+            runtime.append_journal_event(journal, result["lifecycle_input"], runtime.JournalEventRequest(ready["ready_node_ids"][0], "in-flight"))
+        assert journal.read_bytes() == before
 
 
 def test_return_to_original_index_rechecks_preserved_early_pass(tmp_path: Path) -> None:
@@ -517,10 +544,14 @@ def test_invalid_validation_is_rejected_before_payload_publication(tmp_path: Pat
     else:
         payload["executions"][0][invalid] = "none" if invalid == "executor" else "incorrect"
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-    before = {path: path.read_bytes() for path in Path(entry["worker_payload_path"]).parent.iterdir() if path.is_file()}
+
+    def payload_files() -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in Path(entry["worker_payload_path"]).parent.iterdir() if path.is_file()}
+
+    before = payload_files()
     with pytest.raises(ValueError, match=diagnostic):
         runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
-    assert {path: path.read_bytes() for path in before} == before
+    assert payload_files() == before
     for key in ("worker_payload_path", "metadata_path", "artifact_path"):
         assert not Path(entry[key]).exists()
 
