@@ -417,3 +417,48 @@ def test_setup_failure_preserves_new_output_and_original_diagnostic(tmp_path: Pa
     with pytest.raises(PermissionError, match="setup denied"):
         fail_setup()
     assert output.read_bytes() == b"concurrent output"
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Graph write isolation runs on Linux and macOS")
+def test_interruption_during_handoff_reaps_the_confined_child(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
+    launch = run_timed.Launch((sys.executable, "-c", "import time; time.sleep(30)"), str(timing.root), ())
+    children: list[subprocess.Popen[bytes]] = []
+    spawn = run_timed._spawn
+
+    def interrupt(spec: run_timed.Launch, resources: ExitStack) -> None:
+        children.append(spawn(spec, resources))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_timed, "_spawn", interrupt)
+    try:
+        with timing.receipt.open("x", encoding="utf-8") as stream:
+            assert run_timed.execute(launch, stream) == 130
+        assert children[0].returncode is not None
+        assert timing.events()[-1]["status"] == "interrupted"
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def test_cleanup_failure_preserves_completed_status(timing: TimingRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    spawn = run_timed._spawn
+
+    def cleanup() -> None:
+        msg = "scratch cleanup denied"
+        raise PermissionError(msg)
+
+    def registered(spec: run_timed.Launch, resources: ExitStack) -> subprocess.Popen[bytes]:
+        resources.callback(cleanup)
+        return spawn(spec, resources)
+
+    monkeypatch.setattr(run_timed, "_spawn", registered)
+    assert run_timed.main(timing.launch("raise SystemExit(23)")[2:]) == 23
+    started, finished = timing.events()
+    assert started["event"] == "attempt-started"
+    assert finished["status"] == "completed"
+    assert finished["exit_code"] == 23
+    diagnostics = capsys.readouterr().err
+    assert "scratch cleanup denied" in diagnostics
+    assert "receipt unavailable" not in diagnostics

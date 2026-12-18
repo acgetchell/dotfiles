@@ -11468,6 +11468,8 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
         raise ValueError(msg)
     else:
         _verify_launch_recovery(bound_source, metadata, entries[node_id]["dispatch"], document.get("prelaunch_denial"))
+    if unit.doi_plan is not None:
+        require_fresh_doi_report(Path(unit.doi_plan.request.report))
     recovery = {key: document[key] for key in ("node_id", "failure_kind", "checks_started", "reason", "remedy", "environment", "permission_change")}
     if "prelaunch_denial" in document:
         recovery["prelaunch_denial"] = document["prelaunch_denial"]

@@ -181,6 +181,27 @@ def _planned_report(root: Path, report: Path) -> dict[str, Any]:
     return runtime.DoiPlan.build(request, ParsedBibliography.read(request.inputs)).to_document()
 
 
+def test_doi_report_declaration_cannot_be_a_link_to_a_fresh_destination(tmp_path: Path) -> None:
+    root, proof = tmp_path / "repo", tmp_path / "proof"
+    root.mkdir()
+    proof.mkdir()
+    report = proof / "references.json"
+    alias = proof / "alias.json"
+    alias.symlink_to(report)
+    unit = runtime._graph_plan(_preflight_request(root)["plan"]).coalesced_validation_units[0]
+    check = replace(
+        unit,
+        commands=(),
+        doi_plan=runtime.DoiPlan.from_document(_planned_report(root, report)),
+        canonical_recipe=None,
+        allowed_artifacts=(ValidationArtifact(str(alias), "report", "outside-repository", "isolated-output-directory"),),
+        isolation_root=str(proof),
+    )
+    errors = runtime.plan_validation_outputs({"check": check}, root, fresh={"check"}).blockers["check"]
+    assert any("kind: report" in problem for problem in errors)
+    assert not report.exists()
+
+
 @pytest.mark.parametrize("destination", ["references.json", "readme.json"])
 def test_doi_report_ownership_follows_declared_outputs(tmp_path: Path, destination: str) -> None:
     root = tmp_path.parent / f"{tmp_path.name}-isolated"

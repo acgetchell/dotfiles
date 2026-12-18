@@ -453,11 +453,11 @@ def _observe_public_job(entry: dict[str, Any], phase: str) -> dict[str, Any]:
     return observation
 
 
-@pytest.mark.parametrize("outcome", ["denied", "pass", "source", "inconclusive", "misclassified"])
+@pytest.mark.parametrize("outcome", ["denied", "occupied", "pass", "source", "inconclusive", "misclassified"])
 def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     import doi_pipeline  # noqa: PLC0415
 
-    permission_denied = outcome == "denied"
+    permission_denied = outcome in {"denied", "occupied"}
     lifecycle, args, entry = _public_doi_job(tmp_path)
     dispatch = entry["dispatch"]
     node = entry["node_id"]
@@ -533,12 +533,24 @@ def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch:
                 "diagnostic": finished["failure"]["diagnostic"],
             },
         }
-        recovered = runtime.recover_validation_execution(request, args)
-        assert Path(recovered["dispatches_path"]).is_file()
-        assert next((tmp_path / "retry").glob("execution-history-*/failure.jsonl")).read_bytes() == receipt
-        assert not report.exists()
+        if outcome == "occupied":
+            _assert_occupied_report_blocks_recovery(request, args, report)
+        else:
+            recovered = runtime.recover_validation_execution(request, args)
+            assert Path(recovered["dispatches_path"]).is_file()
+            assert next((tmp_path / "retry").glob("execution-history-*/failure.jsonl")).read_bytes() == receipt
+            assert not report.exists()
     else:
         _assert_doi_staging(lifecycle, entry, report, outcome)
+
+
+def _assert_occupied_report_blocks_recovery(request: dict[str, Any], args: Namespace, report: Path) -> None:
+    """A permission change cannot authorize reuse of a report slot that now holds evidence."""
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_bytes(b"retained")
+    with pytest.raises(ValueError, match="already exists"):
+        runtime.recover_validation_execution(request, args)
+    assert report.read_bytes() == b"retained"
 
 
 def _assert_doi_staging(lifecycle: dict[str, Any], entry: dict[str, Any], report: Path, outcome: str) -> None:

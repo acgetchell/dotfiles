@@ -290,7 +290,7 @@ def _verify_captured_input(content: bytes, path: Path, capture: ReviewSourceSnap
 def _matches_output(path: str, root: Path | None, output: str) -> bool:
     """Compare filesystem destinations without changing the keys of accepted evidence."""
     location = _artifact_location(path, root)
-    return location is not None and location.resolve() == Path(output)
+    return location is not None and not location.is_symlink() and location.resolve() == Path(output)
 
 
 def report_path_key(path: Path) -> str:

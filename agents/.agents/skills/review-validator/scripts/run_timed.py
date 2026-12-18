@@ -141,9 +141,10 @@ def _record(stream: TextIO, event: dict[str, object]) -> None:
 
 def _stop(process: subprocess.Popen[bytes]) -> int:
     """Terminate a running child, escalate to a kill after five seconds, and reap its exit status."""
-    if process.poll() is None:
-        with contextlib.suppress(ProcessLookupError):
-            process.terminate()
+    if (code := process.poll()) is not None:
+        return code
+    with contextlib.suppress(ProcessLookupError):
+        process.terminate()
     try:
         return process.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -191,15 +192,14 @@ def _spawn(launch: Launch, resources: contextlib.ExitStack) -> subprocess.Popen[
     grants = {**dict(launch.write_paths), scratch: "directory"}
     from confine_writes import prepare_outputs  # noqa: PLC0415 - standalone launches do not use platform isolation.
 
-    with contextlib.ExitStack() as rollback, contextlib.ExitStack() as placeholders:
-        prepare_outputs(grants, rollback, placeholders)
-        child = _start_confined(launch, grants, environment)
-        resources.enter_context(placeholders.pop_all())
-        rollback.pop_all()
-        return child
+    rollback = resources.enter_context(contextlib.ExitStack())
+    prepare_outputs(grants, rollback, resources)
+    child = _start_confined(launch, grants, environment, resources)
+    rollback.pop_all()
+    return child
 
 
-def _start_confined(launch: Launch, grants: dict[str, str], environment: dict[str, str]) -> subprocess.Popen[bytes]:
+def _start_confined(launch: Launch, grants: dict[str, str], environment: dict[str, str], resources: contextlib.ExitStack) -> subprocess.Popen[bytes]:
     """Commit prepared outputs only after the helper reports a successful exec."""
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd, "rb") as reader:
@@ -207,11 +207,9 @@ def _start_confined(launch: Launch, grants: dict[str, str], environment: dict[st
             helper = Path(__file__).with_name("confine_writes.py")
             args = (sys.executable, "-I", "-S", "-B", str(helper), str(write_fd), json.dumps(grants), *launch.argv)
             child = subprocess.Popen(args, cwd=launch.working_directory, env=environment, pass_fds=(write_fd,))  # noqa: S603 -- trusted helper and approved arguments
-        try:
-            result = reader.read()
-        except BaseException:
-            _stop(child)
-            raise
+            # Reap before removing outputs or scratch, including during the handoff to wait().
+            resources.callback(_stop, child)
+        result = reader.read()
     if result != b"ready":
         child.wait()
         number = result.removeprefix(b"ready")
@@ -221,7 +219,8 @@ def _start_confined(launch: Launch, grants: dict[str, str], environment: dict[st
 
 def _run(launch: Launch) -> _LaunchFailed | _Completed | _Interrupted:
     """Return one terminal outcome with only the evidence this path can produce."""
-    with contextlib.ExitStack() as resources:
+    resources = contextlib.ExitStack()
+    try:
         try:
             process = _spawn(launch, resources)
         except KeyboardInterrupt:
@@ -238,6 +237,11 @@ def _run(launch: Launch) -> _LaunchFailed | _Completed | _Interrupted:
                 process.kill()
                 code = process.wait()
             return _Interrupted(code)
+    finally:
+        try:
+            resources.close()
+        except OSError as error:
+            print(f"run_timed: validator cleanup failed: {error}", file=sys.stderr)
 
 
 def _run_doi(launch: DoiLaunch) -> _Completed | _Interrupted:
