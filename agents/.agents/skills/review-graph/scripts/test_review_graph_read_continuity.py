@@ -316,7 +316,7 @@ def test_invalid_redirect_with_a_peer_read_allows_clean_replacement(tmp_path: Pa
     if ledger == "publication_inputs":
         payload[ledger] = [{"operation": "review", "path": other["metadata_path"]}]
     else:
-        payload[ledger] = [*payload[ledger], f"cat {other['metadata_path']}" if ledger == "commands_executed" else other["metadata_path"]]
+        payload[ledger] = [*payload[ledger], shlex.join(["cat", other["metadata_path"]]) if ledger == "commands_executed" else other["metadata_path"]]
     payload.setdefault("publication_inputs", []).append({"operation": "publish", "path": str(path)})
     path.write_bytes(json.dumps({**payload, "unknown_field": True}).encode())
     with pytest.raises(runtime.IsolationPublicationError) as failure:
@@ -470,7 +470,7 @@ def test_redirected_replacement_has_its_own_correction_history(tmp_path: Path) -
     before = original.read_bytes()
     contaminated = tmp_path / "contaminated.json"
     commands = payload["commands_executed"]
-    commands.append(f"cat {peer['metadata_path']}")
+    commands.append(shlex.join(["cat", peer["metadata_path"]]))
     payload["publication_inputs"].append({"operation": "publish", "path": str(contaminated)})
     contaminated.write_bytes(json.dumps(payload).encode())
     with pytest.raises(runtime.IsolationPublicationError) as failure:

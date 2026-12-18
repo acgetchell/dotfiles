@@ -658,7 +658,7 @@ def test_fresh_audit_rejection_retains_attempt_and_only_replaces_failed_node(tmp
     originals = {entry["worker_input_path"]: Path(entry["worker_input_path"]).read_bytes() for entry in entries["dispatches"]}
     contract = json.loads(Path(audit["worker_payload_contract_path"]).read_bytes())
     payload = _compact_audit_payload(audit)
-    payload[ledger] = [*payload[ledger], f"cat {other['metadata_path']}" if ledger == "commands_executed" else other["metadata_path"]]
+    payload[ledger] = [*payload[ledger], shlex.join(["cat", other["metadata_path"]]) if ledger == "commands_executed" else other["metadata_path"]]
     content = json.dumps(payload).encode()
     for _retry in range(2):
         with pytest.raises(IsolationPublicationError) as failure:
@@ -684,7 +684,7 @@ def test_second_isolation_failure_exhausts_only_this_node(tmp_path: Path, monkey
 
     def reject(field: str) -> bool:
         with pytest.raises(IsolationPublicationError) as failure:
-            runtime.publish_worker_payload_bytes(contract, json.dumps(_compact_audit_payload(audit, commands=(f"cat {other[field]}",))).encode())
+            runtime.publish_worker_payload_bytes(contract, json.dumps(_compact_audit_payload(audit, commands=(shlex.join(["cat", other[field]]),))).encode())
         allowed = failure.value.receipt["replacement_allowed"]
         assert isinstance(allowed, bool)
         return allowed
@@ -704,7 +704,9 @@ def test_second_isolation_failure_exhausts_only_this_node(tmp_path: Path, monkey
         runtime.persist_worker_payload_bytes(contract, clean, approval_identity=approval)
     # Replaying the first rejected bytes is idempotent and does not restore budget.
     with pytest.raises(IsolationPublicationError) as failure:
-        runtime.publish_worker_payload_bytes(contract, json.dumps(_compact_audit_payload(audit, commands=(f"cat {other['metadata_path']}",))).encode())
+        runtime.publish_worker_payload_bytes(
+            contract, json.dumps(_compact_audit_payload(audit, commands=(shlex.join(["cat", other["metadata_path"]]),))).encode()
+        )
     assert not failure.value.receipt["replacement_allowed"]
     assert len(failure.value.receipt["rejected_attempts"]) == 2
 

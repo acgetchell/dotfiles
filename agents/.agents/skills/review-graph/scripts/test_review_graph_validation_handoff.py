@@ -497,6 +497,11 @@ def test_parsed_record_is_immutable_and_replacements_preserve_invariants(compile
         replace(record.payload, status=ValidationStatus.FAILED)
     with pytest.raises(TypeError, match="immutable tuple"):
         replace(record.payload, executions=list(record.payload.executions))
+    with pytest.raises(TypeError, match="boolean"):
+        replace(record, doi_lookup_complete="false")
+    artifact = runtime.ArtifactIdentity("run.log", record.artifact_digest, "content-sha256-v1", "log", "ignored")
+    with pytest.raises(ValueError, match="artifact ID"):
+        replace(artifact, artifact_id=42)
 
 
 @pytest.mark.parametrize(

@@ -266,6 +266,8 @@ class ArtifactIdentity:
     def __post_init__(self) -> None:
         """Retain the same identity categories as the standard payload."""
         _text(self.path, "artifact path")
+        if self.artifact_id is not None:
+            _text(self.artifact_id, "artifact ID")
         if "\n" in self.path:
             msg = "artifact path must not contain a line feed"
             raise ValueError(msg)
@@ -413,12 +415,17 @@ class ValidationRecord:
         for value in (self.command_digest, self.environment_digest, self.artifact_digest):
             parse_sha256_digest(value, "validation identity")
         _require_tuple(self.source_state, str, "validation source_state")
+        if type(self.doi_lookup_complete) is not bool:
+            msg = "DOI lookup completion must be a boolean"
+            raise TypeError(msg)
         if not isinstance(self.payload, ValidationPayload) or len(self.source_state) != 3 or any(not value for value in self.source_state):
             msg = "validation requires a typed status and three source fingerprints"
             raise ValueError(msg)
-        if self.contract_binding is not None and (not isinstance(self.contract_binding, ContractBinding) or self.source_inputs is None):
-            msg_0 = "validation contract requires typed binding and captured source inputs"
-            raise TypeError(msg_0)
+        if self.contract_binding is not None:
+            if not isinstance(self.contract_binding, ContractBinding) or self.source_inputs is None:
+                msg = "validation contract requires typed binding and captured source inputs"
+                raise TypeError(msg)
+            self.contract_binding.verify_inputs(self.source_inputs)
         _require_tuple(self.native_ci_heads, str, "native CI heads")
         if any(not head.strip() for head in self.native_ci_heads):
             msg = "native CI requires a concrete exact commit identity"
@@ -427,12 +434,9 @@ class ValidationRecord:
         if any(set(execution.artifact_paths) - present_paths for execution in self.payload.executions):
             msg = "validation artifact references require observed artifact roots"
             raise ValueError(msg)
-        if self.source_inputs is not None:
-            if self.contract_binding is not None:
-                self.contract_binding.verify_inputs(self.source_inputs)
-            if self.source_inputs.source_state != self.source_state:
-                msg = "validation source inputs differ from its observed source state"
-                raise ValueError(msg)
+        if self.source_inputs is not None and self.source_inputs.source_state != self.source_state:
+            msg = "validation source inputs differ from its observed source state"
+            raise ValueError(msg)
         if any(dependency.kind == GitDependencyKind.INPUT_SELECTION for dependency in self.payload.git_dependencies or ()) and self.source_inputs is None:
             msg = "input-selection validation requires runtime-captured selection membership; recapture before execution"
             raise ValueError(msg)

@@ -50,6 +50,9 @@ def test_initial_and_canonical_checks_allocate_their_own_evidence(tmp_path: Path
         (job,) = _parse_validation_additions(document, repo, [])
     else:
         (job,) = validation_requirements_from_document(document, repo)
+        for invalid in ({"commands": {}}, {"allowed_artifacts": ""}):
+            with pytest.raises(ValueError, match="planner-owned"):
+                validation_requirements_from_document({"validation_requirements": [{**proposal, **invalid}]}, repo)
     assert job.doi_plan is not None
     malformed: Any = {"request": {}}
     with pytest.raises(ValueError, match="DOI plan"):

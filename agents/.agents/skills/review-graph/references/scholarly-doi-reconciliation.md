@@ -161,9 +161,11 @@ the recorded online year as `resolver_value`, and
 verified print year. An online date alone cannot support the print year.
 See the [automatic date checks](../../scientific-citation-audit/references/doi-validation.md#comparing-citations).
 
-For books and proceedings with a single complete publisher metadata record,
-use `authority: publisher` and `kind: publisher-metadata` in `primary_record`.
-Omit `excerpt` and retain the same identity fields, URL, date, absolute HTML
+Only `field: year` accepts `kind: publisher-metadata`. For a book or
+proceedings with one complete publisher record, use this kind with
+`authority: publisher` in `primary_record`. For title corrections, retain a
+complete excerpt instead.
+For the metadata form, omit `excerpt` and retain the same identity fields, URL, date, absolute HTML
 path and digest. The document head must contain one `citation_doi`,
 `citation_title`, `citation_publication_date` and `citation_online_date`,
 plus one `citation_author` per person in order. Metadata inside `template`

@@ -5820,7 +5820,7 @@ def _allowed_artifacts_field(item: Mapping[str, Any], repository_root: Path | No
         status_source, status_rule = _verified_artifact_status(path, repository_status, repository_root, isolation_root)
         # Bind relative declarations before comparing late requests or hashing dispatch identities.
         if repository_root is not None and not Path(path).is_absolute():
-            path = str(repository_root / path)
+            path = str(repository_root / normalize_repository_path(path, label="allowed_artifacts"))
         result.append(
             ValidationArtifact(
                 path=path,
@@ -6255,7 +6255,7 @@ def _planned_requirement(item: Mapping[str, Any], repository_root: Path | None) 
             raise ValueError(msg)
         return item
     directories = _validation_working_directories(item, repository_root)
-    if len(directories) != 1 or item.get("commands") or item.get("allowed_artifacts") or item.get("doi_plan") is not None:
+    if len(directories) != 1 or any(item.get(key, []) != [] for key in ("commands", "allowed_artifacts")) or item.get("doi_plan") is not None:
         msg = "doi_check requires one directory and planner-owned execution and artifacts"
         raise ValueError(msg)
     store = Path(_bounded_text_field(item, "isolation_root"))
