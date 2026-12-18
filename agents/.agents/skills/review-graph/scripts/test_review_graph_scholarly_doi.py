@@ -501,6 +501,7 @@ def test_repeated_proceedings_date_requires_the_complete_byline(other: str) -> N
     assert not _primary_publication_year(excerpt, {**primary, "publication_year": "2006"}, None)
     assert not _primary_publication_year(f"{other} (2005) A Study. In: Proceedings.", primary, None)
     assert _primary_publication_year(excerpt.replace("Proceedings.", "Proceedings of the Conf. on Methods."), primary, None)
+    assert not _primary_publication_year(excerpt + " Fixture Journal (2006).", primary, None)
 
 
 @pytest.mark.parametrize("defect", ["", "venue-comma", "repeated-title", "conflicting-dates", "wrong-issue-year", "different-venue", "different-doi"])

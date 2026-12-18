@@ -416,15 +416,16 @@ def _after_proceedings(prefix: str, following: str) -> str:
     return clause[stops[0] :].strip() if stops else clause
 
 
-def _proceedings_years(text: str, title: re.Pattern[str], authors: Sequence[str]) -> set[str]:
-    """Collect each archive date immediately between the complete byline and the proceedings title."""
+def _proceedings_years(text: str, title: re.Pattern[str], authors: Sequence[str]) -> tuple[str, set[str]]:
+    """Keep dates for the complete byline and mask dates attached to other proceedings entries."""
     years: set[str] = set()
     if not authors:
-        return years
+        return text, years
+    unrelated = []
     start = 0
     for match in title.finditer(text):
         prefix = text[start : match.start()]
-        repeated = start > 0
+        offset = start
         start = match.end()
         if not re.match(r"\s*[.,]?\s*(?:In\s*:|Proceedings\b)", text[start:], re.IGNORECASE):
             continue
@@ -432,9 +433,13 @@ def _proceedings_years(text: str, title: re.Pattern[str], authors: Sequence[str]
         if date_slot is None:
             continue
         byline = prefix[: date_slot.start()].strip()
-        if proceedings_byline(_after_proceedings(byline, text[start:]) if repeated else byline, authors):
+        if offset:
+            byline = _after_proceedings(byline, text[start:])
+        if proceedings_byline(byline, authors):
             years.add(date_slot[1])
-    return years
+        elif byline:
+            unrelated.append((offset + date_slot.start(1), offset + date_slot.end(1)))
+    return _mask_ranges(text, unrelated), years
 
 
 def _numbered_issue_years(text: str, title: re.Pattern[str], authors: Sequence[str], venue: str | None) -> set[str]:
@@ -477,7 +482,8 @@ def _citation_dates(text: str, title: str, authors: Sequence[str], venue: str | 
                 if venue is not None:
                     print_years.update(_article_publication_years(text, pattern, venue))
                 if archive:
-                    print_years.update(_proceedings_years(text, pattern, authors))
+                    text, proceedings = _proceedings_years(text, pattern, authors)
+                    print_years.update(proceedings)
             text = pattern.sub(" ", text)
     issue = rf"\bVolume\s+\d+\s*•\s*Issue\s+\d+\s*•\s*{_MONTH}\.?\s+([12]\d{{3}})\b(?!\s*[-\u2013\u2014]\s*\d)"
     print_years.update(re.findall(issue, text, re.IGNORECASE))

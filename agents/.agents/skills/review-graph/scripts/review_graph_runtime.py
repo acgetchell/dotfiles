@@ -5266,22 +5266,41 @@ def persist_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
     return publish_worker_payload_bytes(contract_document, payload_bytes, approval_identity=approval_identity)
 
 
+def _publication_input(contract: dict[str, Any], content: bytes) -> BinaryIO:
+    """Open the worker lock, preserving schema diagnostics if the dispatch is missing."""
+    reference = contract.get("compiler_preflight")
+    if reference is None:
+        msg = "worker publication requires compiler_preflight"
+        raise ValueError(msg)
+    if not isinstance(reference, dict):
+        msg = "compiler_preflight must be an object"
+        raise TypeError(msg)
+    path = Path(_required_text(reference, "worker_input_path"))
+    try:
+        return open_regular_file(path, requirement="publication requires a regular worker input")
+    except FileNotFoundError:
+        try:
+            _validate_worker_payload_bytes(contract, content)
+        except SchemaValidationError as error:
+            raise _SubmissionSchemaError(error, 1, retry_allowed=False) from error
+        raise
+
+
 def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_bytes: bytes, *, approval_identity: str | None = None) -> dict[str, Any]:
     """Review once, then atomically publish those exact bytes under the resulting approval."""
     target_path = Path(_required_text(contract_document, "worker_payload_path")).resolve()
     if not target_path.parent.is_dir():
         msg = f"worker payload target directory does not exist: {target_path.parent}"
         raise ValueError(msg)
-    artifact_write_review = _review_submission(contract_document, payload_bytes)
-    _require_isolation_budget(contract_document)
-    if approval_identity is not None:
-        parse_sha256_digest(approval_identity, "worker payload approval identity")
-        if approval_identity != artifact_write_review["approval_identity"]:
-            msg = "worker payload differs from the explicitly approved artifact write"
-            raise ValueError(msg)
-    # The immutable worker input outlives all replacements and is common to both submission kinds.
-    worker_input = Path(contract_document["compiler_preflight"]["worker_input_path"])
-    with locked_file(lambda: open_regular_file(worker_input, requirement="publication requires a regular worker input")):
+    # One lock orders both rejection and publication, including the correction preflight.
+    with locked_file(lambda: _publication_input(contract_document, payload_bytes)):
+        artifact_write_review = _review_submission(contract_document, payload_bytes)
+        _require_isolation_budget(contract_document)
+        if approval_identity is not None:
+            parse_sha256_digest(approval_identity, "worker payload approval identity")
+            if approval_identity != artifact_write_review["approval_identity"]:
+                msg = "worker payload differs from the explicitly approved artifact write"
+                raise ValueError(msg)
         if "doi_plans" in artifact_write_review and target_path.exists(follow_symlinks=False) and _read_regular_file_no_follow(target_path) != payload_bytes:
             msg = "cannot publish a DOI approval over a different worker payload"
             raise ValueError(msg)
@@ -13061,6 +13080,10 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
     if violations:
         isolation = IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
         raise IsolationPublicationError(_retain_isolation_rejection(document, content, isolation)) from error
+    target = Path(dispatch["worker_payload_path"])
+    if target.exists(follow_symlinks=False):
+        # A later failed submission cannot retroactively constrain the published review.
+        return None
     owner = correction_owner(dispatch)
     path = None
     if attestations:
@@ -13087,18 +13110,23 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
         "payload": payload,
         "error": str(error),
     }
+    return _seal_rejection(dispatch, target, receipt)
+
+
+def _seal_rejection(dispatch: dict[str, Any], target: Path, receipt: dict[str, Any]) -> tuple[int, bool]:
+    """Under the worker lock, issue a single correction and preserve repeated attempts."""
+    owner = receipt["owner"]
+    retry_allowed = receipt["retry_allowed"] is True
     data = (canonical_json(receipt) + "\n").encode()
-    target = Path(dispatch["worker_payload_path"])
     name = f"{owner}.stdin-rejected.{digest_bytes(data).removeprefix('sha256:')}.json"
-    with exclusive_regular_lock(target.with_name(f".{dispatch['node_id']}.stdin.lock")):
-        attempts = stdin_rejections(dispatch)
-        if len(attempts) >= 2:
-            return len(attempts), False
-        first = read_stdin_rejection(attempts[0], owner)[0] if attempts else None
-        if first is not None and first["payload_digest"] == receipt["payload_digest"]:
-            return 1, first.get("retry_allowed") is True and retry_allowed
-        _write_bytes_atomically_once(target.with_name(name), data, mode=0o400)
-        return len(attempts) + 1, retry_allowed
+    attempts = stdin_rejections(dispatch)
+    if len(attempts) >= 2:
+        return len(attempts), False
+    first = read_stdin_rejection(attempts[0], owner)[0] if attempts else None
+    if first is not None and first["payload_digest"] == receipt["payload_digest"]:
+        return 1, first.get("retry_allowed") is True and retry_allowed
+    _write_bytes_atomically_once(target.with_name(name), data, mode=0o400)
+    return len(attempts) + 1, retry_allowed
 
 
 def _worker_payload_cli_output(receipt: dict[str, Any], *, full_output: bool) -> dict[str, Any]:

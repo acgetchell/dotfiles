@@ -265,6 +265,21 @@ def test_published_doi_check_cannot_be_dropped(tmp_path: Path) -> None:
     assert Path(entry["worker_payload_path"]).read_bytes() == content
 
 
+def test_later_invalid_submission_does_not_change_published_review(tmp_path: Path) -> None:
+    lifecycle, entries, paths = _continuation_fixture(tmp_path, repository=_doi_repository(tmp_path))
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    payload = _doi_payload(entry)
+    saved = json.dumps(payload).encode()
+    runtime.publish_worker_payload_bytes(contract, saved)
+    later = {**payload, "commands_executed": ["cat another.md"], "findings": [{"severity": "P2"}]}
+    with pytest.raises(runtime.SchemaValidationError):
+        runtime.publish_worker_payload_bytes(contract, json.dumps(later).encode())
+    assert not runtime.stdin_rejections(contract)
+    assert Path(entry["worker_payload_path"]).read_bytes() == saved
+    _accept({**lifecycle, "journal_path": paths["journal"]}, entry, payload)
+
+
 def test_retained_doi_inventory_is_bound_to_compiled_review(tmp_path: Path) -> None:
     lifecycle, entries, paths = _continuation_fixture(tmp_path, repository=_doi_repository(tmp_path))
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")

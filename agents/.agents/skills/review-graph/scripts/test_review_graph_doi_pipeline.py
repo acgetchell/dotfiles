@@ -17,6 +17,7 @@ from review_graph_citations import DoiInputs, DoiPlan, DoiRequest, ParsedBibliog
 from review_graph_plan import plan_doi_check, plan_from_document, validation_requirements_from_document
 from review_graph_runtime import _matches_request, _parse_validation_additions
 from review_graph_timing import timing_documents, verify_doi_receipt, verify_timing_receipts
+from review_graph_validation_outputs import obligation_identity
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _fixture_launches, _json_plan, _publish, _run_test_git, _sparse_plan_document
 from test_support_review_graph_doi import CFF_CONTENT, README_CONTENT
 from test_support_review_graph_evidence import _execution_payload
@@ -55,6 +56,11 @@ def test_initial_and_canonical_checks_allocate_their_own_evidence(tmp_path: Path
         replace(job, doi_plan=malformed)
     assert not job.commands
     assert job.execution_ids == (job.doi_plan.operation_id,)
+    identity = runtime.asdict(job)
+    rescheduled = {**identity, "execution_strategy": "continue-independent", "independence_basis": "Separate inputs", "dependency_policy": "independent"}
+    assert obligation_identity(identity, str(repo)) == obligation_identity(rescheduled, str(repo))
+    rescheduled["environment"] = "changed"
+    assert obligation_identity(identity, str(repo)) != obligation_identity(rescheduled, str(repo))
     assert job.doi_plan.occurrences == (("10.5281/zenodo.123", 3),)
     assert (job.doi_plan.citation_digest is not None) is canonical
     (artifact,) = job.allowed_artifacts
@@ -441,15 +447,34 @@ def test_staged_doi_plan_rejects_unstaged_bibliography_or_cff(tmp_path: Path, ch
         runtime.require_staged_doi_inputs([newer], snapshot)
 
 
-def _public_doi_job(tmp_path: Path) -> tuple[dict[str, Any], Namespace, dict[str, Any]]:
+def _public_doi_job(tmp_path: Path, *, nested: bool = False) -> tuple[dict[str, Any], Namespace, dict[str, Any]]:
     """Plan and dispatch the public request without injecting a plan or extra artifacts."""
     git, repo, template, _ = _baseline_planning_inputs(tmp_path)
-    (repo / "state.rs").write_text("Lee. Robust predicates. (2002). DOI: https://doi.org/10.1234/test")
+    bibliography = repo / ("docs/refs.md" if nested else "state.rs")
+    if nested:
+        bibliography.parent.mkdir()
+        template["consulted_routers"].append("docs-review-orchestrator")
+        for candidate in ("rust.api-docs", "docs.repository", "docs.scientific-software", "docs.rust-api", "docs.citations"):
+            citations = candidate == "docs.citations"
+            template["routing_overrides"].append(
+                {
+                    "catalog_id": candidate,
+                    "owners": [candidate.split(".")[0]],
+                    "review_surface": ["docs/refs.md"],
+                    "disposition": "selected" if citations else "not-applicable",
+                    "reason": "This standalone bibliography contains only journal citations.",
+                    "applicability_evidence": ["docs/refs.md has one reference and no API or project instructions."],
+                }
+            )
+        (repo / "state.rs").write_text("pub fn unrelated() {}\n")
+    bibliography.write_text("Lee. Robust predicates. (2002). DOI: https://doi.org/10.1234/test")
+    if nested:
+        _run_test_git(git, "-C", str(repo), "add", "docs/refs.md")
     capture = _scope_data(git, repo, "baseline", None, ())
     store = tmp_path / "reports"
     requirement = template["validation_requirements"][0]
     requirement.update(
-        doi_check={"markdown": "state.rs"},
+        doi_check={"markdown": bibliography.relative_to(repo).as_posix()},
         commands=[],
         canonical_recipe=None,
         requires_isolation=False,
@@ -460,6 +485,7 @@ def _public_doi_job(tmp_path: Path) -> tuple[dict[str, Any], Namespace, dict[str
     template["pre_review_validation_requirement_ids"] = [requirement["requirement_id"]]
     planning = bootstrap_document(capture, template)
     plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repo)
+    assert plan.dispatch_allowed, plan.blockers
     lifecycle = {"plan": _json_plan(plan), "source_state": list(runtime.source_snapshot(capture).source_state)}
     bindings = runtime.materialize_dispatches(
         {
@@ -504,7 +530,7 @@ def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch:
     import doi_pipeline  # noqa: PLC0415
 
     permission_denied = outcome in {"denied", "occupied", "no-report"}
-    lifecycle, args, entry = _public_doi_job(tmp_path)
+    lifecycle, args, entry = _public_doi_job(tmp_path, nested=outcome == "staged-source")
     dispatch = entry["dispatch"]
     node = entry["node_id"]
     view = json.loads(Path(entry["worker_execution_path"]).read_bytes())["dispatch"]
@@ -651,6 +677,17 @@ def _assert_doi_staging(lifecycle: dict[str, Any], entry: dict[str, Any], report
     decisions = runtime._metadata_resume_decisions(graph, {node: "accepted"}, {node: record}, transition, require_current_validation=True)
     assert next(item for item in decisions if item["node_id"] == node)["disposition"] == "preserved"
     assert report.read_bytes() == saved
-    (repo / "state.rs").write_text("changed")
+    unit = record.expectation.validation_unit
+    assert unit.doi_plan is not None
+    if outcome == "staged-source":
+        directory, external = repo / "docs", repo.parent / "relocated-docs"
+        directory.rename(external)
+        directory.symlink_to(external, target_is_directory=True)
+        linked = runtime.source_snapshot(_scope_data("git", repo, "baseline", None, ()))
+        assert "docs" in linked.repository_symlink_paths
+        assert runtime.validation_applicability(record, target=linked, current_unit=unit)
+        directory.unlink()
+        external.rename(directory)
+    Path(unit.doi_plan.request.markdown).write_text("changed")
     changed = runtime.source_snapshot(_scope_data("git", repo, "baseline", None, ()))
     assert runtime.validation_applicability(record, target=changed, current_unit=record.expectation.validation_unit)

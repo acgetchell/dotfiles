@@ -71,9 +71,10 @@ def command_write_paths(dispatch: dict[str, Any], *, fresh: bool) -> dict[str, s
 
 
 def obligation_identity(identity: dict[str, Any], repository: str) -> dict[str, Any]:
-    """Normalize only declared external logs used as terminal stdout redirects."""
+    """Ignore scheduling for all obligations and normalize only declared terminal log redirects."""
+    comparable = {**identity, "execution_strategy": "<scheduling>", "independence_basis": "<scheduling>", "dependency_policy": "<scheduling>"}
     if identity.get("doi_plan") is not None:
-        return dict(identity)
+        return comparable
     commands = list(identity["commands"])
     artifacts = list(identity["allowed_artifacts"])
     prefixes = commands.copy()
@@ -101,13 +102,4 @@ def obligation_identity(identity: dict[str, Any], repository: str) -> dict[str, 
             placeholder = f"<external-log-{index}>"
             commands[position] = f"{prefixes[position]} {match['redirect']} {placeholder}{match['stderr'] or ''}"
             artifacts[index] = {**artifacts[index], "path": placeholder}
-    return {
-        **identity,
-        "commands": commands,
-        "allowed_artifacts": artifacts,
-        # Scheduling governs when checks run, not which successful checks an
-        # unchanged source judgment requires. Validators retain their exact unit.
-        "execution_strategy": "<scheduling>",
-        "independence_basis": "<scheduling>",
-        "dependency_policy": "<scheduling>",
-    }
+    return {**comparable, "commands": commands, "allowed_artifacts": artifacts}

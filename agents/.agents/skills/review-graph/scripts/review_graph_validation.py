@@ -635,9 +635,10 @@ class VerifiedValidationRecord:
             return [{"reason_code": "validation-retry", "reason": "Only a completed source-bound DOI observation can survive staging."}]
         before = dict(original.repository_path_fingerprints)
         after = dict(target.repository_path_fingerprints)
+        links = (*original.repository_symlink_paths, *target.repository_symlink_paths)
         for path in plan.request.inputs.paths:
             relative = path.relative_to(original.repository_root).as_posix()
-            if relative not in before or before[relative] != after.get(relative) or relative in target.repository_symlink_paths:
+            if relative not in before or before[relative] != after.get(relative) or _unproven_inputs(((relative, before[relative]),), links):
                 return [{"reason_code": "validation-inputs-changed", "reason": "The bound DOI source changed."}]
         return self._artifact_reasons(observe_artifact)
 
