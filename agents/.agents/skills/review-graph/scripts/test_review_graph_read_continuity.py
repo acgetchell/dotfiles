@@ -564,11 +564,14 @@ def test_redirected_rejection_storage_failure_keeps_schema_error(
     path.write_bytes(json.dumps({**payload, "unknown_field": True}).encode())
 
     def deny_storage(target: Path, *_args: Any, **_kwargs: Any) -> None:
-        assert ".stdin" in target.name
+        if failure_point == "lock":
+            assert target == Path(entry["worker_input_path"])
+        else:
+            assert ".stdin-rejected." in target.name
         msg = "receipt directory unavailable"
         raise PermissionError(msg)
 
-    monkeypatch.setattr(runtime, "exclusive_regular_lock" if failure_point == "lock" else "_write_bytes_atomically_once", deny_storage)
+    monkeypatch.setattr(runtime, "_submission_lock" if failure_point == "lock" else "_write_bytes_atomically_once", deny_storage)
     with pytest.raises(runtime.SchemaValidationError, match="unknown_field") as failure:
         runtime.publish_worker_payload_bytes(contract, path.read_bytes())
     assert "receipt directory unavailable" in failure.value.__notes__[0]

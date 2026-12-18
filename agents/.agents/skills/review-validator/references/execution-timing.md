@@ -23,7 +23,11 @@ object permits no filesystem outputs. Build, coverage and cache artifacts
 authorize dedicated directories. An untyped effect names an exact file
 unless it points to an existing directory. Declare a directory artifact for
 a new output tree. Isolated relative effects use the isolation root.
-Relative artifacts use the checkout. Use private trees without hard links. Each attempt also receives a private temporary directory for
+Relative artifacts use the checkout. Use private trees without hard links.
+Keep the declared paths and their parents under exclusive control from
+preparation through cleanup. The launcher assumes other processes cannot
+replace those paths between filesystem checks.
+Each attempt also receives a private temporary directory for
 `TMPDIR`, `TEMP` and `TMP`, removed after execution. Internal library links and virtual environment interpreter
 links do not grant access to additional targets.
 

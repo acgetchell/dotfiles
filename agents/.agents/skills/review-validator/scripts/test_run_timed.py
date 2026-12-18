@@ -141,6 +141,8 @@ def test_preflight_rejects_invalid_specs_before_launch(timing: TimingRun, subtes
         "environment": {"environment": {}},
         "boolean version": {"schema_version": True},
         "string command": {"argv": "just ci"},
+        "unknown grant on existing directory": {"write_paths": {str(timing.root): "other"}},
+        "unnamed grant": {"write_paths": [str(timing.root)]},
         "empty argv": {"argv": []},
         "empty program": {"argv": [""]},
         "nul": {"argv": ["bad\0program"]},

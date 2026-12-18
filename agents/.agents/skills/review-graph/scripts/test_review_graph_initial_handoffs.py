@@ -235,8 +235,13 @@ def test_validation_publication_rolls_back_late_staging(
         after_capture.unlink()
         Path(observations["after"]["receipt_path"]).unlink()
         persist_capture(_scope_data(git, repo, "staged", None, ()), after_capture)
+        # The changed staged capture must be rejected before reading the live index again.
+        observed.clear()
         assert runtime.main(arguments) == 2
         assert "recapture-source" in capsys.readouterr().err
+        assert not observed
+        assert journal.read_bytes() == original
+        assert not output.exists()
 
 
 def test_validation_append_rolls_back_a_concurrent_source_edit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

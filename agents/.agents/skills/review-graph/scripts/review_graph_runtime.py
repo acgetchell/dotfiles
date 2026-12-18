@@ -5266,9 +5266,11 @@ def persist_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
     return publish_worker_payload_bytes(contract_document, payload_bytes, approval_identity=approval_identity)
 
 
-def _submission_lock(dispatch: dict[str, Any]) -> Path:
-    """Order audit publication and rejection at the same immutable node identity."""
-    return Path(dispatch["worker_payload_path"]).with_name(f".{dispatch['node_id']}.stdin.lock")
+@contextmanager
+def _submission_lock(worker_input: Path) -> Generator[None]:
+    """Serialize rejection and publication on the existing immutable input, leaving no new lock artifact."""
+    with locked_file(lambda: open_regular_file(worker_input, requirement="publication requires a regular worker input")):
+        yield
 
 
 def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_bytes: bytes, *, approval_identity: str | None = None) -> dict[str, Any]:
@@ -5287,12 +5289,7 @@ def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
             msg = "worker payload differs from the explicitly approved artifact write"
             raise ValueError(msg)
     worker_input = Path(contract_document["compiler_preflight"]["worker_input_path"])
-    lock = (
-        exclusive_regular_lock(_submission_lock(contract_document))
-        if audit
-        else locked_file(lambda: open_regular_file(worker_input, requirement="publication requires a regular worker input"))
-    )
-    with lock:
+    with _submission_lock(worker_input):
         if audit and set(stdin_rejections(contract_document)) != history:
             msg = "submission history changed during approval. Review the retained rejection before publishing."
             raise ValueError(msg)
@@ -13104,7 +13101,7 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
         "payload": payload,
         "error": str(error),
     }
-    with exclusive_regular_lock(_submission_lock(dispatch)):
+    with _submission_lock(Path(document["compiler_preflight"]["worker_input_path"])):
         return _seal_rejection(dispatch, target, receipt)
 
 
