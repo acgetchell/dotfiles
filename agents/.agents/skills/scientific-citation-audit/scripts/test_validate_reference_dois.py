@@ -407,6 +407,7 @@ def test_compact_subscript_matches_without_joining_unrelated_words() -> None:
     assert MODULE.plain_text("Large<sub>p</sub> <i>two</i><i>words</i>") == "Large p two words"
     assert MODULE.plain_text("<i>Bounds</i> for x<y>z") == "Bounds for x<y>z"
     assert MODULE.plain_text("<i>Bounds</i><br/>for x<i>z") == "Bounds for x<i>z"
+    assert MODULE.plain_text("<I>Bounds</i > for x<y>z") == "Bounds for x<y>z"
 
 
 @pytest.mark.parametrize(
@@ -1312,6 +1313,27 @@ def test_callers_cannot_change_the_title_policy(score: float) -> None:
     assert next(entries) is entry
     with pytest.raises(TypeError, match="min_title_score"):
         MODULE.validate_entry(entry, 1, **options)
+
+
+@pytest.mark.parametrize("title", ["AI", "ML"])
+def test_year_review_requires_an_exact_title_even_without_scored_tokens(title: str) -> None:
+    entry = MODULE.extract_entries(f'Lee. "{title}." (2005). DOI: 10.1234/test')[0]
+    raw = metadata("AI", family="Lee", year=2018)
+    raw["author"] = [{"family": "Lee"}]
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert result.title_score == 0
+    assert result.status == "MISMATCH"
+    assert (result.year_disagreement is not None) is (title == "AI")
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
+
+
+@pytest.mark.parametrize("field", ["raw_dates", "resolved_title", "authors_complete"])
+def test_replay_rejects_missing_resolver_fields(field: str) -> None:
+    entry = MODULE.extract_entries('Lee. "Robust predicates." (1997). DOI: 10.1234/test')[0]
+    row = MODULE.validate_entry(entry, 1, lambda *_: metadata("Robust predicates", family="Lee")).to_json_object()
+    del row[field]
+    with pytest.raises(ValueError, match="incomplete resolver metadata"):
+        MODULE.verify_report_result(entry, row, None)
 
 
 def test_marginal_title_score_has_one_live_and_replay_policy() -> None:

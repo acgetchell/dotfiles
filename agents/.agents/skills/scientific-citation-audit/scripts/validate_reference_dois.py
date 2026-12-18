@@ -472,8 +472,8 @@ def plain_text(value: object) -> str:
     # A comparison such as x<y>z has no following closing tag.
     text = replace_html_breaks(text)
     if "</" in text:
-        ends = {tag[1]: tag.start() for tag in re.finditer(r"</([A-Za-z][\w:.-]*)>", text)}
-        text = re.sub(r"</?([A-Za-z][\w:.-]*)(?:\s+[^<>]*)?>", lambda tag: " " if tag.start() <= ends.get(tag[1], -1) else tag[0], text)
+        ends = {tag[1].casefold(): tag.start() for tag in re.finditer(r"</([A-Za-z][\w:.-]*)\s*>", text)}
+        text = re.sub(r"</?([A-Za-z][\w:.-]*)(?:\s+[^<>]*)?>", lambda tag: " " if tag.start() <= ends.get(tag[1].casefold(), -1) else tag[0], text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -779,7 +779,12 @@ def verify_report_result(entry: DoiEntry, row: dict[str, Any], citation: Softwar
     if Doi(row["doi"]).identity != entry.doi.identity or type(row["line"]) is not int or row["line"] != entry.line:
         msg = "DOI result identifies a different occurrence"
         raise ValueError(msg)
-    result = _assess_observation(entry, _retained_observation(row), citation)
+    try:
+        observation = _retained_observation(row)
+    except KeyError as error:
+        msg = "invalid or incomplete resolver metadata"
+        raise ValueError(msg) from error
+    result = _assess_observation(entry, observation, citation)
     expected = result.to_json_object()
     reported = {key: value for key, value in row.items() if key not in {"source", "local_claims"}}
     reported["doi"] = expected["doi"]
@@ -809,12 +814,12 @@ def _identity_conflicts(match: PublicationMatch | None, author_problem: str | No
 
 
 def _year_disagreement(
-    metadata: CslMetadata, match: PublicationMatch | None, years: tuple[str, ...], *, identity_covered: bool, fields: tuple[str, ...]
+    metadata: CslMetadata, match: PublicationMatch | None, years: tuple[str, ...], *, authors_covered: bool, fields: tuple[str, ...]
 ) -> YearDisagreement | None:
     """Only a proven identity and a single local year can reach year-only primary review."""
     if (
         fields != ("year",)
-        or not identity_covered
+        or not authors_covered
         or not match
         or match.year_conflict()
         or metadata.ambiguous_publication_date
@@ -880,9 +885,7 @@ def _compare_citation(entry: DoiEntry, metadata: CslMetadata, conflicts: dict[st
         metadata=metadata,
         message=message,
         mismatched_fields=disputed,
-        year_disagreement=_year_disagreement(
-            metadata, match, eligible_years, identity_covered=authors_covered and resolved_title_score >= 0.8, fields=disputed
-        ),
+        year_disagreement=_year_disagreement(metadata, match, eligible_years, authors_covered=authors_covered, fields=disputed),
         local_years=years.observed,
     )
 
