@@ -297,6 +297,28 @@ def _publisher_title_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, 
     return original, resolution, row, text
 
 
+def test_unmatched_dispositions_do_not_hide_valid_ones(tmp_path: Path) -> None:
+    original, _, resolution, _ = _scholarly_fixture(tmp_path)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    path = Path(original["artifacts"][0]["path"])
+    rows = _report_fixture_rows(path)
+    rows[1] = _observed_row(
+        rows[1]["source"], 3, {"title": "Matrix Computations", "author": [{"family": "Golub"}, {"family": "Van Loan"}], "issued": {"date-parts": [[2013]]}}
+    )
+    assert rows[1]["status"] == "OK"
+    original["artifacts"] = [_save_report(path, rows)]
+    occurrences = resolution["checks"][0]["occurrences"]
+    occurrences.append({**occurrences[0], "line": 999})
+    review = delivery_doi_review(original, resolution, {})
+    assert not review["reconciled"]
+    check = review["checks"][0]
+    assert check["accepted_dispositions"] == occurrences[:1]
+    assert [(row["line"], row["diagnostic"]) for row in check["unresolved_occurrences"]] == [
+        (3, "This occurrence already passed."),
+        (999, "No occurrence matches this DOI and line."),
+    ]
+
+
 def test_publisher_title_disposition_binds_only_the_failed_bibliography(tmp_path: Path) -> None:
     original, resolution, row, text = _publisher_title_fixture(tmp_path)
     check = resolution["checks"][0]
@@ -2511,6 +2533,7 @@ def test_failed_observations_must_reproduce_before_any_disposition(tmp_path: Pat
         ("Volume 58, 2005 - Issue 301. Published online 2011", False),
         ("Volume 58, 2005 - Issue 301. Published online 2018. Original publication: 2006.", False),
         ("Volume 58, 2005 - Issue 301. Published online 2018. Original publication: 2018.", False),
+        ("Published 2005", True),
         ("Publication date 2005-02-28", True),
         ("Publication date 2005-02-29", False),
         ("Published in print: 2005 to 2006", False),
@@ -2549,6 +2572,14 @@ def test_primary_dates_explain_the_exact_disagreement(tmp_path: Path, statement:
         ("<article><span hidden>Published in print 2006.</span>Published in print 2013. DOI {doi}.</article>", True),
         ("<article>Smith. Unrelated work. Publication year 2013.</article>", False),
         ("<article>Smith. Unrelated work. DOI 10.1234/other.</article>", False),
+        ("<header><h1>Example Publishing</h1></header><p>DOI {doi}</p>", True),
+        ("<header><h1>Example Digital Library</h1></header><p>DOI {doi}</p>", True),
+        ("<header><h1>The Printing Press</h1></header><p>DOI {doi}</p>", False),
+        ("<h1>Example Publishing</h1><p>DOI {doi}</p>", False),
+        ("<header><h1>Unrelated work</h1></header><p>DOI {doi}</p>", False),
+        ("<header><h1>Title: Example Publishing</h1></header><p>DOI {doi}</p>", False),
+        ("<header><h1>Example Publishing</h1></header><h1>Unrelated work</h1>", False),
+        ("<article><header><h1>Unrelated work</h1></header></article>", False),
         ("<h1>Unrelated work</h1><p>DOI {doi}</p>", False),
         ("<h1>Matrix Computations</h1><p>DOI {doi}</p>", True),
         ("<nav>Home</nav><h1>Matrix Computations</h1><p>Download PDF</p><p>Abstract</p>", True),
@@ -2564,6 +2595,7 @@ def test_publisher_head_and_visible_listing_must_agree(tmp_path: Path, body: str
     primary["kind"] = "publisher-metadata"
     fields = [
         ("title", "Matrix Computations"),
+        ("publisher", "Example Publishing"),
         ("author", "Gene H. Golub"),
         ("author", "Van Loan, Charles F."),
         ("doi", primary["doi"]),
@@ -2571,6 +2603,7 @@ def test_publisher_head_and_visible_listing_must_agree(tmp_path: Path, body: str
         ("online_date", "2012/06"),
     ]
     tags = "".join(f'<meta name="citation_{name}" content="{value}">' for name, value in fields)
+    tags += '<meta property="og:site_name" content="Example Digital Library">'
     content = f"<html><head>{tags}</head><body>{body.format(doi=primary['doi'])}</body></html>".encode()
     Path(primary["path"]).write_bytes(content)
     primary["digest"] = fixture_digest(content)

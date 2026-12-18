@@ -13,7 +13,11 @@ from review_graph_handoffs import literal_command_words
 
 def output_path(root: Path, path: str, *, effect: bool, requires_isolation: bool, isolation_root: str | None) -> Path:
     """Resolve a declaration against its own workspace without following the final link."""
-    return (Path(isolation_root) if effect and requires_isolation and isolation_root is not None else root) / path
+    target = (Path(isolation_root) if effect and requires_isolation and isolation_root is not None else root) / path
+    if not target.is_absolute() or ".." in target.parts or "\0" in path:
+        msg = f"validator write path must be absolute without parent traversal: {target}"
+        raise ValueError(msg)
+    return target
 
 
 def declared_outputs(

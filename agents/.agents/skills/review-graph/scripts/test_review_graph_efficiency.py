@@ -367,6 +367,11 @@ def test_preflight_checks_permitted_output_status_without_creating_it(tmp_path: 
     blocked = runtime.preflight_validation(request)
     assert blocked["status"] == "blocked"
     assert blocked["units"][0]["configuration_errors"] == [f"permitted output status differs from plan: {artifact.path}"]
+    (isolation_root / "sub").mkdir(parents=True)
+    unit["allowed_artifacts"] = [asdict(replace(artifact, path=str(isolation_root / "sub/../never-created-output")))]
+    blocked = runtime.preflight_validation(request)
+    assert blocked["status"] == "blocked"
+    assert any("write path" in issue for issue in blocked["units"][0]["configuration_errors"])
     assert not Path(artifact.path).exists()
 
 
@@ -654,7 +659,7 @@ def test_worker_cannot_claim_an_existing_plan_input_or_report(tmp_path: Path, de
     report = tmp_path / "report.json"
     plan = _planned_report(tmp_path, report)
     identity = {**_late_validation_plan(), "commands": [], "working_directories": [str(tmp_path)], "doi_plan": plan.to_document()}
-    planned = {"refs": runtime._PlannedValidation.parse(identity, "digest", tmp_path)}
+    planned = {"refs": runtime._PlannedValidation.parse(identity, "digest", (report,))}
     report.write_bytes(b"retained evidence")
     output = destination if "$" in destination else tmp_path / destination
     late = {"working_directory": str(tmp_path), "commands": ["coverage json"], "output_paths": [str(output)]}
@@ -711,7 +716,7 @@ def test_existing_writer_is_rechecked_when_a_specialist_adds_an_input(tmp_path: 
         isolation_root=None,
     )
     dispatch = {"repository_root": str(tmp_path)}
-    jobs = {"prior": runtime._PlannedValidation.parse(planned, "digest", tmp_path)}
+    jobs = {"prior": runtime._PlannedValidation.parse(planned, "digest", (tmp_path / destination,))}
     source = tmp_path / "REFERENCES.md"
     before = source.read_bytes()
     if destination == "independent.json":
@@ -771,7 +776,7 @@ def test_fresh_report_cannot_become_an_output_directory(tmp_path: Path) -> None:
 def test_new_publication_inputs_cannot_be_under_existing_grants(tmp_path: Path) -> None:
     planned = _late_validation_plan()
     planned["allowed_artifacts"] = [{"path": str(tmp_path / "output"), "kind": "build"}]
-    plans = {"prior": runtime._PlannedValidation.parse(planned, "digest", tmp_path)}
+    plans = {"prior": runtime._PlannedValidation.parse(planned, "digest", (tmp_path / "output",))}
     reads = runtime.AuditInputIdentity((), (), (), (), runtime_inputs=((str(tmp_path / "output" / "submission.json"), "digest"),))
     with pytest.raises(ValueError, match="retained review evidence"):
         runtime._check_review_corrections({"repository_root": str(tmp_path)}, (), plans, [], reads)

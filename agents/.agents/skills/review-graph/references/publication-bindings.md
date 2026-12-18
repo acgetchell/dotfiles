@@ -69,13 +69,18 @@ destination from the node, requirement ID and inputs. A source that cannot be
 bound rules out a retry. Changed inputs require review of the changed source.
 
 Propose [DOI checks](../../scientific-citation-audit/references/doi-validation.md#review-graph-requests)
-with `doi_check`. The planner reserves a fresh report for each check. Other
-commands must leave those reports and every evidence file untouched.
+with `doi_check`. The planner reserves a fresh report for each check. Before
+approval, the publisher compares the Markdown and optional CFF with the
+dispatched source capture. For an authorized fix, it uses the verified
+post-edit capture. A mismatch leaves the worker slot available.
+Other commands must leave those reports and every evidence file untouched.
 Only a structured DOI plan can supply DOI evidence. If a request conflicts
 with evidence, retain the rejection and report the blocker. List ordinary artifact
 destinations as absolute `output_paths`. Expansion must include them in
 the planned artifacts. Only the planned artifacts and workspace effects
-grant write access. Command arguments confer no write permissions.
+grant write access. Audits use the destinations sealed into the worker
+input. Launch preparation checks them again against the live filesystem.
+Command arguments confer no write permissions.
 
 Fresh-context cross-node reads fail `publish-worker-payload` before success. The
 rejection retains the exact attempted bytes and returns a node-local recovery

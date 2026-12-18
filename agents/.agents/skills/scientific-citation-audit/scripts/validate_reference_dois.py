@@ -262,8 +262,8 @@ class YearDisagreement:
     dates: tuple[tuple[str, str], ...]
 
     @property
-    def required_online_year(self) -> str:
-        """An online date must explain the disputed year unless the resolver explicitly identifies it."""
+    def expected_online_year(self) -> str:
+        """If the publisher lists an online date, it must agree with the resolver's online or disputed year."""
         return dict(self.dates).get("published-online", self.preferred)
 
     def explains(self, *, field: str, value: str, printed: str) -> bool:
@@ -849,7 +849,7 @@ def _reconcile_software(result: ResolvedDoi, citation: SoftwareCitation) -> Reso
         problems.append("resolved DOI differs from canonical software DOI")
     if not citation.matches_title(metadata.title):
         problems.append("canonical title does not match resolved identity")
-    if metadata.author_families and not citation.matches_authors(metadata.author_families, metadata.given_names):
+    if not citation.matches_authors(metadata.author_families, metadata.given_names, complete=metadata.authors_complete):
         problems.append("canonical authors do not match resolved identity")
     if metadata.year is not None and metadata.year != citation.year:
         problems.append("resolved year differs from canonical software year")
@@ -896,7 +896,7 @@ def json_report(markdown: Path, content: bytes, citation: SoftwareCitation | Non
     inputs = {digest: content}
     if citation is not None:
         inputs[citation.digest] = citation.content
-    source = {"path": str(markdown.resolve()), "digest": digest}
+    source = {"path": str(markdown), "digest": digest}
     return {
         "format": "doi-report-v2",
         "captures": {key: base64.b64encode(data).decode("ascii") for key, data in inputs.items()},

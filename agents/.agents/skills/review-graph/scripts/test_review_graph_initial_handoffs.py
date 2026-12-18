@@ -1042,6 +1042,9 @@ def test_log_destination_is_bound_before_timing_preparation(tmp_path: Path, *, a
     before = retained.read_bytes()
     log.unlink(missing_ok=True)
     log.symlink_to(retained)
+    audit = next(item["dispatch"] for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    planned = runtime._dispatched_planned_validations(audit)["baseline-validation"]
+    assert planned.outputs == (tmp_path / ("ci.log" if alias else "latest.log"),)
     with pytest.raises(ValueError, match="write paths"):
         timing_documents(dispatch, policy)
     assert retained.read_bytes() == before

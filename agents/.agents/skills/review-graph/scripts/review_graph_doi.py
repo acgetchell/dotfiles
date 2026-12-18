@@ -11,7 +11,7 @@ from difflib import SequenceMatcher
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Never, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, Never, NotRequired, TypedDict
 from unicodedata import normalize
 
 from review_graph_artifact_read import staged_path_identity
@@ -224,10 +224,8 @@ def inspect_canonical_recheck(record: dict[str, Any], request: dict[str, Any], p
         _reject("recheck must name the original Markdown input and explicit CITATION.cff")
 
 
-def require_staged_doi_inputs(plans: Iterable[DoiPlan], snapshot: ReviewSourceSnapshot) -> None:
-    """A worktree lookup can represent a staged review only for matching index inputs."""
-    if not isinstance(snapshot, StagedIndexSnapshot):
-        return
+def require_captured_doi_inputs(plans: Iterable[DoiPlan], snapshot: ReviewSourceSnapshot) -> None:
+    """Bind each planned digest to the corresponding file in the captured worktree or index."""
     for plan in plans:
         for path in plan.request.inputs.paths:
             digest = plan.markdown_digest if str(path) == plan.request.markdown else plan.citation_digest
@@ -414,6 +412,7 @@ class AcceptedDoiInputs(TypedDict):
     captured_doi_inputs: dict[str, str]
     captured_software_inputs: NotRequired[dict[str, str]]
     doi_lookup_complete: bool
+    failure_kind: NotRequired[Literal["inconclusive"]]
 
 
 def accepted_doi_inputs(record: dict[str, Any], snapshot: ReviewSourceSnapshot, plan: DoiPlan, timed_digest: str) -> AcceptedDoiInputs:
@@ -436,6 +435,8 @@ def accepted_doi_inputs(record: dict[str, Any], snapshot: ReviewSourceSnapshot, 
         "captured_doi_inputs": {str(markdown): plan.markdown_digest},
         "doi_lookup_complete": all(row.complete_lookup for row in rows.values()),
     }
+    if not inputs["doi_lookup_complete"] and record.get("failure_kind") == "source":
+        inputs["failure_kind"] = "inconclusive"
     if plan.request.citation_cff is not None and plan.citation_digest is not None:
         cff = Path(plan.request.citation_cff)
         try:
@@ -521,7 +522,7 @@ def _verify_primary(row: DoiResult, occurrence: dict[str, Any]) -> None:
     disagreement = row.year_disagreement
     if disagreement is None:
         _reject("year-only disposition requires verified publication dates and complete identity")
-    _primary_excerpt(primary, row=row, field="year", online=disagreement.required_online_year)
+    _primary_excerpt(primary, row=row, field="year", online=disagreement.expected_online_year)
     # Repeated surnames are valid, but a permutation identifies a different byline.
     if occurrence["disposition"] != "retain-local-publication-year" or tuple(map(bibliography.contributor_identity, primary["authors"])) != tuple(
         map(bibliography.contributor_identity, row.metadata.author_families)
@@ -809,7 +810,7 @@ def _verify_dispositions(resolution: dict[str, Any], original: dict[str, Any], r
         rows = report.rows
         occurrences = _scholarly_occurrences(check)
         scholarly = set(occurrences)
-        if not scholarly or not scholarly <= rows.keys():
+        if not scholarly or any(key not in rows or rows[key].status is AuditStatus.OK for key in scholarly):
             _reject("supply scholarly DOI and line occurrences present in the original report")
         if any(row.mismatched_fields == ("year",) and key not in scholarly for key, row in rows.items()):
             _reject("missing a required year-only DOI occurrence from the original report")
@@ -854,7 +855,7 @@ def _partial_dispositions(rows: _ReportRows, check: dict[str, Any] | None) -> di
     for key, row in rows.items():
         if row.status is AuditStatus.OK:
             continue
-        submitted = occurrences.get(key, [])
+        submitted = occurrences.pop(key, [])
         diagnostic = (
             "Multiple dispositions submitted for this occurrence." if len(submitted) > 1 else _disposition_error(row, submitted[0] if submitted else None)
         )
@@ -864,6 +865,12 @@ def _partial_dispositions(rows: _ReportRows, check: dict[str, Any] | None) -> di
             unresolved.append(
                 {"doi": row.doi, "line": row.line, "status": row.status.value, "mismatched_fields": list(row.mismatched_fields), "diagnostic": diagnostic}
             )
+    for key, submitted in occurrences.items():
+        diagnostic = "This occurrence already passed." if key in rows else "No occurrence matches this DOI and line."
+        unresolved.extend(
+            {"doi": item["doi"], "line": item["line"], "status": "OK" if key in rows else "unknown", "mismatched_fields": [], "diagnostic": diagnostic}
+            for item in submitted
+        )
     return {"accepted_dispositions": accepted, "unresolved_occurrences": unresolved}
 
 

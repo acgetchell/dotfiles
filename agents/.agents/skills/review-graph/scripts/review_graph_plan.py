@@ -26,7 +26,7 @@ from research_repo_tools.process import ExecutableNotFoundError, format_exceptio
 from review_graph_citations import DoiInputs, DoiPlan, DoiRequest, ParsedBibliography
 from review_graph_control import issue_run_control
 from review_graph_coverage import coverage_reference, reused_dependency_paths, reused_paths
-from review_graph_doi import require_staged_doi_inputs
+from review_graph_doi import require_captured_doi_inputs
 from review_graph_executor import executor_permissions
 from review_graph_frontmatter import frontmatter_text, parse_frontmatter
 from review_graph_git import covers_captured_worktree, matches_branch_sides, require_complete_change_surface
@@ -6527,7 +6527,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
     )
     validation_requirements = validation_requirements_from_document(document, repository_root)
     if verified_capture is not None and verified_capture["capture_mode"] == "staged":
-        require_staged_doi_inputs((item.doi_plan for item in validation_requirements if item.doi_plan is not None), source_snapshot(verified_capture))
+        require_captured_doi_inputs((item.doi_plan for item in validation_requirements if item.doi_plan is not None), source_snapshot(verified_capture))
     synthesis_nodes = (
         synthesis_nodes_from_routing(routing_catalog, routing_decisions)
         if compact_routing and document.get("synthesis_nodes") is None
@@ -6623,7 +6623,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         captured_python_example_paths=_tuple_field(verified_capture, "captured_python_example_paths") if verified_capture is not None else None,
         routing_decisions=routing_decisions,
         path_inventory=path_inventory,
-        capture=capture_request(document, selection),
+        capture=capture_request(verified_capture or document, selection),
         pre_review_validation_requirement_ids=_tuple_field(document, "pre_review_validation_requirement_ids"),
         review_lifecycle=lifecycle if document.get("review_lifecycle") is not None else None,
         control_root=control_root,

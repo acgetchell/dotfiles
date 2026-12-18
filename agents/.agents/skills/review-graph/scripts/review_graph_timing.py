@@ -176,12 +176,16 @@ def _seconds(value: object) -> Decimal:
 
 def _doi_report_digest(finished: dict[str, Any]) -> str | None:
     """Only a completed lookup or discrepancy can carry a published report."""
-    if finished["status"] == "completed" and finished["exit_code"] in (0, 1):
-        if "failure" not in finished:
+    match finished:
+        case {"status": "completed", "exit_code": 0 | 1} if "failure" not in finished:
             return parse_sha256_digest(finished.get("report_digest"), "DOI timing receipt report_digest")
-    elif "report_digest" not in finished:
-        return None
-    msg = "DOI timing receipt combines a report with an execution failure"
+        case {"status": "completed", "exit_code": 2, "failure": {"diagnostic": str(message), "errno": errno}} if (
+            message and (errno is None or type(errno) is int) and "report_digest" not in finished
+        ):
+            return None
+        case {"status": "interrupted" | "launch-failed"} if "report_digest" not in finished and "failure" not in finished:
+            return None
+    msg = "invalid DOI timing receipt outcome"
     raise ValueError(msg)
 
 

@@ -556,7 +556,7 @@ def _bound_doi_fixture(tmp_path: Path, *, failed_followup: bool = False) -> tupl
 
 
 @pytest.mark.parametrize(
-    "defect", ["none", "redirected-report", "wrong-source", "wrong-cff", "wrong-report", "contradiction", "failed", "unrelated", "altered-original"]
+    "defect", ["none", "redirected-report", "wrong-source", "wrong-cff", "wrong-report", "contradiction", "failed", "unrelated", "altered-original", "unbound"]
 )
 def test_early_doi_gate_requires_complete_canonical_evidence(tmp_path: Path, defect: str) -> None:
     plan, binding, original, verified = _bound_doi_fixture(tmp_path)
@@ -575,6 +575,9 @@ def test_early_doi_gate_requires_complete_canonical_evidence(tmp_path: Path, def
         verified["executions"][0]["artifact_paths"].append(extra["path"])
     elif defect == "wrong-source":
         verified["observed_source_state"][0] = "different"
+    elif defect == "unbound":
+        verified["status"] = "blocked"
+        verified["executions"][0]["command"] = "unbound"
     elif defect == "failed":
         verified["status"] = "failed"
         verified["executions"][0].update(result="failed", exit_code=1)

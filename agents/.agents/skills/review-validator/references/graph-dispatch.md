@@ -4,7 +4,7 @@
 
 - accepted validation unit
 - expected source, worktree, and repository-state fingerprints
-- exact state-verification command
+- `validation_observations` captures before and after execution replace `state_verification_command`
 - execution location and fresh-context identity
 - DOI plan or exact commands, matching directories, environment, toolchain,
   features, executor platform, artifact owner and mutation lock.

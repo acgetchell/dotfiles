@@ -2356,7 +2356,9 @@ def test_incomplete_resolved_software_is_not_a_match(software_citation: Software
     assert result.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
 
 
-def test_one_incomplete_resolver_author_prevents_canonical_software_success(software_citation: SoftwareCitation) -> None:
+@pytest.mark.parametrize("other", ["", "  - family-names: Kim\n"])
+def test_one_incomplete_resolver_author_prevents_canonical_software_success(tmp_path: Path, other: str) -> None:
+    software_citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace("date-released:", other + "date-released:").encode())
     entry = MODULE.extract_entries(SOFTWARE_LINKS[0])[0]
     raw = {**software_metadata(), "author": [{"family": "Getchell"}, {"given": "A."}]}
     result = MODULE.validate_entry(entry, 1.0, lambda *_: raw, citation=software_citation)
@@ -2597,14 +2599,23 @@ def test_canonical_identity_preserves_operators_and_given_names(tmp_path: Path, 
     assert result.status == status
 
 
-@pytest.mark.parametrize("name", ["Solver C++", "Solver C#", "Solver C"])
-def test_explicit_pointer_preserves_software_identity(tmp_path: Path, name: str) -> None:
-    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_TITLE, "Solver C++").encode())
-    raw = {**software_metadata(), "title": "Solver C++"}
+@pytest.mark.parametrize(
+    ("title", "name"),
+    [
+        ("Solver C++", "Solver C++"),
+        ("Solver C++", "Solver C#"),
+        ("Solver C++", "Solver C"),
+        *((f"Simulation at ratio {ratio}", "Simulation at ratio 2") for ratio in ("2:3", "2: 3", "2 :3", "2 : 3")),
+    ],
+)
+def test_explicit_pointer_preserves_software_identity(tmp_path: Path, title: str, name: str) -> None:
+    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_TITLE, title).encode())
+    raw = {**software_metadata(), "title": title}
     (entry,) = MODULE.extract_entries(f"If you use {name} in your work, cite the software using DOI: https://doi.org/{SOFTWARE_DOI}.")
+    assert citation.matches_title(title.replace(" : ", ":"), allow_short_name=True)
     result = MODULE.validate_entry(entry, 1, lambda *_: raw, citation=citation)
-    assert (result.status == "OK") is (name == "Solver C++")
-    assert (result.canonical_software is not None) is (name == "Solver C++")
+    assert (result.status == "OK") is (name == title)
+    assert (result.canonical_software is not None) is (name == title)
 
 
 @pytest.mark.parametrize(
@@ -2849,11 +2860,19 @@ def test_cff_author_matching_reassigns_ambiguous_initials(tmp_path: Path, *, rev
     assert not citation.matches_authors(["Lee", "Lee"], ["Anne B", "Annie B"])
 
 
-@pytest.mark.parametrize("nested", ["", "<ul><li>Nested hidden item</li></ul>", "<span hidden>inert"])
-def test_visible_publisher_item_after_hidden_entry(nested: str) -> None:
-    record = PrimaryDocument.parse(
-        f'<ul><li hidden>Navigation{nested}<li><a href="https://doi.org/about">About</a> <a href="https://doi.org/10.1234/paper">Title: Example</a></ul>'
-    )
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "<li hidden>Navigation",
+        "<li hidden>Navigation<ul><li>Nested hidden item</li></ul>",
+        "<li hidden>Navigation<span hidden>inert",
+        "<li><p hidden>Old notes",
+        "<li><p hidden>Old notes</li>",
+        "<li><div hidden><ul><li>One<li>Two</ul>",
+    ],
+)
+def test_visible_publisher_item_after_hidden_entry(hidden: str) -> None:
+    record = PrimaryDocument.parse(f'<ul>{hidden}<li><a href="https://doi.org/about">About</a> <a href="https://doi.org/10.1234/paper">Title: Example</a></ul>')
     (passage,) = record.passages
     assert passage.text == "About Title: Example"
     assert passage.links == {"10.1234/paper"}

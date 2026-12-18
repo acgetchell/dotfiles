@@ -72,7 +72,9 @@ uv run --locked python "$RUNTIME" report-delivery \
 
 Inspect `accepted_dispositions` and `unresolved_occurrences` for each check.
 Each unresolved DOI and line has a `diagnostic` distinguishing missing evidence
-from a failed verification. Keep verified dispositions in the next submission.
+from a failed verification. Remove submissions for unknown DOI and line
+pairs or occurrences that already passed. Keep verified dispositions in
+the next submission.
 Only complete verification sets `scholarly_doi.reconciled` to true and clears
 that validator's readiness blocker. A partial submission can show verified
 occurrences while the validator still blocks delivery. Invalid submissions
@@ -86,11 +88,15 @@ An excerpt must identify one complete, visible listing. The checker reads the
 entire listing for competing dates, identifiers and title continuations.
 Scripts, templates, the HTML hidden attribute and inline styles that hide
 text cannot supply evidence. The reader does not render external stylesheets.
-For a year disposition, an explicit online date must agree with the resolver's
+For a year disposition, the primary record must establish the print year.
+An online date is optional. When present, it must agree with the resolver's
 online date. If the resolver supplied only an issued year, a different online
 year introduces a third date that this disposition cannot explain. A publisher
 citation in the document head cannot override a contradictory visible
 publication date for that work. Date ranges require further evidence.
+A page header's heading counts as a masthead only when it matches the
+unambiguous `citation_publisher` or `og:site_name` in the document head.
+Article headings remain publication evidence.
 
 Each failed execution needs exactly one check. Provide one disposition per
 scholarly DOI and line. The following example covers a publication year.

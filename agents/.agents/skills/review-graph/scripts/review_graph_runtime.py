@@ -79,7 +79,7 @@ from review_graph_doi import (
     matches_report_output,
     plan_validation_outputs,
     report_path_key,
-    require_staged_doi_inputs,
+    require_captured_doi_inputs,
 )
 from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resolved_records
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
@@ -248,7 +248,7 @@ from review_graph_scheduling import select_execution_lanes
 from review_graph_schema import SchemaDiagnostic, SchemaValidationError, load_schema, require_schema, require_schema_definition, resolve_schema_ref
 from review_graph_scope import capture_summary, excluded_paths, partial_coverage_units, scope_exclusions, specialist_inspections, validate_partial_obligations
 from review_graph_session import RuntimeReference, current_execution_context, runtime_command, verify_current_snapshot, verify_snapshot
-from review_graph_source_change import verify_live_snapshot, verify_live_source
+from review_graph_source_change import recapture_request, verify_live_snapshot, verify_live_source
 from review_graph_source_index import navigation_bytes, source_excerpt
 from review_graph_synthesis import synthesis_fields, validate_synthesis
 from review_graph_timing import (
@@ -279,7 +279,7 @@ from review_graph_validation import (
     bind_validation_payload,
 )
 from review_graph_validation_contracts import ContractBinding, load_contract_binding, object_fields, validation_reuse_prerequisite
-from review_graph_validation_outputs import declared_outputs, obligation_identity, output_path
+from review_graph_validation_outputs import obligation_identity, output_path
 from review_graph_views import TIMING_LEDGER_INSTRUCTIONS, audit_coverage_guidance, bind_execution_instructions, execution_view_bytes, materialization_renderer
 
 if TYPE_CHECKING:
@@ -1000,7 +1000,7 @@ def _validation_identity_summary(identity: dict[str, Any]) -> dict[str, Any]:
 
 def _resolve_planned_validation_record(record: dict[str, Any]) -> dict[str, Any]:
     """Verify the referenced execution identity and restore it to the compact validation record."""
-    expected_keys = {"execution_identity_reference", "execution_summary", "planned_validation_digest", "requirement_ids", "validation_unit_id"}
+    expected_keys = {"execution_identity_reference", "execution_summary", "planned_validation_digest", "requirement_ids", "validation_unit_id", "output_paths"}
     if set(record) != expected_keys:
         msg = "planned validation reference contains missing or unknown fields"
         raise ValueError(msg)
@@ -1023,7 +1023,10 @@ def _resolve_planned_validation_record(record: dict[str, Any]) -> dict[str, Any]
     if record["execution_summary"] != _validation_identity_summary(identity):
         msg = "planned validation summary differs from its bound identity"
         raise ValueError(msg)
-    return {**{key: record[key] for key in ("planned_validation_digest", "requirement_ids", "validation_unit_id")}, "execution_identity": identity}
+    return {
+        **{key: record[key] for key in ("planned_validation_digest", "requirement_ids", "validation_unit_id", "output_paths")},
+        "execution_identity": identity,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1040,18 +1043,10 @@ class _PlannedValidation:
     outputs: tuple[Path, ...]
 
     @classmethod
-    def parse(cls, identity: dict[str, Any], digest: str, root: Path) -> _PlannedValidation:
+    def parse(cls, identity: dict[str, Any], digest: str, outputs: tuple[Path, ...]) -> _PlannedValidation:
         directories = _text_list(identity, "working_directories")
         plan = DoiPlan.from_document(identity["doi_plan"]) if identity.get("doi_plan") is not None else None
         operation = validation_operation(_text_list(identity, "commands"), directories, plan, identity.get("canonical_recipe"))
-        artifacts = tuple((_required_text(item, "path"), _required_text(item, "kind")) for item in _records(identity, "allowed_artifacts"))
-        outputs = declared_outputs(
-            root,
-            artifacts,
-            _text_list(identity, "expected_workspace_effects"),
-            requires_isolation=_required_bool(identity, "requires_isolation"),
-            isolation_root=identity["isolation_root"],
-        )
         return cls(
             digest,
             operation,
@@ -1059,8 +1054,8 @@ class _PlannedValidation:
             _required_text(identity, "environment"),
             _required_text(identity, "dependency_policy"),
             _required_bool(identity, "required"),
-            frozenset(path for path, _ in artifacts),
-            tuple(outputs),
+            frozenset(_required_text(item, "path") for item in _records(identity, "allowed_artifacts")),
+            outputs,
         )
 
 
@@ -1087,7 +1082,7 @@ def _dispatched_planned_validations(dispatch: dict[str, Any]) -> dict[str, _Plan
         if digest != digest_json(identity):
             msg = f"planned validation unit {unit_id} digest does not match its execution identity"
             raise ValueError(msg)
-        planned = _PlannedValidation.parse(identity, digest, Path(_required_text(dispatch, "repository_root")))
+        planned = _PlannedValidation.parse(identity, digest, tuple(map(Path, _text_list(record, "output_paths"))))
         for requirement_id in requirement_ids:
             if requirement_id in by_requirement:
                 msg = f"planned validation dispatch maps requirement {requirement_id} more than once"
@@ -5156,6 +5151,27 @@ def _review_submission(contract_document: dict[str, Any], payload_bytes: bytes, 
         raise
 
 
+def _bind_doi_approval(dispatch: dict[str, Any], plans: dict[str, Any]) -> None:
+    """Verify the plan against the dispatched capture before occupying the approval slot."""
+    inputs = (DoiPlan.from_document(plan) for plan in plans.values())
+    if dispatch["mode"] == "fix":
+        after, _changes = _verified_fix_observation(dispatch)
+        require_captured_doi_inputs(inputs, source_snapshot(after))
+        return
+    request = dispatch.get("capture_request", {})
+    if observations := dispatch.get("audit_observations"):
+        capture = _read_source_observation(dispatch, "before", Path(observations["before"]["capture_path"]))
+        snapshot = source_snapshot(capture)
+    elif "repository_state_format" in request:
+        snapshot = recapture_request(Path(dispatch["repository_root"]), request)
+    else:
+        return  # A structural plan without a source capture has no repository identities.
+    if snapshot.source_state != _current_metadata_state(dispatch):
+        msg = "DOI approval requires the dispatched capture. Restore the inputs or replan."
+        raise ValueError(msg)
+    require_captured_doi_inputs(inputs, snapshot)
+
+
 def _persist_worker_write_review(artifact_write_review: dict[str, Any]) -> dict[str, Any]:
     """Retain immutable evidence, reserving a single approval per DOI worker."""
     content = (canonical_json(artifact_write_review) + "\n").encode()
@@ -5237,6 +5253,8 @@ def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
         if approval_identity != artifact_write_review["approval_identity"]:
             msg = "worker payload differs from the explicitly approved artifact write"
             raise ValueError(msg)
+    if plans := artifact_write_review.get("doi_plans"):
+        _bind_doi_approval(_publication_dispatch(contract_document), plans)
     worker_input = Path(contract_document["compiler_preflight"]["worker_input_path"])
     with _submission_lock(worker_input):
         _require_isolation_budget(contract_document)
@@ -5470,7 +5488,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         msg = "duplicate command authorizations reference unknown nodes: " + ", ".join(unknown_authorizations)
         raise ValueError(msg)
     validator_commands = {command for unit in plan.coalesced_validation_units for command in unit.commands}
-    validation_references = []
+    validation_references: list[dict[str, Any]] = []
     for unit in sorted(plan.coalesced_validation_units, key=lambda item: item.node_id):
         identity = _planned_validation_identity(unit)
         identity_bytes = canonical_json(identity).encode()
@@ -5781,6 +5799,9 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     ownership = plan_validation_outputs(validation_units, Path(repository_root), retained=retained)
     if conflicts := sorted({problem for errors in ownership.blockers.values() for problem in errors}):
         raise ValueError("; ".join(conflicts))
+    # Seal the same grants in worker inputs and launches. Archived log links may rotate later.
+    for reference in validation_references:
+        reference["output_paths"] = list(ownership.grants[reference["validation_unit_id"]])
     reserved: dict[str, set[str]] = {}
     for entry in dispatches:
         store = report_path_key(Path(entry["worker_payload_path"]).parent)
@@ -10504,7 +10525,7 @@ def _reconcile_validation_locked(document: dict[str, Any], args: argparse.Namesp
         authorization=_continuation_authorization(plan, sample),
     )
     if plan.capture_request.get("capture_mode") == "staged":
-        require_staged_doi_inputs((unit.doi_plan for unit in expanded.coalesced_validation_units if unit.doi_plan is not None), source_snapshot(capture))
+        require_captured_doi_inputs((unit.doi_plan for unit in expanded.coalesced_validation_units if unit.doi_plan is not None), source_snapshot(capture))
     if replace(expanded, retained_review_paths=plan.retained_review_paths) == plan:
         return {"schema_version": 1, "status": "resolved", **reconciliation}
     return _publish_validation_continuation(
@@ -12723,8 +12744,8 @@ def _verify_audit_captures(dispatch: dict[str, Any], before: Path, after: Path) 
     return observed_state("before", before), observed_state("after", after)
 
 
-def _observed_fix_dispatch(dispatch: dict[str, Any], paths: tuple[Path, Path] | None = None) -> dict[str, Any]:
-    """Bind a fix to the observed source delta within its authorized scope."""
+def _verified_fix_observation(dispatch: dict[str, Any], paths: tuple[Path, Path] | None = None) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Verify the original capture and return the authorized post-edit source and delta."""
     observations = dispatch["fix_observations"]
     before_path, after_path = paths or (Path(observations["before"]["capture_path"]), Path(observations["after"]["capture_path"]))
     before = _read_source_observation(dispatch, "before", before_path)
@@ -12733,10 +12754,16 @@ def _observed_fix_dispatch(dispatch: dict[str, Any], paths: tuple[Path, Path] | 
     if unauthorized := sorted(set(changes) - set(_text_list(dispatch, "planned_paths"))):
         msg = "fix capture contains changed paths outside planner authorization: " + ", ".join(unauthorized)
         raise ValueError(msg)
+    return after, changes
+
+
+def _observed_fix_dispatch(dispatch: dict[str, Any], paths: tuple[Path, Path] | None = None) -> dict[str, Any]:
+    """Bind a fix to the observed source delta within its authorized scope."""
+    after, changes = _verified_fix_observation(dispatch, paths)
     after_state = list(_capture_fingerprints(after))
     return {
         **dispatch,
-        "before_state": list(_capture_fingerprints(before)),
+        "before_state": list(_current_metadata_state(dispatch)),
         "after_state": after_state,
         "expected_after_state": after_state,
         "source_mutated": bool(changes),

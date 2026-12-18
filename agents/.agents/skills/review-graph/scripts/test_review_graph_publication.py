@@ -286,6 +286,7 @@ def test_concurrent_rejection_invalidates_an_earlier_preflight(tmp_path: Path, m
     with pytest.raises(ValueError, match="history changed during approval"):
         runtime.publish_worker_payload_bytes(contract, valid)
     assert not Path(entry["worker_payload_path"]).exists()
+    assert not runtime._doi_approval_path(Path(entry["worker_payload_path"])).exists()
     assert len(runtime.stdin_rejections(contract)) == 1
 
 
@@ -308,6 +309,7 @@ def test_isolation_replacement_invalidates_pending_submission(tmp_path: Path, mo
     if not valid:
         assert getattr(rejected.value, "retry_allowed", None) is False
     assert not Path(entry["worker_payload_path"]).exists()
+    assert not runtime._doi_approval_path(Path(entry["worker_payload_path"])).exists()
     assert not list(Path(entry["worker_payload_path"]).parent.glob("*.stdin-rejected.*.json"))
 
 

@@ -104,12 +104,15 @@ def _title_symbol(char: str) -> bool:
     return char in "_-*/#^%‰‱!|'\u2019\u2032\u2033·" or category in {"Ps", "Pe"} or category.startswith(("S", "M"))
 
 
-def title_identity(title: str) -> str:
+def title_identity(title: str, *, short_name: bool = False) -> str:
     """Preserve mathematical syntax. Only top-level prose punctuation separates words."""
     text = unicodedata.normalize("NFC", title).casefold().translate(_TITLE_TRANSLATION)
+    text = re.sub(r"(?<=\d)\s*:\s*(?=\d)", ":", text)
     tokens = []
     depth = 0
     for match in re.finditer(r"\d+(?:\.\d+)+|(?P<operand>\.\d+|(?<=\d):(?=\d))|\w+|\S", text):
+        if short_name and match[0] == ":" and not depth and not match["operand"]:
+            break
         token = match[0]
         category = unicodedata.category(token[0])
         if depth or token[0].isalnum() or _title_symbol(token[0]) or match["operand"]:
@@ -892,11 +895,13 @@ class SoftwareCitation:
     def matches_title(self, title: str, *, allow_short_name: bool = False) -> bool:
         """Only an explicit pointer may omit the subtitle. Preserve all operators."""
         name = title_identity(title)
-        return name == title_identity(self.title) or (allow_short_name and name == title_identity(self.title.partition(":")[0]))
+        return name == title_identity(self.title) or (allow_short_name and name == title_identity(self.title, short_name=True))
 
-    def matches_authors(self, resolved: Sequence[str], given_names: Sequence[str] = ()) -> bool:
+    def matches_authors(self, resolved: Sequence[str], given_names: Sequence[str] = (), *, complete: bool = True) -> bool:
         """Match each deposited author once, including any supplied given names."""
-        if Counter(map(contributor_identity, self.authors)) != Counter(map(contributor_identity, resolved)):
+        expected = Counter(map(contributor_identity, self.authors))
+        observed = Counter(map(contributor_identity, resolved))
+        if not observed <= expected or (complete and observed != expected):
             return False
         if not given_names:
             return True
@@ -1956,6 +1961,7 @@ class _PrimaryListings(HTMLParser):
         self.passages = [_Passage()]
         self.open_elements: list[str] = []
         self.inert: list[str] = []
+        self.site_names: dict[str, set[str]] = {}
 
     @property
     def _in_entry(self) -> bool:
@@ -1979,7 +1985,7 @@ class _PrimaryListings(HTMLParser):
                 if text := " ".join(paragraph.split()):
                     yield PublicationPassage(
                         text,
-                        passage.scope,
+                        "h1" if passage.scope == "masthead" and {text.casefold()} not in self.site_names.values() else passage.scope,
                         frozenset(passage.links),
                         frozenset(doi.identity for _, doi in displayed_dois(text, trim=True)),
                         tuple((match[1], match[2].strip()) for match in _IDENTITY_FIELD.finditer(paragraph)),
@@ -1999,6 +2005,9 @@ class _PrimaryListings(HTMLParser):
             if element == tag:
                 del self.inert[index:]
                 return
+        # A visible entry can own a hidden descendant with an omitted end tag.
+        if self.open_elements[-1:] == [tag]:
+            self.inert.clear()
 
     def _hidden_element(self, tag: str, attrs: list[tuple[str, str | None]]) -> bool:
         """Track hidden entries until their explicit or implied boundary."""
@@ -2025,9 +2034,9 @@ class _PrimaryListings(HTMLParser):
             self.open_elements.append(tag)
             self.passages.append(_Passage(scope=tag))
         elif tag in {"div", "p", "section", "h1", "h2", "h3", "h4", "h5", "h6"} and not self._in_entry:
-            self.passages.append(_Passage(scope=tag))
+            self.passages.append(_Passage(scope="masthead" if tag == "h1" and "header" in self.open_elements else tag))
         else:
-            if tag in self._containers:
+            if tag in self._containers or (tag == "header" and not self._in_entry):
                 self.open_elements.append(tag)
             if tag in self._blocks or tag in self._containers:
                 self.passages[-1].chunks.append("\n" if self._in_entry else " ")
@@ -2039,14 +2048,16 @@ class _PrimaryListings(HTMLParser):
             return
         if tag in self._containers:
             self._close_hidden_entry("li" if tag in {"ul", "ol", "menu"} else "tr")
-        elif tag in {"li", "tr"} and tag in self.inert:
+        elif tag in {"li", "tr"}:
+            hidden_entry = tag in self.inert
             self._close_hidden_entry(tag)
-            return
+            if hidden_entry:
+                return
         if self.inert:
             if tag == self.inert[-1]:
                 self.inert.pop()
             return
-        entry_ended = (tag in self._entries or tag in self._containers) and self._close_element(tag)
+        entry_ended = (tag in self._entries or tag in self._containers or (tag == "header" and not self._in_entry)) and self._close_element(tag)
         if entry_ended or (tag in {"div", "p", "section", "h1"} and not self._in_entry):
             self.passages.append(_Passage(scope=self.open_elements[-1] if self._in_entry else "page"))
         elif tag in self._blocks or tag in self._containers:
@@ -2089,10 +2100,16 @@ class _PrimaryParser(_PrimaryListings):
                 msg = "publisher metadata cannot overlap the visible listing"
                 raise ValueError(msg)
             self.body_started = True
-        if tag != "meta":
-            return
+        if tag == "meta":
+            self._metadata(attrs)
+
+    def _metadata(self, attrs: list[tuple[str, str | None]]) -> None:
+        """Bind publisher names and citation fields only inside the document head."""
         fields = dict(attrs)
         name = (fields.get("name") or "").casefold()
+        site = name if name == "citation_publisher" else (fields.get("property") or "").casefold()
+        if self.in_head and len(attrs) == len(fields) and site in {"citation_publisher", "og:site_name"}:
+            self.site_names.setdefault(site, set()).add(" ".join((fields.get("content") or "").split()).casefold())
         if name in self.fields:
             value = (fields.get("content") or "").strip()
             if not self.in_head or not value or len(attrs) != len(fields):

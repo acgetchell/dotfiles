@@ -89,6 +89,31 @@ def test_blocked_fix_can_publish_a_missing_observation_without_compiling(tmp_pat
     assert not Path(entry["artifact_path"]).exists()
 
 
+def _observe_edits(entry: dict[str, Any], payload: dict[str, Any], repository: Path, edited: tuple[str, ...]) -> None:
+    """Capture authorized edits and request validation of the reference introduced by a completed fix."""
+    observations = entry["dispatch"]["fix_observations"]
+    subprocess.run(observations["before"]["capture_command"], capture_output=True, check=True)  # noqa: S603 - generated fixture command.
+    if edited == ("state.rs",) and payload["status"] == "completed":
+        payload["validation_requirements"] = [
+            {
+                "requirement_id": "fixed-reference",
+                "owner": "review-validator",
+                "reason": "Check the updated reference",
+                "working_directory": str(repository),
+                "environment": "Python",
+                "expected_evidence": "DOI report",
+                "dependency_policy": "stop-on-failure",
+                "doi_check": {"markdown": "state.rs"},
+            }
+        ]
+    for path in edited:
+        with (repository / path).open("a", encoding="utf-8") as source:
+            source.write("// Returns unit.\n" if path == "state.rs" else "# Sets the default.\n")
+            if payload["validation_requirements"]:
+                source.write("// DOI: https://doi.org/10.1234/test\n")
+    subprocess.run(observations["after"]["capture_command"], capture_output=True, check=True)  # noqa: S603
+
+
 @pytest.mark.parametrize(
     ("edited", "reported", "planned", "status"),
     [
@@ -122,11 +147,7 @@ def test_fix_publication_and_compilation_bind_the_observed_edits(
         ],
     }
     observations = entry["dispatch"]["fix_observations"]
-    subprocess.run(observations["before"]["capture_command"], capture_output=True, check=True)  # noqa: S603 - generated fixture command.
-    for path in edited:
-        with (repository / path).open("a", encoding="utf-8") as source:
-            source.write("// Returns unit.\n" if path == "state.rs" else "# Sets the default.\n")
-    subprocess.run(observations["after"]["capture_command"], capture_output=True, check=True)  # noqa: S603
+    _observe_edits(entry, payload, repository, edited)
     payload_path = Path(entry["worker_payload_path"])
     if set(edited) - set(planned):
         with pytest.raises(ValueError, match="outside planner authorization"):

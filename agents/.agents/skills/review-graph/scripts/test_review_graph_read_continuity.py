@@ -281,12 +281,14 @@ def test_each_publication_input_requires_identical_bytes(tmp_path: Path, operati
     if followed_by_publish:
         rows.append({"operation": "publish", "path": str(final)})
     content = json.dumps({**_compact_audit_payload(audit), "publication_inputs": rows}).encode()
-    if followed_by_publish:
-        final.write_bytes(content)
-    path.write_bytes(content + b"\n")
-    with pytest.raises(ValueError, match="submitted worker payload bytes"):
-        runtime.review_worker_payload_write(contract, content)
-    path.write_bytes(content)
+    inputs = [Path(row["path"]) for row in rows]
+    for source in inputs:
+        source.write_bytes(content)
+    for source in inputs:
+        source.write_bytes(content + b"\n")
+        with pytest.raises(ValueError, match="submitted worker payload bytes"):
+            runtime.review_worker_payload_write(contract, content)
+        source.write_bytes(content)
     review = runtime.review_worker_payload_write(contract, content)
     runtime.persist_worker_payload_bytes(contract, content, approval_identity=review["approval_identity"])
     assert Path(contract["worker_payload_path"]).read_bytes() == content

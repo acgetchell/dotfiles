@@ -141,8 +141,10 @@ def resolved_records(plan: GraphPlan, records: dict[str, dict[str, Any]]) -> set
             executions = verified.get("executions", [])
             if len(executions) != 1 or not verified.get("doi_plans"):
                 continue
-            # The declared output must be the one report captured by this command.
-            report = _bound_report(verified, executions[0], _bound_plan(verified, executions[0]))
+            try:
+                report = _bound_report(verified, executions[0], _bound_plan(verified, executions[0]))
+            except OSError, ValueError, KeyError, TypeError:
+                continue  # An unbound recheck cannot resolve this failure.
             if report is None:
                 continue
             checks.append(

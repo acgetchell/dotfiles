@@ -1,6 +1,7 @@
 """Offline execution across the real graph timing, parser and evidence boundaries."""
 
 import json
+import shlex
 import subprocess
 import sys
 from argparse import Namespace
@@ -12,7 +13,7 @@ from typing import Any
 import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
-from review_graph_bootstrap import bootstrap_document
+from review_graph_bootstrap import _capture_command, bootstrap_document
 from review_graph_citations import DoiInputs, DoiPlan, DoiRequest, ParsedBibliography
 from review_graph_plan import plan_doi_check, plan_from_document, validation_requirements_from_document
 from review_graph_runtime import _parse_validation_additions
@@ -20,7 +21,7 @@ from review_graph_timing import timing_documents, verify_doi_receipt, verify_tim
 from review_graph_validation_outputs import obligation_identity
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _fixture_launches, _json_plan, _publish, _run_test_git, _sparse_plan_document
 from test_support_review_graph_doi import CFF_CONTENT, README_CONTENT
-from test_support_review_graph_evidence import _execution_payload
+from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 
@@ -66,7 +67,9 @@ def test_initial_and_canonical_checks_allocate_their_own_evidence(tmp_path: Path
     assert obligation_identity(identity, str(repo)) != obligation_identity(rescheduled, str(repo))
     assert job.doi_plan.occurrences == (("10.5281/zenodo.123", 3),)
     (unit,), _ = runtime.coalesce_validation_requirements((job,))
-    planned = runtime._PlannedValidation.parse(runtime._planned_validation_identity(unit), runtime._planned_validation_digest(unit), repo)
+    planned = runtime._PlannedValidation.parse(
+        runtime._planned_validation_identity(unit), runtime._planned_validation_digest(unit), (Path(job.doi_plan.request.report),)
+    )
     assert planned.operation == runtime._validation_unit(json.loads(json.dumps(runtime.asdict(unit)))).doi_plan == job.doi_plan
     assert (job.doi_plan.citation_digest is not None) is canonical
     (artifact,) = job.allowed_artifacts
@@ -224,6 +227,23 @@ def test_unexpected_doi_failure_finishes_receipt(tmp_path: Path, monkeypatch: py
     assert not Path(plan.request.report).exists()
 
 
+def test_lookup_preserves_planned_source_path(tmp_path: Path) -> None:
+    from doi_pipeline import execute_doi  # noqa: PLC0415
+
+    plan = _plan(tmp_path)
+    source = Path(plan.request.markdown)
+    content = source.read_bytes()
+
+    def redirect(*_args: object) -> dict[str, Any]:
+        source.rename(tmp_path / "moved.md")
+        source.symlink_to("moved.md")
+        raise TimeoutError
+
+    execute_doi(plan, fetcher=redirect)
+    (row,) = json.loads(Path(plan.request.report).read_bytes())["results"]
+    assert row["source"] == {"path": str(source), "digest": runtime.digest_bytes(content)}
+
+
 def test_report_survives_a_failed_final_receipt_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import doi_pipeline  # noqa: PLC0415 - loaded by the installed citation skill.
 
@@ -345,7 +365,19 @@ def test_checker_has_no_executable_command_entry_point() -> None:
 
 
 @pytest.mark.parametrize(
-    "defect", ["boolean", "float", "second-mode", "missing-digest", "invalid-row", "mixed-result", "bad-report-digest", "failed-with-report"]
+    "defect",
+    [
+        "boolean",
+        "float",
+        "second-mode",
+        "missing-digest",
+        "invalid-row",
+        "mixed-result",
+        "bad-report-digest",
+        "failed-with-report",
+        "missing-failure",
+        "unknown-exit",
+    ],
 )
 def test_receipt_matches_the_exact_admitted_launch(tmp_path: Path, defect: str) -> None:
     plan = _plan(tmp_path)
@@ -367,6 +399,9 @@ def test_receipt_matches_the_exact_admitted_launch(tmp_path: Path, defect: str) 
         finish["report_digest"] = "not a digest"
     elif defect == "failed-with-report":
         finish["exit_code"] = job["exit_code"] = 2
+    elif defect in {"missing-failure", "unknown-exit"}:
+        del finish["report_digest"]
+        finish["exit_code"] = job["exit_code"] = 2 if defect == "missing-failure" else -1
     elif defect == "missing-digest":
         doc["markdown_digest"] = None
     elif defect == "invalid-row":
@@ -440,13 +475,13 @@ def test_staged_doi_plan_rejects_unstaged_bibliography_or_cff(tmp_path: Path, ch
     snapshot = runtime.source_snapshot(staged)
     (repo / changed).write_bytes((repo / changed).read_bytes() + b"\n")
     with pytest.raises(ValueError, match="changed since planning"):
-        runtime.require_staged_doi_inputs([job], snapshot)
+        runtime.require_captured_doi_inputs([job], snapshot)
     newer = DoiPlan.build(job.request, ParsedBibliography.read(job.request.inputs))
     with pytest.raises(ValueError, match="do not match the captured source"):
-        runtime.require_staged_doi_inputs([newer], snapshot)
+        runtime.require_captured_doi_inputs([newer], snapshot)
 
 
-def _public_doi_job(tmp_path: Path, *, nested: bool = False) -> tuple[dict[str, Any], Namespace, dict[str, Any]]:
+def _public_doi_job(tmp_path: Path, *, nested: bool = False, native_capture: bool = False) -> tuple[dict[str, Any], Namespace, dict[str, Any]]:
     """Plan and dispatch the public request without injecting a plan or extra artifacts."""
     git, repo, template, _ = _baseline_planning_inputs(tmp_path)
     bibliography = repo / ("docs/refs.md" if nested else "state.rs")
@@ -492,7 +527,7 @@ def _public_doi_job(tmp_path: Path, *, nested: bool = False) -> tuple[dict[str, 
             "repository_root": str(repo),
             "authorization": "review-only",
             "artifact_store": str(tmp_path / "proof"),
-            "state_verification_command": "coordinator",
+            "state_verification_command": _capture_command(capture) if native_capture else "coordinator",
         }
     )
     args = Namespace(journal=tmp_path / "journal.jsonl", dispatches=tmp_path / "dispatch.json", current_capture=tmp_path / "current.json")
@@ -500,6 +535,38 @@ def _public_doi_job(tmp_path: Path, *, nested: bool = False) -> tuple[dict[str, 
     args.current_capture.write_text(json.dumps(capture))
     entry = next(item for item in bindings["dispatches"] if item["result_contract"] == "compact-validation")
     return lifecycle, args, entry
+
+
+@pytest.mark.parametrize("native_capture", [False, True])
+def test_late_doi_approval_requires_the_dispatched_source(tmp_path: Path, *, native_capture: bool) -> None:
+    _lifecycle, args, _validator = _public_doi_job(tmp_path, native_capture=native_capture)
+    entry = next(item for item in json.loads(args.dispatches.read_bytes())["dispatches"] if item["dispatch"]["mode"] == "audit")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    repository = Path(entry["dispatch"]["repository_root"])
+    source = repository / "state.rs"
+    original = source.read_bytes()
+    target = Path(entry["worker_payload_path"])
+    if native_capture:
+        command = entry["dispatch"]["audit_observations"]["before"]["capture_command"]
+        subprocess.run(shlex.split(command), check=True, capture_output=True, timeout=30)  # noqa: S603 - generated capture for this fixture.
+    late = {
+        "requirement_id": "late-bibliography",
+        "owner": "review-validator",
+        "reason": "Check cited metadata",
+        "working_directory": str(repository),
+        "environment": "isolated Python",
+        "expected_evidence": "DOI report",
+        "dependency_policy": "stop-on-failure",
+        "doi_check": {"markdown": source.name},
+    }
+    content = json.dumps({**_compact_audit_payload(entry), "status": "completed", "validation_requirements": [late]}).encode()
+    source.write_bytes(original.replace(b"10.1234/test", b"10.1234/other"))
+    with pytest.raises(ValueError, match="captured source" if native_capture else "dispatched capture"):
+        runtime.publish_worker_payload_bytes(contract, content)
+    assert not target.exists()
+    assert not runtime._doi_approval_path(target).exists()
+    source.write_bytes(original)
+    assert runtime.publish_worker_payload_bytes(contract, content)["status"] == "published"
 
 
 def test_control_and_replay_leave_the_planned_doi_report_available(tmp_path: Path) -> None:
@@ -708,6 +775,7 @@ def _assert_doi_staging(lifecycle: dict[str, Any], entry: dict[str, Any], report
     assert (record.record.source_state == target.source_state) is (outcome == "staged-source")
     graph = runtime._graph_plan(lifecycle["plan"])
     if outcome in {"inconclusive", "misclassified"}:
+        assert record.record.payload.failure_kind == "inconclusive"
         assert runtime.validation_applicability(record, target=target, current_unit=record.expectation.validation_unit)
         with pytest.raises(ValueError, match="requires a fresh plan"):
             runtime._require_repeatable_doi_plans(graph, {})

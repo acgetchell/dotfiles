@@ -22,6 +22,8 @@ def capture_request(capture: Mapping[str, Any], selection: CaptureSelection | No
         scope = capture.get("scope_mode")
         mode = "baseline" if scope == "release-readiness" else next((key for key, value in SCOPE_MODES.items() if scope == value), None)
     request: dict[str, Any] = {"capture_mode": mode, "base_ref": capture.get("base_ref")}
+    if "repository_state_format" in capture:
+        request["repository_state_format"] = capture["repository_state_format"]
     if selection is None:
         request["requested_paths"] = capture.get("requested_paths", [])
     else:
