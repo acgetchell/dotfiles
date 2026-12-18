@@ -511,6 +511,9 @@ def test_parsed_record_is_immutable_and_replacements_preserve_invariants(compile
         ("command", "exact dispatched commands and working directories"),
         ("working_directory", "exact dispatched commands and working directories"),
         ("executor", "requires a concrete executor"),
+        ("evidence", "requires concrete evidence"),
+        ("multiline-executor", "single line"),
+        ("multiline-evidence", "single line"),
         ("reported-root", "reported artifacts must match permitted roots"),
         ("reused", "status: unknown value 'reused'"),
     ],
@@ -529,6 +532,8 @@ def test_invalid_validation_is_rejected_before_payload_publication(tmp_path: Pat
         payload.update(status="failed", git_dependencies=[])
     elif invalid == "null-dependencies":
         payload["git_dependencies"] = None
+    elif invalid.startswith("multiline-"):
+        payload["executions"][0][invalid.removeprefix("multiline-")] = "first\n  - Evidence: second"
     elif invalid == "reused":
         payload.update(status="reused", executions=[])
     elif invalid == "reported-root":
@@ -542,7 +547,7 @@ def test_invalid_validation_is_rejected_before_payload_publication(tmp_path: Pat
             }
         ]
     else:
-        payload["executions"][0][invalid] = "none" if invalid == "executor" else "incorrect"
+        payload["executions"][0][invalid] = "none" if invalid in {"executor", "evidence"} else "incorrect"
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
 
     def payload_files() -> dict[Path, bytes]:
@@ -770,3 +775,17 @@ def test_loader_rejects_a_valid_registry_contract_for_a_different_execution(tmp_
     path.write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match="does not match its dispatched execution"):
         _verified(entry)
+
+
+def test_structured_execution_has_no_git_command_to_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    operation = "sha256:" + "a" * 64
+
+    def reject_parse(_command: str) -> bool:
+        pytest.fail("structured execution entered the shell classifier")
+
+    monkeypatch.setattr("review_graph_validation._command_requires_git_declaration", reject_parse)
+    payload = _source_only_payload(operation)
+    assert ValidationPayload.from_raw(payload).executions[0].command == operation
+    payload["git_dependencies"] = [{"kind": "head", "command": operation, "reason": "Cannot attribute a Git command to a DOI plan"}]
+    with pytest.raises(ValueError, match="unknown executed command"):
+        ValidationPayload.from_raw(payload)

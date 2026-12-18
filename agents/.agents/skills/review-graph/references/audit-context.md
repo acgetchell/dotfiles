@@ -68,12 +68,13 @@ newly added match also requires a recheck. Ordinary `rg --files` and its glob or
 configuration variants remain conservative; use the supplied helper for new
 executions and preserve existing ledgers without relabeling them.
 
-Generated publication commands accept stdin, including the exact command plus
-`< /absolute/external/payload.json` (shell-quote the path). The file must contain
-the submitted payload and is bound by its exact bytes. Own-node payload reads
-are also bound when they match that payload; unrelated external files remain
-unbound. Changed instruction manifests, capture receipts, canonical dispatches,
-execution views, or publication contracts cannot certify these operations.
+Submit payload bytes on stdin. Use
+[publication bindings](publication-bindings.md#publication-receipts) to
+declare file-backed inputs in `publication_inputs`. Keep publication operations
+separate from the inspection ledger. Each submitted file is bound by its
+exact bytes. Own-node payload reads also require matching content. Changed
+instruction manifests, capture receipts, canonical dispatches, execution
+views or publication contracts cannot certify these operations.
 
 Publication and compilation expose `reuse_eligibility`: reason counts and
 bounded samples identify unclassified entries and unbound external reads before

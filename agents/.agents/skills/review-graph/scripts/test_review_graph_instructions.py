@@ -108,6 +108,7 @@ def _fixture(root: Path, *, reduced: bool) -> dict[str, Any]:
         validator_skill_path=str(validator_skill),
         validator_skill_digest=digest_bytes(validator_skill.read_bytes()),
         budget=WorkerBudget(50, 1),
+        capture={"capture_mode": "baseline"},
         repository_root=root,
     )
     return {

@@ -3,9 +3,30 @@
 import re
 import shlex
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from review_graph_selection import CaptureSelection
 from review_graph_session import runtime_command
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+
+SCOPE_MODES = {"baseline": "baseline", "branch": "branch", "staged": "staged-only", "worktree": "changed-file-only"}
+
+
+def capture_request(capture: Mapping[str, Any], selection: CaptureSelection | None = None) -> dict[str, Any]:
+    """Transport just the selection inputs. The receiving runtime owns its executable and destination."""
+    mode = capture.get("capture_mode")
+    if mode is None:
+        scope = capture.get("scope_mode")
+        mode = "baseline" if scope == "release-readiness" else next((key for key, value in SCOPE_MODES.items() if scope == value), None)
+    request: dict[str, Any] = {"capture_mode": mode, "base_ref": capture.get("base_ref")}
+    if selection is None:
+        request["requested_paths"] = capture.get("requested_paths", [])
+    else:
+        request["selection"] = {"capture": str(selection.capture), "digest": selection.digest}
+    return request
 
 
 def _literal_piece(piece: str) -> str:
@@ -34,26 +55,6 @@ def literal_command_words(command: str) -> list[str]:
         msg = "capture must be a literal command without shell operators or expansions"
         raise ValueError(msg)
     return ["".join(_literal_piece(part.group()) for part in re.finditer(_PIECE, word.group())) for word in re.finditer(rf"{_PIECE}+", command)]
-
-
-def literal_stdout(command: str) -> tuple[list[str], str | None]:
-    """Separate one terminal stdout redirect before removing shell quoting."""
-    match = re.fullmatch(rf"({_WORDS})>[ \t]*({_PIECE}+)[ \t]*", command)
-    if match is None:
-        return literal_command_words(command), None
-    prefix, operand = match.groups()
-    # Only an unquoted numeric word adjacent to the operator is a descriptor.
-    last = list(re.finditer(rf"{_PIECE}+", prefix))[-1]
-    if last.end() == len(prefix) and re.fullmatch("[0-9]+", last.group()):
-        if last.group() != "1":
-            msg = "expected a stdout redirect"
-            raise ValueError(msg)
-        prefix = prefix[: last.start()]
-    (path,) = literal_command_words(operand)
-    if not path:
-        msg = "expected a nonempty stdout redirect path"
-        raise ValueError(msg)
-    return literal_command_words(prefix), path
 
 
 def _capture_words(dispatch: dict[str, Any]) -> list[str] | None:
@@ -96,14 +97,36 @@ def audit_observations(dispatch: dict[str, Any], contract: Path) -> dict[str, An
     return observations
 
 
+def capture_arguments(request: dict[str, Any], repository: str | None) -> list[str]:
+    """Build the native argument vector solely from structured capture inputs."""
+    command = runtime_command(Path(__file__).resolve().with_name("capture_scope.py"), "--mode", request["capture_mode"])
+    if repository is not None:
+        command.extend(("--repo", repository))
+    if base := request.get("base_ref"):
+        command.extend(("--base", base))
+    if selection := request.get("selection"):
+        command.extend(CaptureSelection(Path(selection["capture"]), selection["digest"]).arguments())
+    else:
+        for path in request.get("requested_paths", ()):
+            command.extend(("--path", f"./{path}" if path.startswith("-") else path))
+    return command
+
+
 def source_observations(dispatch: dict[str, Any], contract: Path) -> dict[str, Any]:
-    """Bind both observations to files, including captures emitted on standard output."""
-    observations = audit_observations(dispatch, contract)
-    if observations:
-        return observations
+    """Issue a native capture with exclusive, receipt-bound output for each phase."""
+    request = dispatch.get("capture_request")
+    if not isinstance(request, dict) or request.get("capture_mode") not in SCOPE_MODES:
+        msg = "capture_request is required instead of a literal command"
+        raise ValueError(msg)
+    args = capture_arguments(request, dispatch["repository_root"])
+    observations = {}
     for phase in ("before", "after"):
-        capture = contract.parent / f"{dispatch['node_id']}.{phase}.capture.json"
-        observations[phase] = {"capture_path": str(capture), "capture_command": dispatch["state_verification_command"] + " > " + shlex.quote(str(capture))}
+        path = contract.parent / f"{dispatch['node_id']}.{phase}.capture.json"
+        observations[phase] = {
+            "capture_path": str(path),
+            "receipt_path": str(path.with_suffix(".receipt.json")),
+            "capture_command": [*args, "--output", str(path)],
+        }
     return observations
 
 
@@ -111,8 +134,8 @@ def validation_observations(dispatch: dict[str, Any], contract: Path) -> dict[st
     """Allocate fresh captures and workspace snapshots in this dispatch generation."""
     result = source_observations(dispatch, contract)
     for phase, observation in result.items():
-        if phase == "after" and "receipt_path" in observation:
-            observation["capture_command"] += " --retry-index-race"
+        if phase == "after":
+            observation["capture_command"].append("--retry-index-race")
         workspace = contract.parent / f"{dispatch['node_id']}.{phase}.workspace.json"
         observation.update(
             {

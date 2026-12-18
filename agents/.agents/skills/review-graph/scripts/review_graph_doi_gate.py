@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from review_graph_doi import _canonical_report_path, inspect_canonical_recheck, validate_software_doi_resolution
+from review_graph_doi import _bound_report, inspect_canonical_recheck, validate_software_doi_resolution
 from review_graph_integrity import digest_bytes, digest_json
 from review_graph_results import parse_json_object, read_json_object
 from review_graph_validation_contracts import object_fields
@@ -101,7 +101,7 @@ def validate_rechecks(plan: GraphPlan) -> None:
             or original.node_id not in units
             or binding.node_id == original.node_id
             or original.source_state != unit.source_state
-            or len(unit.commands) != 1
+            or unit.doi_plan is None
             or len(unit.working_directories) != 1
             or not unit.required
         ):
@@ -109,10 +109,7 @@ def validate_rechecks(plan: GraphPlan) -> None:
             raise ValueError(msg)
         seen.add(identity)
         inspect_canonical_recheck(
-            binding.original_document(),
-            {"execution_index": binding.execution_index, "original_report": binding.original_report},
-            unit.commands[0],
-            unit.working_directories[0],
+            binding.original_document(), {"execution_index": binding.execution_index, "original_report": binding.original_report}, unit.doi_plan
         )
 
 
@@ -142,10 +139,10 @@ def resolved_records(plan: GraphPlan, records: dict[str, dict[str, Any]]) -> set
         for binding in bindings:
             verified = records.get(binding.node_id, {})
             executions = verified.get("executions", [])
-            if len(executions) != 1:
+            if len(executions) != 1 or not verified.get("doi_plans"):
                 continue
             # The declared output must be the one report captured by this command.
-            report = _canonical_report_path(verified, executions[0])
+            _, report = _bound_report(verified, executions[0])
             if report is None:
                 continue
             checks.append(
@@ -154,7 +151,7 @@ def resolved_records(plan: GraphPlan, records: dict[str, dict[str, Any]]) -> set
                     "original_report": binding.original_report,
                     "verification_evidence_id": verified["evidence_id"],
                     "verification_execution_index": 0,
-                    "verification_report": report,
+                    "verification_report": report["path"],
                 }
             )
         try:

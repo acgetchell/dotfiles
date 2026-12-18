@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
 from review_graph_git import compact_branch_target, generated_change_comparison
-from review_graph_handoffs import literal_command_words
+from review_graph_handoffs import SCOPE_MODES, capture_arguments, capture_request, literal_command_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_json
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, PLANNING_SCHEMA, plan_from_document
 from review_graph_receipts import artifact_reference, stage_receipt
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from collections.abc import MutableMapping, Sequence
 
 RUNTIME_SCHEMA = Path(__file__).resolve().parents[1] / "references" / "schemas" / "runtime-operation-inputs.schema.json"
-_SCOPE_MODES = {"baseline": "baseline", "branch": "branch", "staged": "staged-only", "worktree": "changed-file-only"}
 _REQUIREMENT_DEFAULTS: dict[str, Any] = {
     "allowed_artifacts": [],
     "baseline": False,
@@ -51,21 +50,7 @@ def _source_state(capture: dict[str, Any]) -> list[object]:
 
 def _capture_command(capture: dict[str, Any], selection: CaptureSelection | None = None) -> str:
     """Reconstruct the capture command with the original repository, comparison base, and requested paths."""
-    capture_script = Path(__file__).resolve().with_name("capture_scope.py")
-    command = runtime_command(capture_script, "--mode", str(capture.get("capture_mode", "<missing>")))
-    repository_root = capture.get("repository_root")
-    if isinstance(repository_root, str) and repository_root:
-        command.extend(("--repo", repository_root))
-    base_ref = capture.get("base_ref")
-    if isinstance(base_ref, str) and base_ref:
-        command.extend(("--base", base_ref))
-    if selection is not None:
-        return shlex.join([*command, *selection.arguments()])
-    for path in capture.get("requested_paths", []):
-        value = str(path)
-        # Keep option-like filenames literal for both argparse and the worker observation builder.
-        command.extend(("--path", f"./{value}" if value.startswith("-") else value))
-    return shlex.join(command)
+    return shlex.join(capture_arguments(capture_request(capture, selection), capture.get("repository_root")))
 
 
 def _long_selection(capture: dict[str, Any], capture_path: Path, template: dict[str, Any]) -> CaptureSelection | None:
@@ -76,9 +61,20 @@ def _long_selection(capture: dict[str, Any], capture_path: Path, template: dict[
     target = template.get("change_target")
     if target is None and isinstance(capture.get("merge_base"), str):
         target = generated_change_comparison(capture)
-    if len(_capture_command(capture)) <= MAX_NATIVE_IDENTIFIER_LENGTH and (not isinstance(target, str) or len(target) <= MAX_NATIVE_IDENTIFIER_LENGTH):
+    commands = [_capture_command(capture)]
+    if isinstance(target, str):
+        commands.append(target)
+    requirements = template.get("validation_requirements")
+    if isinstance(requirements, list) and any(isinstance(item, dict) and "doi_check" in item for item in requirements):
+        commands.append(_doi_capture_command(capture_arguments(capture_request(capture), capture.get("repository_root"))))
+    if all(len(command) <= MAX_NATIVE_IDENTIFIER_LENGTH for command in commands):
         return None
     return CaptureSelection(capture_path.resolve(), digest_json(paths))
+
+
+def _doi_capture_command(argv: list[str]) -> str:
+    """Measure and store the same native argument vector for DOI checks."""
+    return json.dumps(argv, separators=(",", ":"))
 
 
 def recapture_selection(command: str, capture: dict[str, Any]) -> CaptureSelection | None:
@@ -137,8 +133,8 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, sel
     defaults: dict[str, Any] = {"authorization": "review-only", "execution_profile": "grouped", "release_readiness": False, "schema_version": 1}
     if "routing_decisions" not in template:
         defaults["routing_overrides"] = []
-    if capture_mode in _SCOPE_MODES:
-        defaults["scope_mode"] = _SCOPE_MODES[capture_mode]
+    if capture_mode in SCOPE_MODES:
+        defaults["scope_mode"] = SCOPE_MODES[capture_mode]
     merged = ChainMap(
         {
             "base_ref": capture.get("base_ref"),
@@ -166,12 +162,20 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, sel
         merged["instruction_paths"] = [path for path in paths if path not in (binding["path"], binding["resolved_path"])] + [binding["path"]]
     _bind_comparison(merged, capture, selection)
 
-    requirement_capture = {"capture_command": _capture_command(capture, selection), "captured_paths": captured_paths, "source_state": merged["source_state"]}
     raw_requirements = merged.get("validation_requirements", [])
     if isinstance(raw_requirements, list):
-        merged["validation_requirements"] = [
-            dict(ChainMap(requirement_capture, raw, _REQUIREMENT_DEFAULTS)) if isinstance(raw, dict) else raw for raw in raw_requirements
-        ]
+        # The plan displays the capture operation. Dispatch always builds its
+        # phase-specific argv from the capture selection, never from display text.
+        argv = capture_arguments(capture_request(capture, selection), capture.get("repository_root"))
+        requirements = []
+        for raw in raw_requirements:
+            if not isinstance(raw, dict):
+                requirements.append(raw)
+                continue
+            command = _doi_capture_command(argv) if "doi_check" in raw else shlex.join(argv)
+            fields = {"capture_command": command, "captured_paths": captured_paths, "source_state": merged["source_state"]}
+            requirements.append(dict(ChainMap(fields, raw, _REQUIREMENT_DEFAULTS)))
+        merged["validation_requirements"] = requirements
     return {key: _detach_containers(value) for key, value in merged.items()}
 
 
@@ -277,6 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             skill_roots=tuple(args.skill_root or (DEFAULT_SKILL_ROOT,)),
             repository_root=root,
             control_root=args.output.resolve().with_suffix(".control"),
+            selection=selection,
         )
         plan_document = json.loads(json.dumps(asdict(plan)))
         source_state = _source_state(document)

@@ -10,23 +10,23 @@ authentication. Inspect the primary URL, DOI, edition, title, authors, and date
 before recording the disposition. Network failures and identity mismatches
 remain blockers. Do not change correct dates merely to match resolver metadata.
 
-Before running `validate_reference_dois.py` with `--json > /proof-store/dois.json`,
-declare the destination in `allowed_artifacts` with `kind: report`. Use a
-single terminal stdout redirect to a literal path. Leave stderr to the
-executor. Additional redirects prevent binding the report to the check.
-External paths must be absolute. Ignored outputs may be relative to the repository
-root. The shell resolves a relative redirect from its working directory.
-Use the exact declared spelling in the execution's `artifact_paths` and
-in the resolution. Use `kind: log` for separate
-text logs. Give each command its own destination, such as `references.json`
-and `readme.json`. Keep all other redirects away from both reports.
-Use literal output paths, with absolute paths if the shell's working
-directory is uncertain. A literal `cd reports && command > log.txt` writes
-to `reports/log.txt`.
-Initial preflight and late validation requests reject
-unbound JSON output. Interactive use outside the graph can still print JSON
-to stdout. A completed
-check with a misclassified report cannot be relabeled for reconciliation.
+A completed exit-1 report with a print-year disagreement is a `source`
+failure. A failed lookup, such as a resolver connection error, is
+`inconclusive`. If a completed report was already sealed as `inconclusive`,
+routine delivery and final proof both verify the classification from the
+captured bibliography and the bound JSON report. Every occurrence needs
+a successful lookup with a title, authors and year. Routine delivery
+records the verified classification in `verified_failure_kind`.
+The original failure, exit code, digests and journal remain unchanged.
+Each disagreement still needs its own verified disposition.
+
+Submit a [structured DOI request](../../scientific-citation-audit/references/doi-validation.md#review-graph-requests)
+for each Markdown input. The planner binds each report to one execution.
+Use the exact declared path in the execution's `artifact_paths` and the
+resolution. The verifier compares the complete DOI and line inventory in
+the retained source with both the plan and report for every failure kind.
+Missing, duplicate or additional occurrences block reconciliation. A log
+cannot be relabeled as a report.
 
 Keep the exit-1 validator and its original JSON artifact intact. Both delivery
 profiles use the same [resolution schema](schemas/synthesis-payload.schema.json)
@@ -71,6 +71,8 @@ uv run --locked python "$RUNTIME" report-delivery \
 ```
 
 Inspect `accepted_dispositions` and `unresolved_occurrences` for each check.
+Each unresolved DOI and line has a `diagnostic` distinguishing missing evidence
+from a failed verification. Keep verified dispositions in the next submission.
 Only complete verification sets `scholarly_doi.reconciled` to true and clears
 that validator's readiness blocker. A partial submission can show verified
 occurrences while the validator still blocks delivery. Invalid submissions
@@ -79,6 +81,14 @@ or changed evidence can block or reject the report. The validator retains
 on later reports. This operation leaves the journal and scheduling unchanged.
 
 ## Checks And Primary Records
+
+An excerpt must identify one complete, visible listing. The checker reads the
+entire listing for competing dates, identifiers and title continuations.
+Scripts, templates, the HTML hidden attribute and inline styles that hide
+text cannot supply evidence. The reader does not render external stylesheets.
+An explicit online date must agree with the resolver observation. A publisher
+citation in the document head cannot override a contradictory visible
+publication date for that work. Date ranges require further evidence.
 
 Each failed execution needs exactly one check. Provide one disposition per
 scholarly DOI and line. The following example covers a publication year.
@@ -119,19 +129,53 @@ bytes after HTML decoding and whitespace normalization and support all the extra
 Choose one listing containing the identifying facts and the publication date.
 The verifier keeps separate plain-text paragraphs, HTML articles, list entries,
 and table rows apart. Inspect ambiguous publisher layouts before selecting a passage.
-The year disposition requires strong title overlap, all resolved authors, a year-only
-checker disagreement, and the primary year present in the captured local entry.
+For a year-only disagreement, delivery checks the complete title, edition
+and ordered byline against the captured entry, even for older reports.
+The primary print year must appear in that entry. Where the resolver
+supplies given names, check the publisher's byline against them in both
+text and HTML evidence. A matching initial is sufficient. A different
+given name leaves the identity disputed.
 Retain a publication-date statement or the date in the work's journal citation.
 A publisher's issue label such as `Volume 11 • Issue 3 • July 1990` also establishes the print date.
+The form `Volume 58, 1963 - Issue 301` must adjoin the title, allowing
+the matching byline or journal between them. A related article's issue
+cannot establish this work's print year. Keep
+matched mathematical angle brackets around printed DOIs in the excerpt.
 For an author-deposited proceedings citation in an institutional repository,
 use `authority: journal-archive`. Retain the family-first author list, the
 parenthesized publication year immediately before the exact title, the
 proceedings clause and the DOI in one listing. A year appearing only in the
 title, author name, DOI, conference name or page range cannot support the date.
-`resolver_field` defaults to `resolved_year`. When the selected year agrees with
-the bibliography but other resolver publication fields conflict, name the
-disagreeing `issued`, `published-print`, `published`, or `published-online` field
-and its retained value. The selected resolver field must contain the disputed year. The local and disputed years must differ.
+`resolver_field` defaults to `resolved_year`. If that year agrees with the
+bibliography, name the field containing the disputed year and retain its
+value. The verifier checks all recorded publication dates. A competing
+print year, an ambiguous date range or another unexplained year blocks
+the disposition regardless of the selected field.
+
+For a later online release that still requires review, retain the cited print
+edition's primary record and use `field: year`, `resolver_field: published-online`,
+the recorded online year as `resolver_value`, and
+`disposition: retain-local-publication-year`. Set `publication_year` to the
+verified print year. An online date alone cannot support the print year.
+See the [automatic date checks](../../scientific-citation-audit/references/doi-validation.md#comparing-citations).
+
+For books and proceedings with a single complete publisher metadata record,
+use `authority: publisher` and `kind: publisher-metadata` in `primary_record`.
+Omit `excerpt` and retain the same identity fields, URL, date, absolute HTML
+path and digest. The document head must contain one `citation_doi`,
+`citation_title`, `citation_publication_date` and `citation_online_date`,
+plus one `citation_author` per person in order. Metadata inside `template`
+or `noscript` elements cannot supply these fields. For a comma-separated
+name, the family name comes first. The verifier checks the
+print and online years independently. For unstructured text, omit `kind`
+and supply one complete excerpt.
+
+Both presentations use the same retained document. A publisher head with
+citation fields must be complete and agree with the visible record. The
+verifier checks bibliographic assertions in adjacent paragraphs, list items
+and table rows for conflicting authors, editions, dates and identifiers
+even when the assertion omits the title. A separate listing
+can neither complete the selected record nor supply a missing date.
 
 For a publisher-confirmed typo in a deposited title, use `field: title` and
 `disposition: retain-local-title`. Copy the exact deposited title to
@@ -147,6 +191,11 @@ part of the given name, use `field: family-name` and
 `disposition: retain-local-family-name`. Give the exact deposited family
 as `resolver_value`. Retain the author's or publisher's primary record with
 the full name and compare it with the local family-first citation.
+For a multi-author record with an abbreviated first given name, supply the
+first deposited display name as `resolver_value` and the complete byline
+in order in `authors`. The first author's initials must agree and every
+other name must match a separate contributor in both the citation and
+the retained primary listing.
 
 For an insufficient-context standards record missing both corporate author
 and year, use `field: issuer-year`, `disposition: retain-local-issuer-year`,
@@ -156,6 +205,7 @@ excerpt supporting the same work, title, author and publication year. When a
 primary listing omits the DOI, bind the captured DOI and resolved title to the
 same journal in the bibliography and author listing. For an IEEE standard,
 retain the designation and explicitly published year from the standards body.
+Every date label in the issuer record must agree with that year.
 If that excerpt omits the DOI, include an additional publisher or standards-body
 citation under `primary_record.edition_record`. Set its `authority` to `publisher`
 or `standards-body`. Provide its HTTPS `url`, absolute `path`, SHA-256 `digest`,

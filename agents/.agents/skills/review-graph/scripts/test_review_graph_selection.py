@@ -56,6 +56,17 @@ def test_empty_branch_revision_reports_an_invalid_merge_base(tmp_path: Path, *, 
     assert b"branch comparison requires an immutable merge base" in result.stderr
 
 
+def test_doi_selection_accounts_for_encoded_arguments(tmp_path: Path) -> None:
+    paths = [f"{index:04}.md" for index in range(250)]
+    capture = {"capture_mode": "baseline", "requested_paths": paths}
+    source = tmp_path / "capture.json"
+    source.write_text(json.dumps(capture))
+    assert _long_selection(capture, source, {}) is None
+    selection = _long_selection(capture, source, {"validation_requirements": [{"doi_check": {"markdown": "0001.md"}}]})
+    assert selection is not None
+    assert selection.read() == paths
+
+
 @pytest.fixture
 def long_branch(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Build a branch whose literal selection exceeds the inline limit and excludes a separate edit."""
@@ -105,6 +116,13 @@ def test_long_staged_comparison_reads_index_bytes_and_preserves_literal_selectio
     target = document["change_target"]
     assert len(target) <= 4096
     assert plan_from_document(document, repository_root=repo).dispatch_allowed
+    bound = plan_from_document(document, repository_root=repo, selection=selection)
+    assert bound.dispatch_allowed
+    assert bound.capture_request["selection"]["digest"] == selection.digest
+    unrelated = tmp_path / "other selection.json"
+    unrelated.write_text(json.dumps({"requested_paths": [other]}))
+    with pytest.raises(ValueError, match="selection differs"):
+        plan_from_document(document, repository_root=repo, selection=CaptureSelection(unrelated, digest_json([other])))
     expected = _run_git("git", repo, ("diff", "--cached", snapshot.head, "--", selected))
     assert b"+pub fn in_scope()" in expected
     assert b"worktree_only" not in expected

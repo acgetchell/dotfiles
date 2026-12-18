@@ -19,6 +19,7 @@ from test_support_review_graph import (
     ROUTING_CATALOG,
     SKILL_ROOT,
     _complete_structural_fixture_routing,
+    _fixture_observations,
     _fixture_receipts,
     _materialize,
     _prepare_fixture_timing,
@@ -177,8 +178,9 @@ def test_commit_handoff_preserves_evidence_and_finalizes_exact_commit(  # noqa: 
                 _fixture_receipts(entry, payload)
                 _publish_worker_bytes(entry, json.dumps(payload).encode())
                 workspace_arguments = []
-                for phase in ("before", "after"):
-                    snapshot = tmp_path / f"workspace-{phase}.json"
+                observations = _fixture_observations(entry, json.loads(Path(result["capture_path"]).read_bytes()))
+                for phase, observation in observations.items():
+                    snapshot = Path(observation["workspace_path"])
                     assert (
                         runtime.main(
                             [
@@ -211,9 +213,9 @@ def test_commit_handoff_preserves_evidence_and_finalizes_exact_commit(  # noqa: 
                             "--node-id",
                             native_id,
                             "--before-capture",
-                            result["capture_path"],
+                            observations["before"]["capture_path"],
                             "--after-capture",
-                            result["capture_path"],
+                            observations["after"]["capture_path"],
                             "--output",
                             str(tmp_path / "native-compiled.json"),
                             *workspace_arguments,

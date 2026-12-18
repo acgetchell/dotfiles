@@ -545,7 +545,7 @@ test-review-contracts: _ensure-uv
 test-python *args: test-review-contracts python-sync
     uv run --locked pytest --ignore {{ review_contract_tests }} -n "${DOTFILES_TEST_WORKERS:-4}" --dist worksteal --max-worker-restart 0 "$@"
 
-# Native timing tests need only the locked pytest group on Linux and Windows.
+# Native timing tests use the locked pytest group. Linux requires Landlock ABI 3 and libseccomp.
 test-validation-timing: _ensure-uv
     uv run --locked --only-group test --inexact --no-python-downloads pytest -v agents/.agents/skills/review-validator/scripts/test_run_timed.py
 

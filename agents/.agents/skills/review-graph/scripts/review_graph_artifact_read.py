@@ -291,14 +291,14 @@ def _source_identity(snapshot: ReviewSourceSnapshot, operation: str, path: str, 
     from review_graph_reuse import StagedIndexSnapshot  # noqa: PLC0415 - staged snapshots carry artifact reads.
 
     if isinstance(snapshot, StagedIndexSnapshot):
-        return _staged_path_identity(snapshot, path, live_index=live_index)
+        return staged_path_identity(snapshot, path, live_index=live_index)
     if path in snapshot.repository_symlink_paths:
         msg = "artifact read requires a captured path without symlink traversal"
         raise ValueError(msg)
     return paths[path]
 
 
-def _staged_path_identity(snapshot: StagedIndexSnapshot, path: str, *, live_index: bool) -> str:
+def staged_path_identity(snapshot: StagedIndexSnapshot, path: str, *, live_index: bool) -> str:
     """Replay the retained index or verify the live index for a new read."""
     if live_index:
         try:

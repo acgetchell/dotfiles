@@ -57,12 +57,13 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
     commands.append(reads + "\n" + dispatch["audit_observations"]["after"]["capture_command"])
     _shell(commands[-1], repository)
     own = shlex.join(["cat", audit["worker_payload_path"]])
-    publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"]) + " < " + shlex.quote(audit["worker_payload_path"])
-    payload["commands_executed"] = [*commands, own, publish]
+    publish = dispatch["worker_payload_persistence"]["publish_command"]
+    payload["publication_inputs"] = [{"operation": "publish", "path": audit["worker_payload_path"]}]
+    payload["commands_executed"] = [*commands, own]
     original_payload = json.dumps(payload).encode()
     Path(audit["worker_payload_path"]).write_bytes(original_payload)
     assert _shell(own, repository) == original_payload
-    publication = json.loads(_shell(publish, repository))
+    publication = json.loads(subprocess.run(publish, input=original_payload, check=True, capture_output=True, cwd=repository).stdout)  # noqa: S603 - fixture.
     assert publication["reuse_eligibility"]["status"] == "no-known-ledger-blockers"
     journal = tmp_path / "journal.jsonl"
     compiled = tmp_path / "compiled.json"
@@ -223,7 +224,7 @@ def test_changed_protocol_artifacts_fail_binding(tmp_path: Path, artifact: str) 
     path = Path(paths[artifact])
     if artifact == "payload":
         path.write_text('{"status":"changed"}')
-        payload["commands_executed"] = [shlex.join(dispatch["worker_payload_persistence"]["publish_command"]) + " < " + shlex.quote(str(path))]
+        payload["publication_inputs"] = [{"operation": "publish", "path": str(path)}]
     else:
         path.chmod(0o644)
         value = json.loads(path.read_bytes())

@@ -348,6 +348,18 @@
       "type": "array"
     },
     "command_policy_attested": {"const": true},
+    "publication_inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operation", "path"],
+        "properties": {
+          "operation": {"enum": ["review", "publish", "persist"]},
+          "path": {"type": "string", "minLength": 1}
+        }
+      }
+    },
     "commands_executed": {"items": {"type": "string"}, "type": "array"},
     "files_inspected": {
       "description": "Paths actually inspected by the worker (dispatch-owned for audits); these are read provenance, not artifact write targets.",
@@ -414,6 +426,7 @@
             "additionalProperties": false,
             "properties": {
               "commands": {"items": {"type": "string"}, "minItems": 1, "type": "array"},
+              "output_paths": {"items": {"type": "string", "minLength": 1}, "minItems": 1, "type": "array", "uniqueItems": true},
               "dependency_policy": {"enum": ["stop-on-failure", "continue-independent"]},
               "environment": {"type": "string"},
               "expected_evidence": {"type": "string"},
@@ -423,6 +436,29 @@
               "working_directory": {"type": "string"}
             },
             "required": ["requirement_id", "owner", "reason", "commands", "working_directory", "environment", "expected_evidence", "dependency_policy"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "doi_check": {
+                "additionalProperties": false,
+                "properties": {
+                  "markdown": {"minLength": 1, "type": "string"},
+                  "citation_cff": {"minLength": 1, "type": "string"}
+                },
+                "required": ["markdown"],
+                "type": "object"
+              },
+              "dependency_policy": {"enum": ["stop-on-failure", "continue-independent"]},
+              "environment": {"type": "string"},
+              "expected_evidence": {"type": "string"},
+              "owner": {"type": "string"},
+              "reason": {"type": "string"},
+              "requirement_id": {"type": "string"},
+              "working_directory": {"type": "string"}
+            },
+            "required": ["requirement_id", "owner", "reason", "doi_check", "working_directory", "environment", "expected_evidence", "dependency_policy"],
             "type": "object"
           },
           {

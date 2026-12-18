@@ -731,6 +731,15 @@
         "commands": {
           "$ref": "#/$defs/stringArray"
         },
+        "doi_check": {
+          "additionalProperties": false,
+          "properties": {
+            "markdown": {"type": "string", "minLength": 1},
+            "citation_cff": {"type": "string", "minLength": 1}
+          },
+          "required": ["markdown"],
+          "type": "object"
+        },
         "dependency_policy": {
           "enum": [
             "stop-on-failure",

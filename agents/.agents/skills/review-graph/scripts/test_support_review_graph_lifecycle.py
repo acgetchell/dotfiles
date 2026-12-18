@@ -10,20 +10,13 @@ import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import GraphPlan, plan_from_document
-from review_graph_runtime import (
-    JournalEventRequest,
-    _graph_plan,
-    append_journal_event,
-    compile_independent_payload,
-    compile_review,
-    compile_validation,
-    materialize_dispatches,
-)
+from review_graph_runtime import JournalEventRequest, _graph_plan, append_journal_event, compile_independent_payload, compile_review, materialize_dispatches
 from review_graph_schema import require_schema_definition
 from test_support_review_graph import (
     ROUTING_CATALOG,
     SCHEMA_ROOT,
     SKILL_ROOT,
+    _compile_timed_fixture,
     _complete_structural_fixture_routing,
     _json_plan,
     _materialize,
@@ -115,7 +108,7 @@ def _mutation_request(tmp_path: Path, *, instructions: bool = False) -> dict[str
 
 def _mutation_with_audit_source(
     tmp_path: Path,
-    *,
+    *readers: str,
     nearby_contract_owners: tuple[str, ...] = (),
     limitations: tuple[str, ...] = (),
     reference_planned_validation: bool = False,
@@ -138,7 +131,7 @@ def _mutation_with_audit_source(
     payload = {
         "changes": [],
         "command_policy_attested": True,
-        "commands_executed": [],
+        "commands_executed": list(readers),
         "files_inspected": ["tool.py"],
         "findings": [],
         "handoffs": [],
@@ -195,7 +188,7 @@ def _compile_repair_fixture_entry(entry: dict[str, Any], lifecycle: dict[str, An
             "limitations": [],
             "status": "passed",
         }
-        content, metadata = compile_validation({"dispatch": dispatch, "payload": payload})
+        content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": payload})
     elif entry["result_contract"] == "compact-independent-review":
         payload = {**_compact_independent_payload(dispatch), "before_state": list(state), "after_state": list(state)}
         content, metadata = compile_independent_payload({"dispatch": dispatch, "payload": payload})
@@ -221,9 +214,31 @@ def _compile_repair_fixture_entry(entry: dict[str, Any], lifecycle: dict[str, An
     return source
 
 
-def _continuation_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
+def _command_fixture(tmp_path: Path, commands: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Materialize a validation dispatch with the requested command and expose its originating plan."""
+    _, repository, template, capture = _baseline_planning_inputs(tmp_path)
+    planning = bootstrap_document(capture, template)
+    requirement = planning["validation_requirements"][0]
+    requirement["commands"] = list(commands)
+    requirement["working_directories"] *= len(commands)
+    plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
+    document = {
+        "artifact_store": str(tmp_path / "proof"),
+        "authorization": "review-only",
+        "plan": _json_plan(plan),
+        "repository_root": str(repository),
+        "capture": capture,
+        "source_state": list(requirement["source_state"]),
+        "state_verification_command": requirement["capture_command"],
+    }
+    dispatches = materialize_dispatches({key: value for key, value in document.items() if key != "capture"})
+    entry = next(item for item in dispatches["dispatches"] if item["result_contract"] == "compact-validation")
+    return document, dispatches, entry
+
+
+def _continuation_fixture(tmp_path: Path, *, repository: Path = SKILL_ROOT.parents[2]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
     """Write the lifecycle inputs, dispatches, and current capture needed to exercise a continuation."""
-    document, dispatches = _worker_input_fixture(tmp_path)
+    document, dispatches = _worker_input_fixture(tmp_path, repository=repository)
     lifecycle = {"plan": document["plan"], "source_state": document["source_state"]}
     paths = {key: tmp_path / f"{key}.json" for key in ("input", "dispatches", "current-capture", "journal")}
     paths["input"].write_text(json.dumps(lifecycle), encoding="utf-8")

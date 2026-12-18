@@ -1,5 +1,7 @@
 """Deterministic planning checks for review-graph orchestration."""
 
+__lazy_modules__ = ("review_graph_citations",)
+
 import argparse
 import json
 import ntpath
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from functools import lru_cache
@@ -20,11 +23,14 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from capture_scope import MARKDOWN_SUFFIXES, _scope_data, captured_head_changes
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes
+from review_graph_citations import DoiInputs, DoiPlan, DoiRequest, ParsedBibliography
 from review_graph_control import issue_run_control
 from review_graph_coverage import coverage_reference, reused_dependency_paths, reused_paths
+from review_graph_doi import require_staged_doi_inputs
 from review_graph_executor import executor_permissions
 from review_graph_frontmatter import frontmatter_text, parse_frontmatter
 from review_graph_git import covers_captured_worktree, matches_branch_sides, require_complete_change_surface
+from review_graph_handoffs import capture_request
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_COUNT, MAX_NATIVE_IDENTIFIER_LENGTH, SHA256_DIGEST_RE, canonical_json, digest_bytes, digest_json
 from review_graph_lifecycle import ControlReference, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_path_inventory import captured_path_inventory, normalize_repository_path
@@ -58,6 +64,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from review_graph_doi_gate import SoftwareDoiRecheck
+    from review_graph_selection import CaptureSelection
 
 _REQUIRED_CAPACITY_FIELDS = frozenset({"active_workers", "concurrent_worker_limit", "source"})
 _OPTIONAL_CAPACITY_FIELDS = frozenset({"fresh_worker_creations_remaining", "lifecycle_semantics"})
@@ -492,6 +499,12 @@ class ValidationRequirement:
     expected_workspace_effects: tuple[str, ...] = ()
     requires_isolation: bool = False
     isolation_root: str | None = None
+    doi_plan: DoiPlan | None = None
+
+    @property
+    def execution_ids(self) -> tuple[str, ...]:
+        """Receipt identities. A DOI job has no executable command."""
+        return (self.doi_plan.operation_id,) if self.doi_plan else self.commands
 
     def __post_init__(self) -> None:
         """Check command bindings, provenance and artifacts on construction and replacement."""
@@ -537,6 +550,12 @@ class ValidationUnit:
     expected_workspace_effects: tuple[str, ...] = ()
     requires_isolation: bool = False
     isolation_root: str | None = None
+    doi_plan: DoiPlan | None = None
+
+    @property
+    def execution_ids(self) -> tuple[str, ...]:
+        """Receipt identities. A DOI job has no executable command."""
+        return (self.doi_plan.operation_id,) if self.doi_plan else self.commands
 
     def __post_init__(self) -> None:
         """Check the execution flags, immutable requirement records, and coverage pins."""
@@ -547,6 +566,7 @@ class ValidationUnit:
             msg = "validation unit requirement_plans must contain six strings and an optional evidence ID"
             raise ValueError(msg)
         _validate_coverage_product_pins(self.allowed_artifacts)
+        _check_doi_unit(self)
 
     @property
     def needs_workspace_snapshots(self) -> bool:
@@ -712,6 +732,7 @@ class GraphPlan:
     routing_completion_blockers: tuple[str, ...]
     dispatch_allowed: bool
     blockers: tuple[str, ...]
+    capture_request: dict[str, Any] = field(default_factory=dict, kw_only=True)
     captured_path_inventory: dict[str, Any] = field(default_factory=dict, kw_only=True)
     captured_python_example_paths: tuple[str, ...] | None = field(default=None, kw_only=True)
     audit_reuse_transitions: tuple[AuditReuseTransition, ...] = ()
@@ -726,6 +747,7 @@ class GraphPlan:
     review_scope_exclusions: tuple[dict[str, str], ...] = field(default=(), kw_only=True)
     pre_review_validation_nodes: tuple[str, ...] = ()
     software_doi_rechecks: tuple[SoftwareDoiRecheck, ...] = field(default=(), kw_only=True)
+    retained_review_paths: tuple[str, ...] = field(default=(), kw_only=True)
     commit_handoffs: tuple[MetadataTransition, ...] = ()
     review_lifecycle: ReviewLifecycle = field(default_factory=ReviewLifecycle)
     independent_review_after_audits: bool = False
@@ -2090,12 +2112,29 @@ def coalesce_review_requirements(
     return tuple(nodes), tuple(sorted(mappings))
 
 
+def _check_doi_unit(unit: ValidationRequirement | ValidationUnit) -> None:
+    """Never route a DOI request through the general shell executor."""
+    if any(SHA256_DIGEST_RE.fullmatch(command) for command in unit.commands):
+        msg = "digest-only execution IDs are reserved for structured operations"
+        raise ValueError(msg)
+    if unit.doi_plan is not None and (
+        not isinstance(unit.doi_plan, DoiPlan)
+        or unit.commands
+        or unit.canonical_recipe is not None
+        or len(unit.working_directories) != 1
+        or not Path(unit.working_directories[0]).is_absolute()
+    ):
+        msg = "a DOI plan requires one working directory and no commands or recipe"
+        raise ValueError(msg)
+
+
 def _validation_group_key(item: ValidationRequirement) -> tuple[object, ...]:
     """Select the source, command, environment, and output constraints under which validations may share a worker."""
     command_identity: object = item.canonical_recipe or item.commands
     return (
         item.source_state,
         command_identity,
+        item.doi_plan,
         item.commands,
         item.working_directories,
         item.environment,
@@ -2163,7 +2202,8 @@ def _check_requirement(item: ValidationRequirement) -> None:
     if len(item.source_state) != 3:
         msg = f"validation requirement {item.requirement_id} must name three source fingerprints"
         raise ValueError(msg)
-    if len(item.commands) != len(item.working_directories):
+    _check_doi_unit(item)
+    if len(item.execution_ids) != len(item.working_directories):
         msg = f"validation requirement {item.requirement_id} must map every command to a working directory"
         raise ValueError(msg)
     optional_plan_values = (item.planning_blocker, item.canonical_recipe, item.evidence_id, item.isolation_root)
@@ -2243,6 +2283,7 @@ def coalesce_validation_requirements(
             requirement_ids=tuple(item.requirement_id for item in members),
             source_state=first.source_state,
             commands=first.commands,
+            doi_plan=first.doi_plan,
             working_directories=first.working_directories,
             environment=first.environment,
             toolchain=first.toolchain,
@@ -2341,7 +2382,7 @@ def _pre_review_validation_nodes(units: Sequence[ValidationUnit], requirement_id
         if unit is None:
             msg = f"pre-review validation references an unknown requirement: {requirement_id}"
             raise ValueError(msg)
-        if not unit.required or not unit.commands or unit.dependency_policy != "stop-on-failure" or unit.execution_strategy != "sequential":
+        if not unit.required or not unit.execution_ids or unit.dependency_policy != "stop-on-failure" or unit.execution_strategy != "sequential":
             msg = f"pre-review validation requires a required, executable, sequential stop-on-failure unit: {requirement_id}"
             raise ValueError(msg)
         if unit.node_id not in selected:
@@ -2538,6 +2579,7 @@ def plan_graph(  # noqa: PLR0913
     captured_python_example_paths: tuple[str, ...] | None = None,
     routing_decisions: tuple[RoutingDecision, ...] = (),
     path_inventory: dict[str, Any] | None = None,
+    capture: dict[str, Any] | None = None,
     pre_review_validation_requirement_ids: tuple[str, ...] = (),
     review_lifecycle: ReviewLifecycle | None = None,
     control_root: Path | None = None,
@@ -2629,6 +2671,7 @@ def plan_graph(  # noqa: PLR0913
     selected_units = tuple(unit.node_id for unit in validation_units if unit.node_id in selected_node_ids)
     selected_synthesis = tuple(node.node_id for node in scheduled if node.mode == "synthesis")
     plan = GraphPlan(
+        capture_request=deepcopy(capture) if capture is not None else {},
         execution_profile=execution_profile,
         worker_budget=budget.total,
         recovery_finalization_reserve=budget.recovery_finalization_reserve,
@@ -3541,8 +3584,8 @@ def _validation_execution_artifact_reference_blockers(value: str | None, artifac
     if value is None:
         return (f"native validation result Execution {execution_id} has no artifact-reference record",)
     try:
-        raw_references = json.loads(value)
-    except json.JSONDecodeError:
+        raw_references = parse_json_value(value)
+    except ValueError:
         return (f"native validation result Execution {execution_id} artifact references are not valid JSON",)
     expected_keys = {"artifact_digest", "artifact_digest_mode", "artifact_id", "path"}
     if (
@@ -3565,6 +3608,7 @@ def _validation_execution_artifact_reference_blockers(value: str | None, artifac
             or (artifact_id is not None and not isinstance(artifact_id, str))
             or not isinstance(artifact_digest, str)
             or SHA256_DIGEST_RE.fullmatch(artifact_digest) is None
+            or not isinstance(artifact_digest_mode, str)
             or artifact_digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES
         ):
             blockers.append(f"native validation result Execution {execution_id} has a malformed artifact reference")
@@ -3587,7 +3631,7 @@ def _validation_ledger_expected_fields(expectation: ValidationEvidenceExpectatio
     mutated = evidence.source_mutated or evidence.git_mutated
     disposition = "ineligible" if mutated else "candidate-for-reuse" if evidence.status in {"passed", "reused"} else "evidence-only"
     if evidence.status in {"passed", "failed"}:
-        commands_and_selections = ", ".join(f"{evidence.node_id}-exec-{ordinal}" for ordinal in range(1, len(expectation.validation_unit.commands) + 1))
+        commands_and_selections = ", ".join(f"{evidence.node_id}-exec-{ordinal}" for ordinal in range(1, len(expectation.validation_unit.execution_ids) + 1))
     elif evidence.status == "reused":
         commands_and_selections = ", ".join(expectation.validation_unit.evidence_ids) or "none"
     else:
@@ -3612,6 +3656,8 @@ def _validation_ledger_expected_fields(expectation: ValidationEvidenceExpectatio
 
 def _validation_command_fields(unit: ValidationUnit) -> dict[str, object]:
     """Select the command and working directory fields bound to a validation dispatch."""
+    if unit.doi_plan:
+        return {"doi_plan": asdict(unit.doi_plan), "working_directories": unit.working_directories}
     return {"canonical_recipe": unit.canonical_recipe, "commands": unit.commands, "working_directories": unit.working_directories}
 
 
@@ -3645,7 +3691,7 @@ def _validation_plan_expected_body(expectation: ValidationEvidenceExpectation) -
         f"- Captured paths: {', '.join(unit.captured_paths) or 'none'}",
         f"- Authorities inspected: {', '.join(authorities) or 'graph dispatch'}",
     ]
-    commands = json.dumps(unit.commands, separators=(",", ":"), ensure_ascii=True) if unit.commands else "none"
+    commands = json.dumps(unit.execution_ids, separators=(",", ":"), ensure_ascii=True) if unit.execution_ids else "none"
     working_directories = json.dumps(unit.working_directories, separators=(",", ":"), ensure_ascii=True) if unit.working_directories else "none"
     configuration = _validation_environment_identity(unit)
     for requirement_id, authority, reason, mutation, expected_evidence, budget, _evidence_id in unit.requirement_plans:
@@ -3694,7 +3740,7 @@ def _validation_requirements_expected_body(expectation: ValidationEvidenceExpect
     if not evidence.requirement_ids:
         return "none"
     disposition = evidence.status if evidence.status in {"passed", "failed", "blocked", "reused"} else "blocked"
-    execution_ids = ", ".join(f"{evidence.node_id}-exec-{ordinal}" for ordinal in range(1, len(expectation.validation_unit.commands) + 1))
+    execution_ids = ", ".join(f"{evidence.node_id}-exec-{ordinal}" for ordinal in range(1, len(expectation.validation_unit.execution_ids) + 1))
     reuse_mapping = {requirement_id: evidence_id for requirement_id, *_rest, evidence_id in expectation.validation_unit.requirement_plans}
     records: list[str] = []
     for requirement_id in evidence.requirement_ids:
@@ -3779,7 +3825,7 @@ def _validation_native_sections_blockers(  # noqa: C901, PLR0912, PLR0915
         blockers.append("native validation result Execution IDs must be unique non-empty values")
     execution_commands: list[str] = []
     execution_results: list[str] = []
-    command_fields = tuple(validation_command_field(command) for command in expectation.validation_unit.commands)
+    command_fields = tuple(validation_command_field(command) for command in expectation.validation_unit.execution_ids)
     expected_environment = _validation_environment_identity(expectation.validation_unit)
     for ordinal, (execution_id, record_body) in enumerate(execution_records, start=1):
         command_label = command_fields[ordinal - 1][0] if ordinal <= len(command_fields) else "Command"
@@ -5772,6 +5818,9 @@ def _allowed_artifacts_field(item: Mapping[str, Any], repository_root: Path | No
             msg = "allowed_artifacts artifact identity requires paired string digest and digest mode values"
             raise ValueError(msg)
         status_source, status_rule = _verified_artifact_status(path, repository_status, repository_root, isolation_root)
+        # Bind relative declarations before comparing late requests or hashing dispatch identities.
+        if repository_root is not None and not Path(path).is_absolute():
+            path = str(repository_root / path)
         result.append(
             ValidationArtifact(
                 path=path,
@@ -6174,6 +6223,47 @@ def _validation_working_directories(item: Mapping[str, Any], repository_root: Pa
     return directories
 
 
+def plan_doi_check(inputs: DoiInputs, *, store: Path, node_id: str, requirement_id: str, retained: Mapping[str, Any] | None = None) -> DoiPlan:
+    """Bind a new input inventory or restore a sealed one without reading historical paths."""
+    request = DoiRequest.reserve(inputs, store=store, node_id=node_id, requirement_id=requirement_id)
+    if retained is None:
+        return DoiPlan.build(request, ParsedBibliography.read(inputs))
+    plan = DoiPlan.from_document(retained.get(requirement_id))
+    if plan.request != request:
+        msg = "retained DOI plan differs from the submitted inputs or reserved destination"
+        raise ValueError(msg)
+    return plan
+
+
+def doi_execution(plan: DoiPlan, directory: str) -> dict[str, Any]:
+    """Derive the same execution and evidence policy for initial and discovered checks."""
+    request = plan.request
+    return {
+        "commands": [],
+        "doi_plan": plan,
+        "working_directories": [directory],
+        "isolation_root": str(Path(request.report).parent),
+        "allowed_artifacts": [{"path": request.report, "kind": "report", "repository_status": "outside-repository"}],
+    }
+
+
+def _planned_requirement(item: Mapping[str, Any], repository_root: Path | None) -> Mapping[str, Any]:
+    """Allocate canonical rechecks and initial DOI jobs from literal input paths."""
+    if "doi_check" not in item:
+        if "doi_plan" in item and not isinstance(item["doi_plan"], DoiPlan):
+            msg = "only the planner can supply a doi_plan, submit doi_check inputs"
+            raise ValueError(msg)
+        return item
+    directories = _validation_working_directories(item, repository_root)
+    if len(directories) != 1 or item.get("commands") or item.get("allowed_artifacts") or item.get("doi_plan") is not None:
+        msg = "doi_check requires one directory and planner-owned execution and artifacts"
+        raise ValueError(msg)
+    store = Path(_bounded_text_field(item, "isolation_root"))
+    inputs = DoiInputs.parse(item["doi_check"], Path(directories[0]), repository_root=repository_root)
+    plan = plan_doi_check(inputs, store=store, node_id="validation", requirement_id=_bounded_text_field(item, "requirement_id"))
+    return {**item, **doi_execution(plan, directories[0])}
+
+
 def validation_requirements_from_document(document: Mapping[str, Any], repository_root: Path | None) -> tuple[ValidationRequirement, ...]:
     """Parse validation plans consistently for bootstrap and source-preserving expansion."""
     requirements = tuple(
@@ -6181,6 +6271,7 @@ def validation_requirements_from_document(document: Mapping[str, Any], repositor
             requirement_id=_bounded_text_field(item, "requirement_id"),
             source_state=_source_state_field(item),
             commands=_tuple_field(item, "commands"),
+            doi_plan=item.get("doi_plan"),
             working_directories=_validation_working_directories(item, repository_root),
             environment=_bounded_text_field(item, "environment"),
             toolchain=_bounded_text_field(item, "toolchain"),
@@ -6213,7 +6304,7 @@ def validation_requirements_from_document(document: Mapping[str, Any], repositor
             ),
             isolation_root=_optional_bounded_text_field(item, "isolation_root"),
         )
-        for item in object_records(document, "validation_requirements")
+        for item in (_planned_requirement(raw, repository_root) for raw in object_records(document, "validation_requirements"))
     )
     for item in requirements:
         if item.requires_isolation and repository_root is not None:
@@ -6228,6 +6319,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
     skill_roots: Sequence[Path] = (DEFAULT_SKILL_ROOT,),
     repository_root: Path | None = None,
     observed_metadata_transition: MetadataTransition | None = None,
+    selection: CaptureSelection | None = None,
     control_root: Path | None = None,
 ) -> GraphPlan:
     """Resolve the planning document's routing and requirements into a graph.
@@ -6236,6 +6328,9 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
     control_root selects an external directory for its run-control files.
     Check dispatch_allowed and blockers on the returned plan before dispatch.
     """
+    if selection is not None and tuple(selection.read()) != _capture_pathspecs_from_document(document):
+        msg = "capture selection differs from the ordered requested_paths"
+        raise ValueError(msg)
     lifecycle = lifecycle_from_document(document.get("review_lifecycle"))
     lifecycle.require_active()
     purpose = document.get("planning_purpose", "initial-review")
@@ -6432,6 +6527,8 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         reserved_node_ids=tuple(_reserved_node_ids(evidence_id for _requirement_id, evidence_id in routing_assessment.exact_reused_review_evidence)),
     )
     validation_requirements = validation_requirements_from_document(document, repository_root)
+    if verified_capture is not None and verified_capture["capture_mode"] == "staged":
+        require_staged_doi_inputs((item.doi_plan for item in validation_requirements if item.doi_plan is not None), source_snapshot(verified_capture))
     synthesis_nodes = (
         synthesis_nodes_from_routing(routing_catalog, routing_decisions)
         if compact_routing and document.get("synthesis_nodes") is None
@@ -6527,6 +6624,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         captured_python_example_paths=_tuple_field(verified_capture, "captured_python_example_paths") if verified_capture is not None else None,
         routing_decisions=routing_decisions,
         path_inventory=path_inventory,
+        capture=capture_request(document, selection),
         pre_review_validation_requirement_ids=_tuple_field(document, "pre_review_validation_requirement_ids"),
         review_lifecycle=lifecycle if document.get("review_lifecycle") is not None else None,
         control_root=control_root,

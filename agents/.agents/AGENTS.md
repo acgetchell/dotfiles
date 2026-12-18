@@ -73,6 +73,17 @@ loading it does not authorize Git mutations, unrelated changes, or a new CI
 matrix. If the skill cannot be loaded, report that limitation instead of silently
 substituting a generic review or claiming that portability was checked.
 
+## Development Validation
+
+- Use focused regression tests during active development.
+- Use `just check` for broader development validation once a batch
+  of changes is ready for review.
+- Reserve `just ci` and `just security` for the required pre-push
+  gates on a stable outgoing diff, unless explicitly requested.
+- Do not run full CI after each edit or correction.
+- Use equivalent lightweight checks in repositories without
+  `just check`.
+
 ## Required PR Push Gates
 
 Before an initial or corrective PR push, load and apply

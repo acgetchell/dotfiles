@@ -177,11 +177,13 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "incomplete inspection or semantic uncertainty requires blocked status."
         )
     elif mode == "fix":
+        view["dispatch"].pop("state_verification_command", None)
         view["instructions"] += (
             " Run fix_observations.before.capture_command before editing. Address authorized findings within planned_paths. "
             "Run fix_observations.after.capture_command after editing and report every changed path before publishing."
         )
     elif mode == "validation":
+        view["dispatch"].pop("state_verification_command", None)
         view["instructions"] += (
             " Apply executor permissions; report blocked if unavailable. Omit artifacts (runtime owns snapshots/digests). "
             "Before execution, run validation_observations.before.capture_command then its workspace_command. "

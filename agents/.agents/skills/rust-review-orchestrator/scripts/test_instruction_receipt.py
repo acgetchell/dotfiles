@@ -10,7 +10,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from instruction_receipt import AwaitingAcknowledgement, CompletePass, FileProgress, LedgerIdentity, PassReceipt, acknowledge, deliver_instructions, save_ledger
+from instruction_receipt import (
+    AwaitingAcknowledgement,
+    CompletePass,
+    FileProgress,
+    LedgerIdentity,
+    PassReceipt,
+    acknowledge,
+    deliver_instructions,
+    read_ledger,
+    save_ledger,
+)
 
 if TYPE_CHECKING:
     from instruction_receipt import Receipt
@@ -29,6 +39,15 @@ def receive(  # noqa: PLR0913 - vary each receipt identity in the fixture
         contents.extend(delivery.content)
         delivery, ledger, receipt = step(ledger, ack=delivery.token)
     return bytes(contents), ledger, receipt
+
+
+@pytest.mark.parametrize("document", ['{"scope":"a","scope":"b"}', '{"loaded":{"token":"a","token":"b"}}'])
+def test_duplicate_ledger_fields_are_rejected_before_restore(tmp_path: Path, document: str) -> None:
+    path = tmp_path / "ledger.json"
+    path.write_text(document, encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate"):
+        read_ledger(path)
+    assert path.read_text(encoding="utf-8") == document
 
 
 def test_ledger_identity_construction_and_replacement_share_the_invariant(tmp_path: Path) -> None:

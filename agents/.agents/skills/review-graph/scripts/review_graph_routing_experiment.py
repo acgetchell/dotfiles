@@ -243,7 +243,10 @@ def _consume_response(body: bytes, request: dict[str, Any], result: dict[str, An
     # Retain billable usage even if answer validation subsequently fails.
     raw_usage = payload.get("usage", {})
     usage.update(measurements({**raw_usage, "measurement_source": "TypeSafe response"}))
-    if payload.get("model") == PRICE["model"] and usage["input_tokens"] is not None:
+    # Only the pinned rate card can supply a comparable cost. Keep the token
+    # counts even when the response is for another model or cannot be priced.
+    usage.update(cost_usd=None, cost_basis="unavailable")
+    if returned_model == PRICE["model"] and usage["input_tokens"] is not None:
         usage.update(cost_usd=usage["input_tokens"] * PRICE["input_usd_per_million"] / 1_000_000, cost_basis="estimated")
         result["rate_card"] = PRICE
     if isinstance(payload.get("answers"), dict) and set(payload["answers"]) != set(request["questions"]):
@@ -308,7 +311,7 @@ def call_jev(packet: dict[str, Any], ledger: Path) -> dict[str, Any]:
         result["error"] = "timeout" if isinstance(error.reason, TimeoutError) else "connection-failed"
     except OSError:
         result["error"] = "connection-failed"
-    except ValueError, TypeError:
+    except ValueError, TypeError, OverflowError:
         result.setdefault("error", "invalid-response")
     except KeyboardInterrupt:
         result["status"] = "cancelled"

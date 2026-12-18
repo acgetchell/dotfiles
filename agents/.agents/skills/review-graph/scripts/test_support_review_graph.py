@@ -7,11 +7,12 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from capture_scope import _scope_data
+from capture_scope import _scope_data, persist_capture
 from research_repo_tools.process import run_command_bytes
+from review_graph_integrity import digest_bytes, digest_json
 from review_graph_plan import GraphPlan, plan_from_document
-from review_graph_runtime import build_routing_projection_document, main, materialize_dispatches, publish_worker_payload_bytes
-from review_graph_timing import timing_documents
+from review_graph_runtime import build_routing_projection_document, compile_validation, main, materialize_dispatches, publish_worker_payload_bytes
+from review_graph_timing import _seconds, timing_documents
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 ROUTING_CATALOG = Path(__file__).resolve().parents[1] / "references" / "routing-catalog.json"
@@ -27,9 +28,23 @@ def _publish(entry: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     return publish_worker_payload_bytes(contract, json.dumps(payload).encode())
 
 
+def _fixture_observations(entry: dict[str, Any], capture: dict[str, Any], snapshots: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Publish full immutable captures and optional workspace seals at the dispatched paths."""
+    from review_graph_runtime import _publish_workspace_observation  # noqa: PLC0415
+
+    observations = entry["dispatch"]["validation_observations"]
+    for phase, observation in observations.items():
+        persist_capture(capture, Path(observation["capture_path"]))
+        if snapshots is not None:
+            _publish_workspace_observation(
+                Path(observation["workspace_path"]), json.dumps({**snapshots[phase], "capture_digest": digest_json(capture)}).encode()
+            )
+    return observations
+
+
 def _prepare_fixture_timing(entry: dict[str, Any]) -> None:
     """Explicitly approve a fixture shell without executing the dispatched command."""
-    writes, _manifest = timing_documents(entry["dispatch"], {"shell_argv": ["/bin/sh", "-c"]})
+    writes, _manifest = timing_documents(entry["dispatch"], None if entry["dispatch"]["validation_unit"].get("doi_plan") else {"shell_argv": ["/bin/sh", "-c"]})
     for path, content in writes.items():
         path.write_bytes(content)
 
@@ -62,9 +77,28 @@ def _fixture_receipts(entry: dict[str, Any], payload: dict[str, Any]) -> None:
             finished.update(status="launch-failed", command_started=False, elapsed_seconds=0, error_type="PermissionError", errno=1)
         else:
             status = "interrupted" if row["result"] == "blocked" else "completed"
-            finished.update(status=status, command_started=True, elapsed_seconds=float(str(row["elapsed"]).removesuffix("s")))
+            finished.update(status=status, command_started=True, elapsed_seconds=float(_seconds(row["elapsed"])))
+        if "doi_plan" in spec and row["exit_code"] == 2 and row["evidence"].startswith("PermissionError:"):
+            finished["failure"] = {"errno": 1, "diagnostic": row["evidence"]}
+        if "doi_plan" in spec and row["exit_code"] in (0, 1):
+            finished["report_digest"] = digest_bytes(Path(spec["doi_plan"]["request"]["report"]).read_bytes())
         with Path(launch["receipt_path"]).open("xb") as stream:
             stream.write((json.dumps(started) + "\n" + json.dumps(finished) + "\n").encode())
+
+
+def _compile_timed_fixture(document: dict[str, Any], *, store: Path | None = None) -> tuple[bytes, dict[str, Any]]:
+    """Model the approved launches before exercising the real compiler on synthetic results."""
+    dispatch, payload = document["dispatch"], document["payload"]
+    unit = dispatch["validation_unit"]
+    if store is not None:
+        dispatch.update(mode="validation", node_id=unit["node_id"], source_state=unit["source_state"])
+        dispatch["timing_prerequisite"] = {
+            "manifest_path": str(store / "fixture.timing.json"),
+            "write_paths": {str(Path(dispatch.get("repository_root", ".")) / a["path"]): "file" for a in unit.get("allowed_artifacts", [])},
+        }
+    if unit["commands"] and any(row["exit_code"] is not None for row in payload["executions"]):
+        _fixture_receipts({"dispatch": dispatch}, payload)
+    return compile_validation(document)
 
 
 def _prepare_all_fixture_timing(dispatch_set: dict[str, Any]) -> None:
@@ -253,9 +287,9 @@ def _json_plan(plan: GraphPlan) -> dict[str, object]:
     return cast("dict[str, object]", value)
 
 
-def _sparse_plan() -> GraphPlan:
+def _sparse_plan(*, repository: Path = SKILL_ROOT.parents[2]) -> GraphPlan:
     """Parse the minimal planning document against the repository's real routing catalog."""
-    return plan_from_document(_sparse_plan_document(), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
+    return plan_from_document(_sparse_plan_document(), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
 
 
 def _set_fixture_routing(document: dict[str, Any], decision: dict[str, Any]) -> None:
@@ -338,9 +372,9 @@ def _worker_input_document(artifact_store: Path, plan: GraphPlan, *, repository:
     }
 
 
-def _worker_input_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def _worker_input_fixture(tmp_path: Path, *, repository: Path = SKILL_ROOT.parents[2]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Materialize the sparse plan's worker inputs in a temporary artifact store."""
-    document = _worker_input_document(tmp_path / "proof", _sparse_plan())
+    document = _worker_input_document(tmp_path / "proof", _sparse_plan(repository=repository), repository=repository)
     return document, materialize_dispatches(document)
 
 

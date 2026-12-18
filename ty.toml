@@ -1,6 +1,7 @@
-# Repository consumers share the graph YAML reader and the citation identity parser.
+# Shared imports across the graph, process validator and citation skills.
 [environment]
 extra-paths = [
   "agents/.agents/skills/review-graph/scripts",
+  "agents/.agents/skills/review-validator/scripts",
   "agents/.agents/skills/scientific-citation-audit/scripts",
 ]

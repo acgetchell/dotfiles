@@ -409,6 +409,36 @@ def test_invalid_answers_retain_billable_usage(packet: dict[str, Any], tmp_path:
     assert result["usage"]["cost_usd"] == pytest.approx(0.000042)
 
 
+@pytest.mark.parametrize(
+    ("reading", "error"),
+    [(("jev-0.0.0", 1000), "model-mismatch"), ((experiment.MODEL, 10**400), "invalid-response")],
+    ids=["wrong-model", "unrepresentable-cost"],
+)
+def test_unpriceable_attempt_retains_usage_without_cost(
+    packet: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reading: tuple[str, int], error: str
+) -> None:
+    model, tokens = reading
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fixture-key")
+
+    class Opener:
+        def open(self, *_args: object, **_kwargs: object) -> Response:
+            """Supply otherwise valid answers and a provider-reported cost."""
+            answers = {key: {"type": "noul", "noul": 0.9} for key in packet["request"]["questions"]}
+            return Response({"model": model, "answers": answers, "usage": {"input_tokens": tokens, "cost_basis": "measured", "cost_usd": 1}})
+
+    monkeypatch.setattr(experiment, "build_opener", lambda *_: Opener())
+    ledger = tmp_path / "usage.jsonl"
+    result = experiment.call_jev(packet, ledger)
+    assert result["status"] == "failed"
+    assert result["error"] == error
+    assert result["usage"]["input_tokens"] == tokens
+    assert result["usage"]["cost_usd"] is None
+    assert result["usage"]["cost_basis"] == "unavailable"
+    finished = json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+    assert finished["status"] == "failed"
+    assert result["usage"].items() <= finished.items()
+
+
 def test_endpoint_redirect_is_not_followed() -> None:
     request = Request("https://api.typesafe.ai/v1/systemone", headers={"Authorization": "Bearer fixture"})
     assert experiment.NoRedirect().redirect_request(request, None, 302, "redirect", Message(), "https://other.example/") is None

@@ -22,7 +22,6 @@ from review_graph_plan import (
     review_requirements_from_routing,
     synthesis_nodes_from_routing,
     validate_routing_ledger,
-    validation_requirements_from_document,
 )
 
 if TYPE_CHECKING:
@@ -57,27 +56,25 @@ def prepare_benchmark_fixture(root: Path, *, scale: int = 1) -> tuple[dict[str, 
         "docs.scientific-software": doc_paths,
         **{f"python.{lens}": python_paths for lens in ("build", "cli", "parse", "scientific", "support-scripts", "tests")},
     }
-    validations = [
-        asdict(
-            ValidationRequirement(
-                requirement_id=name,
-                captured_paths=tuple(files),
-                source_state=(identity, identity, identity),
-                commands=(command,) if command is not None else (),
-                working_directories=(str(root),) if command is not None else (),
-                environment="benchmark host",
-                toolchain="fixture",
-                features=(),
-                platform="hosted matrix" if command is None else "current host",
-                artifact_owner="repository",
-                mutation_lock="serial",
-                baseline=index == 0,
-                canonical_recipe=command,
-                planning_blocker="No hosted commit for staged bytes" if command is None else None,
-            )
+    validations = tuple(
+        ValidationRequirement(
+            requirement_id=name,
+            captured_paths=tuple(files),
+            source_state=(identity, identity, identity),
+            commands=(command,) if command is not None else (),
+            working_directories=(str(root),) if command is not None else (),
+            environment="benchmark host",
+            toolchain="fixture",
+            features=(),
+            platform="hosted matrix" if command is None else "current host",
+            artifact_owner="repository",
+            mutation_lock="serial",
+            baseline=index == 0,
+            canonical_recipe=command,
+            planning_blocker="No hosted commit for staged bytes" if command is None else None,
         )
         for index, (name, command) in enumerate((("baseline", "just check"), ("policy", "just ci"), ("hosted", None)))
-    ]
+    )
     document = {
         "repository_root": str(root),
         "captured_paths": list(files),
@@ -100,7 +97,6 @@ def prepare_benchmark_fixture(root: Path, *, scale: int = 1) -> tuple[dict[str, 
             }
             for catalog_id, paths in surfaces.items()
         ],
-        "validation_requirements": json.loads(json.dumps(validations)),
     }
     document["routing_overrides"].append(
         {
@@ -135,13 +131,14 @@ def prepare_benchmark_fixture(root: Path, *, scale: int = 1) -> tuple[dict[str, 
     build_plan = partial(
         plan_graph,
         review_requirements_from_routing(catalog, decisions),
-        validation_requirements_from_document(document, root),
+        validations,
         synthesis_nodes_from_routing(catalog, decisions),
         additional_nodes=independent_nodes_from_routing(catalog, decisions, change_target=document["change_target"]),
         routing_assessment=validate_routing_ledger(catalog, decisions, consulted_routers=document["consulted_routers"]),
         routing_decisions=decisions,
         captured_path_line_bounds=tuple(document["captured_path_line_bounds"].items()),
         repository_root=root,
+        capture={"capture_mode": "staged"},
     )
     dispatch = {
         "plan": json.loads(json.dumps(asdict(build_plan()))),

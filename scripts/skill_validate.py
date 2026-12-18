@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import yaml
 from research_repo_tools.process import ExecutableNotFoundError
 from research_repo_tools.selection import select_files
 
@@ -112,11 +111,10 @@ def load_openai_metadata(skill_path: Path | str) -> tuple[dict[str, object] | No
         return None, "agents/openai.yaml not found"
 
     try:
-        loaded_metadata = frontmatter_yaml.load_safe_yaml(metadata_path.read_text(encoding=UTF8))
-    except (yaml.YAMLError, ValueError) as exc:
+        text = metadata_path.read_text(encoding=UTF8)
+    except UnicodeDecodeError as exc:
         return None, f"Invalid YAML in agents/openai.yaml: {exc}"
-
-    return frontmatter_yaml.string_keyed_mapping(loaded_metadata, "agents/openai.yaml")
+    return frontmatter_yaml.parse_skill_mapping(text, "agents/openai.yaml")
 
 
 def validate_openai_metadata(metadata: dict[str, object], skill_name: str) -> tuple[bool, str]:

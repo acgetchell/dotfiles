@@ -23,6 +23,20 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 RUST_PIN = tomllib.loads((REPOSITORY / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
 
 
+def test_timing_launcher_binds_exact_bytes_and_preserves_exit(tmp_path: Path) -> None:
+    argv = [sys.executable, "-c", "raise SystemExit(17)", "a path with spaces", "λ"]
+    assert linux_review.run_timed(argv, tmp_path) == 17
+    launch = tmp_path / "launch.json"
+    before = launch.read_bytes()
+    assert json.loads(before)["argv"] == argv
+    started, finished = map(json.loads, (tmp_path / "timing.jsonl").read_bytes().splitlines())
+    assert started["argv"] == argv
+    assert finished["exit_code"] == 17
+    with pytest.raises(FileExistsError):
+        linux_review.run_timed(argv, tmp_path)
+    assert launch.read_bytes() == before
+
+
 def executable(path: Path, body: str) -> None:
     """Create an isolated shell tool stand-in."""
     path.write_text(f"#!/bin/bash\nset -euo pipefail\n{body}\n")

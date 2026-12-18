@@ -41,7 +41,7 @@ def test_retained_script_returns_its_status_without_changing_the_caller(tmp_path
     original = (sys.argv.copy(), sys.path.copy(), sys.dont_write_bytecode)
     assert session.main((*prefix, "--help")) == 0
     assert "--receipt" in capfd.readouterr().out
-    assert session.main((*prefix, "--input", str(tmp_path / "missing"), "--receipt", str(tmp_path / "receipt"))) == 2
+    assert session.main((*prefix, "--input", str(tmp_path / "missing"), "--launch-digest", "sha256:" + "0" * 64, "--receipt", str(tmp_path / "receipt"))) == 2
     assert "invalid or unreadable launch specification" in capfd.readouterr().err
     assert (sys.argv, sys.path, sys.dont_write_bytecode) == original
 

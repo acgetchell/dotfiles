@@ -122,11 +122,11 @@ def test_fix_publication_and_compilation_bind_the_observed_edits(
         ],
     }
     observations = entry["dispatch"]["fix_observations"]
-    subprocess.run(shlex.split(observations["before"]["capture_command"]), capture_output=True, check=True)  # noqa: S603 - generated fixture command.
+    subprocess.run(observations["before"]["capture_command"], capture_output=True, check=True)  # noqa: S603 - generated fixture command.
     for path in edited:
         with (repository / path).open("a", encoding="utf-8") as source:
             source.write("// Returns unit.\n" if path == "state.rs" else "# Sets the default.\n")
-    subprocess.run(shlex.split(observations["after"]["capture_command"]), capture_output=True, check=True)  # noqa: S603
+    subprocess.run(observations["after"]["capture_command"], capture_output=True, check=True)  # noqa: S603
     payload_path = Path(entry["worker_payload_path"])
     if set(edited) - set(planned):
         with pytest.raises(ValueError, match="outside planner authorization"):
@@ -254,7 +254,7 @@ def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_
     )
     validator = next(entry for entry in entries["dispatches"] if entry["result_contract"] == "compact-validation")
     for observation in validator["dispatch"]["validation_observations"].values():
-        result = subprocess.run(shlex.split(observation["capture_command"]), check=True, capture_output=True)  # noqa: S603
+        result = subprocess.run(observation["capture_command"], check=True, capture_output=True)  # noqa: S603
         receipt = json.loads(result.stdout)
         full = json.loads(Path(observation["capture_path"]).read_bytes())
         assert "repository_path_fingerprints" in full
@@ -322,9 +322,9 @@ def test_capture_rejects_shell_syntax_before_observation_publication(tmp_path: P
 
 @pytest.mark.parametrize("argument", ["'R&D'", '"review;copy"', r"escaped\&path", "'literal$(value)'", "'quoted'\"'\"'path'"])
 def test_custom_capture_retains_literal_arguments(tmp_path: Path, argument: str) -> None:
-    command = "custom-capture " + argument
-    observations = validation_observations({"node_id": "validation-001", "state_verification_command": command}, tmp_path / "contract.json")
-    assert observations["before"]["capture_command"] == command + " > " + shlex.quote(str(tmp_path / "validation-001.before.capture.json"))
+    dispatch = {"node_id": "validation-001", "repository_root": str(tmp_path), "capture_request": {"capture_mode": "baseline", "requested_paths": [argument]}}
+    observations = validation_observations(dispatch, tmp_path / "contract.json")
+    assert observations["before"]["capture_command"][-4:] == ["--path", argument, "--output", str(tmp_path / "validation-001.before.capture.json")]
 
 
 @pytest.mark.parametrize("argument", ["HEAD~1", "topic~2", r'"cash\$name"', r'"tick\`name"', r'"slash\\name"', r'"literal\q"', r'"slash\\\$name"'])

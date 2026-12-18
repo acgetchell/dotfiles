@@ -289,6 +289,42 @@ def test_contract_gate_collects_only_its_module(monkeypatch: pytest.MonkeyPatch)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_worker_cleans_implicit_temp_directories_on_session_exit(tmp_path: Path, *, failure: bool) -> None:
+    """Observe real worker and child allocations before and after pytest teardown."""
+    probe = tmp_path / "test_scratch.py"
+    probe.write_text(
+        "import json, subprocess, sys, tempfile\n"
+        "from pathlib import Path\n"
+        "def test_scratch():\n"
+        "    local = tempfile.mkdtemp(prefix='review-graph-control-')\n"
+        "    child = subprocess.check_output([sys.executable, '-c', 'import tempfile\\nprint(tempfile.mkdtemp())'], text=True).strip()\n"
+        "    assert Path(local).is_dir() and Path(child).is_dir()\n"
+        "    Path(__file__).with_suffix('.json').write_bytes(json.dumps([local, child]).encode())\n"
+        f"    assert not {failure!r}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    base = tmp_path / "worker"
+    base.mkdir()
+    sibling = base / "other-session"
+    sibling.touch()
+    result = subprocess.run(  # noqa: S603 - run only the local scratch fixture and repository conftest.
+        [sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-p", "no:cacheprovider", str(probe)],
+        cwd=REPOSITORY_ROOT,
+        env={**os.environ, "PYTEST_ADDOPTS": "", "TMPDIR": str(base), "TEMP": str(base), "TMP": str(base)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == int(failure), result.stdout + result.stderr
+    assert list(base.iterdir()) == [sibling]
+    for directory in json.loads(probe.with_suffix(".json").read_bytes()):
+        assert Path(directory).is_relative_to(base)
+        assert not Path(directory).exists()
+
+
 def test_capture_fixture_ignores_inherited_index_and_commit_signing(tmp_path: Path) -> None:
     external_index = tmp_path / "external.index"
     config = tmp_path / "gitconfig"

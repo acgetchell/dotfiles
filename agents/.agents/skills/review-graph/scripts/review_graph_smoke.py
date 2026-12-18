@@ -5,7 +5,6 @@ import contextlib
 import json
 import os
 import platform
-import shlex
 import signal
 import subprocess
 import sys
@@ -15,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from review_graph_files import require_coordinator_host
 from review_graph_integrity import digest_bytes
-from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, GraphPlan, ValidationRequirement, plan_from_document
+from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, GraphPlan, plan_from_document
 from review_graph_runtime import (
     JournalEventRequest,
     append_journal_event,
@@ -25,6 +24,7 @@ from review_graph_runtime import (
     materialize_dispatches,
     publish_worker_payload_bytes,
 )
+from review_graph_timing import timing_documents
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -44,25 +44,33 @@ def write_json(path: Path, value: object) -> None:
 def fixture_plan(repository: Path) -> GraphPlan:
     """Plan one scripted Rust audit, native validation, and required synthesis nodes."""
     identity = digest_bytes(CONTENT.encode())
-    command = shlex.join([sys.executable, "-c", "from pathlib import Path; assert Path('state.rs').read_text() == 'pub fn state() -> bool { true }\\n'"])
-    requirement = ValidationRequirement(
-        requirement_id="smoke-validation",
-        source_state=(identity, identity, identity),
-        commands=(command,),
-        working_directories=(str(repository),),
-        environment="native offline protocol fixture",
-        toolchain=f"Python {platform.python_version()}",
-        features=(),
-        platform=f"{sys.platform}-{platform.machine()}",
-        artifact_owner="validator",
-        mutation_lock="fixture read-only",
-        requested_scope="baseline",
-        capture_command="digest fixture bytes",
-        captured_paths=("state.rs",),
-        baseline=True,
-        canonical_recipe=command,
-        elapsed_time_budget="30s",
-    )
+    command = f"from pathlib import Path; raise SystemExit(Path('state.rs').read_text() != {CONTENT!r})"
+    requirement = {
+        "requirement_id": "smoke-validation",
+        "source_state": [identity] * 3,
+        "commands": [command],
+        "working_directories": [str(repository)],
+        "environment": "native offline protocol fixture",
+        "toolchain": f"Python {platform.python_version()}",
+        "features": [],
+        "platform": f"{sys.platform}-{platform.machine()}",
+        "artifact_owner": "validator",
+        "mutation_lock": "fixture read-only",
+        "request": "validate the scripted state fixture",
+        "requested_scope": "baseline",
+        "capture_command": "digest fixture bytes",
+        "captured_paths": ["state.rs"],
+        "authority": "graph dispatch",
+        "selection_reason": "scripted smoke validation",
+        "mutation_classification": "non-mutating under validation-only",
+        "expected_evidence": "the captured state matches the fixture",
+        "baseline": True,
+        "canonical_recipe": command,
+        "elapsed_time_budget": "30s",
+        "dependency_policy": "stop-on-failure",
+        "execution_strategy": "sequential",
+        "independence_basis": "none",
+    }
     return plan_from_document(
         {
             "captured_paths": ["state.rs"],
@@ -99,7 +107,7 @@ def fixture_plan(repository: Path) -> GraphPlan:
                     "applicability_evidence": [CONTENT],
                 },
             ],
-            "validation_requirements": [json.loads(json.dumps(asdict(requirement)))],
+            "validation_requirements": [requirement],
         },
         catalog_path=DEFAULT_ROUTING_CATALOG,
         skill_roots=(DEFAULT_SKILL_ROOT,),
@@ -140,13 +148,14 @@ def run_validation(argv: list[str]) -> int:
 def validation_payload(entry: dict[str, Any], output: Path) -> dict[str, Any]:
     """Execute the planned command through the portable timing helper with a hard bound."""
     unit = entry["dispatch"]["validation_unit"]
-    argv = shlex.split(unit["commands"][0])
-    launch = output / "validation-launch.json"
-    receipt = output / "validation-timing.jsonl"
-    write_json(launch, {"schema_version": 1, "argv": argv, "working_directory": unit["working_directories"][0]})
-    timing = DEFAULT_SKILL_ROOT / "review-validator/scripts/run_timed.py"
+    writes, manifest = timing_documents(entry["dispatch"], {"shell_argv": [sys.executable, "-c"]})
+    for path, data in writes.items():
+        with path.open("xb") as stream:
+            stream.write(data)
+    (launch,) = manifest["launches"]
+    receipt = Path(launch["receipt_path"])
     try:
-        code = run_validation([sys.executable, str(timing), "--input", str(launch), "--receipt", str(receipt)])
+        code = run_validation(launch["execute_command"])
     except subprocess.TimeoutExpired:
         write_json(
             output / "validation-timeout.json",

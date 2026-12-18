@@ -31,6 +31,8 @@ from review_graph_scheduling import select_execution_lanes
 from test_support_review_graph import (
     ROUTING_CATALOG,
     SKILL_ROOT,
+    _compile_timed_fixture,
+    _fixture_observations,
     _json_plan,
     _prepare_all_fixture_timing,
     _run_fixture_launch,
@@ -148,7 +150,7 @@ def test_multiple_early_units_require_verified_success_in_declared_order(tmp_pat
             }
         ],
     }
-    content, metadata = compile_validation(
+    content, metadata = _compile_timed_fixture(
         {"dispatch": {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]}, "payload": payload}
     )
     Path(entry["artifact_path"]).write_bytes(content)
@@ -263,11 +265,7 @@ def _run_early_check(result: dict[str, Any], tmp_path: Path) -> dict[str, str]:
     assert git is not None
     capture = _scope_data(git, Path(dispatch["repository_root"]), "baseline", None, ())
     assert capture == result["capture"]
-    capture_path = tmp_path / "after.json"
-    capture_path.write_text(json.dumps(capture))
-    snapshots = {"before": before, "after": after}
-    for name, snapshot in snapshots.items():
-        (tmp_path / f"{name}-workspace.json").write_text(json.dumps(snapshot))
+    observations = _fixture_observations(entry, capture, {"before": before, "after": after})
     assert (
         main(
             [
@@ -281,13 +279,13 @@ def _run_early_check(result: dict[str, Any], tmp_path: Path) -> dict[str, str]:
                 "--node-id",
                 entry["node_id"],
                 "--before-capture",
-                result["capture_path"],
+                observations["before"]["capture_path"],
                 "--after-capture",
-                str(capture_path),
+                observations["after"]["capture_path"],
                 "--workspace-before",
-                str(tmp_path / "before-workspace.json"),
+                observations["before"]["workspace_path"],
                 "--workspace-after",
-                str(tmp_path / "after-workspace.json"),
+                observations["after"]["workspace_path"],
                 "--output",
                 str(tmp_path / "compiled.json"),
             ]

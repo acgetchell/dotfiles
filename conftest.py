@@ -1,6 +1,8 @@
-"""Keep disposable Git repositories independent of the developer's configuration."""
+"""Isolate test processes and remove their temporary files at teardown."""
 
 import os
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -8,6 +10,22 @@ from scripts.test_support_git import clear_git_locations
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """Give pytest, its workers and their children a private temporary root through teardown."""
+    directory = tempfile.TemporaryDirectory(prefix="df-")
+    config.add_cleanup(directory.cleanup)
+    environment = pytest.MonkeyPatch()
+    config.add_cleanup(environment.undo)
+    environment.setattr(tempfile, "tempdir", directory.name)
+    # Keep absolute fixture names short in captured dispatches. Respect xdist
+    # worker directories and any explicit --basetemp supplied by the caller.
+    if config.option.basetemp is None:
+        environment.setattr(config.option, "basetemp", str(Path(directory.name) / "cases"))
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        environment.setenv(name, directory.name)
 
 
 @pytest.fixture(scope="session", autouse=True)

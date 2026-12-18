@@ -7,6 +7,7 @@ This public repo contains reproducible, non-secret defaults.
 
 ## Contents
 
+- [Contributions](#contributions)
 - [Setup](#setup)
   - [Platform scope](#platform-scope)
   - [Fresh macOS setup](#fresh-macos-setup)
@@ -21,6 +22,12 @@ This public repo contains reproducible, non-secret defaults.
   - [Global agent instructions](#global-agent-instructions)
 - [Layout](#layout)
 
+## Contributions
+
+This repository is maintained for my personal development and research
+workflows. You're welcome to fork and adapt it for your own use. I am not
+currently accepting unsolicited pull requests.
+
 ## Setup
 
 ### Platform scope
@@ -30,7 +37,7 @@ This public repo contains reproducible, non-secret defaults.
 | macOS | Desktop dotfiles, Homebrew, Stow, and full repository checks. See [macOS setup](#fresh-macos-setup). |
 | Ubuntu 24.04 or Debian 13 (x86_64) | The `linux-cloud` rebuild profile adds shell and Git config, skills, and offline restoration. See [rebuild profiles](docs/rebuild-profiles.md). |
 | Site-managed Linux, cloud, and HPC | The tooling-only installer accepts x86_64 or aarch64 with glibc 2.34 or newer. See the [Linux guide](docs/linux-review-environment.md) for prerequisites and native evidence. |
-| Windows | CI covers the timing helper and a locked Semgrep engine smoke test. See the [native CI record](docs/validation-adoption.md#native-ci-measurements). |
+| Windows | CI covers the timing helper, a locked Semgrep engine smoke test, and Python portability fixtures. See the [validation guide](docs/validation-adoption.md#validator-owners). |
 
 ### Fresh macOS setup
 

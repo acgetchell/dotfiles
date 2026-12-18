@@ -18,7 +18,6 @@ from review_graph_runtime import (
     build_synthesis_bundle,
     compile_independent_payload,
     compile_review,
-    compile_validation,
     finalize_proof,
     main,
     next_ready_nodes,
@@ -31,7 +30,9 @@ from test_support_review_graph import (
     ROUTING_CATALOG,
     SCHEMA_ROOT,
     SKILL_ROOT,
+    _compile_timed_fixture,
     _complete_structural_fixture_routing,
+    _fixture_observations,
     _fixture_receipts,
     _materialize,
     _prepare_all_fixture_timing,
@@ -251,11 +252,14 @@ def test_external_staging_between_dispatch_and_compile_completes_without_rollbac
         for entry in ready["ready_dispatches"]:
             dispatch = entry["dispatch"]
             workspace_args = []
+            captures = dict.fromkeys(("before", "after"), result["capture_path"])
             if entry["result_contract"] == "compact-validation":
                 payload = _validation_payload(entry)
                 _fixture_receipts(entry, payload)
-                for phase in ("before", "after"):
-                    snapshot = tmp_path / f"{entry['node_id']}-{phase}.json"
+                observations = _fixture_observations(entry, json.loads(Path(result["capture_path"]).read_bytes()))
+                for phase, observation in observations.items():
+                    snapshot = Path(observation["workspace_path"])
+                    captures[phase] = observation["capture_path"]
                     assert (
                         main(
                             [
@@ -293,9 +297,9 @@ def test_external_staging_between_dispatch_and_compile_completes_without_rollbac
                         "--node-id",
                         entry["node_id"],
                         "--before-capture",
-                        result["capture_path"],
+                        captures["before"],
                         "--after-capture",
-                        result["capture_path"],
+                        captures["after"],
                         "--output",
                         str(tmp_path / f"{entry['node_id']}-result.json"),
                         *workspace_args,
@@ -578,7 +582,7 @@ def test_synthesis_uses_bound_validator_platform_and_exposes_execution_configura
         }
         for command, directory in zip(unit["commands"], unit["working_directories"], strict=True)
     ]
-    content, metadata = compile_validation(
+    content, metadata = _compile_timed_fixture(
         {
             "dispatch": {**entry["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]},
             "payload": {"schema_version": 4, "status": "passed", "limitations": ["Linux boundary emulation only."], "executions": executions},

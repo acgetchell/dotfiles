@@ -82,6 +82,7 @@ from test_support_review_graph import (
     _assessed_fixture_candidates,
     _baseline_capture,
     _captured_rust_repository,
+    _compile_timed_fixture,
     _json_plan,
     _late_handoff_replan,
     _prepare_all_fixture_timing,
@@ -1164,7 +1165,7 @@ def test_runtime_cli_writes_verified_review_artifacts(tmp_path: Path) -> None:
     assert main(["compile-review", "--input", str(request), "--artifact", str(artifact), "--metadata", str(metadata)]) == 2
 
 
-def test_compile_validation_builds_verified_artifact_from_execution_payload() -> None:
+def test_compile_validation_builds_verified_artifact_from_execution_payload(tmp_path: Path) -> None:
     unit = {
         "allowed_artifacts": [],
         "artifact_owner": "rust",
@@ -1203,7 +1204,7 @@ def test_compile_validation_builds_verified_artifact_from_execution_payload() ->
         "toolchain": "repository toolchain",
         "working_directories": [str(SKILL_ROOT.parents[2])],
     }
-    content, metadata = compile_validation(
+    content, metadata = _compile_timed_fixture(
         {
             "dispatch": {
                 "after_state": ["scope", "worktree", "repository"],
@@ -1237,7 +1238,8 @@ def test_compile_validation_builds_verified_artifact_from_execution_payload() ->
                 "limitations": [],
                 "status": "passed",
             },
-        }
+        },
+        store=tmp_path,
     )
 
     assert content.startswith(b"# Validation Result\n")
@@ -1328,6 +1330,7 @@ def test_runtime_snapshots_preserve_validation_artifact_digest_mode(tmp_path: Pa
     artifact_path = isolation_root / "target"
     nested_artifact_path = artifact_path / "debug" / "deps" / "result.json"
     repository_root.mkdir()
+    (isolation_root / "work").mkdir(parents=True)
     unit = ValidationUnit(
         node_id="validation-runtime-artifact",
         requirement_ids=("runtime-artifact",),
@@ -1400,7 +1403,7 @@ def test_runtime_snapshots_preserve_validation_artifact_digest_mode(tmp_path: Pa
         "status": "passed",
     }
 
-    _content, metadata = compile_validation({"dispatch": dispatch, "payload": payload})
+    _content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": payload}, store=tmp_path)
 
     assert before["records"][0]["exists"] is False
     assert after["records"][0]["exists"] is True
@@ -1850,6 +1853,7 @@ def _assert_planned_validation_policy(audit_dispatch: dict[str, Any], validation
     validation_requirement_shape = audit_dispatch["payload_schema"]["required_shape"]["validation_requirements"][0]
     assert {tuple(sorted(shape)) for shape in validation_requirement_shape["oneOf"]} == {
         ("commands", "dependency_policy", "environment", "expected_evidence", "owner", "reason", "requirement_id", "working_directory"),
+        ("dependency_policy", "doi_check", "environment", "expected_evidence", "owner", "reason", "requirement_id", "working_directory"),
         ("expected_evidence", "owner", "planned_validation_digest", "reason", "requirement_id"),
     }
 
@@ -2273,7 +2277,7 @@ def test_validator_prompt_exposes_nested_required_shape_and_minimal_response_com
     assert set(execution_shape) == {"artifact_paths", "command", "elapsed", "evidence", "executor", "exit_code", "result", "working_directory"}
     assert "dispatch.payload_schema" in entry["worker_prompt"]
     require_schema(payload, SCHEMA_ROOT / "validation-payload.schema.json")
-    content, metadata = compile_validation({"dispatch": dispatch, "payload": payload})
+    content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": payload})
     assert content.startswith(b"# Validation Result\n")
     assert metadata["evidence"]["status"] == "passed"
 
@@ -3064,7 +3068,7 @@ def test_validation_execution_fields_survive_publication_and_compilation(tmp_pat
     persist_worker_payload_bytes(contract, payload_bytes, approval_identity=approval["approval_identity"])
     dispatch = {**entry["dispatch"], "before_state": document["source_state"], "after_state": document["source_state"]}
 
-    content, metadata = compile_validation({"dispatch": dispatch, "payload": json.loads(Path(entry["worker_payload_path"]).read_bytes())})
+    content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": json.loads(Path(entry["worker_payload_path"]).read_bytes())})
 
     assert metadata["evidence"]["status"] == payload["status"]
     assert metadata["normalized_record"]["executions"] == payload["executions"]
@@ -3216,7 +3220,7 @@ def test_compact_branch_runs_from_bootstrap_through_journal_and_final_proof(tmp_
             approval = review_worker_payload_write(contract, payload_bytes)
             persist_worker_payload_bytes(contract, payload_bytes, approval_identity=approval["approval_identity"])
             persisted = json.loads(Path(entry["worker_payload_path"]).read_bytes())
-            content, metadata = compile_validation({"dispatch": dispatch, "payload": persisted})
+            content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": persisted})
             kind = "validation"
         elif entry["result_contract"] == "compact-independent-review":
             payload = _compact_independent_payload(dispatch)
@@ -4543,7 +4547,7 @@ def test_finalizer_reconciles_handoff_already_covered_by_current_plan(tmp_path: 
 
 
 def test_append_only_journal_drives_scheduling_and_cascade_invalidation(tmp_path: Path) -> None:
-    plan, sources = _compile_materialized_evidence(tmp_path)
+    plan = _sparse_plan()
     lifecycle_document = {
         "current_source_state": ["scope", "worktree", "repository"],
         "plan": _json_plan(plan),
@@ -4560,7 +4564,7 @@ def test_append_only_journal_drives_scheduling_and_cascade_invalidation(tmp_path
         }
     )
     _prepare_all_fixture_timing(dispatch_set)
-    source_by_node = {json.loads(Path(source["metadata_path"]).read_text(encoding="utf-8"))["evidence"]["node_id"]: source for source in sources}
+    entries = {entry["node_id"]: entry for entry in dispatch_set["dispatches"]}
     journal = tmp_path / "execution.jsonl"
 
     while True:
@@ -4570,7 +4574,7 @@ def test_append_only_journal_drives_scheduling_and_cascade_invalidation(tmp_path
         if not non_final:
             break
         for node_id in non_final:
-            append_journal_event(journal, lifecycle_document, JournalEventRequest(node_id, "accepted", source=source_by_node[node_id]))
+            _compile_repair_fixture_entry(entries[node_id], lifecycle_document, journal)
 
     events, _state, head = read_execution_journal(journal, plan=plan, source_state=("scope", "worktree", "repository"))
     before_synthesis = next_ready_nodes(lifecycle_document, journal_events=events, dispatch_set=dispatch_set)
@@ -4578,11 +4582,9 @@ def test_append_only_journal_drives_scheduling_and_cascade_invalidation(tmp_path
     assert before_synthesis["journal"]["head_digest"] == head
     assert before_synthesis["ready_dispatches"][0]["node_id"] == "repository-synthesis"
 
-    append_journal_event(journal, lifecycle_document, JournalEventRequest("repository-synthesis", "accepted", source=source_by_node["repository-synthesis"]))
+    synthesis = _compile_repair_fixture_entry(entries["repository-synthesis"], lifecycle_document, journal)
     with pytest.raises(ValueError, match="cannot transition repository-synthesis from accepted to accepted"):
-        append_journal_event(
-            journal, lifecycle_document, JournalEventRequest("repository-synthesis", "accepted", source=source_by_node["repository-synthesis"])
-        )
+        append_journal_event(journal, lifecycle_document, JournalEventRequest("repository-synthesis", "accepted", source=synthesis))
 
     root = next(node for node in plan.actual_worker_nodes if not node.predecessors and node.mode != "validation")
     invalidated = append_journal_event(

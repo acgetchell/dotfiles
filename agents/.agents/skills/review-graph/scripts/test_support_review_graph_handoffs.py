@@ -15,7 +15,15 @@ from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import plan_from_document
 from review_graph_reuse import source_snapshot
 from review_graph_runtime import JournalEventRequest, append_journal_event
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _fixture_receipts, _materialize, _run_test_git
+from test_support_review_graph import (
+    ROUTING_CATALOG,
+    SKILL_ROOT,
+    _complete_structural_fixture_routing,
+    _fixture_observations,
+    _fixture_receipts,
+    _materialize,
+    _run_test_git,
+)
 from test_support_review_graph_evidence import (
     _accept,
     _compact_independent_payload,
@@ -309,14 +317,12 @@ def _handoff(  # noqa: PLR0913 - orthogonal fixture execution and contract contr
     if dependencies is not None:
         payload["git_dependencies"] = dependencies
     _fixture_receipts(entry, payload)
-    before, after = tmp_path / "before.json", tmp_path / "after.json"
-    before.write_text(json.dumps(capture))
-    after.write_text(json.dumps(capture))
+    snapshots = None if selection else {phase: runtime.capture_workspace_snapshot(entry["dispatch"]) for phase in ("before", "after")}
+    observations = _fixture_observations(entry, capture, snapshots)
+    before, after = (Path(observations[phase]["capture_path"]) for phase in ("before", "after"))
+    workspace_before, workspace_after = (Path(observations[phase]["workspace_path"]) for phase in ("before", "after"))
     if selection is not None:
         workspace_before, workspace_after = _observe_selection(entry, capture, git, selection)
-    else:
-        workspace_before = workspace_after = tmp_path / "workspace.json"
-        workspace_before.write_text(json.dumps(runtime.capture_workspace_snapshot(entry["dispatch"])))
     _publish_worker_bytes(entry, json.dumps(payload).encode())
     runtime._compile_node_from_files(
         lifecycle,

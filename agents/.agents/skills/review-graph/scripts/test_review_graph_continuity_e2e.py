@@ -18,7 +18,7 @@ from test_support_review_graph_sessions import _cli, _compile, _frozen_run
 def _observe(entry: dict[str, Any], phase: str) -> dict[str, Any]:
     """Execute the capture commands for one validation phase and return its observation descriptor."""
     observation = entry["dispatch"]["validation_observations"][phase]
-    subprocess.run(["/bin/sh", "-c", observation["capture_command"]], check=True, timeout=60)  # noqa: S603 - runtime-generated fixture capture only.
+    subprocess.run(observation["capture_command"], check=True, timeout=60)  # noqa: S603 - runtime-generated fixture capture only.
     subprocess.run(observation["workspace_command"], check=True, capture_output=True, timeout=60)  # noqa: S603 - runtime-owned fixture snapshot.
     return observation
 
@@ -212,9 +212,9 @@ def _observe_staging(entry: dict[str, Any], git: str, repository: Path, case: st
         _stage_index_only(git, repository, 2)
     after = entry["dispatch"]["validation_observations"]["after"]
     if case == "custom":
-        assert "receipt_path" not in entry["dispatch"]["validation_observations"]["before"]
-        assert "receipt_path" not in after
-    capture = shlex.split(after["capture_command"]) if "receipt_path" in after else ["/bin/sh", "-c", after["capture_command"]]
+        assert "receipt_path" in entry["dispatch"]["validation_observations"]["before"]
+        assert "receipt_path" in after
+    capture = after["capture_command"]
     subprocess.run(capture, check=True, capture_output=True, timeout=60)  # noqa: S603 - frozen capture.
     if case in {"late", "restored", "repeated"}:
         _stage_index_only(git, repository, 3)
@@ -935,7 +935,6 @@ def test_frozen_audit_repair_reuse_and_range_read_commit_continuation(tmp_path: 
         subprocess.run(["/bin/sh", "-c", command], check=True, timeout=60)  # noqa: S603 - exact generated fixture capture.
         captures.append(str(capture))
         commands.append(command)
-    commands.append(shlex.join(dispatch["worker_payload_persistence"]["publish_command"]))
     payload["commands_executed"] = commands
     _cli(frozen, "publish-worker-payload", "--input", independent["worker_payload_contract_path"], stdin=json.dumps(payload).encode())
     _compile(

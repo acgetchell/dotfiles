@@ -12,7 +12,7 @@ from review_graph_integrity import canonical_json, digest_bytes
 from review_graph_plan import MAX_NATIVE_EVIDENCE_BLOCK_BYTES, MAX_NATIVE_SECTION_BYTES, _native_json_block
 from review_graph_provenance import metadata_transition_reference
 from review_graph_reuse import CommitHandoffTransition
-from test_support_review_graph import _fixture_receipts, _prepare_all_fixture_timing, _run_test_git
+from test_support_review_graph import _fixture_observations, _fixture_receipts, _prepare_all_fixture_timing, _run_test_git
 from test_support_review_graph_evidence import _compact_independent_payload, _payload, _save, _synthesis_payload, _validation_payload
 
 
@@ -184,8 +184,9 @@ def test_saved_failed_validation_payload_compiles_without_republication_or_execu
     payload_bytes = (json.dumps(payload) + "\n").encode()
     Path(entry["worker_payload_path"]).write_bytes(payload_bytes)
     snapshots: list[str] = []
-    for phase in ("before", "after"):
-        path = tmp_path / f"workspace-{phase}.json"
+    observations = _fixture_observations(entry, json.loads(Path(result["capture_path"]).read_bytes()))
+    for phase, observation in observations.items():
+        path = Path(observation["workspace_path"])
         assert (
             runtime.main(
                 [
@@ -225,9 +226,9 @@ def test_saved_failed_validation_payload_compiles_without_republication_or_execu
                 "--node-id",
                 entry["node_id"],
                 "--before-capture",
-                result["capture_path"],
+                observations["before"]["capture_path"],
                 "--after-capture",
-                result["capture_path"],
+                observations["after"]["capture_path"],
                 "--output",
                 str(tmp_path / "saved-compiled.json"),
                 *snapshots,

@@ -10,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
-from review_graph_integrity import digest_bytes, parse_sha256_digest
+from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes, parse_sha256_digest
 from review_graph_plan import (
     VALIDATION_ARTIFACT_DIGEST_MODES,
     ValidationEvidence,
@@ -208,8 +208,14 @@ class ValidationExecution:
         """Reject invalid construction as well as invalid JSON."""
         _text(self.command, "execution command")
         _text(self.working_directory, "execution working_directory")
-        _text(self.executor, "execution executor")
-        _text(self.evidence, "execution evidence")
+        for label, value in (("executor", self.executor), ("evidence", self.evidence)):
+            _text(value, f"execution {label}")
+            if value.strip() == "none":
+                msg = "validation execution requires a concrete executor" if label == "executor" else "validation execution requires concrete evidence"
+                raise ValueError(msg)
+            if value.splitlines() != [value]:
+                msg = f"execution {label} must fit on a single line"
+                raise ValueError(msg)
         if not isinstance(self.outcome, (PassedExecution, FailedExecution, BlockedExecution, NotRunExecution)):
             msg = "execution requires a parsed command outcome"
             raise TypeError(msg)
@@ -486,7 +492,7 @@ class ValidationRecord:
 class RetainedExecution:
     """Sealed launch and workspace observations needed on subsequent metadata changes."""
 
-    shell: str
+    shell: str | None
     after_workspace_json: str
     launch_blocked: bool
     selection_verified: bool
@@ -603,7 +609,43 @@ class VerifiedValidationRecord:
             return [{"reason_code": "validation-selection-changed", "reason": "Tracked/nonignored membership changed during validation."}]
         return []
 
-    def applicability_reasons(  # noqa: C901, PLR0911 - distinct source, selection, Git and artifact applicability gates.
+    def _doi_applicability(
+        self,
+        original: ReviewSourceSnapshot,
+        target: ReviewSourceSnapshot,
+        unit: ValidationUnit,
+        observe_artifact: Callable[[ArtifactIdentity], tuple[str, str] | None],
+    ) -> list[dict[str, str]]:
+        """A completed Python check reads its exact bibliography, independent of Git staging."""
+        plan = unit.doi_plan
+        record = self.record
+        if (
+            plan is None
+            or original.repository_root != target.repository_root
+            or record.limitations
+            or bool(record.git_dependencies)
+            or record.status not in {ValidationStatus.PASSED, ValidationStatus.FAILED}
+            or (record.status == ValidationStatus.FAILED and record.failure_kind != FailureKind.SOURCE)
+            or self.to_document().get("doi_lookup_complete") is not True
+        ):
+            return [{"reason_code": "validation-retry", "reason": "Only a completed source-bound DOI observation can survive staging."}]
+        before = dict(original.repository_path_fingerprints)
+        after = dict(target.repository_path_fingerprints)
+        for path in plan.request.inputs.paths:
+            relative = path.relative_to(original.repository_root).as_posix()
+            if relative not in before or before[relative] != after.get(relative) or relative in target.repository_symlink_paths:
+                return [{"reason_code": "validation-inputs-changed", "reason": "The bound DOI source changed."}]
+        return self._artifact_reasons(observe_artifact)
+
+    def _artifact_reasons(self, observe_artifact: Callable[[ArtifactIdentity], tuple[str, str] | None]) -> list[dict[str, str]]:
+        """Compare the current artifacts with the same immutable identities for every validator."""
+        return [
+            {"reason_code": "validation-artifact-changed", "path": artifact.path, "reason": "Required artifact identity changed or is unavailable."}
+            for artifact in self.record.artifacts
+            if observe_artifact(artifact) != (artifact.digest, artifact.digest_mode)
+        ]
+
+    def applicability_reasons(  # noqa: PLR0911 - distinct source, selection, Git and artifact applicability gates.
         self, target: ReviewSourceSnapshot, *, current_unit: ValidationUnit, observe_artifact: Callable[[ArtifactIdentity], tuple[str, str] | None]
     ) -> list[dict[str, str]]:
         """Check current applicability once, without parsing or executing again."""
@@ -625,6 +667,8 @@ class VerifiedValidationRecord:
             return [{"reason_code": "native-exact-commit", "reason": "Hosted CI evidence attests to another exact commit."}]
         binding = record.contract_binding
         original = record.source_inputs
+        if original is not None and current_unit.doi_plan is not None:
+            return self._doi_applicability(original, target, current_unit, observe_artifact)
         if original is None or binding is None:
             return [
                 {"reason_code": "validation-contract-unavailable", "reason": "Reuse requires a repository-owned contract and complete original source inputs."}
@@ -640,8 +684,13 @@ class VerifiedValidationRecord:
             return [{"reason_code": "validation-inputs-changed", "reason": "Contracted Git input objects, modes, or selection membership changed."}]
         if _unproven_inputs(original_inputs, (*original.repository_symlink_paths, *target.repository_symlink_paths)):
             return [{"reason_code": "validation-inputs-unproven", "reason": "Selected submodule or symlink traversal inputs are not completely proved."}]
-        dependencies = set(contract.git_inputs)
-        for dependency in record.git_dependencies or ():
+        reasons = self._git_input_reasons(original, target, set(contract.git_inputs))
+        reasons.extend(self._artifact_reasons(observe_artifact))
+        return reasons
+
+    def _git_input_reasons(self, original: ReviewSourceSnapshot, target: ReviewSourceSnapshot, dependencies: set[ContractGitInput]) -> list[dict[str, str]]:
+        """Evaluate the declared Git inputs after checking source applicability."""
+        for dependency in self.record.git_dependencies or ():
             if dependency.kind == GitDependencyKind.INPUT_SELECTION:
                 if original.repository_selection_paths != target.repository_selection_paths:
                     return [{"reason_code": "validation-selection-changed", "reason": "Tracked/nonignored worktree selection changed or is unproven."}]
@@ -661,17 +710,11 @@ class VerifiedValidationRecord:
             ContractGitInput.COMPARISON: ((original.base_ref, original.merge_base), (target.base_ref, target.merge_base)),
         }
         # Ref-dependent history cannot be established by an unchanged HEAD alone.
-        reasons = [
+        return [
             {"reason_code": "validation-git-input-changed", "reason": f"Declared {kind.value} input changed."}
             for kind in dependencies
             if observed[kind][0] != observed[kind][1]
         ]
-        reasons.extend(
-            {"reason_code": "validation-artifact-changed", "path": artifact.path, "reason": "Required artifact identity changed or is unavailable."}
-            for artifact in record.artifacts
-            if observe_artifact(artifact) != (artifact.digest, artifact.digest_mode)
-        )
-        return reasons
 
     def historical_source_gate(self, target: ReviewSourceSnapshot) -> bool:
         """Retain a passed scheduling gate without certifying formal metadata reuse."""
@@ -716,7 +759,7 @@ def _unproven_inputs(inputs: tuple[tuple[str, str], ...], symlink_paths: tuple[s
 def bind_validation_payload(payload: ValidationPayload, unit: ValidationUnit) -> None:
     """Prove available dispatch constraints before any worker payload write."""
     pairs = tuple((execution.command, execution.working_directory) for execution in payload.executions)
-    expected = tuple(zip(unit.commands, unit.working_directories, strict=True))
+    expected = tuple(zip(unit.execution_ids, unit.working_directories, strict=True))
     if payload.status in {ValidationStatus.PASSED, ValidationStatus.FAILED} and pairs != expected:
         msg = "validation executions require exact dispatched commands and working directories"
         raise ValueError(msg)
@@ -732,9 +775,6 @@ def bind_validation_payload(payload: ValidationPayload, unit: ValidationUnit) ->
             raise ValueError(msg)
     if unit.dependency_policy == "continue-independent" and any(isinstance(execution.outcome, NotRunExecution) for execution in payload.executions):
         msg = "continue-independent validation cannot skip dispatched command executions"
-        raise ValueError(msg)
-    if any(execution.executor.strip() == "none" for execution in payload.executions):
-        msg = "validation execution requires a concrete executor"
         raise ValueError(msg)
     roots = {artifact.path for artifact in unit.allowed_artifacts}
     approved = {artifact.path: artifact for artifact in unit.allowed_artifacts}
@@ -818,7 +858,9 @@ def _require_git_dependencies(executions: tuple[ValidationExecution, ...], depen
 
     if dependencies is None:
         return
-    commands = {execution.command for execution in executions}
+    # The graph reserves digest-only ledger keys for structured operations.
+    # They have no process invocation to classify or Git command to declare.
+    commands = {execution.command for execution in executions if not SHA256_DIGEST_RE.fullmatch(execution.command)}
     declared: set[str] = set()
     for dependency in dependencies:
         if dependency.command is not None:

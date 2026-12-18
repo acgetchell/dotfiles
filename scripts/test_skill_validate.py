@@ -74,6 +74,17 @@ def write_skill(skill_dir: Path, frontmatter: str, *, include_openai_metadata: b
         )
 
 
+def test_duplicate_interface_prompt_cannot_hide_invalid_metadata(tmp_path: Path) -> None:
+    skill_dir = tmp_path / "example-skill"
+    write_skill(skill_dir, "name: example-skill\ndescription: Use for tests.")
+    path = skill_dir / "agents/openai.yaml"
+    original = path.read_text(encoding="utf-8")
+    path.write_text(original.replace("interface:\n", "interface:\n  default_prompt: invalid\n"), encoding="utf-8")
+    valid, message = skill_validate.validate_skill(skill_dir)
+    assert not valid
+    assert "Duplicate key in agents/openai.yaml: default_prompt" in message
+
+
 def test_validate_skill_accepts_minimal_frontmatter(tmp_path: Path) -> None:
     """A skill with name and description is valid."""
     skill_dir = tmp_path / "example-skill"
@@ -318,6 +329,15 @@ def test_validate_skill_rejects_missing_openai_metadata(tmp_path: Path) -> None:
 
     assert not valid
     assert message == "agents/openai.yaml not found"
+
+
+def test_metadata_loader_reports_invalid_utf8(tmp_path: Path) -> None:
+    skill_dir = tmp_path / "example-skill"
+    write_skill(skill_dir, "name: example-skill\ndescription: Validate this skill.")
+    (skill_dir / "agents/openai.yaml").write_bytes(b"\xff")
+    valid, message = skill_validate.validate_skill(skill_dir)
+    assert not valid
+    assert message.startswith("Invalid YAML in agents/openai.yaml:")
 
 
 def test_metadata_loader_rejects_non_string_top_level_keys(tmp_path: Path) -> None:

@@ -20,7 +20,16 @@ from review_graph_runtime import (
     main,
     materialize_dispatches,
 )
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _fixture_launches, _fixture_receipts, _json_plan, _run_fixture_launch, _sparse_plan_document
+from test_support_review_graph import (
+    ROUTING_CATALOG,
+    SKILL_ROOT,
+    _fixture_launches,
+    _fixture_observations,
+    _fixture_receipts,
+    _json_plan,
+    _run_fixture_launch,
+    _sparse_plan_document,
+)
 from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload, _publish_worker_bytes
 from test_support_review_graph_lifecycle import _continuation_fixture, _late_validation_requirement
 lazy import pytest
@@ -243,10 +252,12 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
         ],
     }
     _publish_worker_bytes(entry, json.dumps(payload).encode())
+    observations = _fixture_observations(entry, json.loads(args.current_capture.read_bytes()))
     for phase, snapshot in (("before", before), ("after", after)):
         if lifecycle.get("external_metadata_transitions"):
             snapshot["observed_source_state"] = lifecycle["current_source_state"]
-        workspace = directory / f"workspace-{phase}.json"
+        snapshot["capture_digest"] = digest_json(json.loads(args.current_capture.read_bytes()))
+        workspace = Path(observations[phase]["workspace_path"])
         if restored_index:
             # Preserve the sealed late-staging action even though the original index is now live.
             snapshot.update(capture_digest=digest_json(json.loads(args.current_capture.read_bytes())), observed_source_state=lifecycle["source_state"])
@@ -254,9 +265,7 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
                 output = Path(entry["dispatch"]["validation_observations"][phase]["workspace_path"])
                 snapshot["validation_log_archives"] = _snapshot_validation_logs(entry["dispatch"], snapshot, output)
                 snapshot["next_action"] = {"kind": "reconcile-transition", "operation": "resume-after-external-metadata", "automatic_retry": False}
-            _publish_workspace_observation(workspace, json.dumps(snapshot).encode())
-        else:
-            workspace.write_text(json.dumps(snapshot))
+        _publish_workspace_observation(workspace, json.dumps(snapshot).encode())
     lifecycle_path = directory / "lifecycle.json"
     lifecycle_path.write_text(json.dumps(lifecycle))
     assert (
@@ -272,13 +281,13 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
                 "--node-id",
                 entry["node_id"],
                 "--before-capture",
-                str(args.current_capture),
+                observations["before"]["capture_path"],
                 "--after-capture",
-                str(args.current_capture),
+                observations["after"]["capture_path"],
                 "--workspace-before",
-                str(directory / "workspace-before.json"),
+                observations["before"]["workspace_path"],
                 "--workspace-after",
-                str(directory / "workspace-after.json"),
+                observations["after"]["workspace_path"],
                 "--output",
                 str(directory / "compiled.json"),
             ]
@@ -290,6 +299,6 @@ def _compile_aggregate(  # noqa: PLR0913 - preserve the exact modeled fault thro
         "diagnostic": diagnostic,
         "before_capture": str(args.current_capture),
         "after_capture": str(args.current_capture),
-        "workspace_before": str(directory / "workspace-before.json"),
-        "workspace_after": str(directory / "workspace-after.json"),
+        "workspace_before": observations["before"]["workspace_path"],
+        "workspace_after": observations["after"]["workspace_path"],
     }

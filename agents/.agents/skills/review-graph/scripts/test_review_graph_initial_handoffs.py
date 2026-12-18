@@ -13,7 +13,8 @@ from typing import Any
 
 import pytest
 import review_graph_runtime as runtime
-from review_graph_bootstrap import RUNTIME_SCHEMA
+from capture_scope import _scope_data, persist_capture
+from review_graph_bootstrap import RUNTIME_SCHEMA, bootstrap_document
 from review_graph_execution import capture_execution_context, command_prefix
 from review_graph_isolation import IsolationPublicationError
 from review_graph_plan import plan_from_document
@@ -21,8 +22,10 @@ from review_graph_schema import require_schema_definition
 from review_graph_session import _check_portable_references, freeze_runtime, verify_snapshot
 from review_graph_timing import _seconds, completed_timing, timing_blocker, timing_documents
 from test_support_review_graph import (
+    ROUTING_CATALOG,
     SKILL_ROOT,
     _fixture_receipts,
+    _materialize,
     _prepare_all_fixture_timing,
     _publish,
     _run_test_git,
@@ -32,7 +35,7 @@ from test_support_review_graph import (
 )
 from test_support_review_graph_evidence import _compact_audit_payload, _execution_payload
 from test_support_review_graph_handoffs import _external, _handoff, _staging_fixture
-from test_support_review_graph_lifecycle import _continuation_fixture
+from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_sessions import _fixture, _invoke
 
 
@@ -140,33 +143,42 @@ def test_validation_log_stream_verifies_every_chunk_before_publication(tmp_path:
         assert stream.tell() == 0
 
 
+def _staging_observations(tmp_path: Path, *, during_append: bool) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path], dict[str, Any]]:
+    """Use the same authenticated captures and snapshots as a dispatched validation."""
+    git, repo, template, _capture = _baseline_planning_inputs(tmp_path)
+    (repo / "state.rs").write_text("pub fn state() { assert!(true); }\n")
+    (repo / "tool.py").write_text("value = 2\n")
+    if during_append:
+        _run_test_git(git, "-C", str(repo), "add", ".")
+    capture = _scope_data(git, repo, "staged" if during_append else "worktree", None, ())
+    plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repo)
+    lifecycle, dispatches, dispatch_path = _materialize(tmp_path, capture, plan)
+    paths = {"dispatches": dispatch_path, "input": tmp_path / "input.json", "journal": tmp_path / "journal.jsonl"}
+    paths["input"].write_text(json.dumps(lifecycle))
+    _prepare_all_fixture_timing(dispatches)
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "validation")
+    observations = entry["dispatch"]["validation_observations"]
+    for name, phase in observations.items():
+        persist_capture(capture, Path(phase["capture_path"]))
+        args = Namespace(
+            dispatches=paths["dispatches"], node_id=entry["node_id"], current_capture=Path(phase["capture_path"]), output=Path(phase["workspace_path"])
+        )
+        workspace = runtime._snapshot_workspace_from_files(lifecycle, args)
+        assert workspace["capture_digest"] == runtime.digest_json(capture)
+        assert ("validation_log_archives" in workspace) == (name == "after")
+        runtime._publish_workspace_observation(Path(phase["workspace_path"]), json.dumps(workspace).encode())
+    return lifecycle, entry, paths, capture
+
+
 @pytest.mark.parametrize("during_append", [False, True])
 def test_validation_publication_rolls_back_late_staging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], during_append: bool
 ) -> None:
-    lifecycle, dispatches, paths = _continuation_fixture(tmp_path)
-    _prepare_all_fixture_timing(dispatches)
-    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "validation")
-    dispatch = entry["dispatch"]
-    observations = dispatch["validation_observations"]
-    capture = {**json.loads(paths["current-capture"].read_bytes()), "index_fingerprint": "original"}
-    capture["capture_mode"] = "staged" if during_append else "worktree"
-    monkeypatch.setattr(runtime, "live_index_fingerprint", lambda _root: "original")
-    for name, phase in observations.items():
-        Path(phase["capture_path"]).write_text(json.dumps(capture))
-        if during_append:
-            args = Namespace(
-                dispatches=paths["dispatches"], node_id=entry["node_id"], current_capture=Path(phase["capture_path"]), output=Path(phase["workspace_path"])
-            )
-            workspace = runtime._snapshot_workspace_from_files(lifecycle, args)
-            assert workspace["capture_digest"] == runtime.digest_json(capture)
-            assert ("validation_log_archives" in workspace) == (name == "after")
-            runtime._publish_workspace_observation(Path(phase["workspace_path"]), json.dumps(workspace).encode())
-        else:
-            Path(phase["workspace_path"]).write_text(json.dumps(runtime.capture_workspace_snapshot(dispatch)))
-    # Both legacy and sealed captures can be supplied from a different path.
-    after_capture = tmp_path / "after-copy.json"
-    after_capture.write_bytes(Path(observations["after"]["capture_path"]).read_bytes())
+    lifecycle, entry, paths, capture = _staging_observations(tmp_path, during_append=during_append)
+    repo = Path(capture["repository_root"])
+    git = "git"
+    observations = entry["dispatch"]["validation_observations"]
+    after_capture = Path(observations["after"]["capture_path"])
     payload = _execution_payload(entry, "passed", 0, "0s")
     _fixture_receipts(entry, payload)
     _publish(entry, payload)
@@ -179,7 +191,7 @@ def test_validation_publication_rolls_back_late_staging(
         """Simulate external staging only once the indicated writes are visible."""
         changed = journal.read_bytes() != original if during_append else output.exists()
         observed.append(changed)
-        return "staged" if changed else "original"
+        return "staged" if changed else str(capture["index_fingerprint"])
 
     monkeypatch.setattr(runtime, "live_index_fingerprint", index)
     arguments = [
@@ -218,7 +230,11 @@ def test_validation_publication_rolls_back_late_staging(
     assert not Path(entry["artifact_path"]).exists()
     assert Path(entry["worker_payload_path"]).exists()
     if during_append:
-        after_capture.write_text(json.dumps({**capture, "repository_state_fingerprint": "restaged"}))
+        (repo / "tool.py").write_text("value = 3\n")
+        _run_test_git(git, "-C", str(repo), "add", ".")
+        after_capture.unlink()
+        Path(observations["after"]["receipt_path"]).unlink()
+        persist_capture(_scope_data(git, repo, "staged", None, ()), after_capture)
         assert runtime.main(arguments) == 2
         assert "recapture-source" in capsys.readouterr().err
 
@@ -529,7 +545,13 @@ def test_timing_preserves_exact_receipt_seconds(tmp_path: Path) -> None:
     receipt = Path(first["receipt_path"])
 
     def record(seconds: str) -> None:
-        started = {"schema_version": 1, "event": "attempt-started", "argv": [str(shell), "-c", row["command"]], "working_directory": str(tmp_path)}
+        started = {
+            "schema_version": 1,
+            "event": "attempt-started",
+            "write_paths": {},
+            "argv": [str(shell), "-c", row["command"]],
+            "working_directory": str(tmp_path),
+        }
         finished = '{"event":"finished","command_started":true,"status":"completed","exit_code":0,"elapsed_seconds":' + seconds + "}"
         receipt.write_text(f"{json.dumps(started)}\n{finished}\n", encoding="utf-8")
 
@@ -610,8 +632,8 @@ def test_timing_launches_preserve_command_directory_pairs(tmp_path: Path) -> Non
     launches = manifest["launches"]
     assert [(item["command"], item["working_directory"]) for item in launches] == [("printf first", str(first)), ("printf second", str(second))]
     assert [json.loads(writes[Path(item["launch"]["path"])]) for item in launches] == [
-        {"schema_version": 1, "argv": ["/bin/sh", "-c", "printf first"], "working_directory": str(first)},
-        {"schema_version": 1, "argv": ["/bin/sh", "-c", "printf second"], "working_directory": str(second)},
+        {"schema_version": 1, "write_paths": {}, "argv": ["/bin/sh", "-c", "printf first"], "working_directory": str(first)},
+        {"schema_version": 1, "write_paths": {}, "argv": ["/bin/sh", "-c", "printf second"], "working_directory": str(second)},
     ]
     for directories in ([str(first)], [str(first), str(second), str(first)]):
         dispatch["validation_unit"]["working_directories"] = directories
@@ -869,3 +891,160 @@ def test_source_patterns_and_program_text_do_not_consume_isolation_replacements(
     assert runtime.publish_worker_payload_bytes(contract, content)["status"] == "published"
     assert Path(audit["worker_payload_path"]).read_bytes() == content
     assert not list(Path(audit["worker_payload_path"]).parent.glob("*.isolation-rejected.*.json"))
+
+
+@pytest.mark.parametrize("alias", ["none", "hardlink", "symlink", "venv", "fresh", "archived"])
+def test_timed_validator_writes_only_declared_outputs(tmp_path: Path, alias: str) -> None:
+    """Exercise computed destinations, including an alias added after approval."""
+    retained = tmp_path / "retained"
+    retained.write_bytes(b"original")
+    outputs = tmp_path / "outputs"
+    if alias != "fresh":
+        outputs.mkdir()
+    if alias == "venv":
+        (outputs / "bin").mkdir()
+        (outputs / "bin" / "python").symlink_to(sys.executable)
+        (outputs / "lib").mkdir()
+        (outputs / "lib64").symlink_to("lib")
+    product = tmp_path / "coverage" / "reports" / "current.xml"
+    previous = tmp_path / "coverage" / "retained.xml"
+    previous.parent.mkdir()
+    previous.write_bytes(b"history")
+    # The fixture reads its destination at runtime, outside the command text.
+    program = tmp_path / "validator.py"
+    program.write_text(
+        "from pathlib import Path\n"
+        "Path('outputs/report').write_text('result')\n"
+        "import tempfile\n"
+        "with tempfile.NamedTemporaryFile() as temp:\n"
+        "    temp.write(b'scratch')\n"
+        "    Path('ci.log').write_text(str(Path(temp.name).parent))\n"
+        "Path('coverage/reports/current.xml').write_text('report')\n"
+        "try:\n"
+        "    Path('coverage/retained.xml').write_text('replacement')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('write to retained coverage')\n"
+        "try:\n"
+        "    Path('ret' + 'ained').write_text('replacement')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('write outside grant')\n"
+    )
+    command = shlex.join([sys.executable, str(program)])
+    dispatch = {
+        "mode": "validation",
+        "node_id": "guarded",
+        "repository_root": str(tmp_path),
+        "source_state": ["scope", "worktree", "repository"],
+        "skill_path": str(SKILL_ROOT / "review-validator/SKILL.md"),
+        "timing_prerequisite": {
+            "manifest_path": str(tmp_path / "timing.json"),
+            "write_paths": {str(outputs): "directory", str(tmp_path / "ci.log"): "log", str(product): "file"},
+        },
+        "validation_unit": {
+            "commands": [command],
+            "working_directories": [str(tmp_path)],
+            "requires_isolation": False,
+            "isolation_root": None,
+            "expected_workspace_effects": ["outputs"],
+            "allowed_artifacts": [
+                {"path": "ci.log", "kind": "log"},
+                *([] if alias == "archived" else [{"path": "outputs", "kind": "cache"}]),
+                {"path": "coverage/reports/current.xml", "kind": "coverage-product"},
+            ],
+        },
+    }
+    writes, manifest = timing_documents(dispatch, {"shell_argv": ["/bin/sh", "-c"]})
+    for path, data in writes.items():
+        path.write_bytes(data)
+    if alias == "hardlink":
+        (outputs / "report").hardlink_to(retained)
+    if alias == "symlink":
+        (outputs / "report").symlink_to(retained)
+    (launch,) = manifest["launches"]
+    result = subprocess.run(launch["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - isolated fixture.
+    receipt = Path(launch["receipt_path"])
+    started, finished = map(json.loads, receipt.read_bytes().splitlines())
+    assert retained.read_bytes() == b"original"
+    assert previous.read_bytes() == b"history"
+    assert started["write_paths"] == {str(outputs): "directory", str(tmp_path / "ci.log"): "log", str(product): "file"}
+    if alias in {"hardlink", "symlink"}:
+        assert result.returncode == 2
+        assert finished["command_started"] is False
+        return
+    assert result.returncode == 0, result.stderr
+    assert (outputs / "report").read_bytes() == b"result"
+    assert product.read_bytes() == b"report"
+    scratch = Path((tmp_path / "ci.log").read_text())
+    assert scratch.name.startswith("validator-")
+    assert not scratch.exists()
+    if alias == "archived":
+        outputs.rename(tmp_path / "archive")
+    row = {"command": command, "working_directory": str(tmp_path), "result": "passed", "exit_code": 0, "elapsed": finished["elapsed_seconds"]}
+    assert completed_timing(dispatch, [row])["receipts"][0]["path"] == str(receipt)
+    started["write_paths"] = {str(tmp_path): "directory"}
+    receipt.write_text(json.dumps(started) + "\n" + json.dumps(finished) + "\n")
+    with pytest.raises(ValueError, match="differs from its launch"):
+        completed_timing(dispatch, [row])
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_log_destination_is_bound_before_timing_preparation(tmp_path: Path, *, alias: bool) -> None:
+    log = tmp_path / "latest.log"
+    if alias:
+        log.symlink_to("ci.log")
+    document = _sparse_plan_document()
+    document["validation_requirements"][0].update(
+        requires_isolation=True,
+        isolation_root=str(tmp_path),
+        working_directories=[str(tmp_path)],
+        allowed_artifacts=[{"path": str(log), "kind": "log", "repository_status": "outside-repository"}],
+    )
+    plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
+    entries = runtime.materialize_dispatches(_worker_input_document(tmp_path / "proof", plan))
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "validation")
+    dispatch = entry["dispatch"]
+    policy = {"shell_argv": ["/bin/sh", "-c"]}
+    writes, manifest = timing_documents(dispatch, policy)
+    (launch,) = manifest["launches"]
+    assert json.loads(writes[Path(launch["launch"]["path"])])["write_paths"] == {str(log.resolve()): "log"}
+    retained = Path(entry["worker_payload_contract_path"])
+    before = retained.read_bytes()
+    log.unlink(missing_ok=True)
+    log.symlink_to(retained)
+    with pytest.raises(ValueError, match="write paths"):
+        timing_documents(dispatch, policy)
+    assert retained.read_bytes() == before
+    assert not Path(dispatch["timing_prerequisite"]["manifest_path"]).exists()
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "validation-001.before.capture.json",
+        "validation-001.after.capture.receipt.json",
+        "validation-001.after.workspace.json",
+        "validation-001.before.workspace.json.sha256",
+        "validation-log-history/future.log",
+        ".audit-001.stdin.lock",
+        "write-review." + "a" * 64 + ".json",
+        "audit-001.worker-payload." + "a" * 64 + ".sealed.json",
+        "synthesis-publication-plan.json",
+    ],
+)
+def test_materialization_reserves_future_evidence_before_granting_outputs(tmp_path: Path, destination: str) -> None:
+    store = tmp_path / "proof"
+    document = _sparse_plan_document()
+    document["validation_requirements"][0].update(
+        requires_isolation=True,
+        isolation_root=str(tmp_path),
+        working_directories=[str(tmp_path)],
+        allowed_artifacts=[{"path": str(store / destination), "kind": "log", "repository_status": "outside-repository"}],
+    )
+    plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
+    with pytest.raises(ValueError, match="overwrite retained review evidence"):
+        runtime.materialize_dispatches(_worker_input_document(store, plan))
+    assert not store.exists()

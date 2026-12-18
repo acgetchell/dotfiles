@@ -1,17 +1,17 @@
 # Software DOI Reconciliation
 
 Load only when an executed DOI validator needs canonical software metadata, or
-when synthesizing that validator and its canonical follow-up. Prefer planning
-`validate_reference_dois.py <Markdown> --citation-cff <CITATION.cff> --json`
-initially when auditing project software links. See the
-[checker contract](../../scientific-citation-audit/references/doi-validation.md).
+when synthesizing that validator and its canonical follow-up. For project
+software links, include the CFF file in the initial
+[DOI request](../../scientific-citation-audit/references/doi-validation.md#review-graph-requests)
+so the planner binds both inputs to a single report.
 
-An exit-1 DOI report can reflect missing inline metadata rather than a
-contradictory citation. For software-only reports, reconciliation preserves that failed execution and obtains
-a separate passing canonical check on the same captured source state.
-Mixed scholarly/software reports use the [scholarly path](scholarly-doi-reconciliation.md) below.
-It does not use launch recovery, alter accepted payloads, or mark the original
-validator passed. Other failures still block readiness.
+A canonical follow-up can supply missing context for an
+`INSUFFICIENT_CONTEXT` software pointer. A conflicting DOI, publication
+date, title or byline remains a failure. The original execution, report,
+resolver fields and source capture must remain intact. Reconciliation binds
+a separate check of the same source to that history.
+Mixed scholarly and software reports follow the [scholarly path](scholarly-doi-reconciliation.md).
 
 ## Add A Canonical Follow-Up
 
@@ -37,17 +37,14 @@ schema and an additional binding:
 }
 ```
 
-Indices are zero-based within the accepted validator's `executions`. Each new
-requirement must contain exactly one checker command for the original Markdown
-input, adding `--citation-cff` and keeping `--json`. Use explicit argument values
-and absolute working directories; an optional final `> <report-path>` is
-supported. Shell pipelines and compound commands are not reconciliation inputs.
-The compiler selects the declared report at that stdout path, or the execution's
-sole report artifact when no redirection is present. If neither identifies a
-report, validation remains complete but no CFF binding is retained.
-Declare output artifacts and isolation according to the existing validator
-contract; when running in an isolated output directory, pass absolute paths to
-the original Markdown and CFF. Keep both inputs in the captured source state.
+Indices are zero-based within the accepted validator's `executions`. For
+an initial or canonical check, set `doi_check` to the original Markdown and
+canonical CFF paths. Provide a single absolute working directory and a
+fresh external `isolation_root` in the planning requirement. Leave `commands`
+and `allowed_artifacts` empty and `canonical_recipe` null. The planner
+allocates the report and generates the complete `doi_plan`. Both checks
+must bind the same Markdown digest and ordered DOI occurrences.
+Keep both inputs in the captured source state.
 The canonical checker report retains the CFF bytes. `compile-node` binds those
 bytes to the regular-file identity in its source capture and retains that capture
 for evidence reloads. Reports without retained bytes or a matching capture cannot
@@ -108,8 +105,10 @@ rechecks the binding at finalization. Final output preserves
 `repository_readiness` may be `ready` only when this reconciliation and all other
 readiness conditions hold. Neither history nor source state is rewritten.
 
-When the same report also contains primary-supported scholarly date disagreements,
-use [scholarly DOI reconciliation](scholarly-doi-reconciliation.md). Its typed
+For synthesis, when the same report also contains primary-supported scholarly
+date disagreements, use [scholarly DOI reconciliation](scholarly-doi-reconciliation.md).
+This does not release the pre-review gate. That gate requires a passing
+canonical recheck before semantic work can begin. The scholarly review's typed
 mixed-report path can bind canonical software rows from an exit-1 follow-up
 whose remaining failures are scholarly dates. Reconcile those remaining dates
 for both validators; retain both failed executions.

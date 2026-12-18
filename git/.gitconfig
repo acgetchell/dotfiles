@@ -7,6 +7,8 @@
 [credential "https://gist.github.com"]
 	helper =
 	helper = !gh auth git-credential
+[fetch]
+	prune = true
 # Per-machine overrides apply last, including custom credential helpers.
 [include]
 	path = ~/.gitconfig.local

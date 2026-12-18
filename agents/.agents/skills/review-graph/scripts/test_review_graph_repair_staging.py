@@ -308,7 +308,10 @@ def test_staged_repair_can_recover_validation_and_finish(tmp_path: Path, checks_
                 snapshot = request["new_capture"]
             else:
                 snapshot["observed_source_state"] = result["lifecycle_input"]["source_state"]
-            stale.write_text(json.dumps(snapshot))
+            if field.endswith("capture"):
+                stale.write_text(json.dumps(snapshot))
+            else:
+                runtime._publish_workspace_observation(stale, json.dumps(snapshot).encode())
             rejected = {**recovery, "failure_evidence": {**recovery["failure_evidence"], field: str(stale)}}
             with pytest.raises(ValueError, match=r"unchanged before/after source captures|predates the current external metadata state"):
                 runtime.recover_validation_execution(rejected, args)
