@@ -82,8 +82,8 @@ executions and preserve existing ledgers without relabeling them.
 
 Submit payload bytes on stdin. Use
 [publication bindings](publication-bindings.md#publication-receipts) to
-declare file-backed inputs in `publication_inputs`. Record the exact file-backed
-publish invocation in the ledger. Each submitted file is bound by its
+declare file-backed inputs in `publication_inputs`. Record the exact preflight
+and publish commands you run in the ledger. Each submitted file is bound by its
 exact bytes. Own-node payload reads also require matching content. Changed
 instruction manifests, capture receipts, canonical dispatches, execution
 views or publication contracts cannot certify these operations.

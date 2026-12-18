@@ -36,8 +36,11 @@ and run the final entry verbatim.
 }
 ```
 
-For a correction, preserve every original command. Append only the exact
-publish command for the corrected file and record the new inputs in order.
+For a correction, preserve every original command. If you run a read-only
+preflight, use `worker_payload_persistence.review_command` from the canonical
+dispatch. Append its exact command before the publish command. Both read
+the same corrected file. Record the file operations in the same order.
+A direct Python preflight adds a file operation without a shell command.
 
 ```json
 {
@@ -49,6 +52,7 @@ publish command for the corrected file and record the new inputs in order.
   "commands_executed": [
     "cat src/example.rs",
     "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/attempt-1.json",
+    "/env/bin/python /graph/review_graph_runtime.py review-worker-payload-write --input /proof/a.worker-payload-contract.json < /proof/attempt-2.json",
     "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/attempt-2.json"
   ]
 }

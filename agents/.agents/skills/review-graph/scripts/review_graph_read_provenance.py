@@ -343,12 +343,10 @@ def _preserves_judgments(dispatch: dict[str, Any], receipt: dict[str, Any], payl
     )
 
 
-def _publish_redirect(dispatch: dict[str, Any], row: dict[str, str]) -> str | None:
-    """Match only the dispatched publish operation on this exact file."""
-    publish = dispatch.get("worker_payload_persistence", {}).get("publish_command")
-    if publish and row["operation"] == "publish":
-        return shlex.join(publish) + " < " + shlex.quote(row["path"])
-    return None
+def _publication_redirects(dispatch: dict[str, Any], rows: list[dict[str, str]]) -> list[str]:
+    """Reproduce the dispatched review and publish commands in file order."""
+    persistence = dispatch.get("worker_payload_persistence", {})
+    return [shlex.join(command) + " < " + shlex.quote(row["path"]) for row in rows if (command := persistence.get(row["operation"] + "_command"))]
 
 
 def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
@@ -363,10 +361,11 @@ def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payloa
             return False
         if key == "commands_executed" and payload.get(key, []) != entries:
             current = publication_files(payload)[len(publication_files(receipt["payload"])) :]
-            redirect = _publish_redirect(dispatch, current[-1]) if current else None
-            if redirect is None or payload[key] != [*entries, redirect]:
+            redirects = _publication_redirects(dispatch, current)
+            # A Python preflight records a file input without a shell invocation.
+            if payload[key][len(entries) :] not in (redirects, redirects[-1:]):
                 return False
-            # Compare judgments without the one new publish. File bytes are bound separately.
+            # Compare judgments without the correction commands. File bytes are bound separately.
             payload = {**payload, key: entries}
     if receipt.get("invalid_locations") or receipt.get("requires_dispatch_restore"):
         return _only_reported_repairs(receipt, payload)
@@ -437,7 +436,7 @@ def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], c
         correction
         and rows
         and (
-            not current
+            not 1 <= len(current) <= 2
             or current[-1]["operation"] not in {"publish", "persist"}
             or any(row["operation"] != "review" or row["path"] != current[-1]["path"] for row in current[:-1])
         )
@@ -565,7 +564,7 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     reads.update(publication)
     protocol_used = bool(publication)
     reads.update(dispatch.get("protocol_input_paths", []) if publication else ())
-    redirects = {redirect for row in publication_files(payload) if row["path"] in publication and (redirect := _publish_redirect(dispatch, row)) is not None}
+    redirects = set(_publication_redirects(dispatch, publication_files(payload)))
     for command in payload.get("commands_executed", []):
         lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
