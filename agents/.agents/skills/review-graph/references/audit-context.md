@@ -62,6 +62,18 @@ Globs use case-sensitive `fnmatchcase` over the whole POSIX path (`*` can cross
 paths. Empty results are retained. Listing a path does not establish inspection:
 read the selected files and record actual content dependencies separately.
 
+For a captured file up to 32 MiB, append `inventory -- docs/figure.png` or
+`inventory -- docs/measurements.json` to `artifact_read_command`. Each invocation
+reports the SHA-256 and byte count, recognizes PNG, JPEG and GIF signatures,
+and lists up to 256 top-level JSON object keys with their total count.
+For notebooks use `notebook-inspect -- notebooks/example.ipynb`. These reads
+verify the captured Git blob, including the index for staged reviews.
+For packet excerpts use the exact single-path query in the worker view,
+substituting another owned path as a JSON string if needed. On this node's
+protocol files use `jq keys` or the two dispatch queries
+`jq '.dispatch | keys'` and `jq '.dispatch.requirement_ids,.dispatch.worker_payload_persistence'`
+with the literal absolute input path.
+
 The compiler binds the capture identity, complete query and selected membership.
 Reuse requires the same query to select the same paths in both captures, so a
 newly added match also requires a recheck. Ordinary `rg --files` and its glob or
@@ -70,8 +82,8 @@ executions and preserve existing ledgers without relabeling them.
 
 Submit payload bytes on stdin. Use
 [publication bindings](publication-bindings.md#publication-receipts) to
-declare file-backed inputs in `publication_inputs`. Keep publication operations
-separate from the inspection ledger. Each submitted file is bound by its
+declare file-backed inputs in `publication_inputs`. Record the exact preflight
+and publish commands you run in the ledger. Each submitted file is bound by its
 exact bytes. Own-node payload reads also require matching content. Changed
 instruction manifests, capture receipts, canonical dispatches, execution
 views or publication contracts cannot certify these operations.

@@ -11,9 +11,11 @@ from typing import Any
 
 import pytest
 from capture_scope import _scope_data
+from review_graph_integrity import digest_bytes
 from review_graph_metrics import projected_waves
 from review_graph_phases import phase_accounting
 from review_graph_plan import graph_plan_digest, plan_from_document
+from review_graph_repair_followup import verify_followup_finding
 from review_graph_runtime import (
     JournalEventRequest,
     _graph_plan,
@@ -26,6 +28,7 @@ from review_graph_runtime import (
     next_ready_nodes,
     read_execution_journal,
     resume_after_external_metadata,
+    review_control,
 )
 from review_graph_scheduling import select_execution_lanes
 from test_support_review_graph import (
@@ -40,7 +43,7 @@ from test_support_review_graph import (
     _sparse_plan_document,
 )
 from test_support_review_graph_evidence import _publish_worker_bytes
-from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _mutation_request, _mutation_with_audit_source
+from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _control_args, _mutation_request, _mutation_with_audit_source
 
 
 def _phase_plan(profile: str = "grouped") -> dict[str, Any]:
@@ -260,6 +263,7 @@ def _run_early_check(result: dict[str, Any], tmp_path: Path) -> dict[str, str]:
     }
     if status == "failed":
         assert "E501" in payload["executions"][0]["evidence"]
+        payload["failure_kind"] = "source"
     _publish_worker_bytes(entry, json.dumps(payload).encode())
     git = shutil.which("git")
     assert git is not None
@@ -295,16 +299,70 @@ def _run_early_check(result: dict[str, Any], tmp_path: Path) -> dict[str, str]:
     return {key: entry[key] for key in ("artifact_path", "metadata_path")}
 
 
-def test_repair_lint_failure_stops_fanout_then_new_source_reruns_once(tmp_path: Path) -> None:
+def _assert_blocked_by_lint(first: dict[str, Any]) -> None:
+    assert not _ready(first)["ready_node_ids"]
+    accounting = {item["stage"]: item for item in _ready(first)["phase_accounting"]}
+    assert accounting["semantic-review"]["worker_launch_count"] == 0
+    assert accounting["pre-review-validation"]["worker_launch_count"] == 1
+    assert accounting["pre-review-validation"]["first_start_unix_ns"] <= accounting["pre-review-validation"]["last_result_unix_ns"]
+    assert accounting["pre-review-validation"]["provider_cost_usd"] is None
+
+
+def _source_followup(tmp_path: Path, request: dict[str, Any], first: dict[str, Any], source: dict[str, str]) -> None:
+    record = json.loads(Path(source["metadata_path"]).read_bytes())["normalized_record"]
+    retained = tmp_path / "repair.json"
+    retained.write_text(json.dumps(first))
+    request["verification_followup"] = {
+        "previous_repair": {"path": str(retained), "digest": digest_bytes(retained.read_bytes())},
+        "finding_evidence_id": record["evidence_id"],
+        "reason": "Correct the lint diagnostic before review",
+    }
+    request.update(journal_path=first["journal_path"], dispatches_path=first["dispatches_path"])
+    authorized = review_control(
+        {
+            **first["lifecycle_input"],
+            "action": "begin-repair",
+            "authorization": "review-and-fix",
+            "verification_followup": request["verification_followup"],
+            "artifact_store": str(tmp_path / "control"),
+        },
+        _control_args(tmp_path, first),
+    )
+    assert authorized["repair_epoch"] == 2
+    assert authorized["permitted_paths"] == ["tool.py"]
+    execution = record["executions"][-1]
+    nested = {**execution, "working_directory": "src", "evidence": "tool.py:1: wrong file"}
+    with pytest.raises(ValueError, match="early source diagnostic"):
+        verify_followup_finding(first, request["verification_followup"], [{**record, "executions": [nested]}])
+    nested["evidence"] = "../tool.py:1: repaired file"
+    assert verify_followup_finding(first, request["verification_followup"], [{**record, "executions": [nested]}]) == ["tool.py"]
+    for change in (
+        {"failure_kind": "infrastructure"},
+        {"observed_source_state": []},
+        {"node_id": "later-check"},
+        {"executions": [{**execution, "evidence": "state.rs:1: unrelated"}]},
+        {"executions": [{**execution, "evidence": "tool.py:999: beyond source"}]},
+    ):
+        with pytest.raises(ValueError, match="early source diagnostic"):
+            verify_followup_finding(first, request["verification_followup"], [{**record, **change}])
+
+
+@pytest.mark.parametrize("followup", [False, True])
+def test_repair_lint_failure_stops_fanout_then_new_source_reruns_once(tmp_path: Path, followup: bool) -> None:
     request = _mutation_request(tmp_path)
+    if followup:
+        original = advance_after_mutation(request)
+        request.update(**original["lifecycle_input"], previous_capture=original["capture"], repair_epoch=2, authorization_before="review-and-fix")
     repository = Path(request["new_capture"]["repository_root"])
     source = repository / "tool.py"
     source.write_text("values = dict(" + ", ".join(f"key_{i}={i}" for i in range(20)) + ")\n")
     git = shutil.which("git")
     assert git is not None
     request["new_capture"] = _scope_data(git, repository, "baseline", None, ())
-    request["changed_paths"] = ["state.rs", "tool.py"]
-    command = shlex.join([sys.executable, "-m", "ruff", "check", "--isolated", "--no-cache", "--select", "E501", "--line-length", "88", "tool.py"])
+    request["changed_paths"] = ["tool.py"] if followup else ["state.rs", "tool.py"]
+    command = shlex.join(
+        [sys.executable, "-m", "ruff", "check", "--isolated", "--no-cache", "--select", "E501", "--line-length", "88", "--output-format", "concise", "tool.py"]
+    )
     template = request["planning_template"]
     template["validation_requirements"][0].update(commands=[command], canonical_recipe=command)
     template["pre_review_validation_requirement_ids"] = ["baseline-validation"]
@@ -321,30 +379,27 @@ def test_repair_lint_failure_stops_fanout_then_new_source_reruns_once(tmp_path: 
     with pytest.raises(ValueError, match="pre-review validation"):
         append_journal_event(Path(first["journal_path"]), first["lifecycle_input"], JournalEventRequest(semantic, "in-flight"))
     failed_source = _run_early_check(first, tmp_path)
-    assert not _ready(first)["ready_node_ids"]
-    accounting = {item["stage"]: item for item in _ready(first)["phase_accounting"]}
-    assert accounting["semantic-review"]["worker_launch_count"] == 0
-    assert accounting["pre-review-validation"]["worker_launch_count"] == 1
-    assert accounting["pre-review-validation"]["first_start_unix_ns"] <= accounting["pre-review-validation"]["last_result_unix_ns"]
-    assert accounting["pre-review-validation"]["provider_cost_usd"] is None
+    _assert_blocked_by_lint(first)
     failed_bytes = Path(failed_source["artifact_path"]).read_bytes()
+    if followup:
+        _source_followup(tmp_path, request, first, failed_source)
 
     subprocess.run(  # noqa: S603 - formatter targets only this test's temporary source.
         [sys.executable, "-m", "ruff", "format", "--isolated", "--no-cache", "--line-length", "88", str(source)], check=True, capture_output=True
     )
-    next_capture = _scope_data(git, repository, "baseline", None, ())
-    second = advance_after_mutation(
-        {
-            **request,
-            "plan": first["lifecycle_input"]["plan"],
-            "source_state": first["new_source_state"],
-            "previous_capture": first["capture"],
-            "new_capture": next_capture,
-            "repair_epoch": 2,
-            "changed_paths": ["tool.py"],
-            "sources": [failed_source],
-        }
-    )
+    correction = {
+        **request,
+        **first["lifecycle_input"],
+        "previous_capture": first["capture"],
+        "new_capture": _scope_data(git, repository, "baseline", None, ()),
+        "repair_epoch": 2,
+        "changed_paths": ["tool.py"],
+        "sources": [failed_source],
+    }
+    if followup:
+        with pytest.raises(ValueError, match="rerun the original pre-review validation"):
+            advance_after_mutation({**correction, "planning_template": {**template, "pre_review_validation_requirement_ids": []}})
+    second = advance_after_mutation(correction)
     assert not set(first["new_plan"]["pre_review_validation_nodes"]) & set(second["new_plan"]["pre_review_validation_nodes"])
     assert _ready(second)["ready_dispatches"][0]["result_contract"] == "compact-validation"
     passing_directory = tmp_path / "passing"

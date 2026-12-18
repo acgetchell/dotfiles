@@ -19,7 +19,28 @@ writing, and Python publication receipts include full details plus the reference
 Pass the submitted bytes directly to the generated publication operation.
 For file-backed submissions, record each file in `publication_inputs` in
 operation order. Use an absolute external path. Leave this array empty or
-omit it for direct stdin. Keep inspection commands in `commands_executed`.
+omit it for direct stdin. Keep all inspection commands in `commands_executed`.
+For file-backed publish, append the exact dispatched argument vector joined
+with shell quoting, then ` < ` and the quoted input path. For example, if the
+worker view gives `["/env/bin/python", "/graph/review_graph_runtime.py", "publish-worker-payload", "--input", "/proof/a.worker-payload-contract.json"]`,
+include these fields in the completed payload saved as `/proof/submission.json`
+and run the final entry verbatim.
+
+```json
+{
+  "publication_inputs": [{"operation": "publish", "path": "/proof/submission.json"}],
+  "commands_executed": [
+    "cat src/example.rs",
+    "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/submission.json"
+  ]
+}
+```
+
+For a correction, preserve every original command. If you run a read-only
+preflight, use `worker_payload_persistence.review_command` from the canonical
+dispatch. Append its exact command before the publish command. Both read
+the same corrected file. Record the file operations in the same order.
+A direct Python preflight adds a file operation without a shell command.
 
 ```json
 {
@@ -27,6 +48,12 @@ omit it for direct stdin. Keep inspection commands in `commands_executed`.
     {"operation": "publish", "path": "/proof/attempt-1.json"},
     {"operation": "review", "path": "/proof/attempt-2.json"},
     {"operation": "publish", "path": "/proof/attempt-2.json"}
+  ],
+  "commands_executed": [
+    "cat src/example.rs",
+    "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/attempt-1.json",
+    "/env/bin/python /graph/review_graph_runtime.py review-worker-payload-write --input /proof/a.worker-payload-contract.json < /proof/attempt-2.json",
+    "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/attempt-2.json"
   ]
 }
 ```

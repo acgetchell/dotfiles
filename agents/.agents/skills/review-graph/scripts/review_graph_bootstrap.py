@@ -174,7 +174,11 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, sel
                 continue
             command = _doi_capture_command(argv) if "doi_check" in raw else shlex.join(argv)
             fields = {"capture_command": command, "captured_paths": captured_paths, "source_state": merged["source_state"]}
-            requirements.append(dict(ChainMap(fields, raw, _REQUIREMENT_DEFAULTS)))
+            requirement = dict(ChainMap(fields, raw, _REQUIREMENT_DEFAULTS))
+            if "doi_check" in raw:
+                requirement.setdefault("commands", [])
+                requirement.setdefault("working_directories", ["."])
+            requirements.append(requirement)
         merged["validation_requirements"] = requirements
     return {key: _detach_containers(value) for key, value in merged.items()}
 
@@ -281,6 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             skill_roots=tuple(args.skill_root or (DEFAULT_SKILL_ROOT,)),
             repository_root=root,
             control_root=args.output.resolve().with_suffix(".control"),
+            delivery_profile=args.delivery_profile,
             selection=selection,
         )
         plan_document = json.loads(json.dumps(asdict(plan)))

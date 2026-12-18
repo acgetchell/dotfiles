@@ -376,7 +376,14 @@ def _worker_input_fixture(tmp_path: Path, *, repository: Path = SKILL_ROOT.paren
     return document, materialize_dispatches(document)
 
 
-def _materialize(tmp_path: Path, capture: dict[str, Any], plan: Any, *, authorization: str = "review-only") -> tuple[dict[str, Any], dict[str, Any], Path]:
+def _materialize(
+    tmp_path: Path,
+    capture: dict[str, Any],
+    plan: Any,
+    *,
+    authorization: str = "review-only",
+    state_verification_command: str = "capture_scope.py --mode baseline",
+) -> tuple[dict[str, Any], dict[str, Any], Path]:
     """Persist dispatches bound to the scope, worktree, and repository fingerprints in the capture."""
     state = [capture[key] for key in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")]
     lifecycle = {"plan": _json_plan(plan), "source_state": state}
@@ -386,7 +393,7 @@ def _materialize(tmp_path: Path, capture: dict[str, Any], plan: Any, *, authoriz
             "artifact_store": str(tmp_path / "old"),
             "repository_root": capture["repository_root"],
             "authorization": authorization,
-            "state_verification_command": "capture_scope.py --mode baseline",
+            "state_verification_command": state_verification_command,
         }
     )
     dispatches = tmp_path / "dispatches.json"

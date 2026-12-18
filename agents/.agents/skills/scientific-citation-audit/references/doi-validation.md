@@ -5,7 +5,25 @@ metadata.
 
 ## Review-graph requests
 
-For a new validation requirement, supply `doi_check` in place of `commands`.
+For initial `review_graph_bootstrap.py --input`, use these fields in a
+`validation_requirements` entry alongside its normal planning policy.
+Choose a fresh absolute directory outside the repository for `isolation_root`.
+
+```json
+{
+  "doi_check": {"markdown": "REFERENCES.md"},
+  "commands": [],
+  "working_directories": ["."],
+  "isolation_root": "/tmp/example-proof/doi",
+  "allowed_artifacts": []
+}
+```
+
+Bootstrap supplies the empty command list and repository root when omitted.
+The planner owns the report path. The Python checker runs directly without
+a shell script.
+
+For an audit payload, supply `doi_check` in place of `commands`.
 Use the reviewed repository as the working directory. For a bibliography,
 the field is `"doi_check": {"markdown": "REFERENCES.md"}`. For a project
 software citation, include the canonical metadata file in the same request.
@@ -48,9 +66,9 @@ for every completed lookup. The checker is a Python library. Direct script
 and module execution are disabled. For every resolved row, including mismatches and insufficient context,
 the reader repeats the same comparison from the captured source and resolver
 facts. No network request is needed. The reader derives date provenance and
-the preferred year from the raw date fields. Only a reproduced year-only
-disagreement with a complete citation identity is eligible for print-year
-review. A failed lookup cannot carry resolved metadata.
+the preferred year from the raw date fields. Print-year review requires a
+reproduced disagreement and a complete citation identity, including publisher
+confirmation of any disputed venue. A failed lookup cannot carry resolved metadata.
 
 The plan protects submissions, receipts and source files against every
 validator's declared artifacts and workspace effects. Expansion and
@@ -123,8 +141,25 @@ missing from the resolved title, and ambiguous publication details still
 need review even when both overlap scores are 1.0.
 Incomplete dates still require the same identity checks. A year-only
 disposition cannot resolve a disputed title, author list or edition.
-An edition or version claim requires review. For example, a verified 2002
-print citation posted online in 2011 can remain `OK`. An online-first date,
+The report retains `resolved_subtitle` and the original `edition`,
+`edition-number` and `version` fields in `resolved_editions` when present.
+Compare the complete title including the subtitle. When the year agrees,
+the citation may omit a single resolver edition. Explicit editions and
+software versions must agree. If the year is disputed and the citation
+omits a resolver edition or version, both `year` and `edition` block
+reconciliation. Verify the edition against the publisher listing, add
+it to the citation and rerun the check. Retain the listing to resolve
+any remaining year disagreement. A separate “Full version” report link
+after the DOI does not qualify the cited work.
+
+The checker keeps the original Markdown and line for each occurrence,
+including fenced examples. In `Avery Example. 2024. Suite. Zenodo.`, the
+year and archive are separate from the byline and title. Journal details
+can include a full date and electronic locator such as
+`12, no. 1 (July 26, 2010): e1001745`. Confirm an unresolved venue or
+imprint against the publisher listing before accepting the citation.
+
+A verified 2002 print citation posted online in 2011 can remain `OK`. An online-first date,
 competing print years, or incomplete support for a print and online split
 still requires [primary evidence](../../review-graph/references/scholarly-doi-reconciliation.md#checks-and-primary-records).
 Rows retain `mismatched_fields` and `local_years`. DOI and arXiv identifiers

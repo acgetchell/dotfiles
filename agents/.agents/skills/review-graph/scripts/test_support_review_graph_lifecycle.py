@@ -328,7 +328,8 @@ def _control_args(tmp_path: Path, result: dict[str, Any]) -> Namespace:
 
 def _two_repairs(tmp_path: Path) -> tuple[dict[str, Any], Namespace]:
     """Advance a real checkout through two repair epochs and return its control inputs."""
-    git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    git, repository, template, capture = _baseline_planning_inputs(tmp_path)
+    plan = plan_from_document(bootstrap_document(capture, template), delivery_profile="routine", repository_root=repository)
     lifecycle, _entries, _dispatches = _materialize(tmp_path, capture, plan)
     result: dict[str, Any] = {}
     for ordinal in (1, 2):
@@ -341,7 +342,7 @@ def _two_repairs(tmp_path: Path) -> tuple[dict[str, Any], Namespace]:
                 "new_capture": new_capture,
                 "planning_template": template,
                 "changed_paths": ["tool.py"],
-                "authorization_before": "review-and-fix",
+                "authorization_before": "review-only" if ordinal == 1 else "review-and-fix",
                 "authorization_after": "review-and-fix",
                 "repair_epoch": ordinal,
                 "artifact_store": str(tmp_path / "repairs"),

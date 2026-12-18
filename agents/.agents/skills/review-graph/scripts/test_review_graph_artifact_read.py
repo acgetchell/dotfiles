@@ -46,10 +46,10 @@ from review_graph_reuse import (
     snapshot_fingerprint,
     source_snapshot,
 )
-from review_graph_runtime import advance_after_mutation, materialize_dispatches
+from review_graph_runtime import advance_after_mutation, materialize_dispatches, resume_after_external_metadata
 from review_graph_scope import capture_summary
 from review_graph_views import execution_view_bytes
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _json_plan, _run_test_git
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git
 from test_support_review_graph_evidence import _accept, _payload
 from test_support_review_graph_handoffs import _staging_fixture
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _baseline_repository
@@ -260,6 +260,92 @@ def test_cargo_manifest_requires_a_semantic_version(tmp_path: Path, version: int
             _cargo_manifest(lock, manifest)
 
 
+def _inspect_fixtures(dispatch: dict[str, Any], payload: dict[str, Any], root: Path, paths: tuple[str, str, str]) -> None:
+    image, data, book = paths
+    prefix = dispatch["artifact_read_command"]
+    results = []
+    for name in (image, data, book):
+        argv = [*prefix, "notebook-inspect" if name == book else "inventory", "--", name]
+        results.append(json.loads(run_command_bytes(argv[0], argv[1:]).stdout)["result"])
+        payload["commands_executed"].append(shlex.join(argv))
+    assert results[0]["image_header"] == "PNG"
+    assert results[0]["sha256"] == digest_bytes((root / image).read_bytes())[7:]
+    assert results[1]["keys"] == ["a", "z"]
+    cell = results[2]["notebooks"][0]["cells"][0]
+    assert cell["id_status"] == "missing"
+    assert "preview" not in cell
+    for tail in (["execute", book], ["notebook-inspect", book, "--fix"], ["inventory", "../missing"], ["inventory", "-"]):
+        assert bind_artifact_read(shlex.join([*prefix, *tail]), dispatch) is None
+
+
+def test_captured_inventories_follow_staging_and_source_edits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git, root, template, _ = _baseline_planning_inputs(tmp_path)
+    image, data, book = "figure.png", "measurements.json", "example.ipynb"
+    (root / image).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+    (root / data).write_text('{"z": 1, "a": 2}')
+    (root / book).write_text('{"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[{"cell_type":"raw","source":"text","metadata":{}}]}')
+    capture = _scope_data(git, root, "baseline", None, ())
+    _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    next(item for item in template["routing_overrides"] if item["catalog_id"] == "python.notebook")["review_surface"].extend([image, data])
+    plan = plan_from_document(bootstrap_document(capture, template), repository_root=root)
+    command = _capture_command(capture)
+    lifecycle, entries, dispatches = _materialize(tmp_path, capture, plan, state_verification_command=command)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["skill_id"] == "jupyter-notebook-review")
+    dispatch = entry["dispatch"]
+    Path(dispatch["audit_observations"]["before"]["capture_path"]).write_text(json.dumps(capture))
+    payload = _payload(dispatch["owned_paths"], dispatch=dispatch)
+    _inspect_fixtures(dispatch, payload, root, (image, data, book))
+    journal = tmp_path / "old.jsonl"
+    source = _accept({**lifecycle, "journal_path": str(journal)}, entry, payload)
+    record = json.loads(Path(source["metadata_path"]).read_bytes())["normalized_record"]
+    assert reuse_eligibility(record, str(root))["blockers"] == []
+    _run_test_git(git, "-C", str(root), "add", image, data, book)
+    staged = _scope_data(git, root, "baseline", None, ())
+    resumed = resume_after_external_metadata(
+        {
+            **lifecycle,
+            "previous_capture": capture,
+            "new_capture": staged,
+            "dispatches_path": str(dispatches),
+            "journal_path": str(journal),
+            "artifact_store": str(tmp_path / "resumed"),
+        }
+    )
+    assert entry["node_id"] in resumed["preserved_node_ids"]
+    (root / "state.rs").write_text("pub fn changed() {}\n")
+    request = {
+        **resumed["lifecycle_input"],
+        "previous_capture": staged,
+        "planning_template": template,
+        "authorization_before": "review-only",
+        "authorization_after": "review-and-fix",
+        "repair_epoch": 1,
+        "state_verification_command": command,
+        "journal_path": resumed["journal_path"],
+        "dispatches_path": resumed["dispatches_path"],
+    }
+    for change in (None, image, data, book):
+        asset = root / change if change is not None else None
+        paths = ["state.rs", change] if change is not None else ["state.rs"]
+        original = asset.read_bytes() if asset is not None else b""
+        if asset is not None:
+            asset.write_bytes(original + b" ")
+        result = advance_after_mutation(
+            {
+                **request,
+                "changed_paths": paths,
+                "artifact_store": str(tmp_path / (change or "unrelated")),
+                "new_capture": _scope_data(git, root, "baseline", None, ()),
+            }
+        )
+        assert (record["evidence_id"] in result["reused_evidence_ids"]) == (change is None)
+        if asset is not None:
+            asset.write_bytes(original)
+    monkeypatch.setattr("review_graph_artifact_read._notebook_tool", lambda: digest_bytes(b"changed"))
+    with pytest.raises(ValueError, match="tool changed"):
+        ArtifactRead.parse(record["artifact_reads"][-1]).verify_source(source_snapshot(staged))
+
+
 def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> None:
     git, root, template, _capture = _baseline_planning_inputs(tmp_path)
     manifest = tmp_path / "registry/src/fixture/getrandom-0.4.4/Cargo.toml"
@@ -277,17 +363,8 @@ def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> No
     capture = _scope_data(git, root, "baseline", None, ())
     _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
     plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=root)
-    lifecycle = {"plan": _json_plan(plan), "source_state": list(source_snapshot(capture).source_state)}
     command = _capture_command(capture)
-    entries = materialize_dispatches(
-        {
-            **lifecycle,
-            "repository_root": str(root),
-            "state_verification_command": command,
-            "authorization": "review-only",
-            "artifact_store": str(tmp_path / "old"),
-        }
-    )
+    lifecycle, entries, _ = _materialize(tmp_path, capture, plan, state_verification_command=command)
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["skill_id"] == "python-cli-review")
     dispatch = entry["dispatch"]
     Path(dispatch["audit_observations"]["before"]["capture_path"]).write_text(json.dumps(capture))
@@ -381,6 +458,8 @@ def test_packet_queries_require_the_original_dispatch_owned_input(tmp_path: Path
     for path, query in ((other, "keys"), (other, ".excerpts[] | {path, complete}"), (packet, "input"), (packet, 'include "external"; keys')):
         command = shlex.join(["jq", query, str(path)])
         assert not bind_runtime_reads(dispatch, {"commands_executed": [command]}).commands
+    for query in ('.excerpts[] | select(.path=="unowned")', ".excerpts[] | select(.path==input)"):
+        assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(["jq", query, str(packet)])]}).commands
     packet.write_bytes(b"{}")
     for query in ("keys", ".excerpts[] | {path, complete}", ".excerpts[]"):
         assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(["jq", query, str(packet)])]}).commands

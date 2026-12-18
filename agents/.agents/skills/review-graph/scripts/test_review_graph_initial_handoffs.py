@@ -18,6 +18,7 @@ from review_graph_bootstrap import RUNTIME_SCHEMA, bootstrap_document
 from review_graph_execution import capture_execution_context, command_prefix
 from review_graph_isolation import IsolationPublicationError
 from review_graph_plan import plan_from_document
+from review_graph_read_provenance import bind_runtime_reads
 from review_graph_schema import require_schema_definition
 from review_graph_session import _check_portable_references, freeze_runtime, verify_snapshot
 from review_graph_timing import _seconds, completed_timing, timing_blocker, timing_documents
@@ -764,6 +765,29 @@ def _runner_project(tmp_path: Path) -> Path:
     return project
 
 
+def _publish_with_usage_ledger(audit: dict[str, Any], project: Path, environment: dict[str, str], path: Path) -> None:
+    command = audit["dispatch"]["worker_payload_persistence"]["publish_command"]
+    publish = shlex.join(command) + " < " + shlex.quote(str(path))
+    payload = {**_compact_audit_payload(audit), "publication_inputs": [{"operation": "publish", "path": str(path)}], "commands_executed": [publish]}
+    path.write_bytes(json.dumps(payload).encode())
+    result = subprocess.run(command, cwd=project, env=environment, input=path.read_bytes(), capture_output=True, check=True)  # noqa: S603
+    assert (path.parent / "usage.jsonl").stat().st_size
+    assert bind_runtime_reads(audit["dispatch"], payload).commands == (publish,)
+    for changed in (
+        publish.replace("usage.jsonl", "other.jsonl"),
+        publish.replace("REVIEW_GRAPH_USAGE_LEDGER", "OTHER"),
+        publish + " && true",
+        publish + " < other",
+        publish.replace("payload.json", "other.json"),
+        publish + "\ntrue",
+    ):
+        modified = {**payload, "commands_executed": [changed]}
+        path.write_bytes(json.dumps(modified).encode())
+        assert not bind_runtime_reads(audit["dispatch"], modified).commands
+    path.write_bytes(json.dumps(payload).encode())
+    assert json.loads(result.stdout)["status"] == "published"
+
+
 def test_frozen_uv_runner_supplies_writable_cache_for_capture_and_publication(tmp_path: Path) -> None:
     uv = shutil.which("uv")
     assert uv is not None
@@ -774,7 +798,7 @@ def test_frozen_uv_runner_supplies_writable_cache_for_capture_and_publication(tm
         {
             "argv": [uv, "run", "--locked", "--no-sync", "python"],
             "working_directory": str(project),
-            "environment": {"UV_CACHE_DIR": str(cache)},
+            "environment": {"UV_CACHE_DIR": str(cache), "REVIEW_GRAPH_USAGE_LEDGER": str(tmp_path / "usage.jsonl")},
             "identity_files": [str(project / "pyproject.toml"), str(project / "uv.lock")],
         },
         project,
@@ -800,8 +824,8 @@ def test_frozen_uv_runner_supplies_writable_cache_for_capture_and_publication(tm
     command = audit["dispatch"]["worker_payload_persistence"]["publish_command"]
     assert command[: len(command_prefix(context))] == command_prefix(context)
     assert audit["dispatch"]["execution_context"] == context
-    result = subprocess.run(command, cwd=project, env=environment, input=json.dumps(_compact_audit_payload(audit)).encode(), capture_output=True, check=True)  # noqa: S603
-    assert json.loads(result.stdout)["status"] == "published"
+    path = tmp_path / "payload.json"
+    _publish_with_usage_ledger(audit, project, environment, path)
     # Exercise the exact capture helper through the same wrapper; source is read only.
     captured = subprocess.run(  # noqa: S603 - capture reads only the fixture repository.
         [*command_prefix(context), str(frozen / "capture_scope.py"), "--repo", str(project), "--mode", "worktree", "--path", "source.txt"],

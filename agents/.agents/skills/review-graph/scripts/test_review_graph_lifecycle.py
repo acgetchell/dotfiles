@@ -165,6 +165,10 @@ def test_optional_finding_cascade_stops_before_third_source_batch(tmp_path: Path
         },
         _control_args(tmp_path, stopped),
     )
+    for current in (result, extended):
+        plan = current["lifecycle_input"]["plan"]
+        assert plan["delivery_profile"] == "routine"
+        assert plan["independent_review_after_audits"]
     assert extended["review_lifecycle"]["repairs_completed"] == 2
     assert extended["review_lifecycle"]["repair_budget"] == 3
     authorized = runtime.review_control(

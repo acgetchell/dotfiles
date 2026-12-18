@@ -11,7 +11,7 @@ from typing import Any
 
 from review_graph_integrity import digest_bytes
 from review_graph_isolation import ISOLATION_INSTRUCTIONS
-from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY
+from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, excerpt_query
 from review_graph_results import parse_json_object
 
 TIMING_LEDGER_INSTRUCTIONS = (
@@ -102,6 +102,8 @@ def _dispatch_read_instructions(dispatch: dict[str, Any]) -> str:
             f" For excerpt completeness run {shlex.join(['jq', PACKET_COMPLETENESS_QUERY, path])}. "
             f"To read the supplied excerpts run {shlex.join(['jq', PACKET_EXCERPTS_QUERY, path])}."
         )
+        if owned := dispatch.get("owned_paths"):
+            instructions += f" For one owned path use {shlex.join(['jq', excerpt_query(owned[0]), path])}."
     return instructions
 
 
@@ -129,9 +131,10 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Publish semantic JSON through publish_command (stdin); the runtime assembles provenance, canonical evidence and receipts. "
             "Record exact text for each actual shell execution in commands_executed, including newlines; prose is not command provenance. "
             "Independent bounded cat/sed/rg reads run together may occupy one newline-separated entry; never split or infer past executions. "
-            "Exact generated instruction, capture, discovery and publication operations may share newline-separated entries with bounded reads. "
-            "Redirect '<' only from this node's exact external stdin bytes. Keep the rejected file, commands_executed and valid finding content. "
-            "Correct only diagnosed fields. For file input append a publication_inputs entry for the new file. "
+            "Exact generated instruction, capture and discovery operations may share newline-separated entries with bounded reads. "
+            "For file-backed review and publish, declare publication_inputs and record each exact command with ' < ' and the same quoted absolute path. "
+            "Keep the rejected file, commands_executed and valid finding content. "
+            "Correct only diagnosed fields. Append the new file operations and commands in order, optional review before publish. "
             "Inspect publication reuse_eligibility diagnostics before acceptance; unknown commands and unbound external reads prevent reuse. "
             "Record truthful limitations. Command policy is authoritative; delegate validator-owned checks. "
             "Use handoff_destinations to choose an exact catalog_id for handoffs. "
@@ -145,7 +148,8 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
     if dispatch.get("artifact_read_command"):
         view["instructions"] += (
             " After the before capture, use source_discovery for path selection. Append an operation and literal path to artifact_read_command: "
-            "archive-list for a captured tar, removed-blob for a deleted comparison file, or cargo-manifest for an absolute registry Cargo.toml. "
+            "inventory for SHA-256, image header and JSON keys, notebook-inspect for notebook structure, archive-list for a captured tar, "
+            "removed-blob for a deleted comparison file, or cargo-manifest for an absolute registry Cargo.toml. "
             "Place -- before a path beginning with a hyphen. Non-UTF-8 removed blobs report encoding and base64 data. "
             "For removed blobs over 64 KiB, truncated:true marks a base64 prefix and total_bytes gives the full size. "
             "Record any inspection gap for bytes beyond that prefix."

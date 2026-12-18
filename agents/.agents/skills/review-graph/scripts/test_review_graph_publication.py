@@ -347,7 +347,9 @@ def test_retained_doi_inventory_is_bound_to_compiled_review(tmp_path: Path) -> N
         runtime._load_evidence_source(source, require_normalized=True)
 
 
-@pytest.mark.parametrize(("direct", "defect"), [(False, "review-only"), (True, "split-input"), (False, "split-schema"), (True, "reversed")])
+@pytest.mark.parametrize(
+    ("direct", "defect"), [(False, "review-only"), (True, "split-input"), (False, "split-schema"), (True, "reversed"), (False, "duplicate-review")]
+)
 def test_doi_retry_needs_a_terminal_publication_from_the_reviewed_file(tmp_path: Path, defect: str, *, direct: bool) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     first = tmp_path / "first.json"
@@ -366,7 +368,7 @@ def test_doi_retry_needs_a_terminal_publication_from_the_reviewed_file(tmp_path:
     target = tmp_path / "second.json" if defect.startswith("split-") else source
     review = {"operation": "review", "path": str(source)}
     publish = {"operation": "publish", "path": str(target)}
-    tail = {"review-only": [review], "reversed": [publish, review]}
+    tail = {"review-only": [review], "reversed": [publish, review], "duplicate-review": [review, review, publish]}
     payload["publication_inputs"].extend(tail.get(defect, [review, publish]))
     corrected = json.dumps(payload).encode()
     source.write_bytes(corrected)
@@ -572,6 +574,8 @@ def _repair_blocked_audit(entry: dict[str, Any], payload: dict[str, Any], tmp_pa
         ("location", "attestation"),
         ("schema", "new-requirement"),
         ("location", "unrelated-command"),
+        ("schema", "wrong-redirect"),
+        ("location", "wrong-redirect"),
     ],
 )
 def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, repair: str) -> None:
@@ -587,6 +591,9 @@ def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, r
         execution_facts=["git-not-mutated"],
         handoffs=[{"catalog_id": destination, "observed_trigger": "Version mismatch", "scope": payload["files_inspected"], "reason": "Verify dependency"}],
     )
+    publish = shlex.join(entry["dispatch"]["worker_payload_persistence"]["publish_command"])
+    first = publish + " < " + shlex.quote(str(tmp_path / "first.json"))
+    payload["commands_executed"].append(first)
     _repair_blocked_audit(entry, payload, tmp_path, repair)
     match change:
         case "status":
@@ -601,10 +608,12 @@ def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, r
             payload["execution_facts"] = ["validators-not-executed"]
         case "new-requirement":
             payload["validation_requirements"].append(_late_validation_requirement())
-        case "unrelated-command":
-            payload["commands_executed"].append("cat " + shlex.quote(payload["files_inspected"][0]))
+        case "unrelated-command" | "wrong-redirect":
+            extra = first if change == "wrong-redirect" else "cat " + shlex.quote(payload["files_inspected"][0])
+            payload["commands_executed"].append(extra)
         case "none":
             payload["publication_inputs"].append({"operation": "review", "path": str(tmp_path / "second.json")})
+            payload["commands_executed"].append(publish + " < " + shlex.quote(str(tmp_path / "second.json")))
     corrected = _submission(entry, payload, tmp_path / "second.json")
     if change != "none":
         with pytest.raises(ValueError, match="publication correction requires"):
@@ -621,6 +630,30 @@ def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, r
     assert record["unresolved_uncertainties"] == payload["unresolved_uncertainties"]
     assert record["limitations"] == payload["limitations"]
     assert record["handoffs"][0]["catalog_id"] == destination
+
+
+@pytest.mark.parametrize("repair", ["location", "schema"])
+def test_correction_binds_preflight_before_publish(tmp_path: Path, repair: str) -> None:
+    entry, contract, payload = _doi_submission(tmp_path)
+    dispatch = entry["dispatch"]
+    commands = dispatch["worker_payload_persistence"]
+    publish = shlex.join(commands["publish_command"]) + " < "
+    first = publish + shlex.quote(str(tmp_path / "first.json"))
+    payload["commands_executed"].append(first)
+    _repair_blocked_audit(entry, payload, tmp_path, repair)
+    path = tmp_path / "corrected file.json"
+    payload["publication_inputs"].extend({"operation": operation, "path": str(path)} for operation in ("review", "publish"))
+    review = shlex.join(commands["review_command"]) + " < " + shlex.quote(str(path))
+    second = publish + shlex.quote(str(path))
+    for tail in ([second, review], [review + " && true", second], [review.replace("corrected file.json", "first.json"), second], [review, review, second]):
+        path.write_bytes(json.dumps({**payload, "commands_executed": [first, *tail]}).encode())
+        with pytest.raises(ValueError, match="publication correction requires"):
+            runtime.review_worker_payload_write(contract, path.read_bytes())
+    payload["commands_executed"].extend([review, second])
+    path.write_bytes(json.dumps(payload).encode())
+    runtime.review_worker_payload_write(contract, path.read_bytes())
+    assert runtime.publish_worker_payload_bytes(contract, path.read_bytes())["status"] == "published"
+    assert runtime.bind_runtime_reads(dispatch, payload).commands == (first, review, second)
 
 
 @pytest.mark.parametrize(

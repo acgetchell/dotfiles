@@ -3615,6 +3615,7 @@ def _graph_plan(raw: dict[str, Any]) -> GraphPlan:
         retained_review_paths=_string_tuple(raw, "retained_review_paths"),
         commit_handoffs=tuple(metadata_transition(item) for item in _records(raw, "commit_handoffs")),
         review_lifecycle=lifecycle_from_document(raw.get("review_lifecycle")),
+        delivery_profile=raw["delivery_profile"],
         independent_review_after_audits=_required_bool(raw, "independent_review_after_audits"),
         validation_exclusions=tuple(
             ValidationExclusion(
@@ -6116,12 +6117,7 @@ def _compact_reuse_overrides(plan: GraphPlan, reused_requirements: dict[str, str
     overrides = []
     for decision in plan.routing_decisions:
         if decision.requirement_id in reused_requirements:
-            decision = replace(
-                decision,
-                disposition="exact-evidence-reused",
-                evidence_id=reused_requirements[decision.requirement_id],
-                review_surface=tuple(sorted(decision.review_surface)),
-            )
+            decision = replace(decision, disposition="exact-evidence-reused", evidence_id=reused_requirements[decision.requirement_id])
         overrides.append({key: value for key, value in asdict(decision).items() if key in _COMPACT_ROUTING_OVERRIDE_FIELDS and value is not None})
     return json.loads(canonical_json(overrides))
 
@@ -6257,6 +6253,7 @@ def _carry_forward_audits(  # noqa: C901, PLR0912, PLR0913, PLR0915 - preserve p
         catalog_path=Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)),
         skill_roots=_continuation_skill_roots(old_plan),
         repository_root=root,
+        delivery_profile=old_plan.delivery_profile,
         observed_metadata_transition=observed_metadata_transition,
     )
     needed_states = {state for transition in transitions for state in (transition.source_state, transition.target_state)}
@@ -8491,12 +8488,12 @@ def _begin_repair_result(  # noqa: PLR0913 - explicit source, journal and author
     protected = _protected_repair_inputs(plan, Path(capture["repository_root"]))
     if followup is not None:
         previous = verify_followup_origin({**document, "previous_capture": capture}, followup)
-        verify_followup_finding(previous, followup, [item for item in records if isinstance(item, dict)])
+        permitted = verify_followup_finding(previous, followup, [_record_document(item) for item in records])
         return {
             "status": "repair-authorized",
             "repair_epoch": policy.repairs_completed,
             "verification_followup": followup,
-            "permitted_paths": previous["repair_epoch"]["changed_paths"],
+            "permitted_paths": permitted,
             "protected_inputs": protected,
             "review_lifecycle": asdict(policy),
         }
@@ -8962,6 +8959,33 @@ def _retain_interleaved_repair(result: dict[str, Any], history: bytes) -> dict[s
     }
 
 
+def _require_followup_gates(previous: GraphPlan, current: GraphPlan, repository: str) -> None:
+    """A correction must still pass every early check before review resumes."""
+
+    def gates(plan: GraphPlan) -> dict[str, dict[str, Any]]:
+        required = {}
+        for unit in plan.coalesced_validation_units:
+            if unit.node_id not in plan.pre_review_validation_nodes:
+                continue
+            identity = obligation_identity(_planned_validation_identity(unit), repository)
+            del identity["source_state"]
+            if unit.doi_plan is not None:
+                # Recheck the same input paths with new bytes, line numbers and a fresh report directory.
+                request = unit.doi_plan.request
+                identity["doi_plan"] = asdict(request.inputs)
+                if identity["isolation_root"] == str(Path(request.report).parent):
+                    identity["isolation_root"] = "<report directory>"
+                    for artifact in identity["allowed_artifacts"]:
+                        if artifact["path"] == request.report:
+                            artifact["path"] = Path(request.report).name
+            required.update(dict.fromkeys(unit.requirement_ids, identity))
+        return required
+
+    if not gates(previous).items() <= gates(current).items():
+        msg = "verification follow-up must rerun the original pre-review validation"
+        raise ValueError(msg)
+
+
 def advance_after_mutation(document: dict[str, Any], *, operation_output_path: Path | None = None) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
     """Close one repair epoch, recapture once, and emit a fresh final-state graph."""
     raw_plan = document.get("plan")
@@ -9004,8 +9028,8 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
     sources, _head = _mutation_evidence_sources(document, old_plan, include_blocked=True)
     if followup is not None:
         previous = verify_followup_origin(document, followup)
-        verify_followup_finding(previous, followup, [record for _source, record in sources.values()])
-        if epoch != repair_lifecycle.repairs_completed or interleaved is not None or not set(changed_paths) <= set(previous["repair_epoch"]["changed_paths"]):
+        permitted = verify_followup_finding(previous, followup, [record for _source, record in sources.values()])
+        if epoch != repair_lifecycle.repairs_completed or interleaved is not None or not set(changed_paths) <= set(permitted):
             msg = "verification follow-up must keep the same repair_epoch and already repaired paths; interleaved staging uses its separate continuation"
             raise ValueError(msg)
     interleaved_history = _interleaved_repair_history(document, sources, interleaved) if interleaved is not None else None
@@ -9025,7 +9049,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
             planning_input["change_target"] = shlex.join(["git", "--no-pager", "diff", previous_capture["head"], "--", "."])
     if planning_input.get("change_target"):
         planning_input["change_target"] = refresh_comparison_scope(planning_input["change_target"], previous_capture, new_capture, selection=selection)
-    planning_input["independent_review_after_audits"] = old_plan.independent_review_after_audits
+    planning_input["independent_review_after_audits"] = old_plan.independent_review_after_audits or old_plan.delivery_profile == "routine"
     planning_input["review_lifecycle"] = json.loads(canonical_json(asdict(old_plan.review_lifecycle)))
     planning_input["planning_purpose"] = "repair-verification"
     planning_input["authorization"] = authorization_after
@@ -9038,12 +9062,15 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
         catalog_path=catalog_path,
         skill_roots=_continuation_skill_roots(old_plan),
         repository_root=repository_root,
+        delivery_profile=old_plan.delivery_profile,
         observed_metadata_transition=metadata,
         selection=selection,
     )
     if not new_plan.dispatch_allowed:
         msg = "recaptured repair epoch produced a blocked final-state plan: " + "; ".join(new_plan.blockers)
         raise ValueError(msg)
+    if followup is not None:
+        _require_followup_gates(old_plan, new_plan, str(repository_root))
     invalidated = _mutation_invalidated_nodes(old_plan, new_plan, changed_paths, repository_root, sources)
     _verify_rebound_consumers(old_plan, new_plan, repository_root, guidance)
     reuse_document = (

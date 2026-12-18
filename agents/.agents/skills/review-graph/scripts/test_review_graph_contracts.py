@@ -444,6 +444,20 @@ def test_sparse_routing_rejects_catalog_owned_identity_fields() -> None:
         )
 
 
+def test_python_support_script_candidates() -> None:
+    helpers = ["tools/check.py", "tooling/check.py", "tooling/helpers/check.py"]
+    projection = build_routing_projection_document(
+        {
+            "capture_mode": "baseline",
+            "scope_mode": "baseline",
+            "captured_paths": [*helpers, "src/calc.py"],
+            "consulted_routers": ["review-graph", "python-review-orchestrator"],
+        }
+    )
+    support = next(entry for entry in projection["entries"] if entry["catalog_id"] == "python.support-scripts")
+    assert set(support["matched_paths"]) == set(helpers)
+
+
 def test_routing_projection_is_complete_compact_and_hashed() -> None:
     captured_path = "src/lib.rs"
     projection = build_routing_projection_document(

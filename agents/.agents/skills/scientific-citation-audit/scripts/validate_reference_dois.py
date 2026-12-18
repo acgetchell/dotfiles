@@ -31,11 +31,13 @@ from bibliography_context import (
     PublicationIdentity,
     PublicationMatch,
     SoftwareCitation,
+    after_citation_venue,
     collect_claims,
     collect_entry,
     csl_year,
     display_byline_matches,
     doi_occurrences,
+    edition_number,
     identity_text,
     mask_images,
     name_coverage_text,
@@ -43,6 +45,7 @@ from bibliography_context import (
     reference_definition,
     reference_definitions,
     replace_html_breaks,
+    title_identity,
 )
 
 if TYPE_CHECKING:
@@ -190,6 +193,19 @@ def _reported_doi(raw: dict[str, Any]) -> str | None:
     return value
 
 
+def _edition_fields(raw: dict[str, Any]) -> tuple[tuple[str, str | int], ...]:
+    """Preserve resolver values verbatim, refusing an ambiguous field shape."""
+    fields: list[tuple[str, str | int]] = []
+    for key in ("edition", "edition-number", "version"):
+        if key in raw:
+            value = raw[key]
+            if type(value) not in (str, int) or not str(value).strip():
+                msg = "invalid resolver edition or version"
+                raise ValueError(msg)
+            fields.append((key, value))
+    return tuple(fields)
+
+
 @dataclass(frozen=True, slots=True)
 class CslMetadata:
     """Parsed DOI metadata needed for citation relevance checks."""
@@ -206,7 +222,23 @@ class CslMetadata:
     ambiguous_publication_date: bool = field(init=False)
     raw_dates_json: str = "{}"
     given_names: tuple[str, ...] = ()
-    has_edition: bool = False
+    subtitle: str = ""
+    edition_fields: tuple[tuple[str, str | int], ...] = ()
+
+    @property
+    def full_title(self) -> str:
+        """Use both title fields unless the deposited title already includes the subtitle."""
+        if not self.subtitle or (" " + title_identity(self.title)).endswith(" " + title_identity(self.subtitle)):
+            return self.title
+        return f"{self.title}: {self.subtitle}"
+
+    @property
+    def editions(self) -> tuple[tuple[str, str], ...]:
+        """Compare edition and version independently across the two CSL edition spellings."""
+        return tuple(
+            ("version", re.sub(r"^[vV](?=\d)", "", str(value).strip())) if key == "version" else ("edition", edition_number(str(value)))
+            for key, value in self.edition_fields
+        )
 
     def __post_init__(self) -> None:
         """Neither live nor retained data can choose dates independently of the observations."""
@@ -247,7 +279,8 @@ class CslMetadata:
             given_names=given if any(given) else (),
             authors_complete=authors_complete,
             reported_doi=_reported_doi(raw),
-            has_edition=bool({"edition", "edition-number", "version"} & raw.keys()),
+            subtitle=plain_text(raw.get("subtitle")),
+            edition_fields=_edition_fields(raw),
             display_names=authors_complete and all(not author.get("family") and not author.get("given") for author in raw["author"]),
             raw_dates_json=json.dumps({key: raw[key] for key in DATE_FIELDS if key in raw}, sort_keys=True, allow_nan=False),
         )
@@ -333,8 +366,10 @@ class _DoiReport:
             "mismatched_fields": list(self.mismatched_fields),
             "local_years": list(self.local_years),
         }
-        if self.metadata is not None and self.metadata.has_edition:
-            result["has_edition"] = True
+        if self.metadata is not None and self.metadata.edition_fields:
+            result["resolved_editions"] = dict(self.metadata.edition_fields)
+        if self.metadata is not None and self.metadata.subtitle:
+            result["resolved_subtitle"] = self.metadata.subtitle
         if self.metadata is not None and any(self.metadata.given_names):
             result["resolved_given_names"] = list(self.metadata.given_names)
         if self.metadata is not None and (self.metadata.display_names or len(self.metadata.author_families) > 1):
@@ -379,6 +414,19 @@ class ResolvedDoi(_DoiReport):
         if not isinstance(self.metadata, CslMetadata) or self.status == AuditStatus.FAIL:
             msg = "resolved DOI requires its observed metadata and a bibliographic judgment"
             raise ValueError(msg)
+
+    def matches_publisher(self, identity: PublicationIdentity) -> bool:
+        """Check the quoted citation against the same identity as the retained listing."""
+        venue = identity.container
+        if not self.complete_lookup or self.entry.label_conflicts or self.metadata.reported_doi is None or self.metadata.contradicts_doi(self.entry.doi):
+            return False
+        claims = self.entry.bibliographic_claims
+        citation = parse_citation(claims, title_hint=identity.title)
+        if not citation or not citation.quoted or venue is None or not venue.strip():
+            return False
+        details = citation.publication_details
+        years = CitationYears.parse(claims, citation, identity.title, venue)
+        return after_citation_venue(details, venue) != details and identity.assess(citation, years).year_conflict(automatic=True) is None
 
 
 type DoiResult = _ResolutionFailure | ResolvedDoi
@@ -627,6 +675,8 @@ def _resolver_conflicts(metadata: CslMetadata, doi: Doi) -> dict[str, str]:
         conflicts["year"] = "resolver publication date is ambiguous; inspect primary publication records"
     elif len({year for _, year in metadata.publication_dates}) > 1:
         conflicts["year"] = "resolver publication date fields disagree; inspect primary publication records"
+    if len(dict(metadata.editions)) != len(set(metadata.editions)):
+        conflicts["edition"] = "resolver edition fields disagree"
     if metadata.contradicts_doi(doi):
         conflicts["doi"] = "resolved DOI differs from linked DOI"
     return conflicts
@@ -635,7 +685,8 @@ def _resolver_conflicts(metadata: CslMetadata, doi: Doi) -> dict[str, str]:
 def _publication_identity(metadata: CslMetadata, year: str) -> PublicationIdentity:
     """Use the same complete resolver identity regardless of date provenance."""
     return PublicationIdentity(
-        title=metadata.title,
+        title=metadata.full_title,
+        editions=metadata.editions,
         authors=metadata.author_families,
         year=year,
         container=metadata.container,
@@ -684,6 +735,8 @@ def _retained_observation(row: dict[str, Any]) -> CslMetadata | str:
     title, container, reported = row["resolved_title"], row["resolved_container"], row["reported_doi"]
     raw = row["raw_dates"]
     display = row.get("resolved_display_names", False)
+    editions = row.get("resolved_editions", {})
+    subtitle = row.get("resolved_subtitle", "")
     if (
         not isinstance(row["authors_complete"], bool)
         or not isinstance(authors, list)
@@ -693,7 +746,8 @@ def _retained_observation(row: dict[str, Any]) -> CslMetadata | str:
         or (given and len(given) != len(authors))
         or not all(isinstance(name, str) for name in given)
         or not isinstance(display, bool)
-        or not isinstance(row.get("has_edition", False), bool)
+        or not isinstance(editions, dict)
+        or not isinstance(subtitle, str)
         or (display and (not row["authors_complete"] or any(given)))
         or not isinstance(title, str)
         or not title.strip()
@@ -713,7 +767,8 @@ def _retained_observation(row: dict[str, Any]) -> CslMetadata | str:
         display_names=display,
         reported_doi=reported,
         raw_dates_json=json.dumps(raw, sort_keys=True, allow_nan=False),
-        has_edition=row.get("has_edition", False),
+        edition_fields=_edition_fields(editions),
+        subtitle=subtitle,
     )
 
 
@@ -752,15 +807,30 @@ def verify_report_result(entry: DoiEntry, row: dict[str, Any], citation: Softwar
     return result
 
 
-def _identity_conflicts(match: PublicationMatch | None, author_problem: str | None, *, edition: bool) -> dict[str, str]:
+def _identity_conflicts(
+    match: PublicationMatch | None, author_problem: str | None, metadata: CslMetadata, citation: ParsedCitation | None, *, year_mismatch: bool
+) -> dict[str, str]:
     """Account for non-date evidence before considering any publication-date exception."""
     conflicts = {}
-    if match and (title_conflict := match.title_conflict) is not None:
+    if metadata.subtitle and citation and title_identity(citation.title) != title_identity(metadata.full_title):
+        conflicts["title"] = "verify the complete title and subtitle"
+    elif match and (title_conflict := match.title_conflict) is not None:
         conflicts["title"] = title_conflict
     if author_problem == _BYLINE_CONFLICT:
         conflicts["authors"] = author_problem
-    if edition or (match and match.edition):
+    if (
+        match
+        and match.unconfirmed_venue
+        and metadata.authors_complete
+        and match.byline is BylineMatch.COMPLETE
+        and not match.publication_matches
+        and author_problem is None
+    ):
+        conflicts["venue"] = "verify the venue or imprint against the publisher listing"
+    if match and match.edition:
         conflicts["edition"] = "verify the cited edition or version independently of its publication date"
+    elif year_mismatch and metadata.editions and citation and not citation.edition_claims:
+        conflicts["edition"] = "confirm the resolver edition alongside the disputed publication year"
     return conflicts
 
 
@@ -784,11 +854,11 @@ def _year_disagreement(
 def _compare_citation(entry: DoiEntry, metadata: CslMetadata, conflicts: dict[str, str]) -> ResolvedDoi:
     """Compare bibliographic claims independently of resolver transport and software pointers."""
     claims = entry.bibliographic_claims
-    citation = parse_citation(claims, title_hint=metadata.title)
-    resolved_title_score = title_score(metadata.title, claims)
+    citation = parse_citation(claims, title_hint=metadata.full_title)
+    resolved_title_score = title_score(metadata.full_title, claims)
     problems: list[str] = []
     fields: list[str] = []
-    years = CitationYears.parse(claims, citation, metadata.title, metadata.container)
+    years = CitationYears.parse(claims, citation, metadata.full_title, metadata.container)
     eligible_years = years.eligible
     match_message = "metadata matches local entry"
     year_mismatch = metadata.year is not None and bool(eligible_years) and eligible_years != (metadata.year,)
@@ -799,8 +869,8 @@ def _compare_citation(entry: DoiEntry, metadata: CslMetadata, conflicts: dict[st
     authors_covered = metadata.authors_complete and resolved_author_score == 1.0
     if match and authors_covered and match.byline is BylineMatch.CONFLICT:
         author_problem = _BYLINE_CONFLICT
-    conflicts.update(_identity_conflicts(match, author_problem, edition=metadata.has_edition))
-    if "year" in conflicts and not metadata.has_edition and match and authors_covered and len(eligible_years) == 1:
+    conflicts.update(_identity_conflicts(match, author_problem, metadata, citation, year_mismatch=year_mismatch))
+    if "year" in conflicts and match and authors_covered and len(eligible_years) == 1:
         automatic = (
             not entry.label_conflicts and match.title_problem is None and _later_online_release(metadata, eligible_years) and not years.has_unattributed_years
         )
@@ -847,7 +917,7 @@ def _reconcile_software(result: ResolvedDoi, citation: SoftwareCitation) -> Reso
         problems.append("linked DOI differs from canonical software DOI")
     if metadata.contradicts_doi(citation.doi):
         problems.append("resolved DOI differs from canonical software DOI")
-    if not citation.matches_title(metadata.title):
+    if not citation.matches_title(metadata.full_title):
         problems.append("canonical title does not match resolved identity")
     if not citation.matches_authors(metadata.author_families, metadata.given_names, complete=metadata.authors_complete):
         problems.append("canonical authors do not match resolved identity")

@@ -1,5 +1,6 @@
 """Conservative parsing of bounded readers; never execute or rewrite a ledger."""
 
+import json
 import re
 import shlex
 from pathlib import Path
@@ -8,6 +9,12 @@ from review_graph_handoffs import literal_command_words
 
 PACKET_COMPLETENESS_QUERY = ".excerpts[] | {path, complete}"
 PACKET_EXCERPTS_QUERY = ".excerpts[]"
+
+
+def excerpt_query(path: str) -> str:
+    """Quote the whole path as one jq string literal."""
+    return f"{PACKET_EXCERPTS_QUERY} | select(.path=={json.dumps(path)})"
+
 
 _RG_FLAGS = frozenset(
     {

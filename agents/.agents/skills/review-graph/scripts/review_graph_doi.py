@@ -21,6 +21,7 @@ from review_graph_citations import (
     DoiResult,
     ParsedBibliography,
     ResolvedDoi,
+    YearDisagreement,
     bibliography,
     require_fresh_doi_report,
     verify_report_result,
@@ -500,21 +501,29 @@ def _verify_primary(row: DoiResult, occurrence: dict[str, Any]) -> None:
     if not isinstance(row, ResolvedDoi):
         _reject("primary evidence requires a recorded resolver identity")
     primary = occurrence["primary_record"]
-    authorities = {"year": {"publisher", "journal-archive"}, "family-name": {"publisher", "author"}, "issuer-year": {"standards-body"}, "title": {"publisher"}}
+    authorities = {
+        "year": {"publisher", "journal-archive"},
+        "family-name": {"publisher", "author"},
+        "issuer-year": {"standards-body"},
+        "title": {"publisher"},
+        "venue": {"publisher"},
+    }
     require_schema_definition(primary["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
     if primary["authority"] not in authorities.get(occurrence["field"], set()):
         _reject("primary evidence requires an authority appropriate to the disputed field")
     date.fromisoformat(primary["retrieved_on"])
-    doi = bibliography.Doi
     reported = row.entry.doi
     # Retained primary records can contain the exact resolver spelling copied from the report.
     primary_name = reported.name if primary["doi"] == reported.value else primary["doi"]
-    if doi.parse(primary_name).identity != reported.identity or (
-        occurrence["field"] != "title" and bibliography.title_identity(primary["title"]) != bibliography.title_identity(row.metadata.title)
+    if bibliography.Doi.parse(primary_name).identity != reported.identity or (
+        occurrence["field"] != "title" and bibliography.title_identity(primary["title"]) != bibliography.title_identity(row.metadata.full_title)
     ):
         _reject("primary evidence identifies a different DOI or title")
     if not occurrence["reviewer"].strip() or not occurrence["reason"].strip():
         _reject("scholarly disagreement requires an explicit reviewer disposition")
+    if "venue" in primary or occurrence["field"] == "venue":
+        _verify_publisher_variant(row, occurrence)
+        return
     if occurrence["field"] != "year":
         _primary_excerpt(primary, row=row, field=occurrence["field"])
         _verify_primary_author(row, occurrence)
@@ -532,6 +541,43 @@ def _verify_primary(row: DoiResult, occurrence: dict[str, Any]) -> None:
         field=occurrence.get("resolver_field", "resolved_year"), value=occurrence["resolver_value"], printed=primary["publication_year"]
     ):
         _reject("publication-year disposition differs from the exact local/resolver disagreement")
+
+
+def _verify_publisher_variant(row: ResolvedDoi, occurrence: dict[str, Any]) -> None:
+    """Require one publisher listing for the precise disputed field and every contributor."""
+    primary, field = occurrence["primary_record"], occurrence["field"]
+    metadata = row.metadata
+    if primary["authority"] != "publisher" or not primary.get("excerpt") or "venue" not in primary or metadata.year is None:
+        _reject("publisher variant requires a listing, venue and publication year")
+    selected, year = occurrence["resolver_value"], primary["publication_year"]
+    online = None
+    if field == "year":
+        disagreement = YearDisagreement(local=year, preferred=metadata.year, dates=metadata.publication_dates)
+        supported = (
+            occurrence["disposition"] == "retain-local-publication-year"
+            and set(row.mismatched_fields) == {"year", "venue"}
+            and disagreement.explains(field=occurrence.get("resolver_field", "resolved_year"), value=selected, printed=year)
+        )
+        online = disagreement.expected_online_year
+    elif field == "venue":
+        supported = occurrence["disposition"] == "retain-local-venue" and selected == metadata.container and row.mismatched_fields == ("venue",)
+    elif field == "title":
+        before, after = (bibliography.title_identity(value).split() for value in (metadata.full_title, primary["title"]))
+        supported = (
+            occurrence["disposition"] == "retain-local-title"
+            and selected == metadata.full_title
+            and primary["venue"] == metadata.container
+            and row.status is AuditStatus.INSUFFICIENT_CONTEXT
+            and not row.mismatched_fields
+            and len(before) >= 5
+            and after[:-1] == before
+            and after[-1].isalpha()
+        )
+    else:
+        _reject("unexpected publisher variant")
+    if not supported or (field != "year" and ("resolver_field" in occurrence or {value for _, value in metadata.publication_dates} != {year})):
+        _reject("publisher disposition differs from the disputed venue, title or date")
+    _primary_excerpt(primary, row=row, field=field, online=online)
 
 
 def _deposited_typo(deposited: str, title: str) -> bool:
@@ -570,13 +616,13 @@ def _title_disposition(row: ResolvedDoi, occurrence: dict[str, Any], author: str
         and (local == given or (len(local) == 1 and given.startswith(local)))
         and (not row.metadata.given_names or bibliography.given_matches(given, row.metadata.given_names[0]))
         and occurrence["disposition"] == "retain-local-title"
-        and occurrence["resolver_value"] == row.metadata.title
+        and occurrence["resolver_value"] == row.metadata.full_title
         and row.status is AuditStatus.INSUFFICIENT_CONTEXT
         and not row.mismatched_fields
         and (row.author_score is None or (row.metadata.authors_complete and row.author_score == 1.0))
         and row.metadata.year == year
         and row.local_years == (year,)
-        and _deposited_typo(row.metadata.title, primary["title"])
+        and _deposited_typo(row.metadata.full_title, primary["title"])
     )
 
 
@@ -672,13 +718,15 @@ def _retained_primary(record: dict[str, Any]) -> str:
 
 def _primary_identity(primary: dict[str, Any], row: ResolvedDoi, field: str) -> bibliography.PublicationIdentity:
     """Bind the same contributor slots and title for every form of primary evidence."""
+    use_resolver = field == "year" or "venue" in primary
     return bibliography.PublicationIdentity(
         title=primary["title"],
-        authors=tuple(primary["authors"]),
+        authors=row.metadata.author_families if "venue" in primary else tuple(primary["authors"]),
         year=primary["publication_year"],
-        container=row.metadata.container,
-        given_names=row.metadata.given_names if field == "year" else (),
-        display_names=field != "year" or row.metadata.display_names,
+        container=primary.get("venue", row.metadata.container),
+        editions=row.metadata.editions,
+        given_names=row.metadata.given_names if use_resolver else (),
+        display_names=not use_resolver or row.metadata.display_names,
     )
 
 
@@ -745,7 +793,7 @@ def _primary_excerpt(primary: dict[str, Any], *, row: ResolvedDoi, field: str, o
     content = _retained_primary(primary)
     expected = row.entry.doi.identity
     metadata = primary.get("kind") == "publisher-metadata"
-    if metadata and (field != "year" or primary["authority"] != "publisher" or "excerpt" in primary or "edition_record" in primary):
+    if metadata and (field != "year" or primary["authority"] != "publisher" or "excerpt" in primary or "edition_record" in primary or identity.editions):
         _reject("publisher metadata supports only publisher year dispositions")
     try:
         document = bibliography.PrimaryDocument.parse(content)
@@ -756,12 +804,14 @@ def _primary_excerpt(primary: dict[str, Any], *, row: ResolvedDoi, field: str, o
     if listing is None:
         return
     excerpt = listing.text
+    if "venue" in primary and (not row.matches_publisher(identity) or not identity.primary_byline_matches(primary["authors"])):
+        _reject("publisher variant requires a matching citation, DOI and complete ordered authors")
     if not _primary_identity_anchor(row, primary, field, listing):
         missing = "DOI"
-    elif not _primary_publication_year(excerpt, primary, row.metadata.container, require_label=field == "issuer-year", online=online):
+    elif not _primary_publication_year(excerpt, primary, identity.container, require_label=field == "issuer-year", online=online):
         missing = "publication year"
     else:
-        missing = identity.primary_problem(excerpt, archive=primary.get("authority") == "journal-archive")
+        missing = identity.primary_problem(excerpt, archive=primary.get("authority") == "journal-archive", venue=primary.get("venue"))
         if missing is None:
             return
     _reject(f"primary excerpt does not support {missing} for {row.doi}")

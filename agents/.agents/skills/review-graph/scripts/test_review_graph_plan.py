@@ -1179,6 +1179,18 @@ def test_exact_review_reuse_is_typed_nonexecutable_evidence(
     assert all(evidence_id not in node.predecessors for node in plan.actual_worker_nodes)
 
 
+def test_reuse_preserves_independent_order_and_canonicalizes_audit_inputs() -> None:
+    paths = ("z.rs", "a.rs")
+    decisions = tuple(
+        replace(item, disposition="exact-evidence-reused", evidence_id=item.catalog_id, review_surface=paths)
+        if item.catalog_id in {"repo.independent", "rust.tests"}
+        else item
+        for item in _closed_rust_routing_decisions()
+    )
+    ledger = validate_routing_ledger(load_routing_catalog(ROUTING_CATALOG), decisions, consulted_routers=("review-graph", "rust-review-orchestrator"))
+    assert {item.mode: item.planned_paths for item in ledger.reused_review_identities} == {"audit": tuple(sorted(paths)), "independent-review": paths}
+
+
 def test_journal_replays_independent_exact_reuse_only_for_its_routed_target(rust_capture: dict[str, Any], tmp_path: Path) -> None:
     repository = Path(rust_capture["repository_root"])
     document = _exhaustive_rust_document(rust_capture)

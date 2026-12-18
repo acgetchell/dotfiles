@@ -15,6 +15,12 @@ artifacts against the consumer's expected behavior. Use the factory and public a
 loaders, private attributes, and direct construction of result objects are
 outside the [integration-test API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/notebooks-api.md#python-notebook-integration-test-api).
 
+In a graph dispatch, run the before capture and use the generated
+`artifact_read_command` with `notebook-inspect -- <owned-path.ipynb>` once per
+notebook. This calls the shared no-preview inspector on the captured bytes.
+Record the complete invocation and inspect source separately. Execution,
+cleanup and arbitrary tools cannot serve as reusable inventory reads.
+
 ## Runtime-Generated Notebook Fixtures
 
 A package can own cell inspection, kernel execution, or report generation even
