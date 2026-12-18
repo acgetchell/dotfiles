@@ -118,7 +118,11 @@ def _undo_creation(path: Path, created: os.stat_result) -> None:
         if not os.path.samestat(created, current):
             return
         if stat.S_ISDIR(current.st_mode):
-            path.rmdir()
+            try:
+                path.rmdir()
+            except OSError as error:
+                if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                    raise
         elif current.st_size == 0 and current.st_nlink == 1 and current.st_ctime_ns == created.st_ctime_ns and current.st_mtime_ns == created.st_mtime_ns:
             path.unlink()
 

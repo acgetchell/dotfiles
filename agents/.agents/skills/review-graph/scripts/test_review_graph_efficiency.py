@@ -634,6 +634,19 @@ def test_worker_cannot_claim_an_existing_plan_input_or_report(tmp_path: Path, de
     assert report.read_bytes() == b"retained evidence"
 
 
+def test_relative_retained_path_protects_the_checkout_from_an_external_coordinator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    monkeypatch.chdir(tmp_path)
+    request = _preflight_request(root)
+    request["plan"]["retained_review_paths"] = ["build/observations.json"]
+    unit = request["plan"]["coalesced_validation_units"][0]
+    artifact = ValidationArtifact(str(root / "build/observations.json"), "report", "ignored", "repository-rule", status_rule=".gitignore:24:build/")
+    unit["allowed_artifacts"] = [asdict(artifact)]
+    result = runtime.preflight_validation(request)
+    assert result["status"] == "blocked"
+    assert any("retained review evidence" in error for error in result["units"][0]["configuration_errors"])
+
+
 def test_preflight_rejects_an_unresolved_external_output(tmp_path: Path) -> None:
     repo, proof = tmp_path / "repository", tmp_path / "proof"
     repo.mkdir()

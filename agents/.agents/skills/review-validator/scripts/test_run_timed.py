@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import run_timed
+from confine_writes import prepare_outputs
 
 if TYPE_CHECKING:
     from typing import TextIO
@@ -398,3 +400,19 @@ def test_failed_confinement_preserves_unstarted_workspace(tmp_path: Path, fault:
         with (tmp_path / "retry").open("x", encoding="utf-8") as stream:
             assert run_timed.execute(valid, stream) == 0
         assert (tmp_path / "build/started").is_file()
+
+
+def test_setup_failure_preserves_new_output_and_original_diagnostic(tmp_path: Path) -> None:
+    directory = tmp_path.resolve() / "new"
+    output = directory / "result"
+
+    def fail_setup() -> None:
+        with ExitStack() as rollback, ExitStack() as placeholders:
+            prepare_outputs({str(directory): "directory"}, rollback, placeholders)
+            output.write_bytes(b"concurrent output")
+            msg = "setup denied"
+            raise PermissionError(msg)
+
+    with pytest.raises(PermissionError, match="setup denied"):
+        fail_setup()
+    assert output.read_bytes() == b"concurrent output"

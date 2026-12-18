@@ -263,14 +263,16 @@ def test_recheck_schema_rejects_relative_report_paths(path: str) -> None:
         _validate_recheck_path(path)
 
 
-@pytest.mark.parametrize("defect", ["absent", "wrong-bytes", "missing-bytes", "invalid-base64", "stale-capture"])
+@pytest.mark.parametrize("defect", ["invalid-scope", "absent", "wrong-bytes", "missing-bytes", "invalid-base64", "stale-capture"])
 def test_cff_binding_rejects_missing_or_unproven_captured_bytes(tmp_path: Path, defect: str) -> None:
     _original, verified, _resolution = _fixture(tmp_path)
     capture = _source_capture(tmp_path)
     path = Path(verified["artifacts"][0]["path"])
     rows = _report_fixture_rows(path)
-    if defect == "absent":
+    if defect == "invalid-scope":
         capture["repository_path_fingerprints"] = {}
+    elif defect == "absent":
+        capture["repository_path_fingerprints"]["CITATION.cff"] = "absent"
     elif defect == "stale-capture":
         capture["scope_fingerprint"] = "d" * 64
     elif defect == "missing-bytes":
@@ -281,7 +283,8 @@ def test_cff_binding_rejects_missing_or_unproven_captured_bytes(tmp_path: Path, 
     if defect != "stale-capture":
         verified["observed_source_state"] = [capture[key] for key in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")]
     verified["artifacts"] = [_save_report(path, rows)]
-    with pytest.raises(ValueError, match="source snapshot scope" if defect == "absent" else "software DOI reconciliation"):
+    expected = {"invalid-scope": "source snapshot scope", "absent": "CFF bytes do not match the captured source"}
+    with pytest.raises(ValueError, match=expected.get(defect, "software DOI reconciliation")):
         _accept_report(verified, capture)
 
 
@@ -424,7 +427,11 @@ def test_resolution_rejects_invalid_execution_provenance(tmp_path: Path, defect:
     elif defect == "non-doi-command":
         original["executions"][0]["command"] = "false"
     elif defect == "other-markdown":
-        next(iter(verified["doi_plans"].values()))["request"]["markdown"] = str(tmp_path / "OTHER.md")
+        plan = next(iter(verified["doi_plans"].values()))
+        plan["request"]["markdown"] = str(tmp_path / "OTHER.md")
+        key = DoiPlan.from_document(plan).operation_id
+        verified["doi_plans"] = {key: plan}
+        verified["executions"][0]["command"] = key
     elif defect == "no-cff":
         verified["executions"][0]["command"] = original["executions"][0]["command"]
     elif defect == "missing-command":
@@ -439,7 +446,8 @@ def test_resolution_rejects_invalid_execution_provenance(tmp_path: Path, defect:
         original["executions"][0]["command"] = "false && " + original["executions"][0]["command"]
     else:
         original["executions"][0]["exit_code"] = 2
-    with pytest.raises(ValueError, match="software DOI reconciliation"):
+    expected = "canonical check must use the original Markdown" if defect == "other-markdown" else "software DOI reconciliation"
+    with pytest.raises(ValueError, match=expected):
         validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
 
 

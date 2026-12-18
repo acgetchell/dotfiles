@@ -721,7 +721,7 @@ def test_second_incomplete_provenance_attempt_exhausts_the_single_correction(tmp
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
     payload = _compact_audit_payload(entry)
     required = payload["nearby_contract_owners"]
-    payload["nearby_contract_owners"] = []
+    assert len(required) >= 2
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     for paths in ([], required[:-1]):
         payload["nearby_contract_owners"] = paths

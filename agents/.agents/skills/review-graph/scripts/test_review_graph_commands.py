@@ -99,11 +99,11 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
     execution = payload["executions"][0]
     payload["executions"] = [{**execution, "command": command} for command in entry["dispatch"]["validation_unit"]["commands"]]
     _publish(entry, payload)
-    lifecycle, dispatch_path, capture = _compile_cli_paths(tmp_path, document, dispatches)
-    workspace = tmp_path / "workspace.json"
-    workspace.write_text(json.dumps(runtime.capture_workspace_snapshot(entry["dispatch"])))
-    observations = _fixture_observations(entry, document["capture"], {phase: json.loads(workspace.read_bytes()) for phase in ("before", "after")})
-    saved_paths = (lifecycle, dispatch_path, capture, workspace, Path(entry["worker_payload_path"]), Path(entry["worker_input_path"]))
+    lifecycle, dispatch_path, _capture = _compile_cli_paths(tmp_path, document, dispatches)
+    workspace = runtime.capture_workspace_snapshot(entry["dispatch"])
+    observations = _fixture_observations(entry, document["capture"], {"before": workspace, "after": workspace})
+    observed = [Path(phase[key]) for phase in observations.values() for key in ("capture_path", "workspace_path")]
+    saved_paths = (lifecycle, dispatch_path, *observed, Path(entry["worker_payload_path"]), Path(entry["worker_input_path"]))
     saved = {path: path.read_bytes() for path in saved_paths}
     journal = tmp_path / "execution.jsonl"
     output = tmp_path / "compiled.json"

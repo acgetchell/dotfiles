@@ -231,7 +231,7 @@ def test_large_audit_captures_persist_before_compact_receipts(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("option", ["separate", "equals"])
-def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_path: Path, option: str) -> None:
+def test_validator_snapshots_full_json_and_audit_rebinds_legacy_output(tmp_path: Path, option: str) -> None:
 
     git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     old = tmp_path / "old.capture.json"
@@ -265,7 +265,11 @@ def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_
     assert old.read_bytes() == original
     audit = next(entry["dispatch"] for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "audit")
     observation = audit["audit_observations"]["before"]
-    subprocess.run(shlex.split(observation["capture_command"]), check=True, capture_output=True)  # noqa: S603 - generated audit capture with rebound output.
+    audit_args = shlex.split(observation["capture_command"])
+    assert str(old) not in observation["capture_command"]
+    assert audit_args.count(observation["capture_path"]) == 1
+    subprocess.run(audit_args, check=True, capture_output=True)  # noqa: S603 - generated audit capture with rebound output.
+    assert old.read_bytes() == original
     bound = bind_runtime_reads(audit, {"commands_executed": [observation["capture_command"]]})
     assert bound.commands == (observation["capture_command"],)
     assert dict(bound.inputs)[observation["capture_path"]] == runtime.digest_bytes(Path(observation["capture_path"]).read_bytes())

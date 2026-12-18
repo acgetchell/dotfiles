@@ -379,7 +379,7 @@ def plan_validation_outputs(
 ) -> ValidationOutputs:
     """Resolve grants once and bind each report to one writer across all validation units."""
     reports: dict[str, Path] = {}
-    paths = {Path(name) for name in retained}
+    paths = {repository_root / name for name in retained}
     for unit in units.values():
         if plan := unit.doi_plan:
             paths.update(plan.request.inputs.paths)
