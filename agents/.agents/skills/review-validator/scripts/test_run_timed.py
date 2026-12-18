@@ -402,6 +402,7 @@ def test_failed_confinement_preserves_unstarted_workspace(tmp_path: Path, fault:
         assert (tmp_path / "build/started").is_file()
 
 
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Graph write isolation runs on Linux and macOS")
 def test_setup_failure_preserves_new_output_and_original_diagnostic(tmp_path: Path) -> None:
     directory = tmp_path.resolve() / "new"
     output = directory / "result"

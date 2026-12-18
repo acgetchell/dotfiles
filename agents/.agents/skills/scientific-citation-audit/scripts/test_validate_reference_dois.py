@@ -6,6 +6,7 @@ import json
 import sys
 from dataclasses import replace
 from hashlib import sha256
+from html import unescape
 from http.client import IncompleteRead
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -378,6 +379,22 @@ def test_metadata_cannot_turn_nontext_titles_into_identity(title: object) -> Non
         MODULE.CslMetadata.parse(raw)
 
 
+@pytest.mark.parametrize("printed", ["x<y>z", "x z"])
+@pytest.mark.parametrize("online", [False, True])
+def test_missing_operand_cannot_confirm_a_compact_resolver_title(printed: str, *, online: bool) -> None:
+    # Markdown treats <y> as a tag. Neither spelling displays the operand.
+    raw = metadata("Bounds for x<y>z", family="Lee", year=2002)
+    raw["author"] = [{"family": "Lee"}]
+    if online:
+        raw.update({key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS})
+    (entry,) = MODULE.extract_entries(f"Lee. Bounds for {printed}. Fixture Journal 1 (2002). DOI: https://doi.org/10.1234/math")
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert result.resolved_title == "Bounds for x<y>z"
+    assert result.status == ("MISMATCH" if online else "INSUFFICIENT_CONTEXT")
+    assert result.mismatched_fields == (("year",) if online else ())
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
+
+
 def test_compact_subscript_matches_without_joining_unrelated_words() -> None:
     title = "<i>L</i>\n  <sub>\n    <i>p</i>\n  </sub> Centroidal Voronoi Tessellation and its applications"
     entry = MODULE.DoiEntry(
@@ -388,6 +405,8 @@ def test_compact_subscript_matches_without_joining_unrelated_words() -> None:
     assert result.status == "OK"
     assert result.author_score == 1.0
     assert MODULE.plain_text("Large<sub>p</sub> <i>two</i><i>words</i>") == "Large p two words"
+    assert MODULE.plain_text("<i>Bounds</i> for x<y>z") == "Bounds for x<y>z"
+    assert MODULE.plain_text("<i>Bounds</i><br/>for x<i>z") == "Bounds for x<i>z"
 
 
 @pytest.mark.parametrize(
@@ -1184,7 +1203,19 @@ def test_scholarly_year_comparison_distinguishes_absence_from_conflict(local_yea
         assert "manual verification" in result.message
 
 
-@pytest.mark.parametrize("incomplete_author", [{"given": "A."}, {}, {"family": "", "literal": ""}, {"family": "---"}, None, "Unknown"])
+@pytest.mark.parametrize(
+    "incomplete_author",
+    [
+        {"given": "A."},
+        {},
+        {"family": "", "literal": ""},
+        {"family": "---"},
+        {"family": "Lee", "given": ["Ada"]},
+        {"family": "Lee", "given": 5},
+        None,
+        "Unknown",
+    ],
+)
 def test_one_incomplete_resolver_author_prevents_scholarly_success(incomplete_author: object) -> None:
     raw = metadata("Robust predicates")
     raw["author"] = [{"family": "Shewchuk"}, incomplete_author]
@@ -1294,6 +1325,8 @@ def test_marginal_title_score_has_one_live_and_replay_policy() -> None:
     assert MODULE.verify_report_result(entry, row, None).to_json_object() == row
     with pytest.raises(ValueError, match="contradictory"):
         MODULE.verify_report_result(entry, {**row, "min_title_score": 0.9}, None)
+    with pytest.raises(ValueError, match="canonical_software"):
+        MODULE.verify_report_result(entry, {**row, "canonical_software": []}, None)
 
 
 def test_report_occurrences_own_their_source_metadata(tmp_path: Path) -> None:
@@ -2620,6 +2653,8 @@ def test_one_deposited_author_cannot_consume_two_contributors(field: str, printe
         ("Bounds for [x+y]*z", "Bounds for x+y*z"),
         ("Bounds for x^2", "Bounds for x%2"),
         ("For x < y > z", "For x < y > z"),
+        ("Bounds for x&lt;y&gt;z", "Bounds for x<y>z"),
+        ("Bounds for x>y<z", "Bounds for x<y>z"),
         ("Performance at 95% confidence", "Performance at 95 confidence"),
         ("Bounds for x^2", "Bounds for x^2"),
     ],
@@ -2633,8 +2668,9 @@ def test_math_identity_is_preserved_in_live_and_replayed_titles(local: str, reso
         raw.update({key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS})
     (entry,) = MODULE.extract_entries(f"Lee. {quote}{local}.{quote} Fixture Journal 1 (2002). DOI: https://doi.org/{doi}")
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
-    assert result.status == ("OK" if local == resolved else "MISMATCH")
-    if local != resolved:
+    same_title = unescape(local) == resolved
+    assert result.status == ("OK" if same_title else "MISMATCH")
+    if not same_title:
         assert "title" in result.mismatched_fields
     replay = MODULE.verify_report_result(entry, result.to_json_object(), None)
     assert replay.to_json_object() == result.to_json_object()

@@ -239,11 +239,12 @@ class CslMetadata:
         raw_authors = raw.get("author")
         authors = author_families(raw_authors)
         authors_complete = isinstance(raw_authors, list) and bool(authors) and len(authors) == len(raw_authors)
+        given = tuple(plain_text(author.get("given")) for author in raw["author"]) if authors_complete else ()
         return cls(
             title=title,
             container=container,
             author_families=authors,
-            given_names=tuple(plain_text(author.get("given")) for author in raw["author"]) if authors_complete else (),
+            given_names=given if any(given) else (),
             authors_complete=authors_complete,
             reported_doi=_reported_doi(raw),
             has_edition=bool({"edition", "edition-number", "version"} & raw.keys()),
@@ -468,7 +469,11 @@ def plain_text(value: object) -> str:
     # Preserve compact mathematical symbols even when the deposited XML
     # puts italic elements on separate lines. Never collapse adjacent words.
     text = re.sub(r"(?<!\w)(?:<i>)?([A-Za-z])(?:</i>)?\s*<sub>\s*(?:<i>)?([A-Za-z0-9])(?:</i>)?\s*</sub>(?!\w)", r"\1\2", value, flags=re.IGNORECASE)
-    text = re.sub(r"</?[A-Za-z][\w:.-]*(?:\s+[^<>]*)?/?>", " ", text)
+    # A comparison such as x<y>z has no following closing tag.
+    text = replace_html_breaks(text)
+    if "</" in text:
+        ends = {tag[1]: tag.start() for tag in re.finditer(r"</([A-Za-z][\w:.-]*)>", text)}
+        text = re.sub(r"</?([A-Za-z][\w:.-]*)(?:\s+[^<>]*)?>", lambda tag: " " if tag.start() <= ends.get(tag[1], -1) else tag[0], text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -498,7 +503,7 @@ def author_families(value: object) -> tuple[str, ...]:
         return ()
     families: list[str] = []
     for item in value:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not isinstance(item.get("given", ""), str):
             continue
         family = item.get("family") or item.get("literal") or item.get("name")
         normalized = plain_text(family) if isinstance(family, str) else ""
@@ -779,7 +784,11 @@ def verify_report_result(entry: DoiEntry, row: dict[str, Any], citation: Softwar
     reported = {key: value for key, value in row.items() if key not in {"source", "local_claims"}}
     reported["doi"] = expected["doi"]
     if "canonical_software" in reported:
-        reported["canonical_software"] = {key: value for key, value in reported["canonical_software"].items() if key != "content_base64"}
+        canonical = reported["canonical_software"]
+        if not isinstance(canonical, dict):
+            msg = "canonical_software must be a JSON object"
+            raise ValueError(msg)
+        reported["canonical_software"] = {key: value for key, value in canonical.items() if key != "content_base64"}
     if json.dumps(expected, sort_keys=True, allow_nan=False) != json.dumps(reported, sort_keys=True, allow_nan=False):
         if result.canonical_software is not None and result.status is AuditStatus.MISMATCH:
             raise ValueError(result.message)
