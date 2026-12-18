@@ -2830,7 +2830,8 @@ def _coverage_layout(unit: ValidationUnit, repository_root: Path, paths: tuple[s
     directories = {raw: (_workspace_path(raw, repository_root), status) for raw, status in _coverage_directories(unit).items()}
     if not directories:
         return directories, set()
-    outputs = {(repository_root / path).parent.resolve() / Path(path).name for path in paths}
+    destinations = (_unit_output(unit, repository_root, path) for path in paths)
+    outputs = {path.parent.resolve() / path.name for path in destinations}
     for directory, _status in directories.values():
         if directory == repository_root or any(directory.is_relative_to(output) for output in outputs):
             msg = f"coverage products require a dedicated output directory without a whole-directory declaration: {directory}"
@@ -5283,8 +5284,7 @@ class _ContinuationPaths(NamedTuple):
 
 def _dispatch_evidence_paths(plan: GraphPlan, entries: Mapping[str, dict[str, Any]]) -> set[str]:
     """Reserve each node's files, including evidence created after initial materialization."""
-    retained = set(plan.retained_review_paths)
-    retained.update(ref.path for ref in plan.delivery_history)
+    retained = {ref.path for ref in plan.delivery_history}
     if control := plan.review_lifecycle.run_control:
         retained.add(str(Path(control.identity.path).parent))
     attempts = {unit.node_id: len(unit.execution_ids) for unit in plan.coalesced_validation_units}
@@ -5307,6 +5307,19 @@ def _dispatch_evidence_paths(plan: GraphPlan, entries: Mapping[str, dict[str, An
     return retained
 
 
+class _ContinuationOutputs(NamedTuple):
+    """Keep the caller's result distinct from files published by the child."""
+
+    files: tuple[Path, ...] = ()
+    result: Path | None = None
+
+    def reserve(self, retained: set[str], root: Path) -> None:
+        retained.update(map(str, self.files))
+        if self.result is not None:
+            ReviewInputs(root / path for path in retained).require_distinct(self.result)
+            retained.add(str(self.result.absolute()))
+
+
 class _InterleavedInputs(NamedTuple):
     """Rebind guidance and recheck live source against the same repair capture."""
 
@@ -5318,7 +5331,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     document: dict[str, Any],
     *,
     preserved_entries: dict[str, dict[str, Any]] | None = None,
-    publication_paths: Iterable[Path] = (),
+    publication: _ContinuationOutputs | None = None,
     operation_output_path: Path | None = None,
     interleaved: _InterleavedInputs | None = None,
 ) -> dict[str, Any]:
@@ -5747,7 +5760,9 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     # Finish allocating every proof destination before authorizing any validator writes.
     retained = _dispatch_evidence_paths(plan, {entry["node_id"]: entry for entry in dispatches})
     retained.update(map(str, pending_writes))
-    retained.update(map(str, publication_paths))
+    if publication is not None:
+        publication.reserve(retained, Path(repository_root))
+    retained.update(plan.retained_review_paths)
     if operation_output_path is not None:
         result = operation_output_path.absolute()
         retained.update((str(result), str(result.with_suffix(".launch.json"))))
@@ -6950,7 +6965,7 @@ def verify_post_handoff(document: dict[str, Any], *, operation_output_path: Path
         if output.is_relative_to(repository) or output.is_relative_to(Path(parent.identity.path).parent) or output in {journal, lock}:
             msg = "verification operation-result must be outside the reviewed repository, run control store, and journal paths"
             raise ValueError(msg)
-        _continuation_entries(_graph_plan(document["plan"]), _state(document, "source_state"), Path(document["dispatches_path"]), output)
+        _continuation_entries(_graph_plan(document["plan"]), _state(document, "source_state"), Path(document["dispatches_path"]), journal, output)
     if journal.is_relative_to(repository) or lock.resolve() != lock:
         msg = "post-handoff verification requires an external journal with a regular lock path"
         raise ValueError(msg)
@@ -8045,7 +8060,7 @@ def _resume_metadata(
         raise ValueError(msg)
     plan = _graph_plan(document["plan"])
     state = _state(document, "source_state")
-    entries = _continuation_entries(plan, state, Path(document["dispatches_path"]), operation_output_path)
+    entries = _continuation_entries(plan, state, Path(document["dispatches_path"]), Path(document["journal_path"]), operation_output_path)
     events, lifecycle, head = _journal_snapshot(
         Path(document["journal_path"]),
         plan,
@@ -8104,7 +8119,7 @@ def _resume_metadata(
             "sources": _continuation_synthesis_sources(entries),
         },
         preserved_entries=preserved,
-        publication_paths=(*paths.reserved, root / "validation-log-history"),
+        publication=_ContinuationOutputs((*paths.reserved, root / "validation-log-history"), operation_output_path),
     )
     _write_bytes_atomically_once(Path(history_ref.path), history, mode=0o444)
     log_archives = _archive_metadata_validation_logs(by_node, decisions, root, Path(transition.after.repository_root), retained_logs)
@@ -8305,10 +8320,13 @@ def _updated_review_control_policy(document: dict[str, Any], policy: ReviewLifec
     return replace(policy, stop_reason=reason)
 
 
-def _continuation_entries(plan: GraphPlan, source_state: tuple[str, str, str], dispatches: Path, output: Path | None) -> dict[str, dict[str, Any]]:
+def _continuation_entries(
+    plan: GraphPlan, source_state: tuple[str, str, str], dispatches: Path, journal: Path, output: Path | None
+) -> dict[str, dict[str, Any]]:
     """Reserve a CLI result against the original grants before a continuation or replay."""
     entries = _dispatches_by_node(read_json_object(dispatches), plan=plan, source_state=source_state)
     if output is not None:
+        ReviewInputs((dispatches, journal, journal_lock_path(journal), _journal_stop_path(journal))).require_distinct(output)
         _reserve_publication_paths(plan, entries, (output,))
     return entries
 
@@ -9030,8 +9048,9 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
         verify_live_source(new_capture)
     continuation = _ContinuationPaths.at(artifact_store)
     publications = {*continuation.reserved, artifact_store / "repair-transition.json"}
-    if operation_output_path is not None:
-        publications.add(operation_output_path)
+    if "journal_path" in document:
+        journal = Path(document["journal_path"])
+        publications.update((journal, journal_lock_path(journal), _journal_stop_path(journal), Path(document["dispatches_path"])))
     if metadata is not None:
         # The two stages publish in sequence. Reject a conflicting grant before either one writes.
         staged = artifact_store / "external-metadata"
@@ -9047,7 +9066,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
             "source_state": list(new_state),
             "state_verification_command": state_command,
         },
-        publication_paths=publications,
+        publication=_ContinuationOutputs(tuple(publications), operation_output_path),
         interleaved=_InterleavedInputs(new_capture, tuple(guidance)) if interleaved is not None else None,
     )
     if repair_history:
@@ -10445,7 +10464,7 @@ def _reconcile_validation_locked(document: dict[str, Any], args: argparse.Namesp
         msg = "validation reconciliation current capture differs from plan-bound source state"
         raise ValueError(msg)
     events, state, head = read_execution_journal(args.journal, plan=plan, source_state=source_state)
-    entries = _continuation_entries(plan, source_state, args.dispatches, getattr(args, "output", None))
+    entries = _continuation_entries(plan, source_state, args.dispatches, args.journal, getattr(args, "output", None))
     journal_evidence = _accepted_journal_sources(plan, source_state, events, entries, include_blocked=True)
     sources, records = journal_evidence.sources, journal_evidence.records
     if blockers := _metadata_evidence_blockers(document, records, scheduling_plan=plan):
@@ -10463,6 +10482,7 @@ def _reconcile_validation_locked(document: dict[str, Any], args: argparse.Namesp
         raise ValueError(msg)
     sample = first_entry["dispatch"]
     retained = _dispatch_evidence_paths(plan, entries)
+    retained.update(plan.retained_review_paths)
     retained.update(str(path.resolve()) for path in (args.journal, args.current_capture, args.dispatches, getattr(args, "output", None)) if path is not None)
     expanded = _expanded_validation_plan(
         document,
@@ -10611,7 +10631,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
             "sources": _continuation_synthesis_sources(entries),
         },
         preserved_entries=retained,
-        publication_paths=(*paths.reserved, continuation_path, store / "ready"),
+        publication=_ContinuationOutputs((*paths.reserved, continuation_path, store / "ready"), getattr(args, "output", None)),
     )
     lifecycle = {"plan": json.loads(canonical_json(asdict(expanded))), "source_state": list(source_state)}
     if "external_metadata_transitions" in document:
@@ -10781,7 +10801,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     reason = _required_text(document, "reason")
     request_identity = digest_json(document)
     marker = _audit_replacement_marker(plan)
-    entries = _continuation_entries(plan, source_state, args.dispatches, getattr(args, "output", None))
+    entries = _continuation_entries(plan, source_state, args.dispatches, args.journal, getattr(args, "output", None))
     if marker.exists() or marker.is_symlink():
         prior = read_control_document(marker)
         if prior["request_identity"] != request_identity:
@@ -11411,7 +11431,7 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
         msg = "validation recovery requires unchanged source state" + _reservation_hint(marker)
         raise ValueError(msg)
     events, state, head = read_execution_journal(args.journal, plan=plan, source_state=source_state)
-    entries = _continuation_entries(plan, source_state, args.dispatches, getattr(args, "output", None))
+    entries = _continuation_entries(plan, source_state, args.dispatches, args.journal, getattr(args, "output", None))
     unit = next((item for item in plan.coalesced_validation_units if item.node_id == node_id), None)
     expected_status = "accepted" if checks_started else "blocked"
     if unit is None or state.get(node_id) != expected_status or not unit.execution_ids or unit.planning_blocker is not None:

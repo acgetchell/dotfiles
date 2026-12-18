@@ -418,6 +418,25 @@ def test_coverage_products_create_the_ignored_directory_in_a_clean_checkout(tmp_
     assert _validation_workspace_audit({**dispatch, "workspace_before": before, "workspace_after": after}, unit)["changed_paths"] == sorted(products)
 
 
+def test_coverage_inventory_excludes_only_declared_isolated_effects(tmp_path: Path) -> None:
+    dispatch, products, _repo = _cache_dispatch(tmp_path, "cov", "outside-repository")
+    unit = _validation_unit(dispatch["validation_unit"])
+    report = replace(unit.allowed_artifacts[0], path=str(products / "result.xml"), kind="coverage-product")
+    unit = replace(
+        unit, requires_isolation=True, working_directories=(str(products.parent),), allowed_artifacts=(report,), expected_workspace_effects=("cov/summary.txt",)
+    )
+    dispatch["validation_unit"] = json.loads(json.dumps(asdict(unit)))
+    dispatch["workspace_before"] = capture_workspace_snapshot(dispatch)["records"]
+    Path(report.path).write_bytes(b"<coverage/>")
+    (products / "summary.txt").write_text("complete")
+    dispatch["workspace_after"] = capture_workspace_snapshot(dispatch)["records"]
+    assert _validation_workspace_audit(dispatch, unit)["changed_paths"] == sorted([report.path, "cov/summary.txt"])
+    (products / "extra.txt").write_text("unexpected")
+    dispatch["workspace_after"] = capture_workspace_snapshot(dispatch)["records"]
+    with pytest.raises(ValueError, match="unexpected workspace changes"):
+        _validation_workspace_audit(dispatch, unit)
+
+
 def test_external_coverage_directory_alias_stays_bound_to_its_target(tmp_path: Path) -> None:
     dispatch, products, _repo = _cache_dispatch(tmp_path, "products", "outside-repository")
     alias = tmp_path / "output-alias"

@@ -451,6 +451,24 @@ def test_synthesis_cannot_use_generic_payload_or_ready_with_remaining_findings(t
         compile_review({"dispatch": dispatch, "payload": {**payload, "readiness_verdict": "ready"}})
 
 
+def test_resume_reserves_parent_and_child_evidence_before_writing(tmp_path: Path) -> None:
+    _, _, request, audit, _ = _staging_fixture(tmp_path)
+    journal = tmp_path / "unstarted.jsonl"
+    request["journal_path"] = str(journal)
+    store = Path(request["artifact_store"])
+    dispatches = Path(request["dispatches_path"])
+    original = dispatches.read_bytes()
+    for path in (journal, dispatches, store / "execution.jsonl", store / "capture.json", store / Path(audit["worker_input_path"]).name):
+        with pytest.raises(ValueError, match="retained review evidence"):
+            resume_after_external_metadata(request, operation_output_path=path)
+        assert dispatches.read_bytes() == original
+        assert not journal.exists()
+        assert not store.exists()
+    result = resume_after_external_metadata(request, operation_output_path=tmp_path / "result.json")
+    assert result["status"] == "resumed"
+    assert not journal.exists()
+
+
 @pytest.mark.parametrize("transition", [{}, {"before": {}}, {"before": None, "after": {}}])
 def test_malformed_metadata_transition_is_a_cli_error_without_publication(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], transition: dict[str, Any]
