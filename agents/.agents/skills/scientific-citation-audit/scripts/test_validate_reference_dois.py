@@ -2652,6 +2652,8 @@ def test_live_and_replayed_identity_precedes_date_policy(byline: str, venue: str
     [
         ("", {"edition-number": "1"}, None),
         ("Second edition.", {"edition": 2}, None),
+        ("Second edition.", {"edition": "Second edition"}, None),
+        ("Third edition.", {"edition": "Second edition"}, "edition"),
         ("2nd ed.", {"edition-number": "2"}, None),
         ("Third edition.", {"edition": "2"}, "edition"),
         ("2nd ed. 3rd ed.", {"edition": "2"}, "edition"),
@@ -2669,6 +2671,17 @@ def test_edition_claims_survive_replay(qualifier: str, resolver: dict[str, Any],
     row = result.to_json_object()
     assert row["resolved_editions"] == resolver
     assert MODULE.verify_report_result(entry, row, None) == result
+
+
+@pytest.mark.parametrize("qualifier", ["", "Version 2.1."])
+def test_duplicate_subtitle_and_url_version_survive_replay(qualifier: str) -> None:
+    raw = {**metadata("Suite: Robust predicates"), "subtitle": "Robust Predicates"}
+    text = f'Shewchuk. "Suite: Robust predicates." {qualifier} (1997). DOI: 10.1234/work. https://example.org/v2.1/article'
+    (entry,) = MODULE.extract_entries(text)
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert result.mismatched_fields == (("edition",) if qualifier else ())
+    assert result.status == ("MISMATCH" if qualifier else "OK")
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
 
 
 def test_fenced_software_occurrences_keep_each_claim_and_capture(tmp_path: Path) -> None:

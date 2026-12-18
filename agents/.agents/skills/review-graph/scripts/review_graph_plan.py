@@ -1549,18 +1549,20 @@ def validate_routing_ledger(  # noqa: C901
         )
     )
     exact_reused_review_evidence = tuple((item.requirement_id, item.evidence_id or "") for item in reused_decisions)
-    reused_review_identities = tuple(
-        ReusedReviewEvidencePlan(
-            requirement_id=item.requirement_id,
-            evidence_id=item.evidence_id or "",
-            skill_id=item.skill_id,
-            skill_path=item.skill_path,
-            mode="independent-review" if active_entries[item.catalog_id].target_kind == "independent" else "audit",
-            static_references=tuple(sorted(item.static_references)),
-            planned_paths=tuple(sorted(item.review_surface)),
+    reused_review_identities = []
+    for item in reused_decisions:
+        independent = active_entries[item.catalog_id].target_kind == "independent"
+        reused_review_identities.append(
+            ReusedReviewEvidencePlan(
+                requirement_id=item.requirement_id,
+                evidence_id=item.evidence_id or "",
+                skill_id=item.skill_id,
+                skill_path=item.skill_path,
+                mode="independent-review" if independent else "audit",
+                static_references=item.static_references if independent else tuple(sorted(item.static_references)),
+                planned_paths=item.review_surface if independent else tuple(sorted(item.review_surface)),
+            )
         )
-        for item in reused_decisions
-    )
     all_review_requirement_ids = (*selected_requirement_ids, *(item.requirement_id for item in reused_decisions))
     if len(all_review_requirement_ids) != len(set(all_review_requirement_ids)):
         blockers.append("selected and exactly reused review requirements must have unique IDs")
@@ -1571,7 +1573,7 @@ def validate_routing_ledger(  # noqa: C901
         blockers=tuple(blockers),
         selected_requirement_ids=selected_requirement_ids,
         exact_reused_review_evidence=exact_reused_review_evidence,
-        reused_review_identities=reused_review_identities,
+        reused_review_identities=tuple(reused_review_identities),
         user_excluded_catalog_ids=user_excluded,
         completion_blocking_catalog_ids=blocking_catalog_ids,
         consulted_routers=consulted,

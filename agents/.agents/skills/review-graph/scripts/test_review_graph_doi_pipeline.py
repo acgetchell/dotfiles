@@ -547,6 +547,31 @@ def _public_doi_job(tmp_path: Path, *, nested: bool = False, native_capture: boo
     return lifecycle, args, entry
 
 
+def test_followup_rechecks_same_bibliography_with_fresh_inputs_and_report(tmp_path: Path) -> None:
+    lifecycle, _, _ = _public_doi_job(tmp_path)
+    previous = runtime._graph_plan(lifecycle["plan"])
+    (unit,) = previous.coalesced_validation_units
+    assert unit.doi_plan is not None
+    original = unit.doi_plan.request
+    bibliography = Path(original.markdown)
+    root = bibliography.parent
+    bibliography.write_bytes(b"\n" + bibliography.read_bytes().replace(b"2002", b"2003"))
+    other = root / "tool.py"
+    other.write_bytes(bibliography.read_bytes())
+    for path in (bibliography, other):
+        plan = plan_doi_check(DoiInputs(str(path), None), store=tmp_path / "new", node_id="validation", requirement_id=unit.requirement_ids[0])
+        assert plan.occurrences == (("10.1234/test", 2),)
+        updated = replace(
+            unit, doi_plan=plan, isolation_root=str(tmp_path / "new"), allowed_artifacts=(replace(unit.allowed_artifacts[0], path=plan.request.report),)
+        )
+        current = replace(previous, coalesced_validation_units=(updated,))
+        if path == bibliography:
+            runtime._require_followup_gates(previous, current, str(root))
+        else:
+            with pytest.raises(ValueError, match="rerun the original"):
+                runtime._require_followup_gates(previous, current, str(root))
+
+
 @pytest.mark.parametrize("native_capture", [False, True])
 def test_late_doi_approval_requires_the_dispatched_source(tmp_path: Path, *, native_capture: bool) -> None:
     _lifecycle, args, _validator = _public_doi_job(tmp_path, native_capture=native_capture)

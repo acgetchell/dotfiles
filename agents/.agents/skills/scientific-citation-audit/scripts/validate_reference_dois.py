@@ -228,7 +228,7 @@ class CslMetadata:
     @property
     def full_title(self) -> str:
         """Use both title fields unless the deposited title already includes the subtitle."""
-        if not self.subtitle or self.title == self.subtitle or self.title.endswith(" " + self.subtitle):
+        if not self.subtitle or (" " + title_identity(self.title)).endswith(" " + title_identity(self.subtitle)):
             return self.title
         return f"{self.title}: {self.subtitle}"
 

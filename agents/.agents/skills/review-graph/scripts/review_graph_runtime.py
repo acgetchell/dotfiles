@@ -8965,10 +8965,20 @@ def _require_followup_gates(previous: GraphPlan, current: GraphPlan, repository:
     def gates(plan: GraphPlan) -> dict[str, dict[str, Any]]:
         required = {}
         for unit in plan.coalesced_validation_units:
-            if unit.node_id in plan.pre_review_validation_nodes:
-                identity = obligation_identity(_planned_validation_identity(unit), repository)
-                del identity["source_state"]
-                required.update(dict.fromkeys(unit.requirement_ids, identity))
+            if unit.node_id not in plan.pre_review_validation_nodes:
+                continue
+            identity = obligation_identity(_planned_validation_identity(unit), repository)
+            del identity["source_state"]
+            if unit.doi_plan is not None:
+                # Recheck the same input paths with new bytes, line numbers and a fresh report directory.
+                request = unit.doi_plan.request
+                identity["doi_plan"] = asdict(request.inputs)
+                if identity["isolation_root"] == str(Path(request.report).parent):
+                    identity["isolation_root"] = "<report directory>"
+                    for artifact in identity["allowed_artifacts"]:
+                        if artifact["path"] == request.report:
+                            artifact["path"] = Path(request.report).name
+            required.update(dict.fromkeys(unit.requirement_ids, identity))
         return required
 
     if not gates(previous).items() <= gates(current).items():

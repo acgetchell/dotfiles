@@ -60,7 +60,7 @@ def verify_followup_origin(document: dict[str, Any], request: dict[str, Any]) ->
 
 
 def _source_diagnostic(previous: dict[str, Any], record: dict[str, Any]) -> list[str]:
-    """Only the failed early execution can attest a repository-relative path and line."""
+    """An early unit stops on its first failure, so only one execution can supply a diagnostic."""
     if record["node_id"] not in previous["new_plan"]["pre_review_validation_nodes"] or record.get("failure_kind") != "source" or record["status"] != "failed":
         return []
     bounds = previous["capture"]["captured_path_line_bounds"]

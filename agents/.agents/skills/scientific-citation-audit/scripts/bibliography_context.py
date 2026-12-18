@@ -171,6 +171,8 @@ _EDITION = re.compile(
 def edition_number(value: str) -> str:
     """Normalize written and numeric ordinals without collapsing different editions."""
     value = value.lower().strip()
+    if (description := _EDITION.fullmatch(value)) and description["number"]:
+        value = str(description["number"])
     if value in _ORDINALS:
         return str(_ORDINALS.index(value) + 1)
     return re.sub(r"(?<=\d)(st|nd|rd|th)$", "", value)
@@ -225,7 +227,7 @@ class ParsedCitation:
         """Keep each explicit qualifier, including unsupported or competing claims."""
         return tuple(
             ("edition", edition_number(item["number"])) if item["number"] else ("version", str(item["version"] or ""))
-            for item in _EDITION.finditer(_without_identifiers(self.work_details))
+            for item in _EDITION.finditer(_year_text(self.work_details))
         )
 
     @property
