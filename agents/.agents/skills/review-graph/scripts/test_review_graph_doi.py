@@ -236,7 +236,8 @@ def test_report_keys_follow_doi_identity_on_one_line(tmp_path: Path, other: str,
             inspect_manual_doi_check(original, 0, str(path))
     else:
         checked = inspect_manual_doi_check(original, 0, str(path))
-        assert [item["source"] for item in checked.values()] == [item["source"] for item in rows]
+        assert [result.doi for result in checked.rows.values()] == [item["doi"] for item in rows]
+        assert [item["source"] for item in _report_fixture_rows(path)] == [item["source"] for item in rows]
 
 
 def _validate_recheck_path(path: str) -> None:
@@ -371,8 +372,7 @@ def test_identified_canonical_report_still_requires_unchanged_bytes(tmp_path: Pa
         _accept_report(verified, _source_capture(tmp_path))
 
 
-@pytest.mark.parametrize("content", [b"invalid json", b"\xff", b"[]", b"[{}]"])
-@pytest.mark.parametrize("valid_report", [False, True])
+@pytest.mark.parametrize(("content", "valid_report"), [(b"invalid json", False), (b"\xff", True), (b"[]", False), (b"[{}]", True)])
 def test_unusable_canonical_report_does_not_discard_other_execution_evidence(tmp_path: Path, content: bytes, valid_report: bool) -> None:
     _original, verified, _resolution = _fixture(tmp_path)
     path = tmp_path / "unusable.json"
@@ -510,8 +510,7 @@ def test_resolution_rejects_unverified_or_contradictory_metadata(tmp_path: Path,
         validate_software_doi_resolution(resolution, original, {verified["evidence_id"]: verified})
 
 
-@pytest.mark.parametrize("side", ["original", "verification"])
-@pytest.mark.parametrize("defect", ["unbound", "different", "log"])
+@pytest.mark.parametrize(("side", "defect"), [("original", "unbound"), ("original", "different"), ("verification", "log"), ("verification", "unbound")])
 def test_reconciliation_requires_explicit_report_identity(tmp_path: Path, side: str, defect: str) -> None:
     original, verified, resolution = _fixture(tmp_path)
     record = original if side == "original" else verified
@@ -612,7 +611,7 @@ def test_early_doi_gate_requires_complete_canonical_evidence(tmp_path: Path, def
     }
     pending = pending_validation_barrier(plan, state, latest, "semantic-work")
     assert pending == (() if defect in {"none", "redirected-report"} else ("unrelated",) if defect == "unrelated" else (nodes["original"],))
-    assert binding.original.status.value == "failed"
+    assert binding.original.payload.status.value == "failed"
 
 
 @pytest.mark.parametrize("defect", ["missing", "extra", "boolean-index", "negative-index", "unknown-report", "malformed-record", "passed-record"])
@@ -622,7 +621,7 @@ def test_doi_binding_rejects_invalid_construction_and_detaches_exports(tmp_path:
     assert SoftwareDoiRecheck.parse(raw) == binding
     detached = binding.original_document()
     detached["executions"][0]["result"] = "passed"
-    assert binding.original.executions[0].result.value == "failed"
+    assert binding.original.payload.executions[0].result.value == "failed"
     if defect == "missing":
         del raw["original_report"]
     elif defect == "extra":

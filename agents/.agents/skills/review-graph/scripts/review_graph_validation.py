@@ -208,6 +208,9 @@ class ValidationExecution:
         """Reject invalid construction as well as invalid JSON."""
         _text(self.command, "execution command")
         _text(self.working_directory, "execution working_directory")
+        if "\n" in self.working_directory:
+            msg = "execution working directory must fit on a single line"
+            raise ValueError(msg)
         for label, value in (("executor", self.executor), ("evidence", self.evidence)):
             _text(value, f"execution {label}")
             if value.strip() == "none":
@@ -258,10 +261,14 @@ class ArtifactIdentity:
     digest_mode: str
     kind: str
     repository_status: str
+    artifact_id: str | None = None
 
     def __post_init__(self) -> None:
         """Retain the same identity categories as the standard payload."""
         _text(self.path, "artifact path")
+        if "\n" in self.path:
+            msg = "artifact path must not contain a line feed"
+            raise ValueError(msg)
         parse_sha256_digest(self.digest, "artifact digest")
         if (
             self.digest_mode not in VALIDATION_ARTIFACT_DIGEST_MODES | {"absent-v1"}
@@ -289,6 +296,7 @@ class ArtifactIdentity:
             _text(data.get("artifact_digest_mode"), "artifact digest_mode"),
             _text(data.get("kind"), "artifact kind"),
             _text(data.get("repository_status"), "artifact repository_status"),
+            _text(data["artifact_id"], "artifact ID") if data.get("artifact_id") is not None else None,
         )
 
 
@@ -388,63 +396,44 @@ class ValidationRecord:
 
     node_id: str
     evidence_id: str
-    status: ValidationStatus
+    payload: ValidationPayload
     source_state: tuple[str, str, str]
     command_digest: str
     environment_digest: str
     artifact_digest: str
-    executions: tuple[ValidationExecution, ...]
-    artifacts: tuple[ArtifactIdentity, ...]
-    limitations: tuple[str, ...]
-    git_dependencies: tuple[GitDependency, ...] | None
+    doi_lookup_complete: bool
     source_inputs: ReviewSourceSnapshot | None = None
     contract_binding: ContractBinding | None = None
-    failure_kind: FailureKind | None = None
     native_ci_heads: tuple[str, ...] = ()
 
-    def __post_init__(self) -> None:  # noqa: C901 - validate independent compound record invariants at construction.
+    def __post_init__(self) -> None:
         """Make invalid construction fail before the record can be consumed."""
         _text(self.node_id, "validation node_id")
         _text(self.evidence_id, "validation evidence_id")
         for value in (self.command_digest, self.environment_digest, self.artifact_digest):
             parse_sha256_digest(value, "validation identity")
         _require_tuple(self.source_state, str, "validation source_state")
-        if not isinstance(self.status, ValidationStatus) or len(self.source_state) != 3 or any(not value for value in self.source_state):
+        if not isinstance(self.payload, ValidationPayload) or len(self.source_state) != 3 or any(not value for value in self.source_state):
             msg = "validation requires a typed status and three source fingerprints"
             raise ValueError(msg)
-        _require_tuple(self.executions, ValidationExecution, "validation executions")
-        _require_tuple(self.artifacts, ArtifactIdentity, "validation artifacts")
-        _require_tuple(self.limitations, str, "validation limitations")
-        if self.git_dependencies is not None:
-            _require_tuple(self.git_dependencies, GitDependency, "validation git_dependencies")
-        if any(not item.strip() for item in self.limitations):
-            msg = "validation limitations must be nonempty"
-            raise ValueError(msg)
-        _require_disposition(self.status, self.executions, self.limitations)
-        _require_git_dependencies(self.executions, self.git_dependencies)
         if self.contract_binding is not None and (not isinstance(self.contract_binding, ContractBinding) or self.source_inputs is None):
             msg_0 = "validation contract requires typed binding and captured source inputs"
             raise TypeError(msg_0)
-        if self.failure_kind is not None and (not isinstance(self.failure_kind, FailureKind) or self.status != ValidationStatus.FAILED):
-            msg_0 = "failure_kind requires a typed category and failed validation"
-            raise ValueError(msg_0)
         _require_tuple(self.native_ci_heads, str, "native CI heads")
         if any(not head.strip() for head in self.native_ci_heads):
             msg = "native CI requires a concrete exact commit identity"
             raise ValueError(msg)
-        paths = {artifact.path for artifact in self.artifacts}
-        present_paths = {artifact.path for artifact in self.artifacts if artifact.exists}
-        if len(paths) != len(self.artifacts) or any(set(execution.artifact_paths) - present_paths for execution in self.executions):
-            msg = "validation artifact references require unique observed artifact roots"
+        present_paths = {artifact.path for artifact in self.payload.artifacts if artifact.exists}
+        if any(set(execution.artifact_paths) - present_paths for execution in self.payload.executions):
+            msg = "validation artifact references require observed artifact roots"
             raise ValueError(msg)
         if self.source_inputs is not None:
-            self.source_inputs.verify()
             if self.contract_binding is not None:
                 self.contract_binding.verify_inputs(self.source_inputs)
             if self.source_inputs.source_state != self.source_state:
                 msg = "validation source inputs differ from its observed source state"
                 raise ValueError(msg)
-        if any(dependency.kind == GitDependencyKind.INPUT_SELECTION for dependency in self.git_dependencies or ()) and self.source_inputs is None:
+        if any(dependency.kind == GitDependencyKind.INPUT_SELECTION for dependency in self.payload.git_dependencies or ()) and self.source_inputs is None:
             msg = "input-selection validation requires runtime-captured selection membership; recapture before execution"
             raise ValueError(msg)
 
@@ -463,25 +452,21 @@ class ValidationRecord:
             {
                 key: value
                 for key, value in data.items()
-                if key in {"schema_version", "status", "executions", "limitations", "git_dependencies", "failure_kind", "native_ci"}
+                if key in {"schema_version", "status", "executions", "limitations", "git_dependencies", "failure_kind", "native_ci", "artifacts"}
             }
         )
         inputs = data.get("source_inputs")
         return cls(
             _text(data.get("node_id"), "validation node_id"),
             _text(data.get("evidence_id"), "validation evidence_id"),
-            payload.status,
+            payload,
             (state[0], state[1], state[2]),
             parse_sha256_digest(data.get("command_identity_digest"), "validation command_digest"),
             parse_sha256_digest(data.get("environment_digest"), "validation environment_digest"),
             parse_sha256_digest(data.get("artifact_digest"), "validation artifact_digest"),
-            payload.executions,
-            tuple(ArtifactIdentity.from_raw(item) for item in _array(data.get("artifacts"), "validation artifacts")),
-            payload.limitations,
-            payload.git_dependencies,
+            data.get("doi_lookup_complete") is True,
             source_snapshot(_object(inputs, "validation source_inputs")) if inputs is not None else None,
             ContractBinding.from_raw(data["contract_binding"]) if "contract_binding" in data else None,
-            payload.failure_kind,
             tuple(
                 _text(_object(item, "native CI result").get("head_sha"), "native CI head") for item in _array(data.get("native_ci", []), "native CI results")
             ),
@@ -531,7 +516,7 @@ class VerifiedValidationRecord:
         if assessment.blockers or (
             record.node_id,
             record.evidence_id,
-            record.status.value,
+            record.payload.status.value,
             record.source_state,
             record.command_digest,
             record.environment_digest,
@@ -558,9 +543,7 @@ class VerifiedValidationRecord:
         ):
             msg = "validation contract does not match its dispatched execution"
             raise ValueError(msg)
-        bind_validation_payload(
-            ValidationPayload(record.status, record.executions, record.limitations, record.git_dependencies, record.failure_kind), expectation.validation_unit
-        )
+        bind_validation_payload(record.payload, expectation.validation_unit)
         object.__setattr__(self, "record", record)
 
     def to_document(self) -> dict[str, object]:
@@ -571,17 +554,20 @@ class VerifiedValidationRecord:
     def blocked_before_start(self) -> bool:
         """A retained blocked attempt with no started command supports only launch recovery."""
         proven = self.retained.launch_blocked if self.retained is not None else self.ordinary_launch_blocked
-        return proven and self.record.status is ValidationStatus.BLOCKED
+        return proven and self.record.payload.status is ValidationStatus.BLOCKED
 
     def _completed_doi(self) -> bool:
         """Preserve a verified discrepancy as negative evidence, never as a pass."""
         record = self.record
         return (
             self.expectation.validation_unit.doi_plan is not None
-            and not record.limitations
-            and not bool(record.git_dependencies)
-            and (record.status == ValidationStatus.PASSED or (record.status == ValidationStatus.FAILED and record.failure_kind == FailureKind.SOURCE))
-            and self.to_document().get("doi_lookup_complete") is True
+            and not record.payload.limitations
+            and not bool(record.payload.git_dependencies)
+            and (
+                record.payload.status == ValidationStatus.PASSED
+                or (record.payload.status == ValidationStatus.FAILED and record.payload.failure_kind == FailureKind.SOURCE)
+            )
+            and record.doi_lookup_complete
         )
 
     def _staging_blockers(self) -> list[dict[str, str]]:
@@ -590,13 +576,13 @@ class VerifiedValidationRecord:
         if (
             self.retained
             and not self.retained.selection_verified
-            and any(item.kind == GitDependencyKind.INPUT_SELECTION for item in self.record.git_dependencies or ())
+            and any(item.kind == GitDependencyKind.INPUT_SELECTION for item in self.record.payload.git_dependencies or ())
         ):
             return [{"reason_code": "validation-selection-changed", "reason": "Execution did not prove the captured tracked/nonignored membership."}]
         if fingerprints.before == fingerprints.after:
             return []
         completed_doi = self._completed_doi()
-        if not fingerprints.metadata_transitions or (self.record.status != ValidationStatus.PASSED and not completed_doi):
+        if not fingerprints.metadata_transitions or (self.record.payload.status != ValidationStatus.PASSED and not completed_doi):
             return [{"reason_code": "validation-retry", "reason": "Staging requires a verified pass or a completed DOI discrepancy."}]
         transition = fingerprints.metadata_transitions[-1]
         record = self.record
@@ -607,8 +593,8 @@ class VerifiedValidationRecord:
             or transition.before.branch != transition.after.branch
             or transition.before.capture_mode == "staged"
             # The structured DOI plan binds the complete set of inputs without a worker Git declaration.
-            or (record.git_dependencies is None and not completed_doi)
-            or any(dependency.kind != GitDependencyKind.INPUT_SELECTION for dependency in record.git_dependencies or ())
+            or (record.payload.git_dependencies is None and not completed_doi)
+            or any(dependency.kind != GitDependencyKind.INPUT_SELECTION for dependency in record.payload.git_dependencies or ())
             or (record.contract_binding and record.contract_binding.contract.git_inputs)
             or record.native_ci_heads
         ):
@@ -618,7 +604,7 @@ class VerifiedValidationRecord:
                     "reason": "Validation crossed a branch change or lacks proof of source-only Git inputs across staging.",
                 }
             ]
-        if bool(record.git_dependencies) and transition.before.repository_selection_paths != transition.after.repository_selection_paths:
+        if bool(record.payload.git_dependencies) and transition.before.repository_selection_paths != transition.after.repository_selection_paths:
             return [{"reason_code": "validation-selection-changed", "reason": "Tracked/nonignored membership changed during validation."}]
         return []
 
@@ -646,7 +632,7 @@ class VerifiedValidationRecord:
         """Compare the current artifacts with the same immutable identities for every validator."""
         return [
             {"reason_code": "validation-artifact-changed", "path": artifact.path, "reason": "Required artifact identity changed or is unavailable."}
-            for artifact in self.record.artifacts
+            for artifact in self.record.payload.artifacts
             if observe_artifact(artifact) != (artifact.digest, artifact.digest_mode)
         ]
 
@@ -654,7 +640,6 @@ class VerifiedValidationRecord:
         self, target: ReviewSourceSnapshot, *, current_unit: ValidationUnit, observe_artifact: Callable[[ArtifactIdentity], tuple[str, str] | None]
     ) -> list[dict[str, str]]:
         """Check current applicability once, without parsing or executing again."""
-        target.verify()
         record = self.record
         if blockers := self._staging_blockers():
             return blockers
@@ -679,9 +664,9 @@ class VerifiedValidationRecord:
                 {"reason_code": "validation-contract-unavailable", "reason": "Reuse requires a repository-owned contract and complete original source inputs."}
             ]
         contract = binding.contract
-        if record.limitations or record.status not in {ValidationStatus.PASSED, ValidationStatus.FAILED}:
+        if record.payload.limitations or record.payload.status not in {ValidationStatus.PASSED, ValidationStatus.FAILED}:
             return [{"reason_code": "validation-policy", "reason": "Incomplete evidence follows the existing bounded retry policy."}]
-        if record.status == ValidationStatus.FAILED and (record.failure_kind != FailureKind.SOURCE or not contract.deterministic):
+        if record.payload.status == ValidationStatus.FAILED and (record.payload.failure_kind != FailureKind.SOURCE or not contract.deterministic):
             return [{"reason_code": "validation-retry", "reason": "Only deterministic contracted source failures are reusable negative evidence."}]
         original_inputs = contract.selected_inputs(original)
         target_inputs = contract.selected_inputs(target)
@@ -695,7 +680,7 @@ class VerifiedValidationRecord:
 
     def _git_input_reasons(self, original: ReviewSourceSnapshot, target: ReviewSourceSnapshot, dependencies: set[ContractGitInput]) -> list[dict[str, str]]:
         """Evaluate the declared Git inputs after checking source applicability."""
-        for dependency in self.record.git_dependencies or ():
+        for dependency in self.record.payload.git_dependencies or ():
             if dependency.kind == GitDependencyKind.INPUT_SELECTION:
                 if original.repository_selection_paths != target.repository_selection_paths:
                     return [{"reason_code": "validation-selection-changed", "reason": "Tracked/nonignored worktree selection changed or is unproven."}]
@@ -728,14 +713,12 @@ class VerifiedValidationRecord:
             origin is None
             or self._staging_blockers()
             or record.contract_binding is not None
-            or record.git_dependencies is None
-            or any(dependency.kind != GitDependencyKind.INPUT_SELECTION for dependency in record.git_dependencies)
-            or record.limitations
-            or record.status != ValidationStatus.PASSED
+            or record.payload.git_dependencies is None
+            or any(dependency.kind != GitDependencyKind.INPUT_SELECTION for dependency in record.payload.git_dependencies)
+            or record.payload.limitations
+            or record.payload.status != ValidationStatus.PASSED
         ):
             return False
-        origin.verify()
-        target.verify()
         if Path(target.repository_root, CONTRACT_PATH).exists() or record.native_ci_heads:
             return False
         fields = (
@@ -749,7 +732,7 @@ class VerifiedValidationRecord:
             "repository_path_fingerprints",
             "repository_symlink_paths",
         )
-        if record.git_dependencies and (origin.repository_selection_paths != target.repository_selection_paths):
+        if record.payload.git_dependencies and (origin.repository_selection_paths != target.repository_selection_paths):
             return False
         return all(getattr(origin, key) == getattr(target, key) for key in fields) and not _unproven_inputs(
             origin.repository_path_fingerprints, origin.repository_symlink_paths
@@ -781,7 +764,6 @@ def bind_validation_payload(payload: ValidationPayload, unit: ValidationUnit) ->
     if unit.dependency_policy == "continue-independent" and any(isinstance(execution.outcome, NotRunExecution) for execution in payload.executions):
         msg = "continue-independent validation cannot skip dispatched command executions"
         raise ValueError(msg)
-    roots = {artifact.path for artifact in unit.allowed_artifacts}
     approved = {artifact.path: artifact for artifact in unit.allowed_artifacts}
     if any(
         artifact.path not in approved
@@ -790,9 +772,9 @@ def bind_validation_payload(payload: ValidationPayload, unit: ValidationUnit) ->
     ):
         msg = "validation reported artifacts must match permitted roots, kinds and repository status"
         raise ValueError(msg)
-    invalid_references = sorted({path for execution in payload.executions for path in execution.artifact_paths if path not in roots})
+    invalid_references = sorted({path for execution in payload.executions for path in execution.artifact_paths if path not in approved})
     if invalid_references:
-        msg = f"validation execution artifact references must name permitted roots: {sorted(roots)!r}; invalid references: {invalid_references!r}"
+        msg = f"validation execution artifact references must name permitted roots: {sorted(approved)!r}; invalid references: {invalid_references!r}"
         raise ValueError(msg)
 
 

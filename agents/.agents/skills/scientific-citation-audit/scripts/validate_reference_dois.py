@@ -32,6 +32,7 @@ from bibliography_context import (
     SoftwareCitation,
     collect_claims,
     collect_entry,
+    csl_year,
     display_byline_matches,
     doi_occurrences,
     identity_text,
@@ -41,7 +42,6 @@ from bibliography_context import (
     reference_definition,
     reference_definitions,
     replace_html_breaks,
-    single_publication_year,
 )
 
 if TYPE_CHECKING:
@@ -189,14 +189,6 @@ def _reported_doi(raw: dict[str, Any]) -> str | None:
     return value
 
 
-def _date_provenance(raw: dict[str, Any]) -> tuple[tuple[str, str], ...]:
-    return tuple((field, year) for field in DATE_FIELDS if (year := date_year(raw.get(field))) is not None)
-
-
-def _preferred_year(dates: tuple[tuple[str, str], ...]) -> str | None:
-    return next((year for field, year in dates if field in PUBLICATION_DATE_FIELDS), None)
-
-
 @dataclass(frozen=True, slots=True)
 class CslMetadata:
     """Parsed DOI metadata needed for citation relevance checks."""
@@ -206,6 +198,7 @@ class CslMetadata:
     container: str | None
     author_families: tuple[str, ...]
     date_provenance: tuple[tuple[str, str], ...] = field(init=False)
+    publication_dates: tuple[tuple[str, str], ...] = field(init=False)
     authors_complete: bool = False
     reported_doi: str | None = None
     display_names: bool = False
@@ -217,10 +210,13 @@ class CslMetadata:
     def __post_init__(self) -> None:
         """Neither live nor retained data can choose dates independently of the observations."""
         raw = json.loads(self.raw_dates_json)
-        dates = _date_provenance(raw)
-        ambiguous = any(single_publication_year(raw[key]) is None for key in PUBLICATION_DATE_FIELDS if key in raw)
+        observed = {key: csl_year(raw[key]) for key in DATE_FIELDS if key in raw}
+        dates = tuple((key, year) for key, (year, _) in observed.items() if year is not None)
+        publication = tuple((key, year) for key, year in dates if key in PUBLICATION_DATE_FIELDS)
+        ambiguous = any(not definite for key, (_, definite) in observed.items() if key in PUBLICATION_DATE_FIELDS)
         object.__setattr__(self, "date_provenance", dates)
-        object.__setattr__(self, "year", _preferred_year(dates))
+        object.__setattr__(self, "publication_dates", publication)
+        object.__setattr__(self, "year", publication[0][1] if publication else None)
         object.__setattr__(self, "ambiguous_publication_date", ambiguous)
 
     def contradicts_doi(self, expected: Doi) -> bool:
@@ -281,8 +277,7 @@ class YearDisagreement:
 class _DoiReport:
     """Report one occurrence, deriving all resolver fields from its observation."""
 
-    doi: str
-    line: int
+    entry: DoiEntry
     status: AuditStatus
     title_score: float | None
     author_score: float | None
@@ -295,6 +290,14 @@ class _DoiReport:
     # Derived at comparison time, never accepted from serialized results.
     year_disagreement: YearDisagreement | None = None
 
+    @property
+    def doi(self) -> str:
+        return self.entry.doi.value
+
+    @property
+    def line(self) -> int:
+        return self.entry.line
+
     def _require_typed_statuses(self) -> None:
         """Require serializable audit outcomes for both the report and any local judgment."""
         if not isinstance(self.status, AuditStatus) or (self.local_status is not None and not isinstance(self.local_status, AuditStatus)):
@@ -306,31 +309,6 @@ class _DoiReport:
         """An incomplete resolver record cannot establish a completed scholarly lookup."""
         return self.metadata is not None and self.metadata.authors_complete and self.metadata.year is not None and not self.metadata.ambiguous_publication_date
 
-    @property
-    def resolved_title(self) -> str | None:
-        """Return the resolver's title, or None when unavailable."""
-        return self.metadata.title if self.metadata is not None else None
-
-    @property
-    def resolved_year(self) -> str | None:
-        """Return the chosen publication year, or None when unavailable."""
-        return self.metadata.year if self.metadata is not None else None
-
-    @property
-    def resolved_container(self) -> str | None:
-        """Return the resolver's venue, or None when unavailable."""
-        return self.metadata.container if self.metadata is not None else None
-
-    @property
-    def resolved_authors(self) -> tuple[str, ...]:
-        """Return resolver author names in citation order, or an empty tuple."""
-        return self.metadata.author_families if self.metadata is not None else ()
-
-    @property
-    def date_provenance(self) -> tuple[tuple[str, str], ...]:
-        """Return the observed CSL date fields and their years, or an empty tuple."""
-        return self.metadata.date_provenance if self.metadata is not None else ()
-
     def to_json_object(self) -> dict[str, object]:
         """Return a JSON-serializable report object."""
         result: dict[str, object] = {
@@ -339,14 +317,14 @@ class _DoiReport:
             "status": self.status.value,
             "title_score": self.title_score,
             "author_score": self.author_score,
-            "resolved_title": self.resolved_title,
+            "resolved_title": self.metadata.title if self.metadata else None,
             "reported_doi": self.metadata.reported_doi if self.metadata else None,
-            "resolved_year": self.resolved_year,
-            "resolved_container": self.resolved_container,
-            "resolved_authors": list(self.resolved_authors),
+            "resolved_year": self.metadata.year if self.metadata else None,
+            "resolved_container": self.metadata.container if self.metadata else None,
+            "resolved_authors": list(self.metadata.author_families) if self.metadata else [],
             "authors_complete": self.metadata is not None and self.metadata.authors_complete,
             "message": self.message,
-            "date_provenance": dict(self.date_provenance),
+            "date_provenance": dict(self.metadata.date_provenance) if self.metadata else {},
             "raw_dates": json.loads(self.metadata.raw_dates_json) if self.metadata is not None else {},
             "mismatched_fields": list(self.mismatched_fields),
             "local_years": list(self.local_years),
@@ -355,7 +333,7 @@ class _DoiReport:
             result["has_edition"] = True
         if self.metadata is not None and any(self.metadata.given_names):
             result["resolved_given_names"] = list(self.metadata.given_names)
-        if self.metadata is not None and (self.metadata.display_names or len(self.resolved_authors) > 1):
+        if self.metadata is not None and (self.metadata.display_names or len(self.metadata.author_families) > 1):
             result["resolved_display_names"] = self.metadata.display_names
         if self.local_status is not None:
             result["local_status"] = self.local_status.value
@@ -369,7 +347,9 @@ class _ResolutionFailure(_DoiReport):
     """A failed lookup has no resolver observation to reconcile."""
 
     lookup_error: str
-    metadata: None = None
+    metadata: None = field(default=None, init=False)
+    title_score: None = field(default=None, init=False)
+    author_score: None = field(default=None, init=False)
 
     @override
     def to_json_object(self) -> dict[str, object]:
@@ -378,25 +358,26 @@ class _ResolutionFailure(_DoiReport):
 
     def __post_init__(self) -> None:
         self._require_typed_statuses()
-        if self.metadata is not None or self.status != AuditStatus.FAIL:
+        if self.status != AuditStatus.FAIL:
             msg = "failed DOI lookup requires FAIL and no resolver metadata"
             raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _ResolvedDoi(_DoiReport):
+class ResolvedDoi(_DoiReport):
     """A bibliographic judgment bound to the metadata actually observed."""
 
     metadata: CslMetadata
 
     def __post_init__(self) -> None:
+        """Keep successful lookups bound to the observed metadata."""
         self._require_typed_statuses()
         if not isinstance(self.metadata, CslMetadata) or self.status == AuditStatus.FAIL:
             msg = "resolved DOI requires its observed metadata and a bibliographic judgment"
             raise ValueError(msg)
 
 
-type DoiResult = _ResolutionFailure | _ResolvedDoi
+type DoiResult = _ResolutionFailure | ResolvedDoi
 
 
 def _positive_timeout(value: float) -> float:
@@ -487,22 +468,6 @@ def plain_text(value: object) -> str:
 
 PUBLICATION_DATE_FIELDS = ("published-print", "published", "published-online", "issued")
 DATE_FIELDS = (*PUBLICATION_DATE_FIELDS, "created", "deposited", "indexed", "updated")
-
-
-def date_year(issued: object) -> str | None:
-    """Return the four-digit year from the first CSL date part, or None if unusable."""
-    if not isinstance(issued, dict):
-        return None
-    parts = issued.get("date-parts")
-    if not isinstance(parts, list) or not parts:
-        return None
-    first_part = parts[0]
-    if not isinstance(first_part, list) or not first_part:
-        return None
-    year = first_part[0]
-    if type(year) in {int, str} and re.fullmatch(r"[1-9][0-9]{3}", str(year)):
-        return str(year)
-    return None
 
 
 def author_families(value: object) -> tuple[str, ...]:
@@ -615,12 +580,12 @@ def validate_entry(
     entry: DoiEntry, timeout: float, fetcher: Callable[[Doi, float], dict[str, Any]] = fetch_csl_json, *, citation: SoftwareCitation | None = None
 ) -> DoiResult:
     """Audit one entry. Invalid timeouts raise ValueError before fetching."""
-    _positive_timeout(timeout)
-    return _audit_entry(entry, timeout, fetcher, citation)
+    return validate_entries((entry,), timeout, fetcher, citation=citation)[0]
 
 
-def _with_label_claims(entry: DoiEntry, result: DoiResult) -> DoiResult:
+def _with_label_claims(result: DoiResult) -> DoiResult:
     """Bind the visible identifier to any outcome, including failed lookups."""
+    entry = result.entry
     if not entry.label_conflicts:
         return result
     details = (*entry.label_conflicts, result.message) if result.status != AuditStatus.OK else entry.label_conflicts
@@ -649,7 +614,7 @@ def _incomplete_context(metadata: CslMetadata, author_problem: str | None, local
 
 def _later_online_release(metadata: CslMetadata, years: tuple[str, ...]) -> bool:
     """Only a fully corroborated print year can explain a later online posting without primary review."""
-    dates = dict(metadata.date_provenance)
+    dates = dict(metadata.publication_dates)
     printed = dates.get("published-print")
     if printed is None or years != (printed,) or dates.get("published") != printed or dates.get("issued") != printed:
         return False
@@ -658,11 +623,10 @@ def _later_online_release(metadata: CslMetadata, years: tuple[str, ...]) -> bool
 
 def _resolver_conflicts(metadata: CslMetadata, doi: Doi) -> dict[str, str]:
     """Preserve discrepancies even if the link has no local bibliographic claims."""
-    publication_dates = {year for field, year in metadata.date_provenance if field in PUBLICATION_DATE_FIELDS}
     conflicts: dict[str, str] = {}
     if metadata.ambiguous_publication_date:
         conflicts["year"] = "resolver publication date is ambiguous; inspect primary publication records"
-    elif len(publication_dates) > 1:
+    elif len({year for _, year in metadata.publication_dates}) > 1:
         conflicts["year"] = "resolver publication date fields disagree; inspect primary publication records"
     if metadata.contradicts_doi(doi):
         conflicts["doi"] = "resolved DOI differs from linked DOI"
@@ -681,36 +645,24 @@ def _publication_identity(metadata: CslMetadata, year: str) -> PublicationIdenti
     )
 
 
-def _audit_entry(entry: DoiEntry, timeout: float, fetcher: Callable[[Doi, float], dict[str, Any]], citation: SoftwareCitation | None) -> DoiResult:
-    """Obtain one resolver observation and hand it to the same assessment used on replay."""
-    try:
-        observation: CslMetadata | str = CslMetadata.parse(fetcher(entry.doi, timeout))
-    except (HTTPException, OSError, TypeError, ValueError) as exc:
-        observation = f"{type(exc).__name__}: {exc}"
-    return _assess_observation(entry, observation, citation)
-
-
 def _assess_observation(entry: DoiEntry, observation: CslMetadata | str, citation: SoftwareCitation | None) -> DoiResult:
     """Apply the citation and label rules to a resolver record or lookup diagnostic."""
     if isinstance(observation, str):
         if not observation.strip():
             msg = "a failed lookup requires a diagnostic"
             raise ValueError(msg)
-        result: DoiResult = _ResolutionFailure(
-            doi=entry.doi.value, line=entry.line, status=AuditStatus.FAIL, title_score=None, author_score=None, message=observation, lookup_error=observation
-        )
+        result: DoiResult = _ResolutionFailure(entry=entry, status=AuditStatus.FAIL, message=observation, lookup_error=observation)
     else:
         result = _assess_destination(entry, observation, citation)
-    return _with_label_claims(entry, result)
+    return _with_label_claims(result)
 
 
-def _assess_destination(entry: DoiEntry, metadata: CslMetadata, citation: SoftwareCitation | None) -> DoiResult:
+def _assess_destination(entry: DoiEntry, metadata: CslMetadata, citation: SoftwareCitation | None) -> ResolvedDoi:
     """Apply one decision to live and retained resolver facts, without performing I/O."""
     conflicts = _resolver_conflicts(metadata, entry.doi)
     if entry.context_only or (citation is not None and entry.canonical_pointer_context(citation)):
-        result = _ResolvedDoi(
-            doi=entry.doi.value,
-            line=entry.line,
+        result = ResolvedDoi(
+            entry=entry,
             status=AuditStatus.MISMATCH if conflicts else AuditStatus.INSUFFICIENT_CONTEXT,
             title_score=None,
             author_score=None,
@@ -771,6 +723,8 @@ def _replay_difference(expected: dict[str, object], reported: dict[str, Any]) ->
     changed = sorted(
         key for key in expected.keys() | reported.keys() if expected.get(key) != reported.get(key) or type(expected.get(key)) is not type(reported.get(key))
     )
+    if "canonical_software" in changed:
+        return "missing or invalid compact capture reference for canonical_software"
     if "local_years" in changed:
         return "local publication year differs from captured bibliography context"
     if "resolved_display_names" in changed:
@@ -784,9 +738,6 @@ def _replay_difference(expected: dict[str, object], reported: dict[str, Any]) ->
 
 def verify_report_result(entry: DoiEntry, row: dict[str, Any], citation: SoftwareCitation | None) -> DoiResult:
     """Reproduce every judgment from observations. A lookup failure cannot carry resolver facts."""
-    if Doi(row["doi"]).identity != entry.doi.identity or type(row["line"]) is not int or row["line"] != entry.line:
-        msg = "DOI result identifies a different occurrence"
-        raise ValueError(msg)
     try:
         observation = _retained_observation(row)
     except KeyError as error:
@@ -794,14 +745,7 @@ def verify_report_result(entry: DoiEntry, row: dict[str, Any], citation: Softwar
         raise ValueError(msg) from error
     result = _assess_observation(entry, observation, citation)
     expected = result.to_json_object()
-    reported = {key: value for key, value in row.items() if key not in {"source", "local_claims"}}
-    reported["doi"] = expected["doi"]
-    if "canonical_software" in reported:
-        canonical = reported["canonical_software"]
-        if not isinstance(canonical, dict):
-            msg = "canonical_software must be a JSON object"
-            raise ValueError(msg)
-        reported["canonical_software"] = {key: value for key, value in canonical.items() if key != "content_base64"}
+    reported = {key: value for key, value in row.items() if key != "source"}
     if json.dumps(expected, sort_keys=True, allow_nan=False) != json.dumps(reported, sort_keys=True, allow_nan=False):
         if result.canonical_software is not None and result.status is AuditStatus.MISMATCH:
             raise ValueError(result.message)
@@ -835,11 +779,10 @@ def _year_disagreement(
         or len(years) != 1
     ):
         return None
-    dates = tuple((field, year) for field, year in metadata.date_provenance if field in PUBLICATION_DATE_FIELDS)
-    return YearDisagreement(local=years[0], preferred=metadata.year, dates=dates)
+    return YearDisagreement(local=years[0], preferred=metadata.year, dates=metadata.publication_dates)
 
 
-def _compare_citation(entry: DoiEntry, metadata: CslMetadata, conflicts: dict[str, str]) -> DoiResult:
+def _compare_citation(entry: DoiEntry, metadata: CslMetadata, conflicts: dict[str, str]) -> ResolvedDoi:
     """Compare bibliographic claims independently of resolver transport and software pointers."""
     claims = entry.bibliographic_claims
     citation = parse_citation(claims, title_hint=metadata.title)
@@ -884,9 +827,8 @@ def _compare_citation(entry: DoiEntry, metadata: CslMetadata, conflicts: dict[st
         status = AuditStatus.INSUFFICIENT_CONTEXT
         message = "; ".join([*missing, "manual verification required"])
     disputed = tuple(dict.fromkeys((*fields, *conflicts)))
-    return _ResolvedDoi(
-        doi=entry.doi.value,
-        line=entry.line,
+    return ResolvedDoi(
+        entry=entry,
         status=status,
         title_score=resolved_title_score,
         author_score=resolved_author_score,
@@ -898,11 +840,11 @@ def _compare_citation(entry: DoiEntry, metadata: CslMetadata, conflicts: dict[st
     )
 
 
-def _reconcile_software(result: _ResolvedDoi, citation: SoftwareCitation) -> _ResolvedDoi:
+def _reconcile_software(result: ResolvedDoi, citation: SoftwareCitation) -> ResolvedDoi:
     """Check canonical identity only for entries without bibliographic claims."""
     metadata = result.metadata
     problems = [result.message] if result.status == AuditStatus.MISMATCH else []
-    if Doi(result.doi).identity != citation.doi.identity:
+    if result.entry.doi.identity != citation.doi.identity:
         problems.append("linked DOI differs from canonical software DOI")
     if metadata.contradicts_doi(citation.doi):
         problems.append("resolved DOI differs from canonical software DOI")
@@ -927,20 +869,23 @@ def validate_entries(
     """Return one audit result per entry in input order.
 
     By default, resolve metadata at doi.org with a request timeout in seconds.
-    Reuse a fetcher's returned metadata for the same DOI spelling within this
-    call. A fetch that raises leaves the next occurrence free to try again.
+    Reuse parsed metadata for each DOI spelling within this call. A failed
+    lookup leaves the next occurrence free to try again.
     Invalid timeouts raise ValueError before consuming entries.
     """
     _positive_timeout(timeout)
-    cache: dict[str, dict[str, Any]] = {}
-
-    def cached_fetcher(doi: Doi, request_timeout: float) -> dict[str, Any]:
-        """Reuse successful responses for the same DOI spelling within this audit and let failed fetches be retried."""
-        if doi.value not in cache:
-            cache[doi.value] = fetcher(doi, request_timeout)
-        return cache[doi.value]
-
-    return [_audit_entry(entry, timeout, cached_fetcher, citation) for entry in entries]
+    cache: dict[str, CslMetadata] = {}
+    results = []
+    for entry in entries:
+        key = entry.doi.value
+        try:
+            if key not in cache:
+                cache[key] = CslMetadata.parse(fetcher(entry.doi, timeout))
+            observation: CslMetadata | str = cache[key]
+        except (HTTPException, OSError, TypeError, ValueError) as exc:
+            observation = f"{type(exc).__name__}: {exc}"
+        results.append(_assess_observation(entry, observation, citation))
+    return results
 
 
 def json_report(markdown: Path, content: bytes, citation: SoftwareCitation | None, results: Sequence[DoiResult]) -> dict[str, object]:

@@ -7,8 +7,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scientific-citatio
 try:
     import bibliography_context as bibliography
     from doi_pipeline import DoiInputs, DoiPlan, DoiRequest, ParsedBibliography, require_fresh_doi_report
-    from validate_reference_dois import extract_entries, verify_report_result
+    from validate_reference_dois import AuditStatus, DoiResult, ResolvedDoi, extract_entries, verify_report_result
 finally:
     sys.path.pop(0)
 
-__all__ = ["DoiInputs", "DoiPlan", "DoiRequest", "ParsedBibliography", "bibliography", "extract_entries", "require_fresh_doi_report", "verify_report_result"]
+__all__ = [
+    "AuditStatus",
+    "DoiInputs",
+    "DoiPlan",
+    "DoiRequest",
+    "DoiResult",
+    "ParsedBibliography",
+    "ResolvedDoi",
+    "bibliography",
+    "extract_entries",
+    "require_fresh_doi_report",
+    "verify_report_result",
+]

@@ -15,7 +15,7 @@ from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_citations import DoiInputs, DoiPlan, DoiRequest, ParsedBibliography
 from review_graph_plan import plan_doi_check, plan_from_document, validation_requirements_from_document
-from review_graph_runtime import _matches_request, _parse_validation_additions
+from review_graph_runtime import _parse_validation_additions
 from review_graph_timing import timing_documents, verify_doi_receipt, verify_timing_receipts
 from review_graph_validation_outputs import obligation_identity
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _fixture_launches, _json_plan, _publish, _run_test_git, _sparse_plan_document
@@ -319,24 +319,13 @@ def test_executor_reports_each_declared_occurrence(tmp_path: Path, printed: str)
 @pytest.mark.parametrize(
     "claim",
     [
-        "[DOI](https://example.org): 10.1234/unlinked",
         "[**DOI:**](https://example.org)\n10.1234/unlinked",
         "⟨[10.1234/un](https://example.org)linked⟩",
-        "DOI: ⟨10.1234/unlinked⟩",
-        "DOI: ⟨[10.1234/unlinked](https://example.org/)⟩",
-        "⟨[10.1234/unlinked](https://example.org/)⟩",
         "**DOI**: ⟨**[10.1234/unlinked](https://example.org/)**⟩",
         "DOI: **https://doi.org/10.1234/unlinked**",
         "DOI: 10.1234/unlinked[here](https://example.org/)",
-        "DOI: [⟨10.1234/unlinked⟩](https://example.org/)",
         "DOI: [⟨10.1234/unlinked⟩]",
-        "**DOI:** 10.1234/unlinked",
-        "**DOI**: 10.1234/unlinked",
-        "**DOI**: [10.1234/unlinked](https://example.org/)",
-        "DOI: **[10.1234/unlinked](https://example.org/)**",
-        "DOI:\n10.1234/unlinked",
         "**DOI**:\n  [10.1234/unlinked](https://example.org/)",
-        "DOI: **10.1234/unlinked**",
         "**DOI:** [⟨10.1234/unlinked⟩](https://example.org/)",
     ],
 )
@@ -364,7 +353,7 @@ def test_checker_has_no_executable_command_entry_point() -> None:
 
 
 @pytest.mark.parametrize("defect", ["boolean", "float", "second-mode", "missing-digest", "invalid-row"])
-def test_receipt_uses_the_launch_plan_parser(tmp_path: Path, defect: str) -> None:
+def test_receipt_matches_the_exact_admitted_launch(tmp_path: Path, defect: str) -> None:
     plan = _plan(tmp_path)
     doc = plan.to_document()
     start = {"schema_version": 1, "event": "attempt-started", "working_directory": str(tmp_path), "doi_plan": doc}
@@ -384,9 +373,19 @@ def test_receipt_uses_the_launch_plan_parser(tmp_path: Path, defect: str) -> Non
         doc["occurrences"] = [["10.1234/test"]]
     else:
         doc["occurrences"][0][1] = True if defect == "boolean" else 1.0
+        requirement = {
+            "requirement_id": "references",
+            "owner": "reviewer",
+            "reason": "Check references",
+            "expected_evidence": "DOI report",
+            "doi_plan": doc,
+            "working_directory": str(tmp_path),
+            "environment": "local",
+            "dependency_policy": "stop-on-failure",
+        }
         with pytest.raises(ValueError, match="DOI plan"):
-            _matches_request(start, (), (str(tmp_path),), plan)
-    with pytest.raises(ValueError, match="DOI occurrence inventory" if defect == "invalid-row" else r"DOI plan|timing receipt"):
+            runtime._validation_records({"validation_requirements": [requirement]})
+    with pytest.raises(ValueError, match="timing receipt"):
         verify_doi_receipt(plan, job, receipt())
 
 

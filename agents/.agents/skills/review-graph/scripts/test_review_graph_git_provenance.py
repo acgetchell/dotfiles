@@ -72,7 +72,7 @@ def test_incomplete_or_obsolete_capture_requires_recapture(tmp_path: Path, chang
     else:
         capture["repository_state_format"] = "review-graph-path-snapshot-v2"
     with pytest.raises(ValueError, match="recapture required"):
-        source_snapshot(capture).verify()
+        source_snapshot(capture)
 
 
 def _partial_audit(tmp_path: Path, kind: str, *, stage_before_repair: bool = False) -> tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any]]:

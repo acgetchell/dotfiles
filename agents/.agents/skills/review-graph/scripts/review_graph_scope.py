@@ -81,7 +81,8 @@ def excluded_paths(records: tuple[dict[str, str], ...], catalog_ids: tuple[str, 
 def _obligation(row: dict[str, Any]) -> dict[str, Any]:
     """Compare normalized requirements apart from identifiers allocated by each worker's planner."""
     if "doi_plan" in row:
-        return {**row, "doi_plan": DoiPlan.from_document(row["doi_plan"]).snapshot}
+        plan = row["doi_plan"]
+        return {**row, "doi_plan": (plan if isinstance(plan, DoiPlan) else DoiPlan.from_document(plan)).snapshot}
     return {key: value for key, value in row.items() if key != "handoff_id"}
 
 

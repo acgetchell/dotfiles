@@ -161,7 +161,7 @@ def _accept_report(record: dict[str, Any], capture: dict[str, Any], index: int =
     execution = record["executions"][index]
     plan = _bound_plan(record, execution)
     single = {**record, "executions": [execution], "status": execution["result"]}
-    return accepted_doi_inputs(single, capture, plan, record["artifacts"][index]["artifact_digest"])
+    return accepted_doi_inputs(single, source_snapshot(capture), plan, record["artifacts"][index]["artifact_digest"])
 
 
 def _fixture(tmp_path: Path, *, store: Path | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:

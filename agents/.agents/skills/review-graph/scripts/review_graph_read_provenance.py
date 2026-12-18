@@ -113,7 +113,6 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
     try:
         file_identity(path)
         snapshot = source_snapshot(read_json_object(Path(path)))
-        snapshot.verify()
         if not _capture_arguments_match(words[len(executable) :], snapshot.requested_paths):
             return None
     except OSError, ValueError, TypeError:

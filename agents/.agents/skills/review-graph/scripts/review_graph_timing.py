@@ -174,15 +174,6 @@ def _seconds(value: object) -> Decimal:
         raise ValueError(msg) from error
 
 
-def _matches_launch(started: dict[str, Any], spec: dict[str, Any]) -> bool:
-    """Use the dispatched operation shape and the executor's typed plan, even on replay."""
-    if (started.keys() - {"event", "platform"}) != spec.keys() | {"schema_version"}:
-        return False
-    if "doi_plan" in spec:
-        return DoiPlan.from_document(started["doi_plan"]) == DoiPlan.from_document(spec["doi_plan"])
-    return bool(started["argv"] == spec["argv"] and started["write_paths"] == spec["write_paths"])
-
-
 def _verify_attempt(raw: bytes, spec: dict[str, Any], execution: dict[str, Any] | None, *, blocked: bool) -> str | None:
     """Check the complete two-event receipt, including attempts where the shell never started."""
     lines = raw.splitlines()
@@ -191,13 +182,11 @@ def _verify_attempt(raw: bytes, spec: dict[str, Any], execution: dict[str, Any] 
         raise ValueError(msg)
     start_line, finish_line = lines
     started, finished = parse_json_object(start_line), parse_json_object(finish_line)
+    # Compare the entire admitted launch. Python equality aliases true, 1 and 1.0.
+    started.pop("platform", None)
     if (
         not raw.endswith(b"\n")
-        or started.get("event") != "attempt-started"
-        or type(started.get("schema_version")) is not int
-        or started["schema_version"] != 1
-        or not _matches_launch(started, spec)
-        or started.get("working_directory") != spec["working_directory"]
+        or canonical_json(started) != canonical_json({"event": "attempt-started", "schema_version": 1, **spec})
         or finished.get("event") != "finished"
         or type(finished.get("elapsed_seconds")) not in {int, float}
     ):

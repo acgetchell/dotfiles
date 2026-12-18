@@ -310,7 +310,7 @@ def staged_path_identity(snapshot: StagedIndexSnapshot, path: str, *, live_index
             msg = "index no longer matches the staged capture"
             raise ValueError(msg)
     else:
-        index = snapshot.retained_index()
+        index = snapshot.retained_index
     for record in index.split(b"\0"):
         metadata, _, filename = record.partition(b"\t")
         if filename == os.fsencode(path):
@@ -509,7 +509,6 @@ def inspect_artifact(
 
     data = read_control_file(Path(capture))
     snapshot = source_snapshot(parse_json_object(data))
-    snapshot.verify()
     if ",".join(snapshot.source_state) != state:
         msg = "artifact reader capture differs from dispatch"
         raise ValueError(msg)

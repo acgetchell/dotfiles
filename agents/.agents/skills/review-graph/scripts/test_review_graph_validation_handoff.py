@@ -36,8 +36,6 @@ def test_authorized_git_context_rejects_either_staged_capture(tmp_path: Path, be
     before = source_snapshot(_scope_data(git, repository, before_mode, None, ()))
     _run_test_git(git, "-C", str(repository), "commit", "--allow-empty", "-m", "Authorized context change")
     after = source_snapshot(_scope_data(git, repository, after_mode, None, ()))
-    before.verify()
-    after.verify()
     assert before.git_tree_id == after.git_tree_id
     with pytest.raises(ValueError, match="staged capture scopes; replan from the new capture"):
         AuthorizedGitContextTransition(before, after, "Observe the authorized commit.").verify()
@@ -194,7 +192,7 @@ def test_cargo_head_and_unit_wide_index_publish_once_and_both_prevent_reuse(tmp_
     ]
     _lifecycle, entry, _capture, git, repository, _metadata = _handoff(tmp_path, dependencies=dependencies, command=command)
     record = _verified(entry)
-    assert len(record.record.executions) == 1
+    assert len(record.record.payload.executions) == 1
     if changed == "head":
         _run_test_git(git, "-C", str(repository), "commit", "--allow-empty", "-m", "New VCS metadata")
     else:
@@ -238,7 +236,7 @@ def _selection_handoff(
 def test_direct_selection_compilation_requests_the_existing_observations(tmp_path: Path, capsys: pytest.CaptureFixture[str], result: str) -> None:
     entry, capture, *_ = _selection_handoff(tmp_path, result=result)
     record = _verified(entry)
-    assert record.record.status.value == result
+    assert record.record.payload.status.value == result
     assert not _applicability(record, capture)
     dispatch = entry["dispatch"]
     payload = Path(entry["worker_payload_path"]).read_bytes()
@@ -351,7 +349,7 @@ def test_input_selection_rejects_membership_only_changes_with_identical_source(t
 def test_standard_source_only_record_survives_metadata_handoff_without_rerunning(tmp_path: Path, change: str) -> None:
     lifecycle, entry, capture, git, repository, metadata = _handoff(tmp_path, dependencies=[])
     record = ValidationRecord.from_raw(metadata["normalized_record"])
-    assert record.status == ValidationStatus.PASSED
+    assert record.payload.status == ValidationStatus.PASSED
     assert record.source_inputs is not None
     assert record.source_inputs.git_tree_id == capture["repository_git_tree_id"]
     saved = {key: Path(entry[key]).read_bytes() for key in ("artifact_path", "metadata_path", "worker_payload_path")}
@@ -494,11 +492,11 @@ def test_parsed_record_is_immutable_and_replacements_preserve_invariants(compile
     record = ValidationRecord.from_raw(json.loads(before)["normalized_record"])
     field = "status"
     with pytest.raises(FrozenInstanceError):
-        setattr(record, field, ValidationStatus.FAILED)
+        setattr(record.payload, field, ValidationStatus.FAILED)
     with pytest.raises(ValueError, match="failed execution"):
-        replace(record, status=ValidationStatus.FAILED)
+        replace(record.payload, status=ValidationStatus.FAILED)
     with pytest.raises(TypeError, match="immutable tuple"):
-        replace(record, executions=list(record.executions))
+        replace(record.payload, executions=list(record.payload.executions))
 
 
 @pytest.mark.parametrize(
@@ -670,7 +668,7 @@ def test_failed_results_retain_negative_status_and_only_source_failures_survive_
     )
     assert (entry["node_id"] in continued["preserved_node_ids"]) == (kind == "source")
     assert Path(entry["metadata_path"]).read_bytes() == original
-    assert record.record.status == ValidationStatus.FAILED
+    assert record.record.payload.status == ValidationStatus.FAILED
     if kind == "source":
         report = runtime.report_delivery(
             {

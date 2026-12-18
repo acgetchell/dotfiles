@@ -36,6 +36,9 @@ class DoiInputs:
 
     def __post_init__(self) -> None:
         """Disallow relative and overlapping input files even on a direct construction."""
+        _path(self.markdown)
+        if self.citation_cff is not None:
+            _path(self.citation_cff)
         paths = self.paths
         if any(".." in path.parts for path in paths):
             msg = "DOI inputs cannot contain parent traversal"
@@ -47,8 +50,8 @@ class DoiInputs:
     @property
     def paths(self) -> tuple[Path, ...]:
         """All source files reserved by this check."""
-        markdown = Path(_path(self.markdown))
-        return (markdown,) if self.citation_cff is None else (markdown, Path(_path(self.citation_cff)))
+        markdown = Path(self.markdown)
+        return (markdown,) if self.citation_cff is None else (markdown, Path(self.citation_cff))
 
     @classmethod
     def parse(cls, inputs: object, directory: Path, *, repository_root: Path | None = None) -> DoiInputs:
@@ -143,12 +146,20 @@ class ParsedBibliography:
         if cff is not None and markdown.samefile(cff):
             msg = "DOI inputs require distinct files"
             raise ValueError(msg)
-        content = markdown.read_bytes()
+        return cls.from_bytes(inputs, markdown.read_bytes(), cff.read_bytes() if cff else None)
+
+    @classmethod
+    def from_bytes(cls, inputs: DoiInputs, content: bytes, cff: bytes | None) -> ParsedBibliography:
+        """Interpret the same source bytes at planning, execution and report replay."""
+        if (inputs.citation_cff is None) != (cff is None):
+            msg = "missing or unexpected captured CFF bytes"
+            raise ValueError(msg)
+        citation = SoftwareCitation(inputs.citation_cff, cff) if inputs.citation_cff is not None and cff is not None else None
         entries = tuple(extract_entries(content.decode("utf-8")))
         if not entries:
             msg = "no DOI references in bibliography"
             raise ValueError(msg)
-        return cls(inputs, content, SoftwareCitation.load(cff) if cff else None, entries)
+        return cls(inputs, content, citation, entries)
 
     @property
     def snapshot(self) -> DoiSnapshot:

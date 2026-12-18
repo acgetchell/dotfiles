@@ -186,7 +186,6 @@ def test_source_capture_uses_native_git_objects_without_mutating_git(tmp_path: P
     before_objects = {str(path.relative_to(repo / ".git/objects")) for path in (repo / ".git/objects").rglob("*")}
     captured = _scope_data(shutil.which("git") or "git", repo, "baseline", None, ())
     snapshot = source_snapshot(captured)
-    snapshot.verify()
     identity = GitPathIdentity.parse(dict(snapshot.repository_path_fingerprints)["nested/source.txt"])
     assert identity.object_id == _git(repo, "hash-object", "--no-filters", "nested/source.txt").strip()
     assert identity.algorithm == algorithm
@@ -229,8 +228,6 @@ def test_clean_filters_cannot_hide_changed_worktree_bytes(tmp_path: Path) -> Non
     source.write_bytes(b"source\r\n")
     capture = _scope_data(git, repo, "baseline", None, ())
     after = source_snapshot(capture)
-    before.verify()
-    after.verify()
     assert _git(repo, "hash-object", "source.txt").strip() == filtered
     assert dict(before.repository_path_fingerprints)["source.txt"] != dict(after.repository_path_fingerprints)["source.txt"]
     assert before.git_tree_id != after.git_tree_id
@@ -392,7 +389,7 @@ def test_capture_fingerprint_binds_path_identity_and_context(tmp_path: Path, fie
     (repo / "source.txt").write_text("original\n", encoding="utf-8")
     _commit_all(repo)
     capture = _capture(repo, "baseline")
-    source_snapshot(capture).verify()
+    source_snapshot(capture)
     if field == "repository_path_fingerprints":
         capture[field] = {"source.txt": "f" * 64}
     elif field == "repository_symlink_paths":
@@ -403,7 +400,7 @@ def test_capture_fingerprint_binds_path_identity_and_context(tmp_path: Path, fie
         capture[field] = ["substituted.txt"]
 
     with pytest.raises(ValueError, match="do not match its repository fingerprint"):
-        source_snapshot(capture).verify()
+        source_snapshot(capture)
 
 
 def test_baseline_path_identities_cover_rename_deletion_and_executable_mode(tmp_path: Path) -> None:
@@ -979,4 +976,4 @@ def test_capture_records_symlink_traversal_in_parent_directories(tmp_path: Path)
     capture = _capture(repo, "baseline")
 
     assert capture["repository_symlink_paths"] == ["config", "config/context.toml"]
-    source_snapshot(capture).verify()
+    source_snapshot(capture)

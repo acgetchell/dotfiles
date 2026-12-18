@@ -135,8 +135,6 @@ def verify_commit_identity(transition: CommitHandoffTransition) -> None:
 def verify_live_commit(previous: dict[str, Any], current: dict[str, Any]) -> str:
     """Independently capture the clean committed tree and require a direct descendant."""
     before, after = source_snapshot(previous), source_snapshot(current)
-    before.verify()
-    after.verify()
     git = shutil.which("git")
     if git is None:
         msg = "commit handoff requires Git"

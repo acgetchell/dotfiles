@@ -674,17 +674,30 @@ def test_fresh_audit_rejection_retains_attempt_and_only_replaces_failed_node(tmp
     assert not Path(other["worker_payload_path"]).exists()
 
 
-def test_second_isolation_failure_exhausts_only_this_node(tmp_path: Path) -> None:
+def test_second_isolation_failure_exhausts_only_this_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _lifecycle, entries = _worker_input_fixture(tmp_path)
     audit = next(entry for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "audit")
     other = next(entry for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "validation")
     contract = json.loads(Path(audit["worker_payload_contract_path"]).read_bytes())
     clean = json.dumps(_compact_audit_payload(audit)).encode()
     approval = runtime.review_worker_payload_write(contract, clean)["approval_identity"]
-    for index, field in enumerate(("metadata_path", "worker_execution_path")):
+
+    def reject(field: str) -> bool:
         with pytest.raises(IsolationPublicationError) as failure:
             runtime.publish_worker_payload_bytes(contract, json.dumps(_compact_audit_payload(audit, commands=(f"cat {other[field]}",))).encode())
-        assert failure.value.receipt["replacement_allowed"] is (index == 0)
+        allowed = failure.value.receipt["replacement_allowed"]
+        assert isinstance(allowed, bool)
+        return allowed
+
+    assert reject("metadata_path")
+    lock = runtime._submission_lock
+
+    def exhaust_before_lock(path: Path) -> Any:
+        monkeypatch.setattr(runtime, "_submission_lock", lock)
+        assert not reject("worker_execution_path")
+        return lock(path)
+
+    monkeypatch.setattr(runtime, "_submission_lock", exhaust_before_lock)
     with pytest.raises(ValueError, match="replacement exhausted"):
         runtime.publish_worker_payload_bytes(contract, clean)
     with pytest.raises(ValueError, match="replacement exhausted"):

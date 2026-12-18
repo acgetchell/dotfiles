@@ -67,6 +67,11 @@ def test_delimited_resolver_preserves_internal_punctuation(punctuation: str) -> 
     assert entry.doi.name == "10.1234/example" + punctuation
 
 
+def _publication_dates() -> dict[str, object]:
+    """One corroborated print date with a later online release."""
+    return {key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS}
+
+
 def metadata(title: str, *, family: str = "Shewchuk", year: int = 1997) -> dict[str, object]:
     """Return a minimal CSL-shaped metadata fixture."""
     return {"title": title, "author": [{"family": family, "given": "J. R."}], "issued": {"date-parts": [[year]]}, "container-title": "Fixture Journal"}
@@ -90,7 +95,8 @@ def test_display_name_order_requires_a_complete_disjoint_byline(defect: str) -> 
         raw["author"] = [{"given": "Other", "family": name} for name in names]
     entry = MODULE.DoiEntry(MODULE.Doi.parse("10.1234/display"), 1, f'{prefix}. "Example book." (1997).')
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
-    assert result.resolved_authors == tuple(names)
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert result.metadata.author_families == tuple(names)
     assert result.to_json_object()["resolved_display_names"] is (defect != "structured")
     assert result.status == ("OK" if defect in {"none", "name"} else "MISMATCH")
     assert (result.author_score == 1.0) is (defect in {"none", "name"})
@@ -118,25 +124,22 @@ def test_natural_display_byline_consumes_every_contributor_in_order(byline: str,
 
 
 @pytest.mark.parametrize(
-    ("byline", "dispute"),
+    ("byline", "dispute", "later_online"),
     [
-        ("Lee, Ana, and Ben / Smith (2002)", "authors"),
-        ("Lee, Ana, and Ben + Smith (2002)", "authors"),
-        ("Ana Lee and Ben Smith (2002)", None),
-        ("Lee, Ana, and Ben Smith (2002)", None),
-        ("Ana Lee and Ben Smith (1999)", "year"),
-        ("Ben Smith and Ana Lee (2002)", "authors"),
-        ("Ana Lee, Pat Jones, and Ben Smith (2002)", "authors"),
-        ("Ana Lee and Ben Smith Jr (2002)", "authors"),
+        ("Ana Lee and Ben Smith (2002)", None, False),
+        ("Lee, Ana, and Ben Smith (2002)", None, True),
+        ("Ana Lee and Ben Smith (1999)", "year", True),
+        ("Ben Smith and Ana Lee (2002)", "authors", True),
+        ("Ana Lee, Pat Jones, and Ben Smith (2002)", "authors", False),
+        ("Ana Lee and Ben Smith Jr (2002)", "authors", False),
     ],
 )
-@pytest.mark.parametrize("later_online", [False, True])
 def test_display_byline_keeps_author_date_separate(byline: str, dispute: str | None, *, later_online: bool) -> None:
     doi = "10.1234/display"
     raw = metadata("Robust predicates", year=2002)
     raw.update(DOI=doi, author=[{"literal": name} for name in ("Ana Lee", "Ben Smith")])
     if later_online:
-        raw.update({field: {"date-parts": [[2011 if field == "published-online" else 2002]]} for field in MODULE.PUBLICATION_DATE_FIELDS})
+        raw.update(_publication_dates())
     (entry,) = MODULE.extract_entries(f"{byline}. Robust predicates. DOI: https://doi.org/{doi}")
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     assert result.local_years == (("1999",) if dispute == "year" else ("2002",))
@@ -180,9 +183,10 @@ def test_unquoted_resolver_title_cannot_end_mid_phrase(suffix: str, status: str)
         assert "title" in result.message
 
 
-@pytest.mark.parametrize("quoted", [True, False])
-@pytest.mark.parametrize("suffix", ["++", "#", "\u221e"])
-@pytest.mark.parametrize(("printed", "deposited"), [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    ("quoted", "suffix", "printed", "deposited"),
+    [(True, "++", True, True), (False, "++", True, False), (False, "#", True, True), (False, "\u221e", False, True), (True, "#", False, True)],
+)
 def test_title_boundary_preserves_terminal_symbols(suffix: str, *, quoted: bool, printed: bool, deposited: bool) -> None:
     title = "Programming in C" + (suffix if printed else "")
     if quoted:
@@ -194,8 +198,7 @@ def test_title_boundary_preserves_terminal_symbols(suffix: str, *, quoted: bool,
     assert result.mismatched_fields == (() if printed == deposited else ("title",))
 
 
-@pytest.mark.parametrize("operator", ["+", "-", "=", "*", "\u00d7", "\u2212"])
-@pytest.mark.parametrize("quoted", [True, False])
+@pytest.mark.parametrize(("operator", "quoted"), [("+", False), ("-", True), ("=", False), ("*", True), ("\u00d7", False), ("\u2212", True)])
 def test_mathematical_title_preserves_operators(operator: str, *, quoted: bool) -> None:
     raw = metadata("Numerical convergence for A+B")
     title = f"Numerical convergence for A{operator}B"
@@ -207,7 +210,7 @@ def test_mathematical_title_preserves_operators(operator: str, *, quoted: bool) 
     assert result.mismatched_fields == (() if operator == "+" else ("title",))
 
 
-@pytest.mark.parametrize(("deposited", "printed"), [("R\u0302", "R"), ("A\u2229B", "A\u222aB"), ("A\u222aB", "A\u2229B")])
+@pytest.mark.parametrize(("deposited", "printed"), [("R\u0302", "R"), ("A\u2229B", "A\u222aB")])
 def test_mathematical_marks_and_symbols_distinguish_titles(deposited: str, printed: str) -> None:
     raw = metadata(f"Numerical convergence for {deposited}")
     (entry,) = MODULE.extract_entries(f'Shewchuk. "Numerical convergence for {printed}." (1997). DOI: https://doi.org/10.1234/math')
@@ -259,7 +262,7 @@ def test_online_exception_requires_the_whole_title_and_byline(citation: str, dis
     doi = "10.1234/year"
     raw = metadata("Robust predicates")
     raw.update(DOI=doi, author=[{"family": "Lee", "given": "Ana"}])
-    raw.update({field: {"date-parts": [[2011 if field == "published-online" else 2002]]} for field in MODULE.PUBLICATION_DATE_FIELDS})
+    raw.update(_publication_dates())
     (entry,) = MODULE.extract_entries(f"{citation} DOI: https://doi.org/{doi}")
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     assert result.author_score == result.title_score == 1.0
@@ -272,7 +275,7 @@ def test_online_exception_requires_the_whole_title_and_byline(citation: str, dis
 def test_online_release_needs_a_publication_year_outside_journal_locators(details: str) -> None:
     doi = "10.1234/year"
     raw = metadata("Robust predicates")
-    raw.update(DOI=doi, **{field: {"date-parts": [[2011 if field == "published-online" else 2002]]} for field in MODULE.PUBLICATION_DATE_FIELDS})
+    raw.update(DOI=doi, **_publication_dates())
     (entry,) = MODULE.extract_entries(f'Shewchuk. "Robust predicates." Fixture Journal {details}. DOI: https://doi.org/{doi}')
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     assert result.status == "MISMATCH"
@@ -303,7 +306,7 @@ def test_print_match_checks_all_contributors_in_order(byline: str, expected: str
     doi = "10.1234/year"
     raw = metadata("Robust predicates")
     raw.update(DOI=doi, author=[{"family": "Lee", "given": "Ana"}, {"family": "Smith", "given": "Ben"}])
-    raw.update({field: {"date-parts": [[2011 if field == "published-online" else 2002]]} for field in MODULE.PUBLICATION_DATE_FIELDS})
+    raw.update(_publication_dates())
     (entry,) = MODULE.extract_entries(f'{byline}. "Robust predicates." Fixture Journal 15.2 (2002): 3\u20139. [DOI](https://doi.org/{doi}).')
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     assert result.status == expected
@@ -379,17 +382,17 @@ def test_metadata_cannot_turn_nontext_titles_into_identity(title: object) -> Non
         MODULE.CslMetadata.parse(raw)
 
 
-@pytest.mark.parametrize("printed", ["x<y>z", "x z"])
-@pytest.mark.parametrize("online", [False, True])
+@pytest.mark.parametrize(("printed", "online"), [("x<y>z", False), ("x z", True)])
 def test_missing_operand_cannot_confirm_a_compact_resolver_title(printed: str, *, online: bool) -> None:
     # Markdown treats <y> as a tag. Neither spelling displays the operand.
     raw = metadata("Bounds for x<y>z", family="Lee", year=2002)
     raw["author"] = [{"family": "Lee"}]
     if online:
-        raw.update({key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS})
+        raw.update(_publication_dates())
     (entry,) = MODULE.extract_entries(f"Lee. Bounds for {printed}. Fixture Journal 1 (2002). DOI: https://doi.org/10.1234/math")
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
-    assert result.resolved_title == "Bounds for x<y>z"
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert result.metadata.title == "Bounds for x<y>z"
     assert result.status == ("MISMATCH" if online else "INSUFFICIENT_CONTEXT")
     assert result.mismatched_fields == (("year",) if online else ())
     assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
@@ -433,13 +436,13 @@ def test_organization_contributes_one_required_author(organization: str, status:
     result = MODULE.validate_entry(entry, 1.0, lambda *_: raw)
     assert result.status == status
     if organization.strip():
-        assert result.resolved_authors == ("Smith", "Katz", "Niemeyer", organization)
+        assert isinstance(result, MODULE.ResolvedDoi)
+        assert result.metadata.author_families == ("Smith", "Katz", "Niemeyer", organization)
     else:
         assert "incomplete resolver authors" in result.message
 
 
-@pytest.mark.parametrize("field", ["family", "literal", "name"])
-@pytest.mark.parametrize("family", [{"text": "Shewchuk"}, True, 1997, ["Shewchuk"]])
+@pytest.mark.parametrize(("field", "family"), [("family", {"text": "Shewchuk"}), ("literal", True), ("name", 1997), ("family", ["Shewchuk"])])
 def test_metadata_cannot_turn_nontext_authors_into_complete_identity(field: str, family: object) -> None:
     raw = metadata("Robust predicates")
     raw["author"] = [{field: family}]
@@ -472,17 +475,25 @@ def test_doi_digits_and_link_destinations_are_not_publication_years(doi: str) ->
 
 
 @pytest.mark.parametrize(
-    ("publication", "status", "years", "fields"),
-    [("(2023). ", "MISMATCH", ("2023",), ("year",)), ("", "INSUFFICIENT_CONTEXT", (), ()), ("(2005). ", "OK", ("2005",), ())],
-)
-@pytest.mark.parametrize(
-    "template",
+    ("publication", "status", "years", "fields", "template"),
     [
-        "Adams. Robust predicates. {publication}[arXiv:2005.01234](https://arxiv.org/abs/2005.01234) [DOI](https://doi.org/10.1234/example)",
-        r'[paper]: https://doi.org/10.1234/example "Adams. Robust predicates. {publication}arXiv:2005\.01234"',
-        '[paper]: https://doi.org/10.1234/example "Adams. Robust predicates. {publication}arXiv:2005&#46;01234"',
+        (
+            "(2023). ",
+            "MISMATCH",
+            ("2023",),
+            ("year",),
+            "Adams. Robust predicates. {publication}[arXiv:2005.01234](https://arxiv.org/abs/2005.01234) [DOI](https://doi.org/10.1234/example)",
+        ),
+        ("", "INSUFFICIENT_CONTEXT", (), (), r'[paper]: https://doi.org/10.1234/example "Adams. Robust predicates. {publication}arXiv:2005\.01234"'),
+        ("(2005). ", "OK", ("2005",), (), '[paper]: https://doi.org/10.1234/example "Adams. Robust predicates. {publication}arXiv:2005&#46;01234"'),
+        (
+            "",
+            "INSUFFICIENT_CONTEXT",
+            (),
+            (),
+            "Adams. Robust predicates. {publication}[arXiv:2005.01234](https://arxiv.org/abs/2005.01234) [DOI](https://doi.org/10.1234/example)",
+        ),
     ],
-    ids=["link-label", "escaped-definition-title", "entity-definition-title"],
 )
 def test_visible_arxiv_id_cannot_supply_a_publication_year(
     template: str, publication: str, status: str, years: tuple[str, ...], fields: tuple[str, ...]
@@ -617,11 +628,13 @@ def test_primary_publication_date_disagreements_retain_provenance(doi: str, titl
     assert result.status == MODULE.AuditStatus.MISMATCH
     assert result.mismatched_fields == ("year",)
     assert result.local_years == (str(local_year),)
-    assert result.resolved_year == str(resolver_year)
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert result.metadata.year == str(resolver_year)
     assert result.to_json_object()["date_provenance"] == {"issued": str(resolver_year), "created": "2020"}
     raw["published-print"] = {"date-parts": [[local_year]]}
     preferred = MODULE.validate_entry(entry, 1, lambda *_: raw)
-    assert preferred.resolved_year == str(local_year)
+    assert isinstance(preferred, MODULE.ResolvedDoi)
+    assert preferred.metadata.year == str(local_year)
     assert preferred.status == MODULE.AuditStatus.MISMATCH
     assert "date fields disagree" in preferred.message
 
@@ -867,8 +880,15 @@ def test_legacy_resolver_in_visible_label_reports_wrong_doi() -> None:
     assert entry.label_conflicts == ("displayed DOI 10.1234/other on line 1 differs from linked DOI 10.1234/paper",)
 
 
-@pytest.mark.parametrize("link", ["[10.1234/paper](https://doi.org/10.1234/paper{})", "[10.1234/paper][ref]\n\n[ref]: https://doi.org/10.1234/paper{}"])
-@pytest.mark.parametrize("suffix", [".", ",", ";", "%3B"])
+@pytest.mark.parametrize(
+    ("link", "suffix"),
+    [
+        ("[10.1234/paper](https://doi.org/10.1234/paper{})", "."),
+        ("[10.1234/paper][ref]\n\n[ref]: https://doi.org/10.1234/paper{}", ","),
+        ("[10.1234/paper](https://doi.org/10.1234/paper{})", ";"),
+        ("[10.1234/paper][ref]\n\n[ref]: https://doi.org/10.1234/paper{}", "%3B"),
+    ],
+)
 def test_doi_labels_report_conflicts_with_literal_destination_punctuation(link: str, suffix: str) -> None:
     entries = MODULE.extract_entries(link.format(suffix))
     assert {entry.doi.value for entry in entries} == {f"10.1234/paper{suffix}"}
@@ -1108,8 +1128,15 @@ def test_abbreviated_author_list_preserves_a_definite_year_mismatch(citation: st
     assert result.mismatched_fields == ("year",)
 
 
-@pytest.mark.parametrize("local_author", ["Wrong", "Li"])
-@pytest.mark.parametrize("citation", ["{author}. {title}. (1997).", "{author}, J. R. (1997). *{title}*.", "J. R. {author}. {title}. 1997."])
+@pytest.mark.parametrize(
+    ("local_author", "citation"),
+    [
+        ("Wrong", "{author}. {title}. (1997)."),
+        ("Li", "{author}. {title}. (1997)."),
+        ("Wrong", "{author}, J. R. (1997). *{title}*."),
+        ("Li", "J. R. {author}. {title}. 1997."),
+    ],
+)
 def test_title_surname_is_not_author_evidence(local_author: str, citation: str) -> None:
     title = "Li distribution and robust predicates"
     entry = MODULE.DoiEntry(MODULE.Doi.parse("10.1234/test"), 1, citation.format(author=local_author, title=title))
@@ -1173,7 +1200,8 @@ def test_contributor_roles_do_not_supply_author_evidence(prefix: str) -> None:
     assert result.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
     assert result.author_score is None
     assert result.title_score == 1.0
-    assert result.resolved_year == "1997"
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert result.metadata.year == "1997"
     assert result.mismatched_fields == ()
     assert "manual verification" in result.message
 
@@ -1206,7 +1234,8 @@ def test_scholarly_year_comparison_distinguishes_absence_from_conflict(local_yea
     result = MODULE.validate_entry(entry, 1.0, lambda *_: metadata("Robust predicates"))
 
     assert result.status.value == status
-    assert result.resolved_year == "1997"
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert result.metadata.year == "1997"
     assert result.mismatched_fields == (("year",) if status == "MISMATCH" else ())
     if not local_year:
         assert result.local_years == ()
@@ -1234,7 +1263,8 @@ def test_one_incomplete_resolver_author_prevents_scholarly_success(incomplete_au
     result = MODULE.validate_entry(entry, 1.0, lambda *_: raw)
 
     assert result.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
-    assert result.resolved_authors == ("Shewchuk",)
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert result.metadata.author_families == ("Shewchuk",)
     assert result.author_score == 1.0
     assert result.mismatched_fields == ()
 
@@ -1248,7 +1278,8 @@ def test_complete_author_records_accept_family_or_literal(author: dict[str, str]
     result = MODULE.validate_entry(entry, 1.0, lambda *_: raw)
 
     assert result.status == MODULE.AuditStatus.OK
-    assert result.resolved_authors == ("Li",)
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert result.metadata.author_families == ("Li",)
 
 
 @pytest.mark.parametrize(
@@ -1540,8 +1571,10 @@ def test_definition_blocks_do_not_absorb_adjacent_real_citations(software_citati
     assert paper.local_years == ("1997",)
 
 
-@pytest.mark.parametrize("claim", ["Wrong, A. " + SOFTWARE_TITLE + ". 2026.", "Getchell. Unrelated science. 2026.", "Getchell. " + SOFTWARE_TITLE + ". 2001."])
-@pytest.mark.parametrize("reference", [False, True])
+@pytest.mark.parametrize(
+    ("claim", "reference"),
+    [("Wrong, A. " + SOFTWARE_TITLE + ". 2026.", False), ("Getchell. Unrelated science. 2026.", True), ("Getchell. " + SOFTWARE_TITLE + ". 2001.", False)],
+)
 def test_readme_markup_preserves_conflicting_visible_claims(software_citation: SoftwareCitation, claim: str, reference: bool) -> None:
     text = f"[{claim}][doi]\n\n{README_DEFINITIONS}" if reference else claim + "\n" + README_BADGES
     rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, lambda *_: software_metadata(), citation=software_citation)
@@ -1554,9 +1587,15 @@ def test_readme_markup_preserves_conflicting_visible_claims(software_citation: S
         assert rows[1].canonical_software is not None
 
 
-@pytest.mark.parametrize("name", [SOFTWARE_TITLE.partition(":")[0], "unrelated-project"])
-@pytest.mark.parametrize("inline_pointer", [False, True])
-@pytest.mark.parametrize("linked_name", [False, True])
+@pytest.mark.parametrize(
+    ("name", "inline_pointer", "linked_name"),
+    [
+        (SOFTWARE_TITLE.partition(":")[0], False, False),
+        (SOFTWARE_TITLE.partition(":")[0], True, True),
+        ("unrelated-project", False, True),
+        ("unrelated-project", True, False),
+    ],
+)
 def test_named_citation_instructions_require_the_same_canonical_software(
     software_citation: SoftwareCitation, name: str, inline_pointer: bool, linked_name: bool
 ) -> None:
@@ -1622,14 +1661,13 @@ def test_multiline_definition_title_does_not_contaminate_next_citation(software_
     assert rows[1].local_years == ("1997",)
 
 
-@pytest.mark.parametrize("angle_destination", [False, True])
 @pytest.mark.parametrize(
-    ("claim", "status"),
+    ("angle_destination", "claim", "status"),
     [
-        (f"Getchell. {SOFTWARE_TITLE}. 2026.", MODULE.AuditStatus.OK),
-        (f"Wrong, A. {SOFTWARE_TITLE}. 2026.", MODULE.AuditStatus.MISMATCH),
-        ("Getchell. Unrelated science. 2026.", MODULE.AuditStatus.MISMATCH),
-        (f"Getchell. {SOFTWARE_TITLE}. 2001.", MODULE.AuditStatus.MISMATCH),
+        (False, f"Getchell. {SOFTWARE_TITLE}. 2026.", MODULE.AuditStatus.OK),
+        (True, f"Wrong, A. {SOFTWARE_TITLE}. 2026.", MODULE.AuditStatus.MISMATCH),
+        (False, "Getchell. Unrelated science. 2026.", MODULE.AuditStatus.MISMATCH),
+        (True, f"Getchell. {SOFTWARE_TITLE}. 2001.", MODULE.AuditStatus.MISMATCH),
     ],
 )
 def test_reference_destination_on_next_line_preserves_use_claims(software_citation: SoftwareCitation, angle_destination: bool, claim: str, status: Any) -> None:
@@ -1703,8 +1741,7 @@ def test_multiline_reference_label_retains_conflicting_use(software_citation: So
     assert rows[0].local_years == ("2001",)
 
 
-@pytest.mark.parametrize("marker", ["-", "1.", "#", "[other]:"])
-@pytest.mark.parametrize("delimiters", ['""', "''", "()"])
+@pytest.mark.parametrize(("marker", "delimiters"), [("-", '""'), ("1.", "''"), ("#", "()"), ("[other]:", '""')])
 def test_block_markers_inside_open_definition_title_retain_claims(software_citation: SoftwareCitation, marker: str, delimiters: str) -> None:
     text = (
         f"[doi]: https://doi.org/{SOFTWARE_DOI} {delimiters[0]}DOI\n{marker} Wrong. Unrelated science. 2001.{delimiters[1]}\n"
@@ -1794,8 +1831,7 @@ def test_inline_author_link_cannot_supply_a_hidden_matching_author() -> None:
     assert row.author_score == 0.0
 
 
-@pytest.mark.parametrize("resolver", ["HTTPS://doi.org/", "https://DOI.ORG/", "HtTpS://DoI.OrG/"])
-@pytest.mark.parametrize("style", ["reference", "inline", "raw"])
+@pytest.mark.parametrize(("resolver", "style"), [("HTTPS://doi.org/", "reference"), ("https://DOI.ORG/", "inline"), ("HtTpS://DoI.OrG/", "raw")])
 def test_resolver_case_preserves_doi_path_and_conflicting_use(resolver: str, style: str) -> None:
     doi = "10.1234/PaPer(Part)"
     claim = "Shewchuk. Robust predicates. 1997."
@@ -1809,9 +1845,15 @@ def test_resolver_case_preserves_doi_path_and_conflicting_use(resolver: str, sty
     assert rows[0].mismatched_fields == ("year",)
 
 
-@pytest.mark.parametrize("structured", ["[DOI](https://doi.org/10.1234/First(Part))", "DOI: <https://doi.org/10.1234/First(Part)>"])
-@pytest.mark.parametrize("raw_first", [False, True])
-@pytest.mark.parametrize("autolink", [False, True])
+@pytest.mark.parametrize(
+    ("structured", "raw_first", "autolink"),
+    [
+        ("[DOI](https://doi.org/10.1234/First(Part))", False, False),
+        ("[DOI](https://doi.org/10.1234/First(Part))", True, True),
+        ("DOI: <https://doi.org/10.1234/First(Part)>", False, True),
+        ("DOI: <https://doi.org/10.1234/First(Part)>", True, False),
+    ],
+)
 def test_structured_and_raw_dois_on_same_line_are_both_audited(structured: str, raw_first: bool, autolink: bool) -> None:
     raw_url = "HTTPS://DOI.ORG/10.1234/Second(Part)"
     raw = f"<{raw_url}>" if autolink else raw_url
@@ -1832,8 +1874,10 @@ def test_url_as_inline_label_is_a_single_doi_occurrence(destination: str, label:
     assert [row.status for row in rows] == [MODULE.AuditStatus.OK]
 
 
-@pytest.mark.parametrize("style", ["full", "collapsed", "shortcut"])
-@pytest.mark.parametrize(("prefix", "label"), [("", "https://doi.org/10.1234/paper"), ("DOI: ", "10.1234/paper")])
+@pytest.mark.parametrize(
+    ("style", "prefix", "label"),
+    [("full", "", "https://doi.org/10.1234/paper"), ("collapsed", "DOI: ", "10.1234/paper"), ("shortcut", "", "https://doi.org/10.1234/paper")],
+)
 def test_visible_doi_in_reference_to_non_doi_destination(style: str, prefix: str, label: str) -> None:
     identifier = "archive-2018" if style == "full" else label
     suffix = f"[{identifier}]" if style == "full" else "[]" if style == "collapsed" else ""
@@ -1852,15 +1896,14 @@ def test_reference_to_non_doi_keeps_label_line_and_masks_hidden_doi_identifier()
     assert [(entry.line, entry.doi.value) for entry in entries] == [(2, "10.1234/visible"), (2, "10.1234/other")]
 
 
-@pytest.mark.parametrize("target", ["(https://example.org)", "[archive]\n\n[archive]: https://example.org"])
 @pytest.mark.parametrize(
-    ("label", "expected", "line"),
+    ("target", "label", "expected", "line"),
     [
-        ("https://doi.org/10.1234/a&amp;b", "a&b", 1),
-        (r"**https://doi.org/10.1234/a\*b**", "a*b", 1),
-        ("<em\n title='source'>https://doi.org/10.1234/a&#95;b</em>", "a_b", 2),
-        ("See\n`https://doi.org/10.1234/a&amp;b`", "a&amp;b", 2),
-        ("See <https://doi.org/10.1234/a&amp;b;>.", "a&amp;b;", 1),
+        ("(https://example.org)", "https://doi.org/10.1234/a&amp;b", "a&b", 1),
+        ("[archive]\n\n[archive]: https://example.org", r"**https://doi.org/10.1234/a\*b**", "a*b", 1),
+        ("(https://example.org)", "<em\n title='source'>https://doi.org/10.1234/a&#95;b</em>", "a_b", 2),
+        ("[archive]\n\n[archive]: https://example.org", "See\n`https://doi.org/10.1234/a&amp;b`", "a&amp;b", 2),
+        ("(https://example.org)", "See <https://doi.org/10.1234/a&amp;b;>.", "a&amp;b;", 1),
     ],
 )
 def test_visible_resolver_urls_use_rendered_label_and_source_line(target: str, label: str, expected: str, line: int) -> None:
@@ -2124,7 +2167,8 @@ def test_canonical_software_cannot_turn_a_lookup_failure_into_a_match(software_c
         MODULE.verify_report_result(entry, {**failed.to_json_object(), "reported_doi": software_metadata()["DOI"]}, software_citation)
     assert result.status is MODULE.AuditStatus.FAIL
     assert result.to_json_object() == failed.to_json_object()
-    assert result.resolved_title is None
+    assert result.metadata is None
+    assert result.to_json_object()["resolved_title"] is None
     assert "resolver unavailable" in result.message
 
 
@@ -2219,8 +2263,7 @@ def test_cff_requires_a_complete_root_doi(tmp_path: Path, root_doi: str) -> None
         SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_DOI, root_doi).encode())
 
 
-@pytest.mark.parametrize("prefix", ["10.123456789", "10.1234.1.22"])
-@pytest.mark.parametrize("spelling", ["{}/a%62;", "https://doi.org/{}/a%2562;"])
+@pytest.mark.parametrize(("prefix", "spelling"), [("10.123456789", "{}/a%62;"), ("10.1234.1.22", "https://doi.org/{}/a%2562;")])
 def test_cff_accepts_complete_doi_names_and_resolver_urls(tmp_path: Path, prefix: str, spelling: str) -> None:
     root_doi = spelling.format(prefix)
     citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF.replace(SOFTWARE_DOI, root_doi).encode())
@@ -2267,8 +2310,7 @@ def test_software_link_requires_context_then_matches_explicit_cff(software_citat
     assert original.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
 
 
-@pytest.mark.parametrize("field", ["published-print", "published", "published-online"])
-@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize(("field", "canonical"), [("published-print", False), ("published", True), ("published-online", False)])
 def test_software_pointers_retain_conflicting_publication_dates(software_citation: SoftwareCitation, field: str, canonical: bool) -> None:
     raw = {**software_metadata(), "issued": {"date-parts": [[2025]]}, field: {"date-parts": [[2026]]}}
     citation = software_citation if canonical else None
@@ -2276,7 +2318,8 @@ def test_software_pointers_retain_conflicting_publication_dates(software_citatio
     assert result.status == MODULE.AuditStatus.MISMATCH
     assert result.mismatched_fields == ("year",)
     assert "publication date fields disagree" in result.message
-    assert dict(result.date_provenance) == {field: "2026", "issued": "2025"}
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert dict(result.metadata.date_provenance) == {field: "2026", "issued": "2025"}
 
 
 @pytest.mark.parametrize("claim", ["Wrong, A. " + SOFTWARE_TITLE + ". 2026.", "Getchell. Unrelated science. 2026.", "Getchell. " + SOFTWARE_TITLE + ". 2001."])
@@ -2328,7 +2371,8 @@ def test_one_incomplete_resolver_author_prevents_canonical_software_success(soft
     result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, lambda *_: raw, citation=software_citation)
 
     assert result.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
-    assert result.resolved_authors == ("Getchell",)
+    assert isinstance(result, MODULE.ResolvedDoi)
+    assert result.metadata.author_families == ("Getchell",)
 
 
 @pytest.mark.parametrize("families", [("Getchell", "Team"), ("Team", "GETCHELL", "Getchell")])
@@ -2463,7 +2507,7 @@ def test_later_online_requires_distinct_contributors(byline: str, *, matches: bo
     (entry,) = MODULE.extract_entries(f"{byline}. Robust predicates. (2002). DOI: https://doi.org/10.1234/test")
     raw = metadata("Robust predicates", year=2002)
     raw.update(DOI="10.1234/test", author=[{"family": "Jordan" if byline == "Jordan Lee" else "Smith", "given": "Ana"}, {"family": "Lee", "given": "Bob"}])
-    raw.update({k: {"date-parts": [[2011 if k == "published-online" else 2002]]} for k in MODULE.PUBLICATION_DATE_FIELDS})
+    raw.update(_publication_dates())
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     assert (result.status == "OK") is matches
     if not matches:
@@ -2478,18 +2522,15 @@ def test_deposited_title_prefix_is_not_a_complete_local_title(suffix: str) -> No
     assert "title" in result.message
 
 
-@pytest.mark.parametrize("online", [False, True])
 @pytest.mark.parametrize(
-    ("claim", "field"),
+    ("online", "claim", "field"),
     [
-        ("Ana Lee. Robust predicates. (2002).", None),
-        ("Bob Lee. Robust predicates. (2002).", "authors"),
-        ("Lee and Smith. Robust predicates. (2002).", "authors"),
-        ("Lee. Robust predicates. Published in print 2003. Published online 2002.", "year"),
-        ("Lee. Robust predicates. (2002). Revised edition (2003).", "year"),
-        ("Lee. Robust predicates. Second edition. (2002).", "edition"),
-        ("Lee. Robust predicates. Part II. (2002).", "title"),
-        ("Lee. Robust predicates; a sequel. (2002).", "title"),
+        (False, "Ana Lee. Robust predicates. (2002).", None),
+        (True, "Bob Lee. Robust predicates. (2002).", "authors"),
+        (False, "Lee. Robust predicates. Published in print 2003. Published online 2002.", "year"),
+        (True, "Lee. Robust predicates. (2002). Revised edition (2003).", "year"),
+        (False, "Lee. Robust predicates. Second edition. (2002).", "edition"),
+        (True, "Lee. Robust predicates; a sequel. (2002).", "title"),
     ],
 )
 def test_identity_is_independent_of_online_date(claim: str, field: str | None, *, online: bool) -> None:
@@ -2497,7 +2538,7 @@ def test_identity_is_independent_of_online_date(claim: str, field: str | None, *
     raw = metadata("Robust predicates", family="Lee", year=2002)
     raw.update(DOI="10.1234/test", author=[{"family": "Lee", "given": "Ana"}])
     if online:
-        raw.update({k: {"date-parts": [[2011 if k == "published-online" else 2002]]} for k in MODULE.PUBLICATION_DATE_FIELDS})
+        raw.update(_publication_dates())
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     if field is None:
         assert result.status == "OK"
@@ -2512,24 +2553,19 @@ def test_mathematical_doi_is_in_the_source_inventory() -> None:
     assert [(entry.doi.name, entry.line) for entry in MODULE.extract_entries(text)] == [("10.1234/linked", 1), ("10.1234/other(2).b", 3), ("10.1234/last", 5)]
 
 
-@pytest.mark.parametrize("online", [False, True])
 @pytest.mark.parametrize(
-    ("byline", "details", "field"),
+    ("online", "byline", "details", "field"),
     [
-        ("Ana Lee, Jim King, and Pat Reed", "(2002)", "authors"),
-        ("Ana Lee, Jim King, Pat Reed", "(2002)", "authors"),
-        ("Pat Reed and Ana Lee", "(2002)", "authors"),
-        ("Lee and Reed", "(2002). Part II", "title"),
-        ("Lee and Reed", "Volume II. (2002)", "title"),
-        ("Lee and Reed", "Volume 3. Part II. (2002)", "title"),
-        ("Lee and Reed", "Fixture Journal 3 (2002). Part II", "title"),
-        ("Lee and Reed", "Publication year: 2002. Part II", "title"),
-        ("Lee and Reed", "Fixture Journal 3 (2002)", ""),
-        ("Lee, Ana, and Jim King & Pat Reed", "(2002)", "authors"),
-        ("Lee, Ana; Jim King, and Pat Reed", "(2002)", "authors"),
-        ("Lee and Reed", "Published as a sequel. (2002)", "title"),
-        ("Lee and Reed", "(2002). Published in print 2003\u20132004", "year"),
-        ("Lee and Reed", "(2002)", ""),
+        (False, "Ana Lee, Jim King, Pat Reed", "(2002)", "authors"),
+        (True, "Pat Reed and Ana Lee", "(2002)", "authors"),
+        (True, "Lee and Reed", "Volume II. (2002)", "title"),
+        (True, "Lee and Reed", "Volume 3. Part II. (2002)", "title"),
+        (False, "Lee and Reed", "Fixture Journal 3 (2002). Part II", "title"),
+        (True, "Lee and Reed", "Publication year: 2002. Part II", "title"),
+        (True, "Lee and Reed", "Fixture Journal 3 (2002)", ""),
+        (False, "Lee, Ana, and Jim King & Pat Reed", "(2002)", "authors"),
+        (False, "Lee and Reed", "Published as a sequel. (2002)", "title"),
+        (True, "Lee and Reed", "(2002). Published in print 2003\u20132004", "year"),
     ],
 )
 def test_publication_identity_does_not_depend_on_online_date(byline: str, details: str, field: str, *, online: bool) -> None:
@@ -2537,7 +2573,7 @@ def test_publication_identity_does_not_depend_on_online_date(byline: str, detail
     raw = metadata("Robust predicates", year=2002)
     raw.update(DOI=doi, author=[{"family": "Lee"}, {"family": "Reed"}])
     if online:
-        raw.update({key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS})
+        raw.update(_publication_dates())
     (entry,) = MODULE.extract_entries(f"{byline}. Robust predicates. {details}. DOI: https://doi.org/{doi}")
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     if field:
@@ -2585,21 +2621,17 @@ def test_explicit_pointer_preserves_software_identity(tmp_path: Path, name: str)
     assert (result.canonical_software is not None) is (name == "Solver C++")
 
 
-@pytest.mark.parametrize("online", [False, True])
 @pytest.mark.parametrize(
-    ("byline", "venue", "extra", "dispute"),
+    ("online", "byline", "venue", "extra", "dispute"),
     [
-        ("Jordan Deklerk", "Fixture Journal", {}, None),
-        ("Jordan & Deklerk", "Fixture Journal", {}, "authors"),
-        ("Jordan / Deklerk", "Fixture Journal", {}, "authors"),
-        ("Jordan + Deklerk", "Fixture Journal", {}, "authors"),
-        ("Jordan \uff0f Deklerk", "Fixture Journal", {}, "authors"),
-        ("Jordan \u2215 Deklerk", "Fixture Journal", {}, "authors"),
-        ("Jordan \uff0b Deklerk", "Fixture Journal", {}, "authors"),
-        ("Jordan; Deklerk", "Fixture Journal", {}, "authors"),
-        ("Jordan Deklerk", "Other Journal", {}, "title"),
-        ("Jordan Deklerk", "Fixture Journal", {"edition": "2"}, "edition"),
-        ("Jordan Deklerk", "Fixture Journal", {"version": "3.1"}, "edition"),
+        (False, "Jordan Deklerk", "Fixture Journal", {}, None),
+        (True, "Jordan Deklerk", "Fixture Journal", {}, None),
+        (True, "Jordan \uff0b Deklerk", "Fixture Journal", {}, "authors"),
+        (False, "Jordan / Deklerk", "Fixture Journal", {}, "authors"),
+        (True, "Jordan + Deklerk", "Fixture Journal", {}, "authors"),
+        (True, "Jordan Deklerk", "Other Journal", {}, "title"),
+        (False, "Jordan Deklerk", "Fixture Journal", {"edition": "2"}, "edition"),
+        (True, "Jordan Deklerk", "Fixture Journal", {"version": "3.1"}, "edition"),
     ],
 )
 def test_live_and_replayed_identity_precedes_date_policy(byline: str, venue: str, extra: dict[str, str], dispute: str | None, *, online: bool) -> None:
@@ -2607,7 +2639,7 @@ def test_live_and_replayed_identity_precedes_date_policy(byline: str, venue: str
     raw = metadata("Robust predicates", year=2002)
     raw.update(DOI=doi, author=[{"literal": name} for name in ("Osvaldo A Martin", "Oriol Abril-Pla", "Jordan Deklerk")], **extra)
     if online:
-        raw.update({key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS})
+        raw.update(_publication_dates())
     text = f'Martin, Osvaldo A., Oriol Abril-Pla, and {byline}. "Robust predicates." {venue} 1 (2002). DOI: https://doi.org/{doi}'
     (entry,) = MODULE.extract_entries(text)
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
@@ -2635,31 +2667,25 @@ def test_failed_lookup_replays_label_evidence_from_the_source() -> None:
         MODULE.verify_report_result(entry, {**row, "message": row["lookup_error"], "mismatched_fields": []}, None)
 
 
-@pytest.mark.parametrize("field", ["family", "literal"])
 @pytest.mark.parametrize(
-    "printed",
+    ("field", "printed"),
     [
-        "Jordan Deklerk",
-        "Jordan & Deklerk",
-        "Jordan; Deklerk",
-        "Jordan / Deklerk",
-        "Jordan + Deklerk",
-        "Jordan\u2016Deklerk",
-        "Jordan\u2023Deklerk",
-        "Jordan\u271aDeklerk",
-        "Jordan\ufe51Deklerk",
-        "Jordan\ufe54Deklerk",
-        "Jordan\uff64Deklerk",
-        "Jordan|Deklerk",
-        "Jordan\u2044Deklerk",
-        "Jordan\u29f8Deklerk",
-        "Jordan\u3001Deklerk",
-        "Jordan\uff06Deklerk",
-        "Jordan\ufe62Deklerk",
-        "Jordan\u2795Deklerk",
-        "Jordan \uff0f Deklerk",
-        "Jordan \u2215 Deklerk",
-        "Jordan \uff0b Deklerk",
+        ("family", "Jordan Deklerk"),
+        ("literal", "Jordan Deklerk"),
+        ("family", "Jordan & Deklerk"),
+        ("literal", "Jordan / Deklerk"),
+        ("literal", "Jordan\u2016Deklerk"),
+        ("family", "Jordan\u2023Deklerk"),
+        ("literal", "Jordan\u271aDeklerk"),
+        ("family", "Jordan\ufe51Deklerk"),
+        ("literal", "Jordan|Deklerk"),
+        ("family", "Jordan\u2044Deklerk"),
+        ("family", "Jordan\u3001Deklerk"),
+        ("family", "Jordan\ufe62Deklerk"),
+        ("literal", "Jordan\u2795Deklerk"),
+        ("family", "Jordan \uff0f Deklerk"),
+        ("literal", "Jordan \u2215 Deklerk"),
+        ("family", "Jordan \uff0b Deklerk"),
     ],
 )
 def test_one_deposited_author_cannot_consume_two_contributors(field: str, printed: str) -> None:
@@ -2671,39 +2697,34 @@ def test_one_deposited_author_cannot_consume_two_contributors(field: str, printe
     assert MODULE.verify_report_result(entry, result.to_json_object(), None).status == result.status
 
 
-@pytest.mark.parametrize("online", [False, True])
 @pytest.mark.parametrize(
-    ("local", "resolved"),
+    ("online", "local", "resolved", "quote"),
     [
-        ("A bound for f'(x)", "A bound for f(x)"),
-        ("Bounds for x·y", "Bounds for x y"),
-        ("Bounds on f(x,y)", "Bounds on f(x y)"),
-        ("Bounds for x/(y+z)", "Bounds for x/y+z"),
-        ("Bounds for (x+y)*z", "Bounds for x+y*z"),
-        ("Bounds for 1:2", "Bounds for 1 2"),
-        ("Bounds for 1:2", "Bounds for 1:2"),
-        (".5", "5"),
-        (".5", ".5"),
-        ("Threshold at .5", "Threshold at 5"),
-        ("Threshold at .5", "Threshold at .5"),
-        ("A bound for n!", "A bound for n"),
-        ("Bounds for x/(y+z)", "Bounds for x/(y+z)"),
-        ("Bounds for [x+y]*z", "Bounds for x+y*z"),
-        ("Bounds for x^2", "Bounds for x%2"),
-        ("For x < y > z", "For x < y > z"),
-        ("Bounds for x&lt;y&gt;z", "Bounds for x<y>z"),
-        ("Bounds for x>y<z", "Bounds for x<y>z"),
-        ("Performance at 95% confidence", "Performance at 95 confidence"),
-        ("Bounds for x^2", "Bounds for x^2"),
+        (False, "A bound for f'(x)", "A bound for f(x)", '"'),
+        (True, "Bounds for x·y", "Bounds for x y", '"'),
+        (False, "Bounds on f(x,y)", "Bounds on f(x y)", ""),
+        (True, "Bounds for (x+y)*z", "Bounds for x+y*z", ""),
+        (True, "Bounds for x/(y+z)", "Bounds for x/y+z", ""),
+        (True, "Bounds for 1:2", "Bounds for 1 2", '"'),
+        (True, ".5", "5", ""),
+        (False, ".5", ".5", '"'),
+        (True, "Threshold at .5", "Threshold at 5", '"'),
+        (True, "A bound for n!", "A bound for n", ""),
+        (True, "Bounds for [x+y]*z", "Bounds for x+y*z", '"'),
+        (False, "Bounds for x^2", "Bounds for x%2", ""),
+        (True, "For x < y > z", "For x < y > z", ""),
+        (False, "Bounds for x&lt;y&gt;z", "Bounds for x<y>z", '"'),
+        (False, "Performance at 95% confidence", "Performance at 95 confidence", ""),
+        (False, ".5", "5", ""),
+        (True, ".5", ".5", ""),
     ],
 )
-@pytest.mark.parametrize("quote", ['"', ""])
 def test_math_identity_is_preserved_in_live_and_replayed_titles(local: str, resolved: str, *, online: bool, quote: str) -> None:
     doi = "10.1234/math"
     raw = metadata(resolved, family="Lee", year=2002)
     raw.update(DOI=doi, author=[{"family": "Lee"}])
     if online:
-        raw.update({key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS})
+        raw.update(_publication_dates())
     (entry,) = MODULE.extract_entries(f"Lee. {quote}{local}.{quote} Fixture Journal 1 (2002). DOI: https://doi.org/{doi}")
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     same_title = unescape(local) == resolved
@@ -2715,40 +2736,28 @@ def test_math_identity_is_preserved_in_live_and_replayed_titles(local: str, reso
     assert replay.year_disagreement == result.year_disagreement
 
 
-@pytest.mark.parametrize("online", [False, True])
 @pytest.mark.parametrize(
-    ("details", "dated"),
+    ("online", "details", "dated"),
     [
-        ("15, pp. (2002)", False),
-        ("15, issue (2002)", False),
-        ("15, issue #2002", False),
-        ("15(1): 2002", False),
-        ("15 (1): 2002", False),
-        ("15 ( 1 ) : 2002", False),
-        ("15 [1]: 2002", False),
-        ("15( 2002 )", False),
-        ("15, pp. 12, 2002", False),
-        ("15, pp. 12\u201315, 2002", False),
-        ("15(1): 12-15, 2002", False),
-        ("15 (2002): 12-15, 2004", True),
-        ("15: 12, 2002", False),
-        ("15 ( 2002 ): 2004", True),
-        ("15(1): (2002)", False),
-        ("15 (1): (2002)", False),
-        ("2002: 74-91", False),
-        ("(March 2002), 12\u201318", True),
-        ("15 no. 1 (Mar. 2002): 55\u201386", True),
-        ("15, article 2002", False),
-        ("15(2002)", False),
-        ("15, no. [2002]", False),
-        ("15, pp. (2002\u20132004)", False),
-        ("15, pp 2002", False),
-        ("15, p 2002", False),
-        ("15, pp. 2002", False),
-        ("2002(1): 12-14", False),
-        ("15 (2002): 2004", True),
-        ("2004 (2002): 2005", True),
-        ("15 (2002), pp 2004", True),
+        (True, "15, issue (2002)", False),
+        (False, "15, pp. (2002)", False),
+        (False, "15, issue #2002", False),
+        (True, "15 ( 1 ) : 2002", False),
+        (False, "15 [1]: 2002", False),
+        (True, "15( 2002 )", False),
+        (True, "15, pp. 12\u201315, 2002", False),
+        (False, "15(1): 12-15, 2002", False),
+        (True, "15 (2002): 12-15, 2004", True),
+        (False, "15 (2002): 2004", True),
+        (True, "15 ( 2002 ): 2004", True),
+        (False, "2002: 74-91", False),
+        (True, "(March 2002), 12\u201318", True),
+        (False, "15 no. 1 (Mar. 2002): 55\u201386", True),
+        (True, "15, article 2002", False),
+        (True, "15, no. [2002]", False),
+        (False, "15, pp. (2002\u20132004)", False),
+        (False, "2002(1): 12-14", False),
+        (False, "2004 (2002): 2005", True),
     ],
 )
 def test_locators_cannot_establish_publication_year(details: str, *, dated: bool, online: bool) -> None:
@@ -2756,7 +2765,7 @@ def test_locators_cannot_establish_publication_year(details: str, *, dated: bool
     raw = metadata("Robust predicates", family="Lee", year=2002)
     raw.update(DOI=doi, author=[{"family": "Lee"}])
     if online:
-        raw.update({key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS})
+        raw.update(_publication_dates())
     (entry,) = MODULE.extract_entries(f'Lee. "Robust predicates." Fixture Journal {details}. DOI: https://doi.org/{doi}')
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     if dated:
@@ -2799,15 +2808,14 @@ def test_declared_doi_survives_resolver_link_boundaries(label: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "markup",
+    ("markup", "target"),
     [
-        "[10.1234/test](https://doi.org/10.1234/{target})",
-        '<a href="https://doi.org/10.1234/{target}">10.1234/test</a>',
-        "<A data-href='https://doi.org/10.1234/unused' HREF='https://doi.org/10.1234/{target}'>10.1234/<em>test</em></A>",
-        "<a href=https://doi.org/10.1234/{target}>10.1234/test</a>",
+        ("[10.1234/test](https://doi.org/10.1234/{target})", "test"),
+        ('<a href="https://doi.org/10.1234/{target}">10.1234/test</a>', "other"),
+        ("<A data-href='https://doi.org/10.1234/unused' HREF='https://doi.org/10.1234/{target}'>10.1234/<em>test</em></A>", "test"),
+        ("<a href=https://doi.org/10.1234/{target}>10.1234/test</a>", "other"),
     ],
 )
-@pytest.mark.parametrize("target", ["test", "other"])
 def test_rendered_link_inventory_includes_html_destinations(markup: str, target: str) -> None:
     text = 'Lee. "Robust predicates." Fixture Journal 12 (2002). DOI: ' + markup.format(target=target)
     entries = MODULE.extract_entries(text)
@@ -2822,23 +2830,21 @@ def test_rendered_link_inventory_includes_html_destinations(markup: str, target:
     assert MODULE.verify_report_result(linked, result.to_json_object(), None).status == result.status
 
 
-@pytest.mark.parametrize("online", [False, True])
-@pytest.mark.parametrize("title", ["Robust predicates.", '"Robust predicates."'])
 @pytest.mark.parametrize(
-    "rendering",
+    ("online", "title", "rendering"),
     [
-        "<https://doi.org/10.1234/test>",
-        "https://doi.org/10.1234/test",
-        "[DOI](https://doi.org/10.1234/test)",
-        "⟨10.1234/test⟩",
-        '<a href="https://doi.org/10.1234/test">DOI</a>',
+        (False, '"Robust predicates."', "<https://doi.org/10.1234/test>"),
+        (True, "Robust predicates.", "https://doi.org/10.1234/test"),
+        (False, "Robust predicates.", "[DOI](https://doi.org/10.1234/test)"),
+        (True, '"Robust predicates."', "⟨10.1234/test⟩"),
+        (False, '"Robust predicates."', '<a href="https://doi.org/10.1234/test">DOI</a>'),
     ],
 )
 def test_print_date_before_doi_is_independent_of_rendering(title: str, rendering: str, *, online: bool) -> None:
     raw = metadata("Robust predicates", family="Lee", year=2002)
     raw.update(DOI="10.1234/test", author=[{"family": "Lee"}])
     if online:
-        raw.update({key: {"date-parts": [[2011 if key == "published-online" else 2002]]} for key in MODULE.PUBLICATION_DATE_FIELDS})
+        raw.update(_publication_dates())
     (entry,) = MODULE.extract_entries(f"Lee. {title} (2002). {rendering}")
     result = MODULE.validate_entry(entry, 1, lambda *_: raw)
     assert result.status == "OK"

@@ -206,10 +206,10 @@ def test_coverage_products_stream_exact_bytes_and_detect_changes_to_retained_fil
         assert records[output.path]["snapshot_mode"] == "content-sha256-v1"
     assert _validation_workspace_audit({**dispatch, "workspace_before": before, "workspace_after": after}, unit)["changed_paths"] == ["coverage/cobertura.xml"]
     with pytest.raises(ValueError, match="coverage product requires exact file content"):
-        _validation_artifacts_body({"status": "passed"}, unit, _workspace_snapshot({"workspace_after": before}, "workspace_after"))
+        _validation_artifacts_body(unit, _workspace_snapshot({"workspace_after": before}, "workspace_after"), passed=True)
     substituted = [{**item, "snapshot_mode": records["coverage"]["snapshot_mode"]} if item["path"] == outputs[0].path else item for item in after]
     with pytest.raises(ValueError, match="requires an artifact snapshot"):
-        _validation_artifacts_body({"status": "passed"}, unit, _workspace_snapshot({"workspace_after": substituted}, "workspace_after"))
+        _validation_artifacts_body(unit, _workspace_snapshot({"workspace_after": substituted}, "workspace_after"), passed=True)
     timestamp = report.stat().st_mtime_ns
     report.write_bytes(updated.upper())
     os.utime(report, ns=(timestamp, timestamp))

@@ -10,15 +10,25 @@ from datetime import date
 from difflib import SequenceMatcher
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Never, NotRequired, TypedDict
 from unicodedata import normalize
 
 from review_graph_artifact_read import staged_path_identity
-from review_graph_citations import DoiPlan, bibliography, extract_entries, require_fresh_doi_report, verify_report_result
+from review_graph_citations import (
+    AuditStatus,
+    DoiPlan,
+    DoiResult,
+    ParsedBibliography,
+    ResolvedDoi,
+    bibliography,
+    require_fresh_doi_report,
+    verify_report_result,
+)
 from review_graph_git_objects import GitPathIdentity
-from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes
+from review_graph_integrity import digest_bytes
 from review_graph_results import EvaluationBoundaryError, parse_json_value
-from review_graph_reuse import ReviewSourceSnapshot, StagedIndexSnapshot, regular_file_fingerprint, source_snapshot
+from review_graph_reuse import ReviewSourceSnapshot, StagedIndexSnapshot, regular_file_fingerprint
 from review_graph_schema import require_schema_definition
 from review_graph_validation_outputs import declared_outputs
 
@@ -27,7 +37,6 @@ if TYPE_CHECKING:
 
     from review_graph_plan import ValidationRequirement, ValidationUnit
 
-    from validate_reference_dois import DoiEntry
 
 SYNTHESIS_SCHEMA = Path(__file__).resolve().parents[1] / "references/schemas/synthesis-payload.schema.json"
 _SOFTWARE_PREFIX = "software DOI reconciliation: "
@@ -41,22 +50,24 @@ class _PrimaryDigestError(ValueError):
     """The retained primary record no longer matches the submission."""
 
 
-def _reject(detail: str) -> ValueError:
+def _reject(detail: str, cause: Exception | None = None) -> Never:
     """Give DOI reconciliation failures a consistent diagnostic prefix."""
-    return _EvidenceError(_SOFTWARE_PREFIX + detail)
+    raise _EvidenceError(_SOFTWARE_PREFIX + detail) from cause
 
 
-def _execution(record: dict[str, Any], index: int, result: str) -> dict[str, Any]:
+def _execution(record: dict[str, Any], index: int, result: str | None) -> dict[str, Any]:
     """Select an accepted execution by index and check that its outcome agrees with its exit code."""
     executions = record.get("executions", [])
     if type(index) is not int or not 0 <= index < len(executions):
-        msg = "execution index is outside the accepted validator"
-        raise _reject(msg)
+        _reject("execution index is outside the accepted validator")
     execution = executions[index]
-    expected_code = 1 if result == "failed" else 0
-    if execution["result"] != result or type(execution.get("exit_code")) is not int or execution["exit_code"] != expected_code:
-        msg = "requires an exit-1 DOI check and an exit-0 canonical check"
-        raise _reject(msg)
+    outcome = execution["result"]
+    if (
+        (result is not None and outcome != result)
+        or type(execution.get("exit_code")) is not int
+        or (outcome, execution["exit_code"]) not in {("failed", 1), ("passed", 0)}
+    ):
+        _reject("requires an exit-1 DOI check and an exit-0 canonical check")
     return execution
 
 
@@ -64,42 +75,22 @@ def _bound_plan(record: dict[str, Any], execution: dict[str, Any]) -> DoiPlan:
     """Bind the execution receipt to the exact source, inventory and output."""
     plans = record.get("doi_plans", {})
     if not isinstance(plans, dict) or execution.get("command") not in plans:
-        msg = "missing bound DOI plan for execution"
-        raise _reject(msg)
+        _reject("missing bound DOI plan for execution")
     plan = DoiPlan.from_document(plans[execution["command"]])
     if execution.get("command") != plan.operation_id:
-        msg = "DOI execution differs from its bound plan"
-        raise _reject(msg)
+        _reject("DOI execution differs from its bound plan")
     return plan
 
 
-def _input_paths(record: dict[str, Any], execution: dict[str, Any]) -> tuple[Path, Path | None]:
-    request = _bound_plan(record, execution).request
-    return Path(request.markdown), Path(request.citation_cff) if request.citation_cff is not None else None
+type _ReportRows = Mapping[tuple[str, int], DoiResult]
 
 
-def _report_rows(document: object, expected_source: dict[str, Any] | None) -> tuple[list[dict[str, Any]], dict[str, bytes]]:
-    """Resolve source references in the versioned DOI report."""
-    if not isinstance(document, dict) or document.get("format") != "doi-report-v2":
-        msg = "unknown report format"
-        raise _reject(msg)
-    captures, rows = document.get("captures"), document.get("results")
-    if not isinstance(captures, dict) or not isinstance(rows, list):
-        msg = "compact report requires captures and results"
-        raise _reject(msg)
-    decoded = _decode_captures(captures)
-    for row in rows:
-        if not isinstance(row, dict):
-            msg = "invalid compact result"
-            raise _reject(msg)
-        source = row.get("source")
-        if expected_source is not None and source != expected_source:
-            msg = "compact report differs from captured Markdown source"
-            raise _reject(msg)
-        _resolve_capture(source, captures)
-        if "canonical_software" in row:
-            _resolve_capture(row["canonical_software"], captures)
-    return rows, decoded
+@dataclass(frozen=True, slots=True)
+class _Report:
+    """Admitted occurrences bound to the original execution plan."""
+
+    plan: DoiPlan
+    rows: _ReportRows
 
 
 def _decode_captures(captures: dict[str, Any]) -> dict[str, bytes]:
@@ -109,21 +100,11 @@ def _decode_captures(captures: dict[str, Any]) -> dict[str, bytes]:
         try:
             content = base64.b64decode(encoded, validate=True) if isinstance(encoded, str) else None
         except ValueError as exc:
-            msg = "invalid base64 for retained capture"
-            raise _reject(msg) from exc
+            _reject("invalid base64 for retained capture", exc)
         if content is None or digest != digest_bytes(content):
-            msg = "capture digest mismatch"
-            raise _reject(msg)
+            _reject("capture digest mismatch")
         decoded[digest] = content
     return decoded
-
-
-def _resolve_capture(reference: Any, captures: dict[str, str]) -> None:
-    """Keep the original encoded capture available to callers inspecting a verified row."""
-    if not isinstance(reference, dict) or not isinstance(reference.get("digest"), str) or reference["digest"] not in captures or "content_base64" in reference:
-        msg = "missing or invalid compact capture reference"
-        raise _reject(msg)
-    reference["content_base64"] = captures[reference["digest"]]
 
 
 def _report_root(record: dict[str, Any]) -> Path | None:
@@ -142,107 +123,97 @@ def _artifact_location(path: str, root: Path | None) -> Path | None:
     return root / candidate
 
 
-def _report(record: dict[str, Any], execution: dict[str, Any], path: str, *, markdown: Path | None = None) -> _ReportRows:
+def _report(record: dict[str, Any], execution: dict[str, Any], plan: DoiPlan, path: str) -> _ReportRows:
     """Require the submitted path to name the one report bound to this execution."""
-    plan, artifact = _bound_report(record, execution)
+    artifact = _bound_report(record, execution, plan)
     if artifact is None or artifact["path"] != path:
-        msg = "report does not match the bound report destination of the accepted execution"
-        raise _reject(msg)
-    return _read_report(record, plan, artifact, markdown=markdown)[0]
+        _reject("report does not match the bound report destination of the accepted execution")
+    return _replay(record, plan, artifact)
 
 
-def _read_report(record: dict[str, Any], plan: DoiPlan, artifact: dict[str, Any], *, markdown: Path | None = None) -> tuple[_ReportRows, dict[str, bytes]]:
+def _replay(record: dict[str, Any], plan: DoiPlan, artifact: dict[str, Any]) -> _ReportRows:
+    """Bind a retained report to the inputs established at acceptance."""
+    rows, _ = _read_report(record, plan, artifact)
+    if record.get("captured_doi_inputs", {}).get(plan.request.markdown) != plan.markdown_digest:
+        _reject("compact report differs from captured Markdown source")
+    if plan.request.citation_cff is not None and record.get("captured_software_inputs", {}).get(plan.request.citation_cff) != plan.citation_digest:
+        _reject("canonical metadata digest does not match captured CFF bytes")
+    return rows
+
+
+def _read_report(record: dict[str, Any], plan: DoiPlan, artifact: dict[str, Any]) -> tuple[_ReportRows, dict[str, bytes]]:
     """Verify the bound artifact and replay its judgments from the retained inputs."""
     path = artifact["path"]
     location = _artifact_location(path, _report_root(record) if artifact.get("repository_status") == "ignored" else None)
     if artifact.get("artifact_digest_mode") != "content-sha256-v1" or location is None or location.is_symlink() or not location.is_file():
-        msg = "report requires an absolute regular file with a content digest"
-        raise _reject(msg)
+        _reject("report requires an absolute regular file with a content digest")
     try:
         content = location.read_bytes()
         if digest_bytes(content) != artifact["artifact_digest"]:
-            msg = "normalized record report bytes changed after validation"
-            raise _reject(msg)
-        expected = {"path": str(markdown), "digest": record.get("captured_doi_inputs", {}).get(str(markdown))} if markdown is not None else None
+            _reject("normalized record report bytes changed after validation")
         document = parse_json_value(content)
-        rows, captures = _report_rows(document, expected)
     except (OSError, EvaluationBoundaryError) as exc:
-        raise _reject(f"cannot verify report: {exc}") from exc
-    indexed, claims = _inventory(rows, plan, captures)
-    _check_assessments(indexed, claims, plan, captures)
-    return indexed, captures
+        _reject(f"cannot verify report: {exc}", exc)
+    if not isinstance(document, dict) or document.get("format") != "doi-report-v2":
+        _reject("unknown report format")
+    raw, rows = document.get("captures"), document.get("results")
+    if not isinstance(raw, dict) or not isinstance(rows, list) or not rows:
+        _reject("compact report requires captures and results")
+    captures = _decode_captures(raw)
+    return _inventory(rows, plan, captures), captures
 
 
-type _Inventory = dict[tuple[str, int], DoiEntry]
-
-
-def _inventory(rows: list[dict[str, Any]], plan: DoiPlan, captures: dict[str, bytes]) -> tuple[_ReportRows, _Inventory]:
-    """Require the planned inventory, retained bibliography and actual rows to agree exactly."""
-    if not rows:
-        msg = "report must contain DOI results"
-        raise _reject(msg)
+def _inventory(rows: list[dict[str, Any]], plan: DoiPlan, captures: dict[str, bytes]) -> _ReportRows:
+    """Admit only the planned sequence. No raw report fields survive replay."""
+    source = {"path": plan.request.markdown, "digest": plan.markdown_digest}
     indexed = {}
     for row in rows:
-        if not isinstance(row.get("doi"), str) or type(row.get("line")) is not int or row["line"] < 1:
-            msg = "report has an invalid DOI occurrence"
-            raise _reject(msg)
+        if not isinstance(row, dict) or not isinstance(row.get("doi"), str) or type(row.get("line")) is not int:
+            _reject("report has an invalid DOI occurrence")
         key = (bibliography.Doi(row["doi"]).identity, row["line"])
         if key in indexed:
-            msg = "report repeats a DOI occurrence"
-            raise _reject(msg)
+            _reject("report repeats a DOI occurrence")
         indexed[key] = row
-    entries = extract_entries(captures[rows[0]["source"]["digest"]].decode("utf-8"))
-    claims = {(e.doi.identity, e.line): e for e in entries}
-    if tuple(indexed) != plan.occurrences or tuple(claims) != plan.occurrences:
-        msg = "DOI check does not cover the captured bibliography. A DOI occurrence is absent or unexpected"
-        raise _reject(msg)
-    for key, row in indexed.items():
-        row["local_claims"] = claims[key].bibliographic_claims
-        source = row["source"]
-        if source.get("path") != plan.request.markdown or source.get("digest") != plan.markdown_digest:
-            msg = "compact report differs from captured Markdown source"
-            raise _EvidenceError(msg)
-        if (canonical := row.get("canonical_software")) is not None and (
-            canonical.get("path") != plan.request.citation_cff or canonical.get("digest") != plan.citation_digest
-        ):
-            msg = "canonical metadata differs from the captured CFF bytes"
-            raise _EvidenceError(msg)
-    return indexed, claims
-
-
-def _check_assessments(indexed: _ReportRows, claims: _Inventory, plan: DoiPlan, captures: dict[str, bytes]) -> None:
-    """Reproduce every assessment. No serialized field can grant a primary disposition."""
-    citation = None
     try:
-        if plan.citation_digest is not None and plan.request.citation_cff is not None:
-            if plan.citation_digest not in captures:
-                msg = "missing captured CFF bytes"
-                raise ValueError(msg)
-            citation = bibliography.SoftwareCitation.from_bytes(Path(plan.request.citation_cff), captures[plan.citation_digest])
-        for key, row in indexed.items():
-            row["assessment"] = verify_report_result(claims[key], row, citation)
-    except (KeyError, TypeError, ValueError) as error:
-        raise _reject(f"invalid DOI result: {error}") from error
+        cff = captures[plan.citation_digest] if plan.citation_digest is not None else None
+        parsed = ParsedBibliography.from_bytes(plan.request.inputs, captures[plan.markdown_digest], cff)
+    except KeyError as error:
+        _reject(
+            "DOI occurrence is absent from the planned bibliography capture" if plan.markdown_digest not in captures else "missing captured CFF bytes", error
+        )
+    except ValueError as error:
+        _reject(f"invalid DOI result: {error}", error)
+    if tuple(indexed) != plan.occurrences or parsed.occurrences != plan.occurrences:
+        _reject("DOI check does not cover the captured bibliography. A DOI occurrence is absent or unexpected")
+    if any(row.get("source") != source for row in rows):
+        _reject("compact report differs from captured Markdown source")
+    try:
+        return MappingProxyType(
+            {
+                key: verify_report_result(entry, {**row, "doi": entry.doi.value}, parsed.citation)
+                for (key, row), entry in zip(indexed.items(), parsed.entries, strict=True)
+            }
+        )
+    except (TypeError, ValueError) as error:
+        _reject(f"invalid DOI result: {error}", error)
 
 
-def inspect_manual_doi_check(record: dict[str, Any], index: int, report_path: str, *, markdown: Path | None = None) -> _ReportRows:
+def inspect_manual_doi_check(record: dict[str, Any], index: int, report_path: str) -> _Report:
     """Establish eligibility for a new canonical check without declaring readiness."""
     if record.get("record_type") != "validation" or record.get("status") != "failed":
-        msg = "original evidence must remain a failed validator"
-        raise _reject(msg)
+        _reject("original evidence must remain a failed validator")
     execution = _execution(record, index, "failed")
-    rows = _report(record, execution, report_path, markdown=markdown)
-    statuses = [row.get("status") for row in rows.values()]
-    if any(status not in ("OK", "INSUFFICIENT_CONTEXT", "MISMATCH") for status in statuses) or all(status == "OK" for status in statuses):
-        msg = "original report is not a completed DOI metadata check"
-        raise _reject(msg)
-    return rows
+    plan = _bound_plan(record, execution)
+    rows = _report(record, execution, plan, report_path)
+    statuses = {row.status for row in rows.values()}
+    if AuditStatus.FAIL in statuses or statuses == {AuditStatus.OK}:
+        _reject("original report is not a completed DOI metadata check")
+    return _Report(plan, rows)
 
 
 def inspect_canonical_recheck(record: dict[str, Any], request: dict[str, Any], plan: DoiPlan | None) -> None:
     """Limit source-preserving expansion to a canonical check of the same input."""
-    inspect_manual_doi_check(record, request["execution_index"], request["original_report"])
-    original = _bound_plan(record, _execution(record, request["execution_index"], "failed"))
+    original = inspect_manual_doi_check(record, request["execution_index"], request["original_report"]).plan
     if (
         plan is None
         or plan.request.markdown != original.request.markdown
@@ -250,8 +221,7 @@ def inspect_canonical_recheck(record: dict[str, Any], request: dict[str, Any], p
         or plan.markdown_digest != original.markdown_digest
         or plan.occurrences != original.occurrences
     ):
-        msg = "recheck must name the original Markdown input and explicit CITATION.cff"
-        raise _reject(msg)
+        _reject("recheck must name the original Markdown input and explicit CITATION.cff")
 
 
 def require_staged_doi_inputs(plans: Iterable[DoiPlan], snapshot: ReviewSourceSnapshot) -> None:
@@ -279,12 +249,10 @@ def _verify_captured_input(content: bytes, path: Path, capture: ReviewSourceSnap
         msg = f"DOI input differs from the staged capture: {relative}"
         raise ValueError(msg)
     if captured is None:
-        msg = "checker input is absent from the captured source"
-        raise _reject(msg)
+        _reject("checker input is absent from the captured source")
     algorithm = GitPathIdentity.parse(captured).algorithm
     if captured not in {regular_file_fingerprint(relative, content, executable=executable, algorithm=algorithm) for executable in (False, True)}:
-        msg = "retained input bytes do not match the captured source"
-        raise _reject(msg)
+        _reject("retained input bytes do not match the captured source")
 
 
 def _matches_output(path: str, root: Path | None, output: str) -> bool:
@@ -426,9 +394,8 @@ def _check_report_ownership(grants: dict[str, dict[str, str]], reports: dict[str
                 blockers[node].append(message)
 
 
-def _bound_report(record: dict[str, Any], execution: dict[str, Any]) -> tuple[DoiPlan, dict[str, Any] | None]:
+def _bound_report(record: dict[str, Any], execution: dict[str, Any], plan: DoiPlan) -> dict[str, Any] | None:
     """Select the unique report artifact named by both the execution and its plan."""
-    plan = _bound_plan(record, execution)
     root = _report_root(record)
     artifacts = record["artifacts"]
     matches = [
@@ -437,8 +404,8 @@ def _bound_report(record: dict[str, Any], execution: dict[str, Any]) -> tuple[Do
         if item["kind"] == "report" and item["path"] in execution.get("artifact_paths", []) and _matches_output(item["path"], root, plan.request.report)
     ]
     if len(matches) != 1 or sum(item["path"] == matches[0]["path"] for item in artifacts) != 1:
-        return plan, None
-    return plan, matches[0]
+        return None
+    return matches[0]
 
 
 class AcceptedDoiInputs(TypedDict):
@@ -449,194 +416,121 @@ class AcceptedDoiInputs(TypedDict):
     doi_lookup_complete: bool
 
 
-def accepted_doi_inputs(record: dict[str, Any], capture: dict[str, Any], plan: DoiPlan, timed_digest: str) -> AcceptedDoiInputs:
+def accepted_doi_inputs(record: dict[str, Any], snapshot: ReviewSourceSnapshot, plan: DoiPlan, timed_digest: str) -> AcceptedDoiInputs:
     """Verify a completed execution against one immutable report and one source snapshot."""
-    snapshot = source_snapshot(capture)
-    snapshot.verify()
     if list(snapshot.source_state) != record["observed_source_state"]:
-        msg = "DOI capture differs from observed source state"
-        raise _reject(msg)
+        _reject("DOI capture differs from observed source state")
     (execution,) = record["executions"]
-    bound, artifact = _bound_report(record, execution)
-    if artifact is None or bound != plan:
-        msg = f"{record['status']} DOI validation requires a bound report"
-        raise _reject(msg)
+    artifact = _bound_report(record, execution, plan)
+    if artifact is None or execution["command"] != plan.operation_id:
+        _reject(f"{record['status']} DOI validation requires a bound report")
     if artifact["artifact_digest"] != timed_digest:
-        msg = "normalized record DOI report differs from the timed execution"
-        raise _reject(msg)
+        _reject("normalized record DOI report differs from the timed execution")
     rows, captures = _read_report(record, plan, artifact)
     passed = record["status"] == "passed"
-    if passed != all(row.get("status") == "OK" for row in rows.values()):
-        msg = "DOI report results disagree with the timed outcome"
-        raise _reject(msg)
+    if passed != all(row.status is AuditStatus.OK for row in rows.values()):
+        _reject("DOI report results disagree with the timed outcome")
     markdown = Path(plan.request.markdown)
     _verify_captured_input(captures[plan.markdown_digest], markdown, snapshot)
     inputs: AcceptedDoiInputs = {
         "captured_doi_inputs": {str(markdown): plan.markdown_digest},
-        "doi_lookup_complete": all(row["assessment"].complete_lookup for row in rows.values()),
+        "doi_lookup_complete": all(row.complete_lookup for row in rows.values()),
     }
     if plan.request.citation_cff is not None and plan.citation_digest is not None:
         cff = Path(plan.request.citation_cff)
         try:
             _verify_captured_input(captures[plan.citation_digest], cff, snapshot)
         except ValueError as error:
-            msg = "CFF bytes do not match the captured source"
-            raise _reject(msg) from error
+            _reject("CFF bytes do not match the captured source", error)
         inputs["captured_software_inputs"] = {str(cff): plan.citation_digest}
     return inputs
 
 
-def _canonical_match(row: dict[str, Any], cff: Path, captured_inputs: dict[str, str]) -> None:
-    """Require the already-replayed software judgment to name the same captured file."""
-    canonical = row.get("canonical_software")
-    if not isinstance(canonical, dict) or canonical.get("path") != str(cff):
-        msg = "canonical identity does not name the executed CITATION.cff"
-        raise _reject(msg)
-    digest = canonical.get("digest")
-    if not isinstance(digest, str) or SHA256_DIGEST_RE.fullmatch(digest) is None:
-        msg = "canonical metadata has no content digest"
-        raise _reject(msg)
-    if digest != captured_inputs.get(str(cff)):
-        msg = "canonical metadata digest does not match captured CFF bytes"
-        raise _reject(msg)
+def _compare_reports(rows: _ReportRows, followup: _ReportRows, *, scholarly: AbstractSet[tuple[str, int]] = frozenset()) -> None:
+    """Only a previously inconclusive software pointer may change on a canonical recheck."""
+    if rows.keys() != followup.keys():
+        _reject("canonical check must cover exactly the original DOI occurrences")
+    for key, old in rows.items():
+        new = followup[key]
+        if old.metadata != new.metadata:
+            _reject("resolved metadata changed between checks; inspect the new identity")
+        if key in scholarly or old.status is AuditStatus.OK:
+            if (old.status, old.mismatched_fields) != (new.status, new.mismatched_fields):
+                _reject("software follow-up changed scholarly validation history")
+        elif (
+            old.status is not AuditStatus.INSUFFICIENT_CONTEXT
+            or old.mismatched_fields
+            or new.status is not AuditStatus.OK
+            or new.local_status is not AuditStatus.INSUFFICIENT_CONTEXT
+            or new.mismatched_fields
+            or new.canonical_software is None
+        ):
+            _reject("contradictory local bibliographic claims cannot be reconciled as a canonical software pointer")
 
 
-def _verify_pointer_transition(old: dict[str, Any], new: dict[str, Any]) -> None:
-    """Canonical metadata can supply missing context only for an otherwise unchanged pointer."""
-    if (
-        old.get("status") != "INSUFFICIENT_CONTEXT"
-        or old.get("mismatched_fields")
-        or new.get("status") != "OK"
-        or new.get("local_status") != "INSUFFICIENT_CONTEXT"
-        or new.get("mismatched_fields")
-    ):
-        msg = "contradictory local bibliographic claims cannot be reconciled as a canonical software pointer"
-        raise _reject(msg)
-
-
-def _require_same_evidence(old: dict[str, Any], new: dict[str, Any]) -> None:
-    """Every recheck must retain the complete parsed observation and its exact source."""
-    if old["assessment"].metadata != new["assessment"].metadata:
-        msg = "resolved metadata changed between checks; inspect the new identity"
-        raise _reject(msg)
-    if any(old["source"][key] != new["source"][key] for key in ("path", "digest")):
-        msg = "Markdown source changed between checks"
-        raise _reject(msg)
-
-
-def _reconcile_reports(original: dict[str, Any], verified: dict[str, Any], check: dict[str, Any]) -> None:
-    """Compare the failed report with its canonical recheck and reject changes in source or resolved identity."""
-    old_execution = _execution(original, check["execution_index"], "failed")
-    new_execution = _execution(verified, check["verification_execution_index"], "passed")
-    old_input, _old_cff = _input_paths(original, old_execution)
-    new_input, cff = _input_paths(verified, new_execution)
-    if old_input != new_input or cff is None:
-        msg = "canonical check must use the original Markdown input and explicit CITATION.cff"
-        raise _reject(msg)
-    old_rows = inspect_manual_doi_check(original, check["execution_index"], check["original_report"], markdown=old_input)
-    new_rows = _report(verified, new_execution, check["verification_report"], markdown=new_input)
-    if old_rows.keys() != new_rows.keys():
-        msg = "canonical check must cover exactly the original DOI occurrences"
-        raise _reject(msg)
-    for key, old in old_rows.items():
-        new = new_rows[key]
-        if new.get("status") != "OK":
-            msg = "canonical check has unresolved DOI results"
-            raise _reject(msg)
-        _require_same_evidence(old, new)
-        if old.get("status") == "OK":
-            continue
-        _verify_pointer_transition(old, new)
-        _canonical_match(new, cff, verified.get("captured_software_inputs", {}))
+def _followup(initial: DoiPlan, verified: dict[str, Any], index: int, path: str) -> _ReportRows:
+    """A recheck uses the identical captured bibliography with an explicit software citation."""
+    execution = _execution(verified, index, "passed" if verified["status"] == "passed" else None)
+    plan = _bound_plan(verified, execution)
+    if initial.request.markdown != plan.request.markdown or plan.request.citation_cff is None:
+        _reject("canonical check must use the original Markdown input and explicit CITATION.cff")
+    if initial.markdown_digest != plan.markdown_digest:
+        _reject("Markdown source changed between checks")
+    return _report(verified, execution, plan, path)
 
 
 def validate_software_doi_resolution(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]]) -> None:
     """Bind every failed command to independent passing canonical evidence."""
-    if original["status"] != "failed":
-        msg = "only a failed validator can carry this resolution"
-        raise _reject(msg)
     _require_complete_executions(resolution, original)
-    checks = resolution["checks"]
-    for check in checks:
+    for check in resolution["checks"]:
         verified = records.get(check["verification_evidence_id"])
         if verified is None or verified.get("record_type") != "validation" or verified["status"] != "passed":
-            msg = "verification must reference a passing predecessor validator"
-            raise _reject(msg)
+            _reject("verification must reference a passing predecessor validator")
         source = original.get("observed_source_state")
         if not source or verified.get("observed_source_state") != source:
-            msg = "verification must use the same captured source state"
-            raise _reject(msg)
-        _reconcile_reports(original, verified, check)
+            _reject("verification must use the same captured source state")
+        report = inspect_manual_doi_check(original, check["execution_index"], check["original_report"])
+        followup = _followup(report.plan, verified, check["verification_execution_index"], check["verification_report"])
+        _compare_reports(report.rows, followup)
 
 
-def _match_score(row: dict[str, Any], field: str) -> float:
-    """Read a numeric match score in the closed unit interval and reject booleans or missing values."""
-    score = row.get(field)
-    if not isinstance(score, int | float) or isinstance(score, bool) or not 0 <= score <= 1:
-        msg = f"{field} must be a number between 0 and 1"
-        raise _reject(msg)
-    return float(score)
-
-
-def _verify_primary(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
-    """Verify the primary record and apply the disposition for this resolver defect."""
-    authors = row.get("resolved_authors")
-    if (
-        not isinstance(row.get("resolved_title"), str)
-        or not isinstance(authors, list)
-        or any(not isinstance(name, str) or not name.strip() for name in authors)
-        or not isinstance(row.get("resolved_container"), str | None)
-    ):
-        msg = "primary evidence requires a recorded resolver identity"
-        raise _reject(msg)
-    given = row.get("resolved_given_names", [])
-    if not isinstance(given, list) or ("resolved_given_names" in row and len(given) != len(authors)) or any(not isinstance(name, str) for name in given):
-        msg = "primary evidence requires given names aligned with the recorded authors"
-        raise _reject(msg)
+def _verify_primary(row: DoiResult, occurrence: dict[str, Any]) -> None:
+    """Only a resolved occurrence can support a primary disposition."""
+    if not isinstance(row, ResolvedDoi):
+        _reject("primary evidence requires a recorded resolver identity")
     primary = occurrence["primary_record"]
     authorities = {"year": {"publisher", "journal-archive"}, "family-name": {"publisher", "author"}, "issuer-year": {"standards-body"}, "title": {"publisher"}}
     require_schema_definition(primary["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
     if primary["authority"] not in authorities.get(occurrence["field"], set()):
-        msg = "primary evidence requires an authority appropriate to the disputed field"
-        raise _reject(msg)
+        _reject("primary evidence requires an authority appropriate to the disputed field")
     date.fromisoformat(primary["retrieved_on"])
     doi = bibliography.Doi
-    reported = doi(row["doi"])
+    reported = row.entry.doi
     # Retained primary records can contain the exact resolver spelling copied from the report.
     primary_name = reported.name if primary["doi"] == reported.value else primary["doi"]
     if doi.parse(primary_name).identity != reported.identity or (
-        occurrence["field"] != "title" and bibliography.title_identity(primary["title"]) != bibliography.title_identity(row["resolved_title"])
+        occurrence["field"] != "title" and bibliography.title_identity(primary["title"]) != bibliography.title_identity(row.metadata.title)
     ):
-        msg = "primary evidence identifies a different DOI or title"
-        raise _reject(msg)
-    if occurrence["field"] == "year" and row["assessment"].year_disagreement is None:
-        msg = "year-only disposition requires verified publication dates and complete identity"
-        raise _reject(msg)
-    _primary_excerpt(primary, row=row, field=occurrence["field"], require_print=occurrence["field"] == "year")
+        _reject("primary evidence identifies a different DOI or title")
     if not occurrence["reviewer"].strip() or not occurrence["reason"].strip():
-        msg = "scholarly disagreement requires an explicit reviewer disposition"
-        raise _reject(msg)
+        _reject("scholarly disagreement requires an explicit reviewer disposition")
     if occurrence["field"] != "year":
+        _primary_excerpt(primary, row=row, field=occurrence["field"])
         _verify_primary_author(row, occurrence)
         return
-    _verify_print_year(row, occurrence, authors)
-
-
-def _verify_print_year(row: dict[str, Any], occurrence: dict[str, Any], authors: list[str]) -> None:
-    """Bind the independent primary record to the checker's exact year disagreement."""
-    primary = occurrence["primary_record"]
+    disagreement = row.year_disagreement
+    if disagreement is None:
+        _reject("year-only disposition requires verified publication dates and complete identity")
+    _primary_excerpt(primary, row=row, field="year", online=disagreement.required_online_year)
     # Repeated surnames are valid, but a permutation identifies a different byline.
     if occurrence["disposition"] != "retain-local-publication-year" or tuple(map(bibliography.contributor_identity, primary["authors"])) != tuple(
-        map(bibliography.contributor_identity, authors)
+        map(bibliography.contributor_identity, row.metadata.author_families)
     ):
-        msg = "primary evidence identifies different authors or disposition"
-        raise _reject(msg)
-    disagreement = row["assessment"].year_disagreement
-    if disagreement is None or not disagreement.explains(
+        _reject("primary evidence identifies different authors or disposition")
+    if not disagreement.explains(
         field=occurrence.get("resolver_field", "resolved_year"), value=occurrence["resolver_value"], printed=primary["publication_year"]
     ):
-        msg = "publication-year disposition differs from the exact local/resolver disagreement"
-        raise _reject(msg)
+        _reject("publication-year disposition differs from the exact local/resolver disagreement")
 
 
 def _deposited_typo(deposited: str, title: str) -> bool:
@@ -656,7 +550,7 @@ def _deposited_typo(deposited: str, title: str) -> bool:
     return max(len(old), len(new)) <= 128 and new.isalpha() and SequenceMatcher(None, old, new).ratio() >= 0.75
 
 
-def _title_disposition(row: dict[str, Any], occurrence: dict[str, Any], author: str) -> bool:
+def _title_disposition(row: ResolvedDoi, occurrence: dict[str, Any], author: str) -> bool:
     """Require a single explicit family-first author, matching publisher byline and unambiguous date."""
     primary = occurrence["primary_record"]
     year = primary["publication_year"]
@@ -664,7 +558,7 @@ def _title_disposition(row: dict[str, Any], occurrence: dict[str, Any], author: 
     if byline is None:
         return False
     local_family = bibliography.identity_text(byline[1])
-    if re.search(r"\b(?:and|et al)\b", local_family) or list(map(bibliography.identity_text, row["resolved_authors"])) != [local_family]:
+    if re.search(r"\b(?:and|et al)\b", local_family) or list(map(bibliography.identity_text, row.metadata.author_families)) != [local_family]:
         return False
     given, _, family = bibliography.identity_text(primary["authors"][0]).partition(" ")
     local = bibliography.identity_text(byline[2])
@@ -673,58 +567,58 @@ def _title_disposition(row: dict[str, Any], occurrence: dict[str, Any], author: 
         and given.isalpha()
         and family == local_family
         and (local == given or (len(local) == 1 and given.startswith(local)))
-        and (not row.get("resolved_given_names") or bibliography.given_matches(given, row["resolved_given_names"][0]))
+        and (not row.metadata.given_names or bibliography.given_matches(given, row.metadata.given_names[0]))
         and occurrence["disposition"] == "retain-local-title"
-        and occurrence["resolver_value"] == row["resolved_title"]
-        and row["status"] == "INSUFFICIENT_CONTEXT"
-        and row.get("mismatched_fields") == []
-        and (row.get("author_score", False) is None or (row.get("authors_complete") is True and _match_score(row, "author_score") == 1.0))
-        and row.get("resolved_year") == year
-        and row["local_years"] == [year]
-        and _deposited_typo(row["resolved_title"], primary["title"])
+        and occurrence["resolver_value"] == row.metadata.title
+        and row.status is AuditStatus.INSUFFICIENT_CONTEXT
+        and not row.mismatched_fields
+        and (row.author_score is None or (row.metadata.authors_complete and row.author_score == 1.0))
+        and row.metadata.year == year
+        and row.local_years == (year,)
+        and _deposited_typo(row.metadata.title, primary["title"])
     )
 
 
-def _display_byline_disposition(row: dict[str, Any], occurrence: dict[str, Any], author: str) -> bool:
+def _display_byline_disposition(row: ResolvedDoi, occurrence: dict[str, Any], author: str) -> bool:
     """Bind an abbreviated first given name only with a complete independent byline."""
     primary = occurrence["primary_record"]
     names = primary["authors"]
     return bool(
         occurrence["field"] == "family-name"
         and occurrence["disposition"] == "retain-local-family-name"
-        and row["status"] == "MISMATCH"
-        and row.get("mismatched_fields") == ["authors"]
-        and row.get("authors_complete") is True
-        and row.get("resolved_display_names") is True
-        and not any(row.get("resolved_given_names", ()))
-        and _match_score(row, "author_score") == (len(names) - 1) / len(names)
-        and row["resolved_year"] == primary["publication_year"]
-        and row["local_years"] == [primary["publication_year"]]
-        and tuple(map(bibliography.contributor_identity, names)) == tuple(map(bibliography.contributor_identity, row["resolved_authors"]))
-        and occurrence["resolver_value"] == row["resolved_authors"][0]
+        and row.status is AuditStatus.MISMATCH
+        and row.mismatched_fields == ("authors",)
+        and row.metadata.authors_complete
+        and row.metadata.display_names
+        and not any(row.metadata.given_names)
+        and row.author_score == (len(names) - 1) / len(names)
+        and row.metadata.year == primary["publication_year"]
+        and row.local_years == (primary["publication_year"],)
+        and tuple(map(bibliography.contributor_identity, names)) == tuple(map(bibliography.contributor_identity, row.metadata.author_families))
+        and occurrence["resolver_value"] == row.metadata.author_families[0]
         and bibliography.display_byline_matches(author, names, allow_initials=True)
     )
 
 
-def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> None:
+def _verify_primary_author(row: ResolvedDoi, occurrence: dict[str, Any]) -> None:
     """Corroborate the author position and title against the captured bibliography."""
     primary = occurrence["primary_record"]
-    citation = bibliography.parse_citation(row["local_claims"], title_hint=primary["title"])
-    years = bibliography.CitationYears.parse(row["local_claims"], citation, primary["title"], row.get("resolved_container"))
+    citation = bibliography.parse_citation(row.entry.bibliographic_claims, title_hint=primary["title"])
+    years = bibliography.CitationYears.parse(row.entry.bibliographic_claims, citation, primary["title"], row.metadata.container)
     year = primary["publication_year"]
     if (
         citation is None
         or not citation.quoted
         or not primary["authors"]
-        or citation.title_problem(primary["title"], container=row.get("resolved_container")) is not None
+        or citation.title_problem(primary["title"], container=row.metadata.container) is not None
         or years.clause_year != year
         or (citation.author_date is not None and citation.author_date != year)
-        or _match_score(row, "title_score") < (0.6 if occurrence["field"] == "title" else 0.8)
-        or year not in row["local_years"]
+        or row.title_score is None
+        or row.title_score < (0.6 if occurrence["field"] == "title" else 0.8)
+        or year not in row.local_years
         or "resolver_field" in occurrence
     ):
-        msg = "primary author disposition requires the same local title and publication year"
-        raise _reject(msg)
+        _reject("primary author disposition requires the same local title and publication year")
     author, name = citation.byline, primary["authors"][0]
     if len(primary["authors"]) > 1:
         supported = _display_byline_disposition(row, occurrence, author)
@@ -732,44 +626,42 @@ def _verify_primary_author(row: dict[str, Any], occurrence: dict[str, Any]) -> N
         supported = _title_disposition(row, occurrence, author)
     elif occurrence["field"] == "family-name":
         family, separator, given = author.partition(",")
-        deposited = row.get("resolved_authors")
+        deposited = row.metadata.author_families
         supported = (
             occurrence["disposition"] == "retain-local-family-name"
-            and row["status"] == "MISMATCH"
-            and row.get("mismatched_fields") == ["authors"]
-            and _match_score(row, "author_score") == 0
-            and row["resolved_year"] == year
+            and row.status is AuditStatus.MISMATCH
+            and row.mismatched_fields == ("authors",)
+            and row.author_score == 0
+            and row.metadata.year == year
             and separator
             and given.strip()
             and family.strip()
             and bibliography.contributor_identity(given + " " + family) == bibliography.contributor_identity(name)
-            and deposited == [occurrence["resolver_value"]]
-            and row.get("authors_complete") is True
-            and bibliography.family_split_matches(name, deposited[0], row.get("resolved_given_names", []))
+            and deposited == (occurrence["resolver_value"],)
+            and row.metadata.authors_complete
+            and bibliography.family_split_matches(name, deposited[0], row.metadata.given_names)
             and bibliography.identity_text(deposited[0]).endswith(" " + bibliography.identity_text(family))
         )
     else:
         supported = (
             occurrence["disposition"] == "retain-local-issuer-year"
             and occurrence["resolver_value"] is None
-            and row["status"] == "INSUFFICIENT_CONTEXT"
-            and row.get("mismatched_fields") == []
-            and row.get("resolved_year", False) is None
-            and row.get("resolved_authors") == []
-            and row.get("author_score", False) is None
+            and row.status is AuditStatus.INSUFFICIENT_CONTEXT
+            and not row.mismatched_fields
+            and row.metadata.year is None
+            and not row.metadata.author_families
+            and row.author_score is None
             and bibliography.contributor_identity(author) == bibliography.contributor_identity(name)
         )
     if not supported:
-        msg = "primary author disposition differs from the captured citation or resolver defect"
-        raise _reject(msg)
+        _reject("primary author disposition differs from the captured citation or resolver defect")
 
 
 def _retained_primary(record: dict[str, Any]) -> str:
     """Bind either form of primary evidence to the original file bytes."""
     path = Path(record["path"])
     if not path.is_absolute() or path.is_symlink() or not path.is_file():
-        msg = "primary evidence must be an absolute regular file"
-        raise _reject(msg)
+        _reject("primary evidence must be an absolute regular file")
     content = path.read_bytes()
     if digest_bytes(content) != record["digest"]:
         msg = "primary evidence bytes changed"
@@ -777,15 +669,15 @@ def _retained_primary(record: dict[str, Any]) -> str:
     return content.decode("utf-8")
 
 
-def _primary_identity(primary: dict[str, Any], row: dict[str, Any], field: str) -> bibliography.PublicationIdentity:
+def _primary_identity(primary: dict[str, Any], row: ResolvedDoi, field: str) -> bibliography.PublicationIdentity:
     """Bind the same contributor slots and title for every form of primary evidence."""
     return bibliography.PublicationIdentity(
         title=primary["title"],
         authors=tuple(primary["authors"]),
         year=primary["publication_year"],
-        container=row.get("resolved_container"),
-        given_names=tuple(row.get("resolved_given_names", ())) if field == "year" else (),
-        display_names=field != "year" or row.get("resolved_display_names") is True,
+        container=row.metadata.container,
+        given_names=row.metadata.given_names if field == "year" else (),
+        display_names=field != "year" or row.metadata.display_names,
     )
 
 
@@ -796,10 +688,10 @@ def _standard_editions(text: str, *, require_std: bool = False) -> set[str]:
     return {edition[2] for edition in editions if not require_std or edition[1]}
 
 
-def _issuer_anchor(row: dict[str, Any], primary: dict[str, Any], excerpt: str, printed: AbstractSet[str], expected: str) -> bool:
+def _issuer_anchor(claims: str, primary: dict[str, Any], excerpt: str, printed: AbstractSet[str], expected: str) -> bool:
     """Bind the cited edition to a primary designation and independently to the cited DOI."""
     year = primary["publication_year"]
-    local = {edition for edition in _standard_editions(row["local_claims"], require_std=True) if edition.endswith("-" + year)}
+    local = {edition for edition in _standard_editions(claims, require_std=True) if edition.endswith("-" + year)}
     editions = _standard_editions(excerpt)
     if len(local) != 1 or local != editions:
         return False
@@ -816,17 +708,17 @@ def _issuer_anchor(row: dict[str, Any], primary: dict[str, Any], excerpt: str, p
     return citation.printed == {expected} and _standard_editions(citation.text) == local
 
 
-def _primary_identity_anchor(row: dict[str, Any], primary: dict[str, Any], field: str, listing: bibliography.PublicationPassage) -> bool:
+def _primary_identity_anchor(row: ResolvedDoi, primary: dict[str, Any], field: str, listing: bibliography.PublicationPassage) -> bool:
     """Link the retained primary listing to the resolved identifier."""
     printed, excerpt = listing.printed, listing.text
-    expected = bibliography.Doi(row["doi"]).identity
+    expected = row.entry.doi.identity
     if field == "issuer-year":
-        return _issuer_anchor(row, primary, excerpt, printed, expected)
+        return _issuer_anchor(row.entry.bibliographic_claims, primary, excerpt, printed, expected)
     if printed:
         return printed == {expected}
-    if field == "family-name" and (venue := row.get("resolved_container")):
+    if field == "family-name" and (venue := row.metadata.container) is not None:
         anchor = f" {bibliography.identity_text(html.unescape(venue))} "
-        return anchor in f" {bibliography.identity_text(excerpt)} " and anchor in f" {bibliography.identity_text(row['local_claims'])} "
+        return anchor in f" {bibliography.identity_text(excerpt)} " and anchor in f" {bibliography.identity_text(row.entry.bibliographic_claims)} "
     return False
 
 
@@ -846,60 +738,39 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
     return len(dates.printed) <= 1 and len(dates.online) <= 1 and year in observed and dates.unlabelled <= observed
 
 
-def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str, require_print: bool = False) -> None:
+def _primary_excerpt(primary: dict[str, Any], *, row: ResolvedDoi, field: str, online: str | None = None) -> None:
     """Bind every disposition to the complete printed identity in the retained source."""
     identity = _primary_identity(primary, row, field)
     content = _retained_primary(primary)
-    expected = bibliography.Doi(row["doi"]).identity
-    online = row["assessment"].year_disagreement.required_online_year if require_print else None
+    expected = row.entry.doi.identity
     metadata = primary.get("kind") == "publisher-metadata"
     if metadata and (field != "year" or primary["authority"] != "publisher" or "excerpt" in primary or "edition_record" in primary):
-        msg = "publisher metadata supports only publisher year dispositions"
-        raise _reject(msg)
+        _reject("publisher metadata supports only publisher year dispositions")
     try:
         document = bibliography.PrimaryDocument.parse(content)
         listing = None if metadata else document.select(primary["excerpt"])
         document.corroborate(identity, expected, online, listing)
     except ValueError as error:
-        raise _reject(str(error)) from error
+        _reject(str(error), error)
     if listing is None:
         return
     excerpt = listing.text
     if not _primary_identity_anchor(row, primary, field, listing):
         missing = "DOI"
-    elif not _primary_publication_year(excerpt, primary, row.get("resolved_container"), require_label=field == "issuer-year", online=online):
+    elif not _primary_publication_year(excerpt, primary, row.metadata.container, require_label=field == "issuer-year", online=online):
         missing = "publication year"
     else:
         missing = identity.primary_problem(excerpt, archive=primary.get("authority") == "journal-archive")
         if missing is None:
             return
-    msg = f"primary excerpt does not support {missing} for {row['doi']}"
-    raise _reject(msg)
-
-
-def _source_row(row: dict[str, Any], markdown: Path, original: dict[str, Any]) -> dict[str, Any]:
-    """Bind the replayed assessment to the accepted bibliography digest."""
-    source = row.get("source", {})
-    if not isinstance(source, dict):
-        msg = "scholarly report has an invalid bibliography source"
-        raise _reject(msg)
-    if source.get("path") != str(markdown) or source.get("digest") != original.get("captured_doi_inputs", {}).get(str(markdown)):
-        msg = "scholarly report is not bound to captured bibliography bytes"
-        raise _reject(msg)
-    return row
-
-
-def _year_only(row: dict[str, Any]) -> bool:
-    """Identify year-only discrepancies from the checker's structured fields."""
-    return bool(row.get("status") == "MISMATCH" and row.get("mismatched_fields") == ["year"])
+    _reject(f"primary excerpt does not support {missing} for {row.doi}")
 
 
 def _scholarly_occurrences(check: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
     """Index dispositions by the same DOI identity and source line as the report."""
     occurrences = {(bibliography.Doi(item["doi"]).identity, item["line"]): item for item in check["occurrences"]}
     if len(occurrences) != len(check["occurrences"]):
-        msg = "scholarly resolution repeats an occurrence"
-        raise _reject(msg)
+        _reject("scholarly resolution repeats an occurrence")
     return occurrences
 
 
@@ -908,11 +779,9 @@ def _require_complete_executions(resolution: dict[str, Any], original: dict[str,
     failed = {index for index, execution in enumerate(original["executions"]) if execution["result"] == "failed"}
     covered = [check["execution_index"] for check in resolution["checks"]]
     if original["status"] != "failed" or not failed or len(covered) != len(set(covered)) or set(covered) != failed:
-        msg = "scholarly resolution must cover every failed execution exactly once"
-        raise _reject(msg)
+        _reject("scholarly resolution must cover every failed execution exactly once")
     if any(execution["result"] not in {"passed", "failed"} for execution in original["executions"]):
-        msg = "unexecuted commands still block scholarly readiness"
-        raise _reject(msg)
+        _reject("unexecuted commands still block scholarly readiness")
 
 
 def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]]) -> None:
@@ -921,59 +790,51 @@ def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict
     _verify_dispositions(resolution, original, records, reports)
 
 
-type _ReportRows = dict[tuple[str, int], dict[str, Any]]
-
-
-def _require_scholarly_lookup(resolution: dict[str, Any], original: dict[str, Any]) -> list[_ReportRows]:
+def _require_scholarly_lookup(resolution: dict[str, Any], original: dict[str, Any]) -> list[_Report]:
     """Apply the same sealed-report eligibility rules in delivery and final proof."""
     kind = original.get("failure_kind", "source")
     if kind not in {"source", "inconclusive"} or not resolution["reason"].strip():
-        msg = "requires a completed source check and a reviewer rationale"
-        raise _reject(msg)
+        _reject("requires a completed source check and a reviewer rationale")
     _require_complete_executions(resolution, original)
     reports = [inspect_manual_doi_check(original, check["execution_index"], check["original_report"]) for check in resolution["checks"]]
     if kind == "inconclusive":
-        for rows in reports:
-            _verify_completed_lookup(rows)
+        for report in reports:
+            _verify_completed_lookup(report.rows)
     return reports
 
 
-def _verify_dispositions(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]], reports: list[_ReportRows]) -> None:
+def _verify_dispositions(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]], reports: list[_Report]) -> None:
     """Check occurrence coverage and primary evidence after classifying the lookup."""
-    for check, rows in zip(resolution["checks"], reports, strict=True):
-        execution = _execution(original, check["execution_index"], "failed")
-        markdown, _cff = _input_paths(original, execution)
+    for check, report in zip(resolution["checks"], reports, strict=True):
+        rows = report.rows
         occurrences = _scholarly_occurrences(check)
         scholarly = set(occurrences)
         if not scholarly or not scholarly <= rows.keys():
-            msg = "supply scholarly DOI and line occurrences present in the original report"
-            raise _reject(msg)
-        if any(_year_only(row) and key not in scholarly for key, row in rows.items()):
-            msg = "missing a required year-only DOI occurrence from the original report"
-            raise _reject(msg)
+            _reject("supply scholarly DOI and line occurrences present in the original report")
+        if any(row.mismatched_fields == ("year",) and key not in scholarly for key, row in rows.items()):
+            _reject("missing a required year-only DOI occurrence from the original report")
         for key, row in rows.items():
             if key in scholarly:
-                _verify_primary(_source_row(row, markdown, original), occurrences[key])
-        software = {key for key, row in rows.items() if row.get("status") != "OK"} - scholarly
+                _verify_primary(row, occurrences[key])
+        software = {key for key, row in rows.items() if row.status is not AuditStatus.OK} - scholarly
         verification = check.get("software_verification")
         if not software and verification is None:
             continue
         if verification is None:
-            msg = "unresolved non-scholarly DOI occurrences still block readiness"
-            raise _reject(msg)
-        _scholarly_software_followup(verification, original, records.get(verification["evidence_id"]), markdown, rows, occurrences=occurrences)
+            _reject("unresolved non-scholarly DOI occurrences still block readiness")
+        verified = records.get(verification["evidence_id"])
+        if verified is None or verified.get("record_type") != "validation" or verified.get("observed_source_state") != original["observed_source_state"]:
+            _reject("software follow-up requires accepted evidence from the same captured source")
+        followup = _followup(report.plan, verified, verification["execution_index"], verification["report"])
+        _compare_reports(rows, followup, scholarly=scholarly)
 
 
-def _disposition_error(row: dict[str, Any], markdown: Path, original: dict[str, Any], occurrence: dict[str, Any] | None) -> str | None:
+def _disposition_error(row: DoiResult, occurrence: dict[str, Any] | None) -> str | None:
     """Expose the failing verification step without echoing file paths or evidence."""
     if occurrence is None:
         return "No disposition submitted."
     try:
-        source = _source_row(row, markdown, original)
-    except KeyError, OSError, TypeError, ValueError:
-        return "The citation could not be verified against the captured bibliography."
-    try:
-        _verify_primary(source, occurrence)
+        _verify_primary(row, occurrence)
     except _PrimaryDigestError:
         return "Primary record digest mismatch."
     except OSError:
@@ -983,29 +844,26 @@ def _disposition_error(row: dict[str, Any], markdown: Path, original: dict[str, 
     return None
 
 
-def _partial_dispositions(original: dict[str, Any], index: int, path: str, check: dict[str, Any] | None) -> dict[str, Any]:
+def _partial_dispositions(rows: _ReportRows, check: dict[str, Any] | None) -> dict[str, Any]:
     """Diagnose individual occurrences without granting validator-wide reconciliation."""
-    execution = _execution(original, index, "failed")
-    markdown, _cff = _input_paths(original, execution)
-    rows = _report(original, execution, path, markdown=markdown)
     occurrences: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for item in check["occurrences"] if check is not None else ():
         identity = (bibliography.Doi(item["doi"]).identity, item["line"])
         occurrences.setdefault(identity, []).append(item)
     accepted, unresolved = [], []
     for key, row in rows.items():
-        if row.get("status") == "OK":
+        if row.status is AuditStatus.OK:
             continue
         submitted = occurrences.get(key, [])
         diagnostic = (
-            "Multiple dispositions submitted for this occurrence."
-            if len(submitted) > 1
-            else _disposition_error(row, markdown, original, submitted[0] if submitted else None)
+            "Multiple dispositions submitted for this occurrence." if len(submitted) > 1 else _disposition_error(row, submitted[0] if submitted else None)
         )
         if diagnostic is None:
             accepted.append(submitted[0])
         else:
-            unresolved.append({field: row.get(field) for field in ("doi", "line", "status", "mismatched_fields")} | {"diagnostic": diagnostic})
+            unresolved.append(
+                {"doi": row.doi, "line": row.line, "status": row.status.value, "mismatched_fields": list(row.mismatched_fields), "diagnostic": diagnostic}
+            )
     return {"accepted_dispositions": accepted, "unresolved_occurrences": unresolved}
 
 
@@ -1026,7 +884,9 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
             continue
         result = {"execution_index": index, "exit_code": execution["exit_code"]}
         try:
-            _, artifact = _bound_report(original, execution)
+            _execution(original, index, "failed")
+            plan = _bound_plan(original, execution)
+            artifact = _bound_report(original, execution, plan)
             if artifact is None:
                 msg = "no unambiguous DOI report for the failed execution"
                 raise ValueError(msg)
@@ -1043,7 +903,7 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
                 if "software_verification" in check:
                     result["software_verification"] = check["software_verification"]
             else:
-                result.update(_partial_dispositions(original, index, path, check))
+                result.update(_partial_dispositions(_replay(original, plan, artifact), check))
         except (KeyError, OSError, TypeError, ValueError) as error:
             if reconciled:
                 raise
@@ -1054,9 +914,8 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
 
 def _verify_completed_lookup(rows: _ReportRows) -> None:
     """An inconclusive lookup can be reclassified only with complete metadata."""
-    if not all(row["assessment"].complete_lookup for row in rows.values()):
-        msg = "inconclusive DOI check lacks complete resolver metadata"
-        raise _reject(msg)
+    if not all(row.complete_lookup for row in rows.values()):
+        _reject("inconclusive DOI check lacks complete resolver metadata")
 
 
 def delivery_doi_review(original: dict[str, Any], resolution: dict[str, Any] | None, records: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -1075,42 +934,3 @@ def delivery_doi_review(original: dict[str, Any], resolution: dict[str, Any] | N
         except (KeyError, OSError, TypeError, ValueError) as error:
             review["error"] = _delivery_error(error)
     return {**review, "checks": _delivery_doi_checks(original, checks, reconciled=False)}
-
-
-def _scholarly_software_followup(  # noqa: PLR0913 - bind both source reports and the verified scholarly partition.
-    verification: dict[str, Any],
-    original: dict[str, Any],
-    verified: dict[str, Any] | None,
-    markdown: Path,
-    rows: dict[tuple[str, int], dict[str, Any]],
-    *,
-    occurrences: dict[tuple[str, int], dict[str, Any]],
-) -> None:
-    """Prove only canonical software rows changed in an accepted mixed report."""
-    if verified is None or verified.get("record_type") != "validation" or verified.get("observed_source_state") != original["observed_source_state"]:
-        msg = "software follow-up requires accepted evidence from the same captured source"
-        raise _reject(msg)
-    index = verification["execution_index"]
-    if type(index) is not int or not 0 <= index < len(verified["executions"]):
-        msg = "software follow-up execution index is outside accepted evidence"
-        raise _reject(msg)
-    new_execution = _execution(verified, index, "passed" if verified["executions"][index]["result"] == "passed" else "failed")
-    new_markdown, cff = _input_paths(verified, new_execution)
-    new_rows = _report(verified, new_execution, verification["report"], markdown=new_markdown)
-    if markdown != new_markdown or cff is None or rows.keys() != new_rows.keys():
-        msg = "software follow-up must cover the original input and every occurrence"
-        raise _reject(msg)
-    for key, old in rows.items():
-        new = new_rows[key]
-        _require_same_evidence(old, new)
-        if key not in occurrences and old.get("status") != "OK":
-            _verify_pointer_transition(old, new)
-            _canonical_match(new, cff, verified.get("captured_software_inputs", {}))
-        elif _scholarly_discrepancy(new) != _scholarly_discrepancy(old):
-            msg = "software follow-up changed scholarly validation history"
-            raise _reject(msg)
-
-
-def _scholarly_discrepancy(row: dict[str, Any]) -> tuple[object, object]:
-    """Compare outcomes after establishing an identical source and resolver observation."""
-    return row["status"], row["mismatched_fields"]

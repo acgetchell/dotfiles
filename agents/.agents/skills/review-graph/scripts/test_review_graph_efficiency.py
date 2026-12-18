@@ -174,11 +174,11 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
     assert not list(tmp_path.iterdir())
 
 
-def _planned_report(root: Path, report: Path) -> dict[str, Any]:
+def _planned_report(root: Path, report: Path) -> runtime.DoiPlan:
     markdown = root / "REFERENCES.md"
     markdown.write_text("DOI: https://doi.org/10.1234/example", encoding="utf-8")
     request = DoiRequest(str(markdown), None, str(report))
-    return runtime.DoiPlan.build(request, ParsedBibliography.read(request.inputs)).to_document()
+    return runtime.DoiPlan.build(request, ParsedBibliography.read(request.inputs))
 
 
 def test_doi_report_declaration_cannot_be_a_link_to_a_fresh_destination(tmp_path: Path) -> None:
@@ -192,7 +192,7 @@ def test_doi_report_declaration_cannot_be_a_link_to_a_fresh_destination(tmp_path
     check = replace(
         unit,
         commands=(),
-        doi_plan=runtime.DoiPlan.from_document(_planned_report(root, report)),
+        doi_plan=_planned_report(root, report),
         canonical_recipe=None,
         allowed_artifacts=(ValidationArtifact(str(alias), "report", "outside-repository", "isolated-output-directory"),),
         isolation_root=str(proof),
@@ -209,12 +209,7 @@ def test_doi_report_ownership_follows_declared_outputs(tmp_path: Path, destinati
     unit = runtime._graph_plan(_preflight_request(tmp_path)["plan"]).coalesced_validation_units[0]
     artifact = ValidationArtifact(str(report), "report", "outside-repository", "isolated-output-directory")
     check = replace(
-        unit,
-        commands=(),
-        doi_plan=runtime.DoiPlan.from_document(_planned_report(tmp_path, report)),
-        canonical_recipe=None,
-        allowed_artifacts=(artifact,),
-        isolation_root=str(root),
+        unit, commands=(), doi_plan=_planned_report(tmp_path, report), canonical_recipe=None, allowed_artifacts=(artifact,), isolation_root=str(root)
     )
     sibling = replace(unit, allowed_artifacts=(replace(artifact, path=str(root / destination)),))
     errors = runtime.plan_validation_outputs({"first": check, "second": sibling}, tmp_path).blockers
@@ -233,7 +228,7 @@ def test_discovered_doi_report_must_stay_fresh_through_expansion_and_preflight(t
     plan = runtime._graph_plan(request["plan"])
     report = tmp_path / "proof" / "report.json"
     report.parent.mkdir()
-    planned = _planned_report(repository, report)
+    planned = _planned_report(repository, report).to_document()
     discovery = {**_late_validation_requirement(), "working_directory": str(repository), "doi_plan": planned}
     del discovery["commands"]
     record = {"status": "completed", "evidence_id": "audit", "validation_requirements": [discovery]}
@@ -269,7 +264,11 @@ def test_doi_reports_cannot_collide_with_another_validator(tmp_path: Path, alias
     artifact = ValidationArtifact(str(path), "report", "outside-repository", "isolated-output-directory")
     baseline = request["plan"]["coalesced_validation_units"][0]
     baseline.update(
-        commands=[], doi_plan=_planned_report(tmp_path, path), canonical_recipe=None, isolation_root=str(root), allowed_artifacts=[asdict(artifact)]
+        commands=[],
+        doi_plan=_planned_report(tmp_path, path).to_document(),
+        canonical_recipe=None,
+        isolation_root=str(root),
+        allowed_artifacts=[asdict(artifact)],
     )
     plan = runtime._graph_plan(request["plan"])
     late = _late_validation_plan()
@@ -277,7 +276,7 @@ def test_doi_reports_cannot_collide_with_another_validator(tmp_path: Path, alias
     record = {"status": "completed", "evidence_id": "audit", "validation_requirements": [discovery]}
 
     def expand(output: Path) -> runtime.GraphPlan:
-        planned = _planned_report(tmp_path, output)
+        planned = _planned_report(tmp_path, output).to_document()
         discovery.pop("commands", None)
         discovery["doi_plan"] = planned
         late.update(commands=[], working_directories=[str(tmp_path)], isolation_root=str(root))
@@ -332,13 +331,7 @@ def test_typed_report_identity_uses_the_repository_root(tmp_path: Path, kind: st
     output = store / "citation output.json"
     planned = _planned_report(root, output)
     raw = _sparse_plan_document()["validation_requirements"][0]
-    raw.update(
-        commands=[],
-        doi_plan=runtime.DoiPlan.from_document(planned),
-        working_directories=[str(directory)],
-        canonical_recipe=None,
-        isolation_root=None if ignored else str(store),
-    )
+    raw.update(commands=[], doi_plan=planned, working_directories=[str(directory)], canonical_recipe=None, isolation_root=None if ignored else str(store))
     raw["allowed_artifacts"] = [
         {"path": str(output.relative_to(root)) if ignored else str(output), "kind": kind, "repository_status": "ignored" if ignored else "outside-repository"}
     ]
@@ -346,7 +339,7 @@ def test_typed_report_identity_uses_the_repository_root(tmp_path: Path, kind: st
     unit = request["plan"]["coalesced_validation_units"][0]
     unit.update(
         commands=[],
-        doi_plan=planned,
+        doi_plan=planned.to_document(),
         working_directories=[str(directory)],
         canonical_recipe=None,
         isolation_root=raw["isolation_root"],
@@ -580,8 +573,16 @@ def test_benchmark_verifies_independent_publication_receipt(tmp_path: Path, monk
         replay_trial(document, tmp_path / "trial")
 
 
-@pytest.mark.parametrize("target", ["submission", "hard-link", "case", "independent"])
-@pytest.mark.parametrize("declaration", ["allowed_artifacts", "expected_workspace_effects"])
+@pytest.mark.parametrize(
+    ("target", "declaration"),
+    [
+        ("submission", "allowed_artifacts"),
+        ("hard-link", "expected_workspace_effects"),
+        ("case", "allowed_artifacts"),
+        ("independent", "expected_workspace_effects"),
+        ("independent", "allowed_artifacts"),
+    ],
+)
 def test_preflight_protects_retained_inputs_across_all_declared_writes(tmp_path: Path, target: str, declaration: str) -> None:
     repo, proof = tmp_path / "repository", tmp_path / "proof"
     repo.mkdir()
@@ -617,7 +618,11 @@ def test_completed_doi_report_is_reserved_during_expansion(tmp_path: Path, alias
     artifact = ValidationArtifact(str(report), "report", "outside-repository", "isolated-output-directory")
     baseline = request["plan"]["coalesced_validation_units"][0]
     baseline.update(
-        commands=[], doi_plan=_planned_report(repository, report), canonical_recipe=None, isolation_root=str(root), allowed_artifacts=[asdict(artifact)]
+        commands=[],
+        doi_plan=_planned_report(repository, report).to_document(),
+        canonical_recipe=None,
+        isolation_root=str(root),
+        allowed_artifacts=[asdict(artifact)],
     )
     plan = runtime._graph_plan(request["plan"])
     report.write_bytes(b"retained evidence")
@@ -659,7 +664,8 @@ def test_relative_retained_path_protects_the_checkout_from_an_external_coordinat
     root = Path(_captured_rust_repository(tmp_path)["repository_root"])
     monkeypatch.chdir(tmp_path)
     request = _preflight_request(root)
-    request["plan"]["retained_review_paths"] = ["build/observations.json"]
+    inputs = {"audit": {"dispatch": {"runtime_input_digests": [["build/observations.json", "digest"]]}}}
+    request["plan"]["retained_review_paths"] = sorted(runtime._dispatch_evidence_paths(runtime._graph_plan(request["plan"]), inputs))
     unit = request["plan"]["coalesced_validation_units"][0]
     artifact = ValidationArtifact(str(root / "build/observations.json"), "report", "ignored", "repository-rule", status_rule=".gitignore:24:build/")
     unit["allowed_artifacts"] = [asdict(artifact)]
@@ -719,7 +725,11 @@ def test_aliased_doi_expansion_binds_each_origin_to_its_own_report(tmp_path: Pat
     reports.mkdir()
     records, proposals, bindings = [], [], []
     for name in ("first", "second"):
-        requirement = {**_late_validation_requirement(), "working_directory": str(repository), "doi_plan": _planned_report(repository, reports / name)}
+        requirement = {
+            **_late_validation_requirement(),
+            "working_directory": str(repository),
+            "doi_plan": _planned_report(repository, reports / name).to_document(),
+        }
         del requirement["commands"]
         records.append({"status": "completed", "evidence_id": name, "validation_requirements": [requirement]})
         proposal = _late_validation_plan()

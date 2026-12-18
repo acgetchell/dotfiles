@@ -3,6 +3,7 @@
 import base64
 import re
 from dataclasses import InitVar, asdict, dataclass, field as dataclass_field, fields
+from functools import cached_property
 from pathlib import PurePath, PurePosixPath
 from typing import Any, Literal, override
 
@@ -117,7 +118,7 @@ class ReviewSourceSnapshot:
         if expected_fingerprint is not None and expected_fingerprint != self.repository_state_fingerprint:
             msg = "source snapshot path identities do not match its repository fingerprint"
             raise ValueError(msg)
-        self.verify()
+        self._verify_identities()
 
     @property
     def source_state(self) -> tuple[str, str, str]:
@@ -136,7 +137,7 @@ class ReviewSourceSnapshot:
             return None  # A tracked path reached through a symlink has no native Git tree representation.
         return source_tree_id(self.repository_path_fingerprints)
 
-    def verify(self) -> None:
+    def _verify_identities(self) -> None:
         """Reject unsupported or internally inconsistent capture identities."""
         paths = tuple(path for path, _ in self.repository_path_fingerprints)
         path_set = set(paths)
@@ -184,19 +185,14 @@ class StagedIndexSnapshot(ReviewSourceSnapshot):
             raise ValueError(msg)
         super().__post_init__(expected_fingerprint)
 
-    def retained_index(self) -> bytes:
-        """Return the captured index bytes after verifying their digest."""
-        entries = base64.b64decode(self.staged_index_base64, validate=True)
-        if sha256(entries) != self.index_fingerprint:
+        if sha256(self.retained_index) != self.index_fingerprint:
             msg = "retained index differs from the staged capture"
             raise ValueError(msg)
-        return entries
 
-    @override
-    def verify(self) -> None:
-        """Verify the source snapshot and the digest of the retained stage records."""
-        super().verify()
-        self.retained_index()
+    @cached_property
+    def retained_index(self) -> bytes:
+        """Decode once at construction without adding a field to the capture format."""
+        return base64.b64decode(self.staged_index_base64, validate=True)
 
 
 def snapshot_fingerprint(raw: dict[str, Any]) -> str:
@@ -314,8 +310,6 @@ class ExternalMetadataTransition(_TransitionEndpoints):
 
     def verify(self) -> None:
         """Permit branch/index metadata changes with identical source and comparison."""
-        self.before.verify()
-        self.after.verify()
         before, after = asdict(self.before), asdict(self.after)
         for field in ("branch", "index_fingerprint", "repository_state_fingerprint"):
             before.pop(field)
@@ -343,9 +337,7 @@ class ScopedSourceChange(_TransitionEndpoints):
     """Two observed content states within a stable review scope."""
 
     def _verify_source_change(self, *, preserve_index: bool) -> tuple[str, ...]:
-        """Verify both snapshots and return sorted captured changes, optionally requiring the index to match."""
-        self.before.verify()
-        self.after.verify()
+        """Return sorted captured changes, optionally requiring the index to match."""
         stable = ("repository_root", "capture_mode", "head", "branch", "base_ref", "merge_base", "requested_paths", "captured_scope_paths")
         changed_fields = [field for field in (*stable, "repository_selection_paths") if getattr(self.before, field) != getattr(self.after, field)]
         if preserve_index and self.before.index_fingerprint != self.after.index_fingerprint:
@@ -454,8 +446,6 @@ class ObservedSourceTransition(_TransitionEndpoints):
 
     def verify(self) -> None:
         """Bridge saved source captures without inventing attribution or Git history."""
-        self.before.verify()
-        self.after.verify()
         if (
             self.before.capture_mode not in {"baseline", "worktree", "branch"}
             or self.before.boundary != self.after.boundary
@@ -482,8 +472,6 @@ class InterleavedRepairTransition(_TransitionEndpoints):
 
     def verify(self) -> None:
         """Prove the bounded endpoint delta without claiming an intermediate state."""
-        self.before.verify()
-        self.after.verify()
         if type(self.repair_epoch) is not int or self.repair_epoch < 1:
             msg = "interleaved repair requires a positive repair_epoch"
             raise ValueError(msg)
@@ -527,8 +515,6 @@ class AuthorizedGitContextTransition(_TransitionEndpoints):
 
     def verify(self) -> None:
         """Separate source equality from changed HEAD, branch and comparison state."""
-        self.before.verify()
-        self.after.verify()
         if "staged" in (self.before.capture_mode, self.after.capture_mode):
             msg = "authorized Git context handoff cannot preserve staged capture scopes; replan from the new capture"
             raise ValueError(msg)
@@ -568,8 +554,6 @@ class CommitHandoffTransition(_TransitionEndpoints):
         """Verify the separate commit contract without relaxing index-only resumes."""
         from review_graph_commit import verify_commit_transition  # noqa: PLC0415 - avoid the snapshot type import cycle.
 
-        self.before.verify()
-        self.after.verify()
         verify_commit_transition(self)
 
 
@@ -725,8 +709,6 @@ def verify_reuse_inputs(  # noqa: C901 - fail-closed source, metadata, instructi
     instruction_delta_paths: frozenset[str] = frozenset(),
 ) -> None:
     """Prove unchanged review inputs across two independently bound captures."""
-    origin.verify()
-    target.verify()
     metadata_states(origin.source_state, transition.metadata_transitions)
     boundary = transition.metadata_transitions[-1].after.boundary if transition.metadata_transitions else origin.boundary
     if origin.source_state != transition.source_state or target.source_state != transition.target_state or boundary != target.boundary:

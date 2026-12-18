@@ -52,7 +52,6 @@ def hosted_coverage(record: dict[str, Any], snapshot: ReviewSourceSnapshot | Non
     identities = []
     covers_current = False
     if snapshot is not None:
-        snapshot.verify()
         git = shutil.which("git")
         if git is not None:
             identities = [tree for head in heads if (tree := _TestedTree.resolve(git, Path(snapshot.repository_root), head)) is not None]

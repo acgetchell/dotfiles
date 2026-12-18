@@ -133,6 +133,7 @@ _PAGINATION = rf"(\b{_PAGE_LABEL}\b\.?\s*:?\s*|{_VOLUME}\s*\(\d{{4}}\)\s*[:,]\s*
 NUMBERED_ISSUE = r"\bVolume\s+\d+\s*,\s*([12]\d{3})\s*[-\u2013\u2014]\s*Issue\s+\d+\b(?!\s*[/\u2013\u2014-]\s*\d)"
 # Treat punctuation and symbols as possible contributor boundaries unless
 # they belong inside a name (initials, apostrophes, hyphens and combining marks).
+_PERSONAL_NAME = re.compile(r"[^\W\d_]+(?:[.'\u2019\u2010\u2011 -]+[^\W\d_]+)*\.?")
 _AUTHOR_SEPARATOR = re.compile(r"\s*([^\w\s.'\u2019\u2010\u2011-])\s*(?:(?:and|&)\s+)?|\s+and\s+", re.IGNORECASE)
 
 
@@ -307,12 +308,12 @@ def given_matches(printed: str, deposited: str) -> bool:
     return len(local) == len(resolved) and all(a == b or (a[0] == b[0] and min(len(a), len(b)) == 1) for a, b in zip(local, resolved, strict=True))
 
 
-def family_split_matches(printed: str, deposited: str, given_names: object) -> bool:
+def family_split_matches(printed: str, deposited: str, given_names: tuple[str, ...]) -> bool:
     """A misplaced middle name may move, but the deposited personal name must still agree."""
     prefix, found, rest = identity_text(printed).rpartition(" " + identity_text(deposited))
-    if len(_byline_parts(printed)) > 1 or not prefix or not found or rest or not isinstance(given_names, list):
+    if len(_byline_parts(printed)) > 1 or not prefix or not found or rest:
         return False
-    return not given_names or (len(given_names) == 1 and isinstance(given_names[0], str) and given_matches(prefix, given_names[0]))
+    return not given_names or (len(given_names) == 1 and given_matches(prefix, given_names[0]))
 
 
 def _contributor_matches(printed: str, family: str, given: str, *, require_given: bool, allow_personal: bool) -> bool:
@@ -341,7 +342,7 @@ def proceedings_byline(byline: str, authors: Sequence[str]) -> bool:
     if (
         len(names) == 2 * len(authors)
         and all(separator.strip() == "," for separator in separators[::2])
-        and all(re.fullmatch(r"[^\W\d_]+(?:[.' -]+[^\W\d_]+)*\.?", name) for name in names[1::2])
+        and all(_PERSONAL_NAME.fullmatch(name) for name in names[1::2])
     ):
         names = names[::2]
     return list(map(identity_text, names)) == list(map(identity_text, authors))
@@ -537,7 +538,7 @@ def parse_publication_dates(excerpt: str, *, title: str, authors: Sequence[str],
         return None
     # Validate full dates before punctuation normalization discards the month and day.
     dates = re.finditer(rf"\b{_DATE_LABEL}(?: on| in)?[\s:]+([12]\d{{3}})[/-](\d{{1,2}})[/-](\d{{1,2}})\b", text, re.IGNORECASE)
-    if any(_calendar_year([int(item[2]), int(item[3]), int(item[4])]) is None for item in dates):
+    if any(not _valid_date(int(item[2]), int(item[3]), int(item[4])) for item in dates):
         return None
     # Punctuation normalization turns a range into adjacent years. Neither
     # end is a definite publication date, even if another label agrees.
@@ -561,26 +562,30 @@ def parse_publication_dates(excerpt: str, *, title: str, authors: Sequence[str],
     return PublicationDates(frozenset(print_years), frozenset(labels.get("published online", ())), labelled_print, frozenset(unlabelled))
 
 
-def single_publication_year(value: object) -> str | None:
-    """Return the year only for one definite, valid CSL calendar date."""
-    if not isinstance(value, dict) or value.get("circa") or "literal" in value or "raw" in value:
-        return None
-    parts = value.get("date-parts")
-    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], list) or not 1 <= len(parts[0]) <= 3:
-        return None
-    if any(type(number) not in {int, str} or not re.fullmatch(r"[0-9]{1,4}", str(number)) for number in parts[0]):
-        return None
-    return _calendar_year(list(map(int, parts[0])))
+def csl_year(value: object) -> tuple[str | None, bool]:
+    """Keep the observed year for diagnostics and flag whether it is a single definite date."""
+    match value:
+        case {"date-parts": [[year, *rest], *other]} if re.fullmatch(r"[1-9][0-9]{3}", str(year)):
+            definite = (
+                not other
+                and not value.get("circa")
+                and "literal" not in value
+                and "raw" not in value
+                and len(rest) <= 2
+                and all(re.fullmatch(r"[0-9]{1,4}", str(part)) for part in rest)
+                and _valid_date(int(str(year)), *(int(str(part)) for part in rest))
+            )
+            return str(year), definite
+        case _:
+            return None, False
 
 
-def _calendar_year(parts: list[int]) -> str | None:
-    """Check a publication date before reducing it to a year."""
-    year, month, day = [*parts, 1, 1][:3]
+def _valid_date(year: int, month: int = 1, day: int = 1) -> bool:
     try:
         date(year, month, day)
     except ValueError:
-        return None
-    return str(year) if year >= 1000 else None
+        return False
+    return True
 
 
 class BylineMatch(Enum):
@@ -639,7 +644,7 @@ class PublicationIdentity:
             # Without deposited forenames, commas in free text are contributor
             # boundaries. A dedicated author field already establishes a slot.
             people = _byline_parts(byline)[::2]
-            if not all(re.fullmatch(r"[^\W\d_]+(?:[.'\u2019\u2010\u2011 -]+[^\W\d_]+)*\.?", person) for person in people):
+            if not all(_PERSONAL_NAME.fullmatch(person) for person in people):
                 return False
             byline = people
         return _ordered_byline_matches(byline, self.authors, self.given_names, family_only=not any(self.given_names), require_given=not archive)

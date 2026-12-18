@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from review_graph_doi import _bound_report, inspect_canonical_recheck, validate_software_doi_resolution
+from review_graph_doi import _bound_plan, _bound_report, inspect_canonical_recheck, validate_software_doi_resolution
 from review_graph_integrity import digest_bytes, digest_json
 from review_graph_results import parse_json_object, read_json_object
 from review_graph_validation_contracts import object_fields
@@ -28,7 +28,7 @@ def _failure_record(report_json: str) -> ValidationRecord:
     from review_graph_validation import ValidationRecord, ValidationStatus  # noqa: PLC0415 - validation models depend on the plan module.
 
     record = ValidationRecord.from_raw(parse_json_object(report_json))
-    if record.status is not ValidationStatus.FAILED:
+    if record.payload.status is not ValidationStatus.FAILED:
         msg = "software DOI original record must remain failed"
         raise ValueError(msg)
     return record
@@ -51,10 +51,10 @@ class SoftwareDoiRecheck:
         for label in ("node_id", "requirement_id", "original_report", "original_record_json"):
             _text(getattr(self, label), label)
         original = self.original
-        if type(self.execution_index) is not int or not 0 <= self.execution_index < len(original.executions):
+        if type(self.execution_index) is not int or not 0 <= self.execution_index < len(original.payload.executions):
             msg = "software DOI execution index must identify an original failed command"
             raise ValueError(msg)
-        execution = original.executions[self.execution_index]
+        execution = original.payload.executions[self.execution_index]
         if not isinstance(execution.outcome, FailedExecution) or execution.outcome.exit_code != 1 or self.original_report not in execution.artifact_paths:
             msg = "software DOI binding requires an exit-1 execution and its retained report"
             raise ValueError(msg)
@@ -142,7 +142,7 @@ def resolved_records(plan: GraphPlan, records: dict[str, dict[str, Any]]) -> set
             if len(executions) != 1 or not verified.get("doi_plans"):
                 continue
             # The declared output must be the one report captured by this command.
-            _, report = _bound_report(verified, executions[0])
+            report = _bound_report(verified, executions[0], _bound_plan(verified, executions[0]))
             if report is None:
                 continue
             checks.append(

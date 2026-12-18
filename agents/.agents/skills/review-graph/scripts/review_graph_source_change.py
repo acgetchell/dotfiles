@@ -13,7 +13,6 @@ from review_graph_reuse import ReviewSourceSnapshot, source_snapshot
 
 def verify_live_snapshot(expected: ReviewSourceSnapshot) -> dict[str, object]:
     """Check all bound source identities even when only a transition snapshot is available."""
-    expected.verify()
     git = shutil.which("git")
     if git is None:
         msg = "external source continuation requires Git for a live capture"

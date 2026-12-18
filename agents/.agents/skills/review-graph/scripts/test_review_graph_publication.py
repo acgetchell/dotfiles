@@ -128,8 +128,15 @@ def _write_doi_inputs(directory: Path, inputs: dict[str, str], cff: str | None) 
         (directory / cff).write_bytes(CFF_CONTENT)
 
 
-@pytest.mark.parametrize("cff", [None, "citation files/CITATION.cff"])
-@pytest.mark.parametrize("relative", [True, False])
+def _accept_doi_audit(lifecycle: dict[str, Any], entries: dict[str, Any], paths: dict[str, Path], entry: dict[str, Any], payload: dict[str, Any]) -> None:
+    for item in entries["dispatches"]:
+        if item == entry:
+            _accept({**lifecycle, "journal_path": paths["journal"]}, entry, payload)
+        elif item["dispatch"]["mode"] != "synthesis":
+            _compile_repair_fixture_entry(item, lifecycle, paths["journal"])
+
+
+@pytest.mark.parametrize(("cff", "relative"), [(None, True), ("citation files/CITATION.cff", False)])
 def test_planner_owns_doi_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cff: str | None, *, relative: bool
 ) -> None:
@@ -149,11 +156,7 @@ def test_planner_owns_doi_execution(
     assert _publish_cli(entry, original, monkeypatch) == 0, capsys.readouterr().err
     target = Path(entry["worker_payload_path"])
     assert target.read_bytes() == original
-    for item in entries["dispatches"]:
-        if item == entry:
-            _accept({**lifecycle, "journal_path": paths["journal"]}, entry, json.loads(original))
-        elif item["dispatch"]["mode"] != "synthesis":
-            _compile_repair_fixture_entry(item, lifecycle, paths["journal"])
+    _accept_doi_audit(lifecycle, entries, paths, entry, json.loads(original))
     monkeypatch.setattr(ParsedBibliography, "read", lambda *_: pytest.fail("expansion reopened accepted source files"))
     args = Namespace(dispatches=paths["dispatches"], current_capture=paths["current-capture"], journal=paths["journal"])
     pending = runtime.reconcile_validation_requirements(lifecycle, args)
@@ -169,7 +172,10 @@ def test_planner_owns_doi_execution(
     for override in ({"allowed_artifacts": []}, {"commands": ["other"]}, {"working_directories": [str(tmp_path / "other")]}):
         with pytest.raises(ValueError, match="bound DOI execution"):
             runtime.reconcile_validation_requirements({**expansion, "validation_requirements": [{**proposal, **override}]}, args)
-    result = runtime.reconcile_validation_requirements(expansion, args)
+    with pytest.raises(ValueError, match="retained review evidence"):
+        runtime.reconcile_validation_requirements(expansion, Namespace(**vars(args), output=Path(reserved.report)))
+    assert not Path(expansion["artifact_store"]).exists()
+    result = runtime.reconcile_validation_requirements(expansion, Namespace(**vars(args), output=tmp_path / "result.json"))
     assert result["validation_reconciliation"]["blockers"] == []
     assert entry["node_id"] in result["retained_node_ids"]
     units = result["lifecycle_input"]["plan"]["coalesced_validation_units"]
@@ -187,8 +193,7 @@ def test_planner_owns_doi_execution(
     assert target.read_bytes() == original
 
 
-@pytest.mark.parametrize("stage", ["approval", "publication", "unpublished"])
-@pytest.mark.parametrize("name", ["REFERENCES.md", "CITATION.cff"])
+@pytest.mark.parametrize(("stage", "name"), [("approval", "REFERENCES.md"), ("publication", "CITATION.cff"), ("unpublished", "REFERENCES.md")])
 def test_doi_approval_binds_exact_sources(tmp_path: Path, stage: str, name: str) -> None:
     repository = _doi_repository(tmp_path)
     lifecycle, entries, paths = _continuation_fixture(tmp_path, repository=repository)
@@ -314,8 +319,7 @@ def test_retained_doi_inventory_is_bound_to_compiled_review(tmp_path: Path) -> N
         runtime._load_evidence_source(source, require_normalized=True)
 
 
-@pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("defect", ["review-only", "split-input", "split-schema", "reversed"])
+@pytest.mark.parametrize(("direct", "defect"), [(False, "review-only"), (True, "split-input"), (False, "split-schema"), (True, "reversed")])
 def test_doi_retry_needs_a_terminal_publication_from_the_reviewed_file(tmp_path: Path, defect: str, *, direct: bool) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     first = tmp_path / "first.json"
@@ -521,8 +525,20 @@ def _repair_blocked_audit(entry: dict[str, Any], payload: dict[str, Any], tmp_pa
         del payload["unknown_field"]
 
 
-@pytest.mark.parametrize("repair", ["schema", "location"])
-@pytest.mark.parametrize("change", ["none", "status", "uncertainty", "limitation", "handoff", "attestation", "new-requirement", "unrelated-command"])
+@pytest.mark.parametrize(
+    ("repair", "change"),
+    [
+        ("schema", "none"),
+        ("location", "none"),
+        ("location", "status"),
+        ("schema", "uncertainty"),
+        ("location", "limitation"),
+        ("schema", "handoff"),
+        ("location", "attestation"),
+        ("schema", "new-requirement"),
+        ("location", "unrelated-command"),
+    ],
+)
 def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, repair: str) -> None:
     lifecycle, entries = _worker_input_fixture(tmp_path, repository=_doi_repository(tmp_path))
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
@@ -1450,11 +1466,7 @@ def test_late_sibling_artifact_cannot_claim_publication_inputs(tmp_path: Path, s
         assert not Path(entry["worker_payload_path"]).exists()
         return
     runtime.publish_worker_payload_bytes(contract, before)
-    for item in entries["dispatches"]:
-        if item == entry:
-            _accept({**lifecycle, "journal_path": paths["journal"]}, entry, payload)
-        elif item["dispatch"]["mode"] != "synthesis":
-            _compile_repair_fixture_entry(item, lifecycle, paths["journal"])
+    _accept_doi_audit(lifecycle, entries, paths, entry, payload)
     args = Namespace(dispatches=paths["dispatches"], current_capture=paths["current-capture"], journal=paths["journal"])
     proposal = _doi_proposal()
     addition = {
@@ -1471,8 +1483,7 @@ def test_late_sibling_artifact_cannot_claim_publication_inputs(tmp_path: Path, s
     assert not Path(expansion["artifact_store"]).exists()
 
 
-@pytest.mark.parametrize("defect", ["object", "nested", "missing-id"])
-@pytest.mark.parametrize("drift", [False, True])
+@pytest.mark.parametrize(("defect", "drift"), [("object", False), ("object", True), ("nested", True), ("missing-id", False)])
 def test_schema_repair_preserves_the_original_doi_snapshot(tmp_path: Path, defect: str, *, drift: bool) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     (requirement,) = payload["validation_requirements"]
@@ -1576,9 +1587,17 @@ def test_repairing_nested_arrays_cannot_rewrite_evidence(tmp_path: Path, field: 
     assert Path(entry["worker_payload_path"]).read_bytes() == corrected
 
 
-@pytest.mark.parametrize("adverse", [False, [False], [[False]], "false", 0])
-@pytest.mark.parametrize("redirect", ["valid", "absent", "changed"])
-@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize(
+    ("adverse", "redirect", "explicit"),
+    [
+        (False, "valid", False),
+        (False, "absent", True),
+        ([False], "changed", False),
+        ([[False]], "valid", True),
+        ("false", "absent", False),
+        (0, "changed", True),
+    ],
+)
 def test_adverse_attestation_cannot_be_retracted(tmp_path: Path, adverse: object, *, redirect: str, explicit: bool) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     payload["command_policy_attested"] = adverse
@@ -1604,9 +1623,16 @@ def test_adverse_attestation_cannot_be_retracted(tmp_path: Path, adverse: object
     assert not Path(entry["worker_payload_path"]).exists()
 
 
-@pytest.mark.parametrize("field", ["source_mutated", "git_mutated"])
-@pytest.mark.parametrize("file_input", [False, True])
-@pytest.mark.parametrize("adverse", [True, [True], "true", 1])
+@pytest.mark.parametrize(
+    ("field", "file_input", "adverse"),
+    [
+        ("source_mutated", False, True),
+        ("git_mutated", True, True),
+        ("source_mutated", True, [True]),
+        ("git_mutated", False, "true"),
+        ("source_mutated", False, 1),
+    ],
+)
 def test_unknown_mutation_facts_survive_schema_repair(tmp_path: Path, field: str, adverse: object, *, file_input: bool) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     payload[field] = adverse

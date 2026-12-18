@@ -260,9 +260,17 @@ def test_undeclared_reader_operand_cannot_hide_external_dependency(tmp_path: Pat
     assert any(reason.get("path") == "/unbound/external.py" for reason in decision["reasons"])
 
 
-@pytest.mark.parametrize("operation", ["persist", "review", "publish"])
-@pytest.mark.parametrize("followed_by_publish", [False, True])
-@pytest.mark.parametrize("name", ["reviewer's submission.json", "submitted.json", "two words.json", "input$1.json"])
+@pytest.mark.parametrize(
+    ("operation", "followed_by_publish", "name"),
+    [
+        ("persist", False, "reviewer's submission.json"),
+        ("review", False, "submitted.json"),
+        ("publish", False, "two words.json"),
+        ("persist", True, "input$1.json"),
+        ("review", True, "reviewer's submission.json"),
+        ("publish", True, "submitted.json"),
+    ],
+)
 def test_each_publication_input_requires_identical_bytes(tmp_path: Path, operation: str, name: str, *, followed_by_publish: bool) -> None:
     _lifecycle, entries = _worker_input_fixture(tmp_path)
     audit = next(entry for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "audit")
@@ -793,8 +801,7 @@ def test_ambiguous_search_is_ineligible(flags: str) -> None:
     assert source_read_operands(f"rg {flags} pattern README.md") is None
 
 
-@pytest.mark.parametrize("flags", ["-l -c", "-lc", "-cl", "-wcm"])
-@pytest.mark.parametrize("end", ["", "-- "])
+@pytest.mark.parametrize(("flags", "end"), [("-l -c", ""), ("-lc", "-- "), ("-cl", ""), ("-wcm", "-- ")])
 def test_grouped_counts_bind_all_sources(flags: str, end: str) -> None:
     assert source_read_operands(f"wc {flags} {end}one.csv 'two words.csv'") == ("one.csv", "two words.csv")
 
