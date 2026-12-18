@@ -395,6 +395,13 @@ def test_missing_operand_cannot_confirm_a_compact_resolver_title(printed: str, *
     assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
 
 
+def test_printed_doi_requires_a_suffix_after_prose_trimming() -> None:
+    with pytest.raises(ValueError, match="suffix"):
+        MODULE.extract_entries("DOI: 10.1234/.")
+    (entry,) = MODULE.extract_entries("DOI: ⟨10.1234/.⟩")
+    assert entry.doi.name == "10.1234/."
+
+
 def test_compact_subscript_matches_without_joining_unrelated_words() -> None:
     title = "<i>L</i>\n  <sub>\n    <i>p</i>\n  </sub> Centroidal Voronoi Tessellation and its applications"
     entry = MODULE.DoiEntry(
@@ -407,6 +414,8 @@ def test_compact_subscript_matches_without_joining_unrelated_words() -> None:
     assert MODULE.plain_text("Large<sub>p</sub> <i>two</i><i>words</i>") == "Large p two words"
     assert MODULE.plain_text("<i>Bounds</i> for x<y>z") == "Bounds for x<y>z"
     assert MODULE.plain_text("<i>Bounds</i><br/>for x<i>z") == "Bounds for x<i>z"
+    assert MODULE.plain_text("Bounds for x<i>z and <i>norms</i>") == "Bounds for x<i>z and norms"
+    assert MODULE.plain_text("<i>Outer <i>inner</i></i></i>") == "Outer inner </i>"
     assert MODULE.plain_text("<I>Bounds</i > for x<y>z") == "Bounds for x<y>z"
 
 
@@ -2673,6 +2682,8 @@ def test_one_deposited_author_cannot_consume_two_contributors(field: str, printe
         ("Bounds for (x+y)*z", "Bounds for x+y*z"),
         ("Bounds for 1:2", "Bounds for 1 2"),
         ("Bounds for 1:2", "Bounds for 1:2"),
+        (".5", "5"),
+        (".5", ".5"),
         ("Threshold at .5", "Threshold at 5"),
         ("Threshold at .5", "Threshold at .5"),
         ("A bound for n!", "A bound for n"),

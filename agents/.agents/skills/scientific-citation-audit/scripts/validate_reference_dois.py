@@ -472,8 +472,16 @@ def plain_text(value: object) -> str:
     # A comparison such as x<y>z has no following closing tag.
     text = replace_html_breaks(text)
     if "</" in text:
-        ends = {tag[1].casefold(): tag.start() for tag in re.finditer(r"</([A-Za-z][\w:.-]*)\s*>", text)}
-        text = re.sub(r"</?([A-Za-z][\w:.-]*)(?:\s+[^<>]*)?>", lambda tag: " " if tag.start() <= ends.get(tag[1].casefold(), -1) else tag[0], text)
+        tags = re.compile(r"<(/?)([A-Za-z][\w:.-]*)(?:\s+[^<>]*)?>")
+        openings: dict[str, list[int]] = {}
+        paired: set[int] = set()
+        for tag in tags.finditer(text):
+            stack = openings.setdefault(tag[2].casefold(), [])
+            if not tag[1]:
+                stack.append(tag.start())
+            elif stack:
+                paired.update((stack.pop(), tag.start()))
+        text = tags.sub(lambda tag: " " if tag.start() in paired else tag[0], text)
     return re.sub(r"\s+", " ", text).strip()
 
 

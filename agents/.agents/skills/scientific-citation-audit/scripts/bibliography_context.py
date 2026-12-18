@@ -206,7 +206,9 @@ def _citation(byline: str, title: str, details: str, *, quoted: bool, primary: b
         prefix = prefix[: date_slot.start()]
     if not identity_text(prefix) or not title_identity(title):
         return None
-    return ParsedCitation(byline=prefix.rstrip(". "), title=title.strip(" ."), details=details, quoted=quoted, author_date=date_slot[1] if date_slot else None)
+    return ParsedCitation(
+        byline=prefix.rstrip(". "), title=title.lstrip().rstrip(" ."), details=details, quoted=quoted, author_date=date_slot[1] if date_slot else None
+    )
 
 
 def _primary_title_first(title: str, following: str) -> ParsedCitation | None:
@@ -247,6 +249,8 @@ def _unquoted_title(text: str, hint: str, *, primary: bool) -> ParsedCitation | 
         return None
     for match in re.finditer(rf"(?<!\w){pattern}(?!\w)", text, re.IGNORECASE):
         start, end = match.span()
+        if start and text[start - 1] == "." and text[start].isdigit():
+            start -= 1
         while start and _title_symbol(text[start - 1]):
             start -= 1
         while end < len(text) and _title_symbol(text[end]):
@@ -531,6 +535,10 @@ def parse_publication_dates(excerpt: str, *, title: str, authors: Sequence[str],
         return None
     if re.search(rf"\b{volume}[12]\d{{3}}\s*[-\u2013\u2014,]\s*Issue\s+\d+\s*[/\u2013\u2014-]\s*\d", text, re.IGNORECASE):
         return None
+    # Validate full dates before punctuation normalization discards the month and day.
+    dates = re.finditer(rf"\b{_DATE_LABEL}(?: on| in)?[\s:]+([12]\d{{3}})[/-](\d{{1,2}})[/-](\d{{1,2}})\b", text, re.IGNORECASE)
+    if any(_calendar_year([int(item[2]), int(item[3]), int(item[4])]) is None for item in dates):
+        return None
     # Punctuation normalization turns a range into adjacent years. Neither
     # end is a definite publication date, even if another label agrees.
     matches = re.findall(rf"\b{_DATE_LABEL}(?: on| in)? {_DATE_VALUE}(?: ([12]\d{{3}})\b)?", identity_text(text))
@@ -562,7 +570,12 @@ def single_publication_year(value: object) -> str | None:
         return None
     if any(type(number) not in {int, str} or not re.fullmatch(r"[0-9]{1,4}", str(number)) for number in parts[0]):
         return None
-    year, month, day = [*map(int, parts[0]), 1, 1][:3]
+    return _calendar_year(list(map(int, parts[0])))
+
+
+def _calendar_year(parts: list[int]) -> str | None:
+    """Check a publication date before reducing it to a year."""
+    year, month, day = [*parts, 1, 1][:3]
     try:
         date(year, month, day)
     except ValueError:
@@ -626,7 +639,7 @@ class PublicationIdentity:
             # Without deposited forenames, commas in free text are contributor
             # boundaries. A dedicated author field already establishes a slot.
             people = _byline_parts(byline)[::2]
-            if not all(re.fullmatch(r"[^\W\d_]+(?:[.'\u2019 -]+[^\W\d_]+)*\.?", person) for person in people):
+            if not all(re.fullmatch(r"[^\W\d_]+(?:[.'\u2019\u2010\u2011 -]+[^\W\d_]+)*\.?", person) for person in people):
                 return False
             byline = people
         return _ordered_byline_matches(byline, self.authors, self.given_names, family_only=not any(self.given_names), require_given=not archive)
@@ -1755,6 +1768,12 @@ class _PrintedClaim:
     declared: bool
     targets: tuple[tuple[int, Doi], ...]
     ambiguous_display: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject an empty name after removing surrounding prose."""
+        if self.declared and re.fullmatch(_DOI_PREFIX, self.doi.name):
+            msg = "Printed DOI has an empty suffix"
+            raise ValueError(msg)
 
 
 def _printed_name(match: re.Match[str], fields: set[int], spans: list[_RenderedLink], url: str | None) -> tuple[str, bool, str | None]:

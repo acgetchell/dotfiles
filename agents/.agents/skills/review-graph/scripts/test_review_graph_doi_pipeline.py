@@ -344,7 +344,7 @@ def test_rendered_doi_is_in_the_plan_and_report(tmp_path: Path, claim: str) -> N
     import doi_pipeline  # noqa: PLC0415
 
     citation = "Lee. Predicates. (2002). "
-    (tmp_path / "refs.md").write_text(f"{citation}DOI: https://doi.org/10.1234/linked\n\n{citation}{claim}.\n")
+    (tmp_path / "refs.md").write_text(f"{citation}DOI: https://doi.org/10.1234/linked\n\n{citation}{claim}.\n", encoding="utf-8")
     plan = plan_doi_check(DoiInputs.parse({"markdown": "refs.md"}, tmp_path), store=tmp_path, node_id="audit", requirement_id="refs")
     assert plan.occurrences == (("10.1234/linked", 1), ("10.1234/unlinked", 3 + claim.count("\n")))
     raw = {"DOI": "10.1234/linked", "author": [{"family": "Lee"}], "title": "Predicates", "issued": {"date-parts": [[2002]]}}
