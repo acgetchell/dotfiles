@@ -4569,7 +4569,7 @@ def review_source_state_blockers(  # noqa: PLR0911 - fail closed at each provena
     expected["planned_paths"] = inputs.owned_paths
     for item in identities:
         if (changed_field := next((key for key, value in expected.items() if getattr(item, key) != value), None)) is not None:
-            return (f"audit reuse {item.requirement_id}: {changed_field} changed",)
+            return (f"audit reuse identity changed for {item.requirement_id} ({changed_field})",)
     snapshots = {item.source_state: item for item in plan.reuse_source_snapshots}
     if len(snapshots) != len(plan.reuse_source_snapshots) or transition.source_state not in snapshots or source_state not in snapshots:
         return ("audit reuse requires unique origin and target source snapshots",)
