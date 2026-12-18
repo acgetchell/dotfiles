@@ -12952,6 +12952,9 @@ def _retain_isolation_rejection(document: dict[str, Any], payload_bytes: bytes, 
     """Serialize rejection recording under the node lock and report whether one replacement remains."""
     target = Path(document["worker_payload_path"])
     with _submission_lock(Path(document["compiler_preflight"]["worker_input_path"])):
+        if _doi_approval_path(target).exists(follow_symlinks=False):
+            msg = "a retained DOI approval allows only the original submission"
+            raise ValueError(msg) from error
         identity = digest_bytes(payload_bytes).removeprefix("sha256:")
         rejected = target.with_name(f"{document['node_id']}.isolation-rejected.{identity}.json")
         _write_bytes_atomically_once(rejected, payload_bytes, mode=0o400)
@@ -13065,8 +13068,8 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
 
 
 def _seal_rejection(dispatch: dict[str, Any], target: Path, receipt: dict[str, Any]) -> tuple[int, bool] | None:
-    """A later rejection cannot retroactively constrain an already published review."""
-    if target.exists(follow_symlinks=False):
+    """DOI approval commits the submission even if the payload write needs a retry."""
+    if target.exists(follow_symlinks=False) or _doi_approval_path(target).exists(follow_symlinks=False):
         return None
     owner = receipt["owner"]
     retry_allowed = receipt["retry_allowed"] is True

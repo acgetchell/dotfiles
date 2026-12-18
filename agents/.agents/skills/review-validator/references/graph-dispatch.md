@@ -39,8 +39,8 @@ Otherwise copy `command_policy.allowed_commands` verbatim into corresponding exe
    targets and emulation limits in `limitations`.
    Use `git_dependencies: []` only for verified Git-independent commands.
    Otherwise follow [dependency examples](git-dependencies.md) before execution.
-   Set `failure_kind` to `source` (completed DOI disagreement),
-   `inconclusive` (incomplete lookup), `infrastructure` or `timeout`.
+   Set `failure_kind` to `source` (failed assertion or completed DOI
+   disagreement), `inconclusive` (incomplete lookup), `infrastructure` or `timeout`.
    See [macOS Taplo diagnostics](macos-taplo-sandbox.md).
 5. Run `validation_observations.after.capture_command`, then its
    `workspace_command`. Preserve executions during [staging races](../../review-graph/references/state-transitions.md#staging-at-the-end-of-a-timed-validation).

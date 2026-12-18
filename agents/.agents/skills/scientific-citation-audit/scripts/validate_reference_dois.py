@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, override
 from urllib.parse import quote, unquote
 
 from bibliography_context import (
+    CSL_TAG,
     DOI_CASE,
     DOI_URL,
     BylineMatch,
@@ -233,13 +234,13 @@ class CslMetadata:
 
         container = plain_text(raw.get("container-title")) or None
         raw_authors = raw.get("author")
-        authors = author_families(raw_authors)
-        authors_complete = isinstance(raw_authors, list) and bool(authors) and len(authors) == len(raw_authors)
-        given = tuple(plain_text(author.get("given")) for author in raw["author"]) if authors_complete else ()
+        contributors = _contributors(raw_authors)
+        authors_complete = isinstance(raw_authors, list) and bool(contributors) and len(contributors) == len(raw_authors)
+        given = tuple(name for _, name in contributors)
         return cls(
             title=title,
             container=container,
-            author_families=authors,
+            author_families=tuple(family for family, _ in contributors),
             given_names=given if any(given) else (),
             authors_complete=authors_complete,
             reported_doi=_reported_doi(raw),
@@ -453,16 +454,15 @@ def plain_text(value: object) -> str:
     # A comparison such as x<y>z has no following closing tag.
     text = replace_html_breaks(text)
     if "</" in text:
-        tags = re.compile(r"<(/?)([A-Za-z][\w:.-]*)(?:\s+[^<>]*)?>")
         openings: dict[str, list[int]] = {}
         paired: set[int] = set()
-        for tag in tags.finditer(text):
+        for tag in CSL_TAG.finditer(text):
             stack = openings.setdefault(tag[2].casefold(), [])
             if not tag[1]:
                 stack.append(tag.start())
             elif stack:
                 paired.update((stack.pop(), tag.start()))
-        text = tags.sub(lambda tag: " " if tag.start() in paired else tag[0], text)
+        text = CSL_TAG.sub(lambda tag: " " if tag.start() in paired else tag[0], text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -470,19 +470,19 @@ PUBLICATION_DATE_FIELDS = ("published-print", "published", "published-online", "
 DATE_FIELDS = (*PUBLICATION_DATE_FIELDS, "created", "deposited", "indexed", "updated")
 
 
-def author_families(value: object) -> tuple[str, ...]:
-    """Extract normalized author family names from CSL metadata."""
+def _contributors(value: object) -> tuple[tuple[str, str], ...]:
+    """Keep deposited family and given names together when other entries are incomplete."""
     if not isinstance(value, list):
         return ()
-    families: list[str] = []
+    contributors = []
     for item in value:
         if not isinstance(item, dict) or not isinstance(item.get("given", ""), str):
             continue
         family = item.get("family") or item.get("literal") or item.get("name")
         normalized = plain_text(family) if isinstance(family, str) else ""
         if identity_text(normalized):
-            families.append(normalized)
-    return tuple(families)
+            contributors.append((normalized, plain_text(item.get("given"))))
+    return tuple(contributors)
 
 
 def tokens(text: str) -> set[str]:

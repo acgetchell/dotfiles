@@ -104,8 +104,7 @@ def test_python_doi_operation_keeps_bound_inputs_and_receipt(tmp_path: Path, mon
     run_timed = _timer(monkeypatch)
 
     plan = _plan(tmp_path, cff=failure == "changed-cff")
-    output = Path(plan.request.report)
-    raw = plan.to_document()
+    output, raw = Path(plan.request.report), plan.to_document()
     dispatch = {
         "mode": "validation",
         "node_id": "check",
@@ -120,13 +119,13 @@ def test_python_doi_operation_keeps_bound_inputs_and_receipt(tmp_path: Path, mon
     for path, content in writes.items():
         path.write_bytes(content)
     (launch,) = manifest["launches"]
-    source = Path(launch["launch"]["path"])
-    receipt = Path(launch["receipt_path"])
+    source, receipt = Path(launch["launch"]["path"]), Path(launch["receipt_path"])
     assert json.loads(source.read_bytes()) == {"schema_version": 1, "working_directory": str(tmp_path), "doi_plan": raw}
     _change_inputs(failure, plan, output)
     calls = []
 
     def fetch(doi: Any, _timeout: float) -> dict[str, Any]:
+        assert Path.cwd() == tmp_path
         calls.append(doi.name)
         if failure == "lookup":
             raise TimeoutError
@@ -155,7 +154,9 @@ def test_python_doi_operation_keeps_bound_inputs_and_receipt(tmp_path: Path, mon
         assert calls == []
         assert not any(path.exists() for path in (receipt, output, other))
         return
+    previous = Path.cwd()
     code = run_timed.main(args)
+    assert Path.cwd() == previous
     start, finish = map(json.loads, receipt.read_bytes().splitlines())
     assert "argv" not in start
     assert start["doi_plan"] == raw

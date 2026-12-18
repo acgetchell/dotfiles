@@ -31,6 +31,7 @@ _DELIMITER_RUN = re.compile(r"\*+|_+")
 _URI_AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>")
 _HTML_TAG_NAME = r"[a-zA-Z][a-zA-Z0-9-]*"
 _HTML_ATTRIBUTE = r"""[ \t\n]+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:[ \t\n]*=[ \t\n]*(?:'[^']*'|"[^"]*"|[^\s"'=<>`]+))?"""
+CSL_TAG = re.compile(rf"<(/?)([A-Za-z][\w:.-]*)(?:{_HTML_ATTRIBUTE})*\s*>")
 _INLINE_HTML = re.compile(
     rf"<{_HTML_TAG_NAME}(?:{_HTML_ATTRIBUTE})*[ \t\n]*/?>|</{_HTML_TAG_NAME}[ \t\n]*>"
     r"|<!--(?:>|->|[\s\S]*?-->)|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<![A-Z]+(?:[ \t\n]+[^>]*)?>"

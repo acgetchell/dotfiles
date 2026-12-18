@@ -416,6 +416,7 @@ def test_compact_subscript_matches_without_joining_unrelated_words() -> None:
     assert result.author_score == 1.0
     assert MODULE.plain_text("Large<sub>p</sub> <i>two</i><i>words</i>") == "Large p two words"
     assert MODULE.plain_text("<i>Bounds</i> for x<y>z") == "Bounds for x<y>z"
+    assert MODULE.plain_text('<i title="a > b">Robust predicates</i>') == "Robust predicates"
     assert MODULE.plain_text("<i>Bounds</i><br/>for x<i>z") == "Bounds for x<i>z"
     assert MODULE.plain_text("Bounds for x<i>z and <i>norms</i>") == "Bounds for x<i>z and norms"
     assert MODULE.plain_text("<i>Outer <i>inner</i></i></i>") == "Outer inner </i>"
@@ -2366,13 +2367,16 @@ def test_incomplete_resolved_software_is_not_a_match(software_citation: Software
 
 
 def test_one_incomplete_resolver_author_prevents_canonical_software_success(software_citation: SoftwareCitation) -> None:
+    entry = MODULE.extract_entries(SOFTWARE_LINKS[0])[0]
     raw = {**software_metadata(), "author": [{"family": "Getchell"}, {"given": "A."}]}
-
-    result = MODULE.validate_entry(MODULE.extract_entries(SOFTWARE_LINKS[0])[0], 1.0, lambda *_: raw, citation=software_citation)
-
+    result = MODULE.validate_entry(entry, 1.0, lambda *_: raw, citation=software_citation)
     assert result.status == MODULE.AuditStatus.INSUFFICIENT_CONTEXT
     assert isinstance(result, MODULE.ResolvedDoi)
     assert result.metadata.author_families == ("Getchell",)
+    raw["author"][0]["given"] = "Bob"
+    mismatch = MODULE.validate_entry(entry, 1.0, lambda *_: raw, citation=software_citation)
+    assert mismatch.status == MODULE.AuditStatus.MISMATCH
+    assert MODULE.verify_report_result(entry, mismatch.to_json_object(), software_citation) == mismatch
 
 
 @pytest.mark.parametrize("families", [("Getchell", "Team"), ("Team", "GETCHELL", "Getchell")])

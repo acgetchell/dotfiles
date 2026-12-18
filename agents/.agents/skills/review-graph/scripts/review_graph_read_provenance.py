@@ -307,7 +307,7 @@ def permits_attestation_repair(dispatch: dict[str, Any], payload: dict[str, Any]
     schema = _judgment_schema(dispatch)
     facts = {"source_mutated": False, "git_mutated": False, "command_policy_attested": True}
     facts.update({key: field["const"] for key, field in schema["properties"].items() if isinstance(field.get("const"), bool)})
-    return all(_preserves_field(schema, {"const": facts[key]}, payload[key], facts[key]) for key in payload.keys() & facts.keys())
+    return all(len(values := rejected_entries(payload[key])) == 1 and values[0] is facts[key] for key in payload.keys() & facts.keys())
 
 
 def _judgment_schema(dispatch: dict[str, Any]) -> dict[str, Any]:

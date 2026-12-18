@@ -295,11 +295,15 @@ def test_later_invalid_submission_does_not_change_published_review(tmp_path: Pat
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     payload = _doi_payload(entry)
     saved = json.dumps(payload).encode()
-    runtime.publish_worker_payload_bytes(contract, saved)
-    later = {**payload, "commands_executed": ["cat another.md"], "findings": [{"severity": "P2"}]}
-    with pytest.raises(runtime.SchemaValidationError):
-        runtime.publish_worker_payload_bytes(contract, json.dumps(later).encode())
-    assert not runtime.stdin_rejections(contract)
+    # Resume after approval was committed but the payload write was interrupted.
+    runtime._persist_worker_write_review(runtime.review_worker_payload_write(contract, saved))
+    assert not Path(entry["worker_payload_path"]).exists()
+    later = {**payload, "validation_requirements": [], "commands_executed": ["cat another.md"], "findings": [{"severity": "P2"}]}
+    for _ in range(2):
+        with pytest.raises(runtime.SchemaValidationError):
+            runtime.publish_worker_payload_bytes(contract, json.dumps(later).encode())
+        assert not runtime.stdin_rejections(contract)
+        runtime.publish_worker_payload_bytes(contract, saved)
     assert Path(entry["worker_payload_path"]).read_bytes() == saved
     _accept({**lifecycle, "journal_path": paths["journal"]}, entry, payload)
 
@@ -1595,6 +1599,7 @@ def test_repairing_nested_arrays_cannot_rewrite_evidence(tmp_path: Path, field: 
         ([False], "changed", False),
         ([[False]], "valid", True),
         ("false", "absent", False),
+        (" ", "valid", False),
         (0, "changed", True),
     ],
 )

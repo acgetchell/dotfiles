@@ -248,7 +248,8 @@ def _run_doi(launch: DoiLaunch) -> _Completed | _Interrupted:
     from doi_pipeline import execute_doi  # noqa: PLC0415 - already loaded from the adjacent skill.
 
     try:
-        evidence = execute_doi(launch.plan)
+        with contextlib.chdir(launch.working_directory):
+            evidence = execute_doi(launch.plan)
         return _Completed(evidence.exit_code, evidence.report_digest)
     except Exception as error:  # noqa: BLE001 - every started operation needs a terminal failure receipt.
         diagnostic = f"{type(error).__name__}: {error}" if isinstance(error, (OSError, ValueError)) else type(error).__name__

@@ -491,7 +491,7 @@ def test_redirected_replacement_has_its_own_correction_history(tmp_path: Path) -
     assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
 
 
-@pytest.mark.parametrize("different", ["neither", "review", "publication"])
+@pytest.mark.parametrize("different", ["neither", "review", "publication", "missing-worker"])
 def test_redirected_cli_only_promises_recovery_for_verified_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], different: str
 ) -> None:
@@ -504,12 +504,17 @@ def test_redirected_cli_only_promises_recovery_for_verified_inputs(
     content = json.dumps({**payload, "unknown_field": True}).encode()
     source.write_bytes(content + (b"\n" if different == "review" else b""))
     first.write_bytes(content + (b"\n" if different == "publication" else b""))
+    if different == "missing-worker":
+        Path(entry["worker_input_path"]).unlink()
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(content), encoding="utf-8"))
     assert runtime.main(["publish-worker-payload", "--input", entry["worker_payload_contract_path"]]) == 2
     diagnostic = json.loads(capsys.readouterr().err)
     assert any("unknown_field" in item["path"] for item in diagnostic["diagnostics"])
     assert not Path(entry["worker_payload_path"]).exists()
     assert diagnostic["retry_allowed"] is (different == "neither")
+    if different == "missing-worker":
+        assert not runtime.stdin_rejections(entry["dispatch"])
+        return
     if different != "neither":
         (rejection,) = runtime.stdin_rejections(entry["dispatch"])
         assert not json.loads(rejection.read_bytes())["retry_allowed"]
@@ -526,19 +531,6 @@ def test_redirected_cli_only_promises_recovery_for_verified_inputs(
     payload.setdefault("publication_inputs", []).append({"operation": "publish", "path": str(second)})
     second.write_bytes(json.dumps(payload).encode())
     assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
-
-
-def test_unbound_submission_cannot_offer_a_correction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    _lifecycle, entries = _worker_input_fixture(tmp_path)
-    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
-    content = json.dumps({**_compact_audit_payload(entry), "unknown_field": True}).encode()
-    Path(entry["worker_input_path"]).unlink()
-    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(content), encoding="utf-8"))
-    assert runtime.main(["publish-worker-payload", "--input", entry["worker_payload_contract_path"]]) == 2
-    diagnostic = json.loads(capsys.readouterr().err)
-    assert not diagnostic["retry_allowed"]
-    assert any("unknown_field" in item["path"] for item in diagnostic["diagnostics"])
-    assert not runtime.stdin_rejections(entry["dispatch"])
 
 
 def test_redirected_cli_reports_distinct_retained_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
