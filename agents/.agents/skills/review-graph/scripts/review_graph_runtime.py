@@ -1039,7 +1039,7 @@ class _PlannedValidation:
     environment: str
     dependency_policy: str
     required: bool
-    artifacts: frozenset[str]
+    artifacts: frozenset[Path]
     outputs: tuple[Path, ...]
 
     @classmethod
@@ -1054,7 +1054,7 @@ class _PlannedValidation:
             _required_text(identity, "environment"),
             _required_text(identity, "dependency_policy"),
             _required_bool(identity, "required"),
-            frozenset(_required_text(item, "path") for item in _records(identity, "allowed_artifacts")),
+            frozenset(Path(_required_text(item, "path")) for item in _records(identity, "allowed_artifacts")),
             outputs,
         )
 
@@ -1110,14 +1110,15 @@ def _protect_review_evidence(dispatch: dict[str, Any], output: Path, inputs: Rev
             raise ValueError(msg)
 
 
-def _matches_request(requirement: dict[str, Any], operation: tuple[str, ...] | DoiPlan, directories: tuple[str, ...], artifacts: Iterable[str]) -> bool:
+def _matches_request(requirement: dict[str, Any], operation: tuple[str, ...] | DoiPlan, directories: tuple[str, ...], artifacts: Iterable[Path]) -> bool:
+    """Compare planner-bound paths without following mutable links or using the worker's current directory."""
     directory = requirement["working_directory"]
     if isinstance(operation, tuple):
         return (
             "doi_plan" not in requirement
             and operation == _text_list(requirement, "commands")
             and directories == (directory,) * len(operation)
-            and set(requirement.get("output_paths", ())).issubset(artifacts)
+            and set(map(Path, requirement.get("output_paths", ()))).issubset(artifacts)
         )
     return directories == (directory,) and operation == requirement.get("doi_plan")
 
@@ -4186,7 +4187,9 @@ def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord
                 matches = requirement["planned_validation_digest"] in compatible_digests and unit is not None and unit.required
             else:
                 matches = unit is not None and (
-                    _matches_request(requirement, unit.doi_plan or unit.commands, unit.working_directories, (item.path for item in unit.allowed_artifacts))
+                    _matches_request(
+                        requirement, unit.doi_plan or unit.commands, unit.working_directories, (Path(item.path) for item in unit.allowed_artifacts)
+                    )
                     and requirement["environment"] in {unit.environment, prior.environment if prior is not None else unit.environment}
                     and unit.dependency_policy == requirement["dependency_policy"]
                     and unit.required

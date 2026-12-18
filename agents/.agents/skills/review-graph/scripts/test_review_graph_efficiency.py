@@ -840,7 +840,7 @@ def test_late_output_uses_the_checkout_even_from_a_subdirectory(tmp_path: Path) 
     repository = Path(_captured_rust_repository(tmp_path)["repository_root"])
     directory = repository / "sub"
     directory.mkdir()
-    plan = runtime._graph_plan(_preflight_request(repository)["plan"])
+    plan = _sparse_plan(repository=repository)
     report = "build/result.xml"
     proposed = {**_late_validation_requirement(), "working_directory": str(directory), "output_paths": [str(repository / report)]}
     records = [{"status": "completed", "evidence_id": "audit", "validation_requirements": [proposed]}]
@@ -848,6 +848,14 @@ def test_late_output_uses_the_checkout_even_from_a_subdirectory(tmp_path: Path) 
     addition.update(working_directories=[str(directory)], allowed_artifacts=[{"path": report, "kind": "test-result", "repository_status": "ignored"}])
     document = {"source_state": addition["source_state"], "validation_requirements": [addition]}
     expanded = runtime._expanded_validation_plan(document, plan, records, repository, authorization="review-only")
-    assert runtime._validation_reconciliation(expanded, records)["requirements"][0]["resolution"] == "planned"
+    workers = runtime.materialize_dispatches(_worker_input_document(tmp_path / "proof", expanded, repository=repository))
+    audit = next(item["dispatch"] for item in workers["dispatches"] if item["dispatch"]["mode"] == "audit")
+    for path in (str(repository / report), f"{repository}/./{report}"):
+        proposed["output_paths"] = [path]
+        assert runtime._review_validation_requirement_blockers(audit, runtime._validation_records(records[0]), [], None) == ()
+        assert runtime._validation_reconciliation(expanded, records)["requirements"][0]["resolution"] == "planned"
     proposed["output_paths"] = [str(directory / report)]
+    assert runtime._review_validation_requirement_blockers(audit, runtime._validation_records(records[0]), [], None) == (
+        f"validation requirement {proposed['requirement_id']} restates a conflicting planned validation identity",
+    )
     assert runtime._validation_reconciliation(expanded, records)["requirements"][0]["resolution"] == "identity-conflict"
