@@ -108,10 +108,10 @@ def title_identity(title: str) -> str:
     text = unicodedata.normalize("NFC", title).casefold().translate(_TITLE_TRANSLATION)
     tokens = []
     depth = 0
-    for match in re.finditer(r"\d+(?:\.\d+)+|(?P<fraction>\.\d+)|\w+|\S", text):
+    for match in re.finditer(r"\d+(?:\.\d+)+|(?P<operand>\.\d+|(?<=\d):(?=\d))|\w+|\S", text):
         token = match[0]
         category = unicodedata.category(token[0])
-        if depth or token[0].isalnum() or _title_symbol(token[0]) or match["fraction"]:
+        if depth or token[0].isalnum() or _title_symbol(token[0]) or match["operand"]:
             tokens.append(token)
         if category == "Ps":
             depth += 1
@@ -1548,6 +1548,11 @@ def _url_literals(text: str, links: Sequence[InlineLink | _LinkMatch]) -> dict[i
     outside = _mask_ranges(text, ((link.start, link.end) for link in links))
     literals = {}
     for start, url in raw_doi_urls(outside):
+        # A raw URL may adjoin HTML. Preserve encoded delimiters and non-tag DOI syntax.
+        for delimiter in re.finditer("<", url):
+            if _inline_html_at(outside, start + delimiter.start()):
+                url = url[: delimiter.start()]
+                break
         # A path may itself end in asterisks or underscores. Only expose a
         # matching delimiter run immediately surrounding the entire URL.
         if start and text[start - 1] in "*_":
@@ -1960,10 +1965,20 @@ class _PrimaryListings(HTMLParser):
             if key == "href" and value is not None and (target := _resolver_target(value.strip())):
                 self.passages[-1].links.add(target.identity)
 
+    def _close_hidden_entry(self, tag: str) -> None:
+        """An implied end closes a hidden entry and its descendants, up to the nearest nested container."""
+        for index in reversed(range(len(self.inert))):
+            element = self.inert[index]
+            if element in self._containers or element in {"template", "noscript", "script", "style"}:
+                return
+            if element == tag:
+                del self.inert[index:]
+                return
+
     def _hidden_element(self, tag: str, attrs: list[tuple[str, str | None]]) -> bool:
         """Track hidden entries until their explicit or implied boundary."""
-        if tag in {"li", "tr"} and self.inert and self.inert[-1] == tag:
-            self.inert.pop()  # A sibling implicitly ends the preceding hidden entry.
+        if tag in {"li", "tr"}:
+            self._close_hidden_entry(tag)
         fields = dict(attrs)
         hidden = "hidden" in fields or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", fields.get("style") or "", re.IGNORECASE)
         if tag in {"head", "template", "noscript", "script", "style", "title"} or tag in self.inert or hidden or (self.inert and tag in self._containers):
@@ -1997,8 +2012,11 @@ class _PrimaryListings(HTMLParser):
         """Separate adjacent entries even when the publisher omitted an end tag."""
         if tag in self._void:
             return
-        if self.inert and tag in self._containers and self.inert[-1] in {"li", "tr"}:
-            self.inert.pop()
+        if tag in self._containers:
+            self._close_hidden_entry("li" if tag in {"ul", "ol", "menu"} else "tr")
+        elif tag in {"li", "tr"} and tag in self.inert:
+            self._close_hidden_entry(tag)
+            return
         if self.inert:
             if tag == self.inert[-1]:
                 self.inert.pop()

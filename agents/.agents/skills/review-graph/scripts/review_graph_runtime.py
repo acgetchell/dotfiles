@@ -5266,24 +5266,9 @@ def persist_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
     return publish_worker_payload_bytes(contract_document, payload_bytes, approval_identity=approval_identity)
 
 
-def _publication_input(contract: dict[str, Any], content: bytes) -> BinaryIO:
-    """Open the worker lock, preserving schema diagnostics if the dispatch is missing."""
-    reference = contract.get("compiler_preflight")
-    if reference is None:
-        msg = "worker publication requires compiler_preflight"
-        raise ValueError(msg)
-    if not isinstance(reference, dict):
-        msg = "compiler_preflight must be an object"
-        raise TypeError(msg)
-    path = Path(_required_text(reference, "worker_input_path"))
-    try:
-        return open_regular_file(path, requirement="publication requires a regular worker input")
-    except FileNotFoundError:
-        try:
-            _validate_worker_payload_bytes(contract, content)
-        except SchemaValidationError as error:
-            raise _SubmissionSchemaError(error, 1, retry_allowed=False) from error
-        raise
+def _submission_lock(dispatch: dict[str, Any]) -> Path:
+    """Order audit publication and rejection at the same immutable node identity."""
+    return Path(dispatch["worker_payload_path"]).with_name(f".{dispatch['node_id']}.stdin.lock")
 
 
 def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_bytes: bytes, *, approval_identity: str | None = None) -> dict[str, Any]:
@@ -5292,15 +5277,25 @@ def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
     if not target_path.parent.is_dir():
         msg = f"worker payload target directory does not exist: {target_path.parent}"
         raise ValueError(msg)
-    # One lock orders both rejection and publication, including the correction preflight.
-    with locked_file(lambda: _publication_input(contract_document, payload_bytes)):
-        artifact_write_review = _review_submission(contract_document, payload_bytes)
-        _require_isolation_budget(contract_document)
-        if approval_identity is not None:
-            parse_sha256_digest(approval_identity, "worker payload approval identity")
-            if approval_identity != artifact_write_review["approval_identity"]:
-                msg = "worker payload differs from the explicitly approved artifact write"
-                raise ValueError(msg)
+    audit = contract_document.get("mode") in {"audit", "independent-review"}
+    history = set(stdin_rejections(contract_document)) if audit else set()
+    artifact_write_review = _review_submission(contract_document, payload_bytes)
+    _require_isolation_budget(contract_document)
+    if approval_identity is not None:
+        parse_sha256_digest(approval_identity, "worker payload approval identity")
+        if approval_identity != artifact_write_review["approval_identity"]:
+            msg = "worker payload differs from the explicitly approved artifact write"
+            raise ValueError(msg)
+    worker_input = Path(contract_document["compiler_preflight"]["worker_input_path"])
+    lock = (
+        exclusive_regular_lock(_submission_lock(contract_document))
+        if audit
+        else locked_file(lambda: open_regular_file(worker_input, requirement="publication requires a regular worker input"))
+    )
+    with lock:
+        if audit and set(stdin_rejections(contract_document)) != history:
+            msg = "submission history changed during approval. Review the retained rejection before publishing."
+            raise ValueError(msg)
         if "doi_plans" in artifact_write_review and target_path.exists(follow_symlinks=False) and _read_regular_file_no_follow(target_path) != payload_bytes:
             msg = "cannot publish a DOI approval over a different worker payload"
             raise ValueError(msg)
@@ -13073,7 +13068,9 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
         dispatch = _publication_dispatch(document)
         if digest_json(document) != digest_json(read_json_object(Path(dispatch["worker_payload_persistence"]["input_path"]))):
             return None
-        violations = isolation_violations(dispatch, rejected_read_ledgers(payload))
+        violations = isolation_violations(
+            dispatch, {**rejected_read_ledgers(payload), "publication_inputs": rejected_entries(payload.get("publication_inputs"))}
+        )
     except KeyError, TypeError, ValueError, OSError:
         return None  # No verifiable submission. Preserve the original input diagnostic.
     attestations = permits_attestation_repair(dispatch, payload)
@@ -13081,9 +13078,6 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
         isolation = IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
         raise IsolationPublicationError(_retain_isolation_rejection(document, content, isolation)) from error
     target = Path(dispatch["worker_payload_path"])
-    if target.exists(follow_symlinks=False):
-        # A later failed submission cannot retroactively constrain the published review.
-        return None
     owner = correction_owner(dispatch)
     path = None
     if attestations:
@@ -13110,11 +13104,14 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
         "payload": payload,
         "error": str(error),
     }
-    return _seal_rejection(dispatch, target, receipt)
+    with exclusive_regular_lock(_submission_lock(dispatch)):
+        return _seal_rejection(dispatch, target, receipt)
 
 
-def _seal_rejection(dispatch: dict[str, Any], target: Path, receipt: dict[str, Any]) -> tuple[int, bool]:
-    """Under the worker lock, issue a single correction and preserve repeated attempts."""
+def _seal_rejection(dispatch: dict[str, Any], target: Path, receipt: dict[str, Any]) -> tuple[int, bool] | None:
+    """A later rejection cannot retroactively constrain an already published review."""
+    if target.exists(follow_symlinks=False):
+        return None
     owner = receipt["owner"]
     retry_allowed = receipt["retry_allowed"] is True
     data = (canonical_json(receipt) + "\n").encode()

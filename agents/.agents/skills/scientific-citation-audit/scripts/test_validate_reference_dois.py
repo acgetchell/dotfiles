@@ -2671,6 +2671,8 @@ def test_one_deposited_author_cannot_consume_two_contributors(field: str, printe
         ("Bounds on f(x,y)", "Bounds on f(x y)"),
         ("Bounds for x/(y+z)", "Bounds for x/y+z"),
         ("Bounds for (x+y)*z", "Bounds for x+y*z"),
+        ("Bounds for 1:2", "Bounds for 1 2"),
+        ("Bounds for 1:2", "Bounds for 1:2"),
         ("Threshold at .5", "Threshold at 5"),
         ("Threshold at .5", "Threshold at .5"),
         ("A bound for n!", "A bound for n"),
@@ -2844,7 +2846,7 @@ def test_cff_author_matching_reassigns_ambiguous_initials(tmp_path: Path, *, rev
     assert not citation.matches_authors(["Lee", "Lee"], ["Anne B", "Annie B"])
 
 
-@pytest.mark.parametrize("nested", ["", "<ul><li>Nested hidden item</li></ul>"])
+@pytest.mark.parametrize("nested", ["", "<ul><li>Nested hidden item</li></ul>", "<span hidden>inert"])
 def test_visible_publisher_item_after_hidden_entry(nested: str) -> None:
     record = PrimaryDocument.parse(
         f'<ul><li hidden>Navigation{nested}<li><a href="https://doi.org/about">About</a> <a href="https://doi.org/10.1234/paper">Title: Example</a></ul>'
@@ -2854,9 +2856,20 @@ def test_visible_publisher_item_after_hidden_entry(nested: str) -> None:
     assert passage.links == {"10.1234/paper"}
 
 
+def test_hidden_item_ends_at_the_list_boundary() -> None:
+    record = PrimaryDocument.parse("<ul><li hidden>Other<span hidden>ignored</ul><p>Visible publication</p>")
+    assert [part.text for part in record.passages] == ["Visible publication"]
+
+
 def test_anchor_preserves_terminal_apostrophe() -> None:
     (entry,) = MODULE.extract_entries('<a href="https://doi.org/10.1234/paper\'">View</a>')
     assert entry.doi.name == "10.1234/paper'"
+
+
+@pytest.mark.parametrize("html", ["<em>https://doi.org/10.1234/paper</em>", "https://doi.org/10.1234/paper<br>Next"])
+def test_resolver_ends_at_inline_html(html: str) -> None:
+    (entry,) = MODULE.extract_entries(html)
+    assert entry.doi.name == "10.1234/paper"
 
 
 @pytest.mark.parametrize("wrapper", ["*", "**", "_"])

@@ -63,7 +63,8 @@ def isolation_violations(dispatch: dict[str, Any], payload: dict[str, Any]) -> t
         return ((selected if selected.is_absolute() else root / selected).resolve() / "**").as_posix()
 
     violations = []
-    for read in (*payload.get("files_inspected", []), *payload.get("nearby_contract_owners", [])):
+    publication_reads = (row["path"] for row in payload.get("publication_inputs", ()) if isinstance(row, dict) and isinstance(row.get("path"), str))
+    for read in (*payload.get("files_inspected", []), *payload.get("nearby_contract_owners", []), *publication_reads):
         violations.extend(f"{read} -> {path}" for path in artifacts if path_globs_intersect(selector(read), selector(path)))
     for command in payload.get("commands_executed", []):
         if path_only_inventory(command):

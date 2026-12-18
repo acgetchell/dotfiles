@@ -298,14 +298,17 @@ def test_publication_redirect_refuses_ambiguous_input(tmp_path: Path, operand: s
     assert not json.loads(receipt.read_bytes())["retry_allowed"]
 
 
-@pytest.mark.parametrize("ledger", ["commands_executed", "files_inspected", "nearby_contract_owners"])
+@pytest.mark.parametrize("ledger", ["commands_executed", "files_inspected", "nearby_contract_owners", "publication_inputs"])
 def test_invalid_redirect_with_a_peer_read_allows_clean_replacement(tmp_path: Path, ledger: str) -> None:
     _lifecycle, entries = _worker_input_fixture(tmp_path)
     audit, other, *_ = [item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit"]
     contract = json.loads(Path(audit["worker_payload_contract_path"]).read_bytes())
     path = tmp_path / "contaminated.json"
     payload = _compact_audit_payload(audit)
-    payload[ledger] = [*payload[ledger], f"cat {other['metadata_path']}" if ledger == "commands_executed" else other["metadata_path"]]
+    if ledger == "publication_inputs":
+        payload[ledger] = [{"operation": "review", "path": other["metadata_path"]}]
+    else:
+        payload[ledger] = [*payload[ledger], f"cat {other['metadata_path']}" if ledger == "commands_executed" else other["metadata_path"]]
     payload.setdefault("publication_inputs", []).append({"operation": "publish", "path": str(path)})
     path.write_bytes(json.dumps({**payload, "unknown_field": True}).encode())
     with pytest.raises(runtime.IsolationPublicationError) as failure:

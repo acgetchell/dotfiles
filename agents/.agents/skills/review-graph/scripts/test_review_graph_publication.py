@@ -265,6 +265,25 @@ def test_published_doi_check_cannot_be_dropped(tmp_path: Path) -> None:
     assert Path(entry["worker_payload_path"]).read_bytes() == content
 
 
+def test_concurrent_rejection_invalidates_an_earlier_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    entry, contract, payload = _doi_submission(tmp_path)
+    valid = json.dumps(payload).encode()
+    invalid = json.dumps({**payload, "unexpected_field": True}).encode()
+    review = runtime.review_worker_payload_write
+
+    def interleave(document: dict[str, Any], content: bytes) -> dict[str, Any]:
+        result = review(document, content)
+        with pytest.raises(runtime.SchemaValidationError):
+            runtime.publish_worker_payload_bytes(document, invalid)
+        return result
+
+    monkeypatch.setattr(runtime, "review_worker_payload_write", interleave)
+    with pytest.raises(ValueError, match="history changed during approval"):
+        runtime.publish_worker_payload_bytes(contract, valid)
+    assert not Path(entry["worker_payload_path"]).exists()
+    assert len(runtime.stdin_rejections(contract)) == 1
+
+
 def test_later_invalid_submission_does_not_change_published_review(tmp_path: Path) -> None:
     lifecycle, entries, paths = _continuation_fixture(tmp_path, repository=_doi_repository(tmp_path))
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")

@@ -951,9 +951,9 @@ def _verify_dispositions(resolution: dict[str, Any], original: dict[str, Any], r
         if any(_year_only(row) and key not in scholarly for key, row in rows.items()):
             msg = "missing a required year-only DOI occurrence from the original report"
             raise _reject(msg)
-        for key in scholarly:
-            checked = _source_row(rows[key], markdown, original)
-            _verify_primary(checked, occurrences[key])
+        for key, row in rows.items():
+            if key in scholarly:
+                _verify_primary(_source_row(row, markdown, original), occurrences[key])
         software = {key for key, row in rows.items() if row.get("status") != "OK"} - scholarly
         verification = check.get("software_verification")
         if not software and verification is None:
