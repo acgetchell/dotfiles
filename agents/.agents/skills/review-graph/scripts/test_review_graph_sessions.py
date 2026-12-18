@@ -499,7 +499,8 @@ def test_compact_view_publishes_semantics_and_tampering_blocks_scheduling(tmp_pa
         runtime._dispatches_by_node(entries, plan=runtime._graph_plan(lifecycle["plan"]), source_state=tuple(lifecycle["source_state"]))
 
 
-@pytest.mark.parametrize(("profile", "barrier"), [("routine", True), ("routine", False), ("certification", False)])
+@pytest.mark.parametrize("profile", ["routine", "certification"])
+@pytest.mark.parametrize("barrier", [True, False])
 def test_routine_independent_waits_for_finished_source_without_semantic_edges(tmp_path: Path, profile: str, *, barrier: bool) -> None:
     git, repository, template, capture = _baseline_planning_inputs(tmp_path)
     template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=barrier)
@@ -539,7 +540,8 @@ def test_routine_independent_waits_for_finished_source_without_semantic_edges(tm
             "state_verification_command": "capture_scope.py --mode baseline",
         }
     )
-    assert advanced["new_plan"]["independent_review_after_audits"] == (profile == "routine")
+    after_repair = barrier or profile == "routine"
+    assert advanced["new_plan"]["independent_review_after_audits"] == after_repair
     assert advanced["new_plan"]["delivery_profile"] == profile
     assert any(len(item["reference_digests"]) >= 2 for item in advanced["new_plan"]["reused_review_identities"])
     assert advanced["new_plan"]["review_lifecycle"]["repairs_completed"] == 1
@@ -547,7 +549,7 @@ def test_routine_independent_waits_for_finished_source_without_semantic_edges(tm
     ready = runtime.next_ready_nodes(
         {**advanced["lifecycle_input"], "current_source_state": advanced["new_source_state"]}, journal_events=(), dispatch_set=advanced["dispatch_set"]
     )
-    assert (fresh["node_id"] not in ready["ready_node_ids"]) == (profile == "routine")
+    assert (fresh["node_id"] not in ready["ready_node_ids"]) == after_repair
     assert fresh["dispatch"]["predecessor_evidence_ids"] == []
     assert not Path(independent["worker_payload_path"]).exists()
     assert not Path(fresh["worker_payload_path"]).exists()

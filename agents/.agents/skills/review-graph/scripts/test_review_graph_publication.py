@@ -572,6 +572,8 @@ def _repair_blocked_audit(entry: dict[str, Any], payload: dict[str, Any], tmp_pa
         ("location", "attestation"),
         ("schema", "new-requirement"),
         ("location", "unrelated-command"),
+        ("schema", "wrong-redirect"),
+        ("location", "wrong-redirect"),
     ],
 )
 def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, repair: str) -> None:
@@ -587,6 +589,9 @@ def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, r
         execution_facts=["git-not-mutated"],
         handoffs=[{"catalog_id": destination, "observed_trigger": "Version mismatch", "scope": payload["files_inspected"], "reason": "Verify dependency"}],
     )
+    publish = shlex.join(entry["dispatch"]["worker_payload_persistence"]["publish_command"])
+    first = publish + " < " + shlex.quote(str(tmp_path / "first.json"))
+    payload["commands_executed"].append(first)
     _repair_blocked_audit(entry, payload, tmp_path, repair)
     match change:
         case "status":
@@ -601,10 +606,12 @@ def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, r
             payload["execution_facts"] = ["validators-not-executed"]
         case "new-requirement":
             payload["validation_requirements"].append(_late_validation_requirement())
-        case "unrelated-command":
-            payload["commands_executed"].append("cat " + shlex.quote(payload["files_inspected"][0]))
+        case "unrelated-command" | "wrong-redirect":
+            extra = first if change == "wrong-redirect" else "cat " + shlex.quote(payload["files_inspected"][0])
+            payload["commands_executed"].append(extra)
         case "none":
             payload["publication_inputs"].append({"operation": "review", "path": str(tmp_path / "second.json")})
+            payload["commands_executed"].append(publish + " < " + shlex.quote(str(tmp_path / "second.json")))
     corrected = _submission(entry, payload, tmp_path / "second.json")
     if change != "none":
         with pytest.raises(ValueError, match="publication correction requires"):

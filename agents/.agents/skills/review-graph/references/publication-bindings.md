@@ -36,7 +36,8 @@ and run the final entry verbatim.
 }
 ```
 
-For a correction, keep the original ledger intact and append file inputs as shown below.
+For a correction, preserve every original command. Append only the exact
+publish command for the corrected file and record the new inputs in order.
 
 ```json
 {
@@ -44,6 +45,11 @@ For a correction, keep the original ledger intact and append file inputs as show
     {"operation": "publish", "path": "/proof/attempt-1.json"},
     {"operation": "review", "path": "/proof/attempt-2.json"},
     {"operation": "publish", "path": "/proof/attempt-2.json"}
+  ],
+  "commands_executed": [
+    "cat src/example.rs",
+    "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/attempt-1.json",
+    "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/attempt-2.json"
   ]
 }
 ```

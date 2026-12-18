@@ -2659,6 +2659,8 @@ def test_live_and_replayed_identity_precedes_date_policy(byline: str, venue: str
         ("2nd ed. 3rd ed.", {"edition": "2"}, "edition"),
         ("", {"edition": "1", "edition-number": "2"}, "edition"),
         ("Version 2.1.", {"version": "v2.1"}, None),
+        ("Version 2.1.", {"version": "V2.1"}, None),
+        ("Version 2.1.", {"version": "V2.0"}, "edition"),
         ("(v2.0).", {"version": "2.1"}, "edition"),
     ],
 )
@@ -2721,6 +2723,8 @@ def test_fenced_software_occurrences_keep_each_claim_and_capture(tmp_path: Path)
         ("High-order finite-element methods", "High\u2010order finite\u2010element methods: Part II", "MISMATCH"),
         ("Operation A+B", "Operation A\u2212B", "MISMATCH"),
         ("Operation A-B", "Operation A\u2010B", "MISMATCH"),
+        ("Operation AB\u2010CD", "Operation AB\u2212CD", "MISMATCH"),
+        ("Operation ab\u2011cd", "Operation ab\u2212cd", "MISMATCH"),
     ],
 )
 def test_subtitle_and_compound_hyphens(printed: str, deposited: str, expected: str) -> None:

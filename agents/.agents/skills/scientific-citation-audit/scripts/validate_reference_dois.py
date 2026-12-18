@@ -236,7 +236,7 @@ class CslMetadata:
     def editions(self) -> tuple[tuple[str, str], ...]:
         """Compare edition and version independently across the two CSL edition spellings."""
         return tuple(
-            ("version", str(value).strip().removeprefix("v")) if key == "version" else ("edition", edition_number(str(value)))
+            ("version", re.sub(r"^[vV](?=\d)", "", str(value).strip())) if key == "version" else ("edition", edition_number(str(value)))
             for key, value in self.edition_fields
         )
 

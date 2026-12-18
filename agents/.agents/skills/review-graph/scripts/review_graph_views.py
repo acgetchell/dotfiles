@@ -134,7 +134,7 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Exact generated instruction, capture and discovery operations may share newline-separated entries with bounded reads. "
             "For file-backed publish, declare publication_inputs and record the exact publish command with ' < ' and the same quoted absolute path. "
             "Keep the rejected file, commands_executed and valid finding content. "
-            "Correct only diagnosed fields. For file input append a publication_inputs entry for the new file. "
+            "Correct only diagnosed fields. Append the new file to publication_inputs and its exact publish command to commands_executed. "
             "Inspect publication reuse_eligibility diagnostics before acceptance; unknown commands and unbound external reads prevent reuse. "
             "Record truthful limitations. Command policy is authoritative; delegate validator-owned checks. "
             "Use handoff_destinations to choose an exact catalog_id for handoffs. "

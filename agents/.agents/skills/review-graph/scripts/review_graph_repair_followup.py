@@ -68,8 +68,15 @@ def _source_diagnostic(previous: dict[str, Any], record: dict[str, Any]) -> list
         if execution["result"] != "failed":
             continue
         match = re.fullmatch(r"([^:\r\n]+):([1-9]\d{0,8})(?::[1-9]\d*)?: \S.*", execution["evidence"])
-        if match and match[1] in previous["repair_epoch"]["changed_paths"] and int(match[2]) <= bounds.get(match[1], 0):
-            return [match[1]]
+        if not match or not execution.get("working_directory"):
+            continue
+        root = Path(previous["capture"]["repository_root"])
+        path = (root / execution["working_directory"] / match[1]).resolve()
+        if not path.is_relative_to(root):
+            continue
+        relative = path.relative_to(root).as_posix()
+        if relative in previous["repair_epoch"]["changed_paths"] and int(match[2]) <= bounds.get(relative, 0):
+            return [relative]
     return []
 
 

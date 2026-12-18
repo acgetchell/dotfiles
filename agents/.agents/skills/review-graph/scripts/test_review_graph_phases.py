@@ -330,12 +330,18 @@ def _source_followup(tmp_path: Path, request: dict[str, Any], first: dict[str, A
     )
     assert authorized["repair_epoch"] == 2
     assert authorized["permitted_paths"] == ["tool.py"]
+    execution = record["executions"][-1]
+    nested = {**execution, "working_directory": "src", "evidence": "tool.py:1: wrong file"}
+    with pytest.raises(ValueError, match="early source diagnostic"):
+        verify_followup_finding(first, request["verification_followup"], [{**record, "executions": [nested]}])
+    nested["evidence"] = "../tool.py:1: repaired file"
+    assert verify_followup_finding(first, request["verification_followup"], [{**record, "executions": [nested]}]) == ["tool.py"]
     for change in (
         {"failure_kind": "infrastructure"},
         {"observed_source_state": []},
         {"node_id": "later-check"},
-        {"executions": [{"result": "failed", "evidence": "state.rs:1: unrelated"}]},
-        {"executions": [{"result": "failed", "evidence": "tool.py:999: beyond source"}]},
+        {"executions": [{**execution, "evidence": "state.rs:1: unrelated"}]},
+        {"executions": [{**execution, "evidence": "tool.py:999: beyond source"}]},
     ):
         with pytest.raises(ValueError, match="early source diagnostic"):
             verify_followup_finding(first, request["verification_followup"], [{**record, **change}])

@@ -343,6 +343,14 @@ def _preserves_judgments(dispatch: dict[str, Any], receipt: dict[str, Any], payl
     )
 
 
+def _publish_redirect(dispatch: dict[str, Any], row: dict[str, str]) -> str | None:
+    """Match only the dispatched publish operation on this exact file."""
+    publish = dispatch.get("worker_payload_persistence", {}).get("publish_command")
+    if publish and row["operation"] == "publish":
+        return shlex.join(publish) + " < " + shlex.quote(row["path"])
+    return None
+
+
 def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
     """Keep all invocations and each required path in first-read order."""
     if receipt.get("retry_allowed") is False and not receipt.get("requires_dispatch_restore"):
@@ -351,10 +359,15 @@ def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payloa
     for key, entries in rejected_read_ledgers(receipt["payload"]).items():
         if key == "files_inspected" or (independent and key == "nearby_contract_owners"):
             entries = list(dict.fromkeys(entries))
-        if key == "commands_executed" and payload.get(key, []) != entries:
-            return False
         if payload.get(key, [])[: len(entries)] != entries:
             return False
+        if key == "commands_executed" and payload.get(key, []) != entries:
+            current = publication_files(payload)[len(publication_files(receipt["payload"])) :]
+            redirect = _publish_redirect(dispatch, current[-1]) if current else None
+            if redirect is None or payload[key] != [*entries, redirect]:
+                return False
+            # Compare judgments without the one new publish. File bytes are bound separately.
+            payload = {**payload, key: entries}
     if receipt.get("invalid_locations") or receipt.get("requires_dispatch_restore"):
         return _only_reported_repairs(receipt, payload)
     return _preserves_judgments(dispatch, receipt, payload)
@@ -552,12 +565,7 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     reads.update(publication)
     protocol_used = bool(publication)
     reads.update(dispatch.get("protocol_input_paths", []) if publication else ())
-    publish = dispatch.get("worker_payload_persistence", {}).get("publish_command")
-    redirects = {
-        shlex.join(publish) + " < " + shlex.quote(row["path"])
-        for row in publication_files(payload)
-        if publish and row["operation"] == "publish" and row["path"] in publication
-    }
+    redirects = {redirect for row in publication_files(payload) if row["path"] in publication and (redirect := _publish_redirect(dispatch, row)) is not None}
     for command in payload.get("commands_executed", []):
         lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False

@@ -9049,9 +9049,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
             planning_input["change_target"] = shlex.join(["git", "--no-pager", "diff", previous_capture["head"], "--", "."])
     if planning_input.get("change_target"):
         planning_input["change_target"] = refresh_comparison_scope(planning_input["change_target"], previous_capture, new_capture, selection=selection)
-    planning_input["independent_review_after_audits"] = (
-        old_plan.delivery_profile == "routine" if old_plan.delivery_profile is not None else old_plan.independent_review_after_audits
-    )
+    planning_input["independent_review_after_audits"] = old_plan.independent_review_after_audits or old_plan.delivery_profile == "routine"
     planning_input["review_lifecycle"] = json.loads(canonical_json(asdict(old_plan.review_lifecycle)))
     planning_input["planning_purpose"] = "repair-verification"
     planning_input["authorization"] = authorization_after

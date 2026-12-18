@@ -129,7 +129,7 @@ def title_identity(title: str, *, short_name: bool = False) -> str:
     return " ".join(tokens)
 
 
-_TITLE_TRANSLATION = str.maketrans({"\u2212": "-", "'": "\u2032", "\u2019": "\u2032"})
+_TITLE_TRANSLATION = str.maketrans({"'": "\u2032", "\u2019": "\u2032"})
 
 
 _PAGE_LABEL = r"(?:pp?|pages?)"

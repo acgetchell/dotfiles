@@ -143,11 +143,14 @@ Incomplete dates still require the same identity checks. A year-only
 disposition cannot resolve a disputed title, author list or edition.
 The report retains `resolved_subtitle` and the original `edition`,
 `edition-number` and `version` fields in `resolved_editions` when present.
-Compare the complete title including the subtitle. An omitted local edition
-is compatible with a single resolver edition. Explicit editions and software
-versions must agree. For a disputed date, retain a publisher listing that
-also identifies the edition. A separate “Full version” report link after
-the DOI does not qualify the cited work.
+Compare the complete title including the subtitle. When the year agrees,
+the citation may omit a single resolver edition. Explicit editions and
+software versions must agree. If the year is disputed and the citation
+omits a resolver edition or version, both `year` and `edition` block
+reconciliation. Verify the edition against the publisher listing, add
+it to the citation and rerun the check. Retain the listing to resolve
+any remaining year disagreement. A separate “Full version” report link
+after the DOI does not qualify the cited work.
 
 The checker keeps the original Markdown and line for each occurrence,
 including fenced examples. In `Avery Example. 2024. Suite. Zenodo.`, the
