@@ -289,6 +289,28 @@ def test_concurrent_rejection_invalidates_an_earlier_preflight(tmp_path: Path, m
     assert len(runtime.stdin_rejections(contract)) == 1
 
 
+@pytest.mark.parametrize("valid", [True, False])
+def test_isolation_replacement_invalidates_pending_submission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, valid: bool) -> None:
+    entry, contract, payload = _doi_submission(tmp_path)
+    if not valid:
+        payload["unexpected_field"] = True
+    review = runtime.review_worker_payload_write
+
+    def interleave(document: dict[str, Any], content: bytes) -> dict[str, Any]:
+        try:
+            return review(document, content)
+        finally:
+            runtime._retain_isolation_rejection(document, b"{}", ValueError("peer read"))
+
+    monkeypatch.setattr(runtime, "review_worker_payload_write", interleave)
+    with pytest.raises(ValueError, match="history changed" if valid else "unexpected_field") as rejected:
+        runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
+    if not valid:
+        assert getattr(rejected.value, "retry_allowed", None) is False
+    assert not Path(entry["worker_payload_path"]).exists()
+    assert not list(Path(entry["worker_payload_path"]).parent.glob("*.stdin-rejected.*.json"))
+
+
 def test_later_invalid_submission_does_not_change_published_review(tmp_path: Path) -> None:
     lifecycle, entries, paths = _continuation_fixture(tmp_path, repository=_doi_repository(tmp_path))
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
@@ -713,13 +735,14 @@ def _assert_write_review_reference(receipt: dict[str, Any], entry: dict[str, Any
     return review
 
 
-def test_audit_publication_requires_one_reconcilable_finding_location(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("defect", "file_input"), [("location", False), ("identity", False), ("identity", True), ("both", False)])
+def test_audit_publication_requires_a_bound_plan_and_one_finding_location(tmp_path: Path, defect: str, *, file_input: bool) -> None:
     _lifecycle, dispatches = _worker_input_fixture(tmp_path)
     entry = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "audit")
     dispatch = entry["dispatch"]
     source = dispatch["owned_paths"][0]
     finding = {
-        "location": f"{source}:1; tool.py:2",
+        "location": f"{source}:1" if defect == "identity" else f"{source}:1; tool.py:2",
         "severity": "P2",
         "summary": "Shared defect",
         "evidence": "Also affects tool.py:2",
@@ -727,11 +750,26 @@ def test_audit_publication_requires_one_reconcilable_finding_location(tmp_path: 
     }
     payload = {**_compact_audit_payload(entry), "status": "completed", "findings": [finding]}
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-    with pytest.raises(ValueError, match="one inspected primary path"):
-        runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
+    path = Path(dispatch["command_policy"]["planned_validation_units"][0]["execution_identity_reference"]["path"])
+    saved = path.read_bytes()
+    if defect != "location":
+        path.unlink()
+    submitted = _submission(entry, payload, tmp_path / "submission.json") if file_input else json.dumps(payload).encode()
+    with pytest.raises(runtime.SchemaValidationError) as error:
+        runtime.publish_worker_payload_bytes(contract, submitted)
     assert not Path(entry["worker_payload_path"]).exists()
+    assert getattr(error.value, "retry_allowed", None) is (defect == "location")
+    if defect != "identity":
+        assert "one inspected primary path" in str(error.value)
+    if defect != "location":
+        assert "planned validation" in str(error.value)
+        path.write_bytes(saved)
+        path.chmod(0o444)
     finding["location"] = f"{source}:1"
-    assert runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())["status"] == "published"
+    with pytest.raises(ValueError, match="publication correction requires"):
+        runtime.review_worker_payload_write(contract, json.dumps({**payload, "findings": []}).encode())
+    corrected = submitted if defect == "identity" else json.dumps(payload).encode()
+    assert runtime.publish_worker_payload_bytes(contract, corrected)["status"] == "published"
     _content, metadata = runtime.compile_review(
         {"dispatch": {**dispatch, "before_state": dispatch["source_state"], "after_state": dispatch["source_state"]}, "payload": payload}
     )
@@ -1411,6 +1449,26 @@ def test_coverage_reports_schema_and_provenance_before_corrected_publication(dis
     receipt = _publish(entry, payload)
     assert receipt["worker_payload_path"] == entry["worker_payload_path"]
     assert json.loads(Path(entry["worker_payload_path"]).read_bytes()) == payload
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_nested_dependency_stays_with_its_coverage_unit(dispatch_set: dict[str, Any], *, keep: bool) -> None:
+    entry = next(item for item in dispatch_set["dispatches"] if item["dispatch"].get("mode") == "audit")
+    payload = _compact_audit_payload(entry)
+    owned = entry["dispatch"]["owned_paths"]
+    paths = payload["nearby_contract_owners"]
+    assert paths
+    assert len(owned) >= 2
+    first = {"unit_id": "first", "owned_paths": owned[:1], "dependency_paths": [[paths[0]]], "dependency_uncertainty": "", "finding_indices": []}
+    payload["coverage_units"] = [first, {**first, "unit_id": "rest", "owned_paths": owned[1:], "dependency_paths": paths}]
+    with pytest.raises(runtime.SchemaValidationError, match="dependency_paths"):
+        _publish(entry, payload)
+    first["dependency_paths"] = paths[:1] if keep else []
+    if keep:
+        assert _publish(entry, payload)["status"] == "published"
+    else:
+        with pytest.raises(ValueError, match="publication correction"):
+            _publish(entry, payload)
 
 
 @pytest.mark.parametrize("recipe_case", ["same-unit-duplicate", "other-unit-duplicate", "other-unit-missing"])

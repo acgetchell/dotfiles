@@ -76,6 +76,7 @@ from review_graph_doi import (
     accepted_doi_inputs,
     delivery_doi_review,
     inspect_canonical_recheck,
+    matches_report_output,
     plan_validation_outputs,
     report_path_key,
     require_staged_doi_inputs,
@@ -382,7 +383,7 @@ class _ReviewCorrectionError(SchemaValidationError):
     def __init__(self, schema: Path, locations: list[int], problems: list[SchemaDiagnostic]) -> None:
         self.doi_plans: dict[str, DoiPlan] | None = None
         self.retry_allowed = not problems
-        self.locations = locations if self.retry_allowed else []
+        self.locations = locations
         diagnostics = [
             SchemaDiagnostic(
                 f"$.findings[{index}].location", "findingLocation", "requires one inspected primary path. Put other paths in evidence.", "src/module.py:12-18"
@@ -391,6 +392,10 @@ class _ReviewCorrectionError(SchemaValidationError):
         ]
         diagnostics.extend(problems)
         super().__init__(load_schema(schema)["$id"], tuple(diagnostics))
+
+
+class _UnavailableValidationIdentityError(_ReviewCorrectionError):
+    """A dispatch prerequisite must be restored before the same judgment can be published."""
 
 
 class WorkerPayloadWriteError(OSError):
@@ -1219,9 +1224,10 @@ def _review_validation_requirement_blockers(
         planned = _dispatched_planned_validations(dispatch)
     except (OSError, TypeError, ValueError) as error:
         _require_correction_plans(dispatch, plans)
-        if locations:
-            raise _ReviewCorrectionError(_review_payload_schema(dispatch), locations, []) from error
-        return (str(error),)
+        problem = SchemaDiagnostic(
+            "$.validation_requirements", "plannedValidation", f"unavailable planned validation identity: {error}", "Restore the dispatch."
+        )
+        raise _UnavailableValidationIdentityError(_review_payload_schema(dispatch), locations, [problem]) from error
     try:
         _check_review_corrections(dispatch, validations, planned, locations, audit_inputs)
     except _ReviewCorrectionError as error:
@@ -5123,7 +5129,14 @@ def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes
     return review
 
 
-def _review_submission(contract_document: dict[str, Any], payload_bytes: bytes) -> dict[str, Any]:
+def _submission_history(document: dict[str, Any]) -> frozenset[Path]:
+    """An isolation replacement changes the owner even when both correction ledgers are empty."""
+    if document.get("mode") not in {"audit", "independent-review"}:
+        return frozenset()
+    return frozenset((*map(Path, isolation_attempts(document)), *stdin_rejections(document)))
+
+
+def _review_submission(contract_document: dict[str, Any], payload_bytes: bytes, history: frozenset[Path]) -> dict[str, Any]:
     """Bind every attempted publication to its review or immutable rejection."""
     try:
         return review_worker_payload_write(contract_document, payload_bytes)
@@ -5131,7 +5144,7 @@ def _review_submission(contract_document: dict[str, Any], payload_bytes: bytes) 
         raise IsolationPublicationError(_retain_isolation_rejection(contract_document, payload_bytes, error)) from error
     except ValueError as error:
         try:
-            attempt = _retain_rejection(contract_document, payload_bytes, error)
+            attempt = _retain_rejection(contract_document, payload_bytes, error, history)
         except IsolationPublicationError:
             raise
         except (OSError, ValueError, KeyError, TypeError) as storage_error:
@@ -5217,9 +5230,8 @@ def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
     if not target_path.parent.is_dir():
         msg = f"worker payload target directory does not exist: {target_path.parent}"
         raise ValueError(msg)
-    audit = contract_document.get("mode") in {"audit", "independent-review"}
-    history = set(stdin_rejections(contract_document)) if audit else set()
-    artifact_write_review = _review_submission(contract_document, payload_bytes)
+    history = _submission_history(contract_document)
+    artifact_write_review = _review_submission(contract_document, payload_bytes, history)
     if approval_identity is not None:
         parse_sha256_digest(approval_identity, "worker payload approval identity")
         if approval_identity != artifact_write_review["approval_identity"]:
@@ -5228,7 +5240,7 @@ def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
     worker_input = Path(contract_document["compiler_preflight"]["worker_input_path"])
     with _submission_lock(worker_input):
         _require_isolation_budget(contract_document)
-        if audit and set(stdin_rejections(contract_document)) != history:
+        if _submission_history(contract_document) != history:
             msg = "submission history changed during approval. Review the retained rejection before publishing."
             raise ValueError(msg)
         if "doi_plans" in artifact_write_review and target_path.exists(follow_symlinks=False) and _read_regular_file_no_follow(target_path) != payload_bytes:
@@ -11048,7 +11060,7 @@ def _retained_doi_nodes(plan: GraphPlan, continuation: dict[str, str], repositor
         if not payload.executions or payload.executions[0].outcome.exit_code not in (0, 1):
             continue
         if any(
-            item.path == doi.request.report
+            matches_report_output(item.path, repository, doi.request.report)
             and item.digest_mode == "content-sha256-v1"
             and _live_artifact_identity(item, repository) == (item.digest, item.digest_mode)
             for item in payload.artifacts
@@ -13087,7 +13099,7 @@ def _rejected_snapshots(dispatch: dict[str, Any], payload: dict[str, Any], error
     return snapshots
 
 
-def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueError) -> tuple[int, bool] | None:
+def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueError, history: frozenset[Path]) -> tuple[int, bool] | None:
     """Seal the exact original bytes and facts before considering a correction."""
     if document.get("mode") not in {"audit", "independent-review"} or isinstance(error, IsolationPublicationError):
         return None
@@ -13119,13 +13131,14 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
             error.add_note(str(invalid))
             attestations = False
     snapshots = _rejected_snapshots(dispatch, payload, error)
-    retry_allowed = attestations and snapshots is not None and (not isinstance(error, _ReviewCorrectionError) or error.retry_allowed)
+    bound = attestations and snapshots is not None
     receipt = {
         "node_id": dispatch["node_id"],
         "owner": owner,
         "doi_snapshots": snapshots,
         "invalid_locations": error.locations if isinstance(error, _ReviewCorrectionError) else [],
-        "retry_allowed": retry_allowed,
+        "retry_allowed": bound and (not isinstance(error, _ReviewCorrectionError) or error.retry_allowed),
+        **({"requires_dispatch_restore": True} if bound and isinstance(error, _UnavailableValidationIdentityError) else {}),
         "contract_digest": digest_json(document),
         "input_path": path,
         "content_base64": base64.b64encode(content).decode("ascii"),
@@ -13134,6 +13147,9 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
         "error": str(error),
     }
     with _submission_lock(Path(document["compiler_preflight"]["worker_input_path"])):
+        if _submission_history(document) != history:
+            error.add_note("Submission history changed during review. Inspect the active correction ledger.")
+            return None
         return _seal_rejection(dispatch, target, receipt)
 
 

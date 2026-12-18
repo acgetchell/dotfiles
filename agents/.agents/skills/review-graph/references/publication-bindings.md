@@ -47,6 +47,11 @@ without changing its text. Keep repeated invocations. A read-only preflight
 does not consume an attempt. A second distinct rejection blocks publication.
 Approval retries require identical bytes.
 
+When the planned validation identity is unavailable, pause publication.
+The coordinator can restore the original file matching the dispatch digest.
+Resubmit the same judgment and correct only any flagged finding locations.
+The original read history, source bindings and attempt limit still apply.
+
 A rejected attestation still records what the reviewer said. A missing
 value can be supplied and a single wrapped value can be unwrapped.
 An explicit policy violation or a report of source or Git mutation ends

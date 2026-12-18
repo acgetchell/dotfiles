@@ -65,6 +65,9 @@ def test_initial_and_canonical_checks_allocate_their_own_evidence(tmp_path: Path
     rescheduled["environment"] = "changed"
     assert obligation_identity(identity, str(repo)) != obligation_identity(rescheduled, str(repo))
     assert job.doi_plan.occurrences == (("10.5281/zenodo.123", 3),)
+    (unit,), _ = runtime.coalesce_validation_requirements((job,))
+    planned = runtime._PlannedValidation.parse(runtime._planned_validation_identity(unit), runtime._planned_validation_digest(unit), repo)
+    assert planned.operation == runtime._validation_unit(json.loads(json.dumps(runtime.asdict(unit)))).doi_plan == job.doi_plan
     assert (job.doi_plan.citation_digest is not None) is canonical
     (artifact,) = job.allowed_artifacts
     assert artifact.path == job.doi_plan.request.report
@@ -299,30 +302,11 @@ def test_parser_snapshot_cannot_be_rebound_to_another_input(tmp_path: Path) -> N
     assert not Path(plan.request.report).exists()
 
 
-@pytest.mark.parametrize("printed", ["⟨10.1234/unlinked⟩", "10.1234/unlinked"])
-def test_executor_reports_each_declared_occurrence(tmp_path: Path, printed: str) -> None:
-    import doi_pipeline  # noqa: PLC0415 - loaded by the installed citation skill.
-
-    source = tmp_path / "refs.md"
-    source.write_text(f"Lee. Predicates. (2002). DOI: https://doi.org/10.1234/linked\n\nLee. Predicates. (2002). DOI: {printed}.", encoding="utf-8")
-    inputs = DoiInputs.parse({"markdown": source.name}, tmp_path)
-    plan = plan_doi_check(inputs, store=tmp_path, node_id="review", requirement_id="math")
-    calls: list[str] = []
-
-    def resolve(doi: Any, _timeout: float) -> dict[str, Any]:
-        calls.append(doi.name)
-        return {"DOI": "10.1234/linked", "author": [{"family": "Lee"}], "title": "Predicates", "issued": {"date-parts": [[2002]]}}
-
-    outcome = doi_pipeline.execute_doi(plan, fetcher=resolve)
-    assert calls == ["10.1234/linked", "10.1234/unlinked"]
-    assert outcome.exit_code == 1
-    rows = json.loads(Path(plan.request.report).read_bytes())["results"]
-    assert [(item["line"], item["status"], item["mismatched_fields"]) for item in rows] == [(1, "OK", []), (3, "MISMATCH", ["doi"])]
-
-
 @pytest.mark.parametrize(
     "claim",
     [
+        "DOI: ⟨10.1234/unlinked⟩",
+        "DOI: 10.1234/unlinked",
         "[**DOI:**](https://example.org)\n10.1234/unlinked",
         "⟨[10.1234/un](https://example.org)linked⟩",
         "**DOI**: ⟨**[10.1234/unlinked](https://example.org/)**⟩",
@@ -340,13 +324,17 @@ def test_rendered_doi_is_in_the_plan_and_report(tmp_path: Path, claim: str) -> N
     (tmp_path / "refs.md").write_text(f"{citation}DOI: https://doi.org/10.1234/linked\n\n{citation}{claim}.\n", encoding="utf-8")
     plan = plan_doi_check(DoiInputs.parse({"markdown": "refs.md"}, tmp_path), store=tmp_path, node_id="audit", requirement_id="refs")
     assert plan.occurrences == (("10.1234/linked", 1), ("10.1234/unlinked", 3 + claim.count("\n")))
-    raw = {"DOI": "10.1234/linked", "author": [{"family": "Lee"}], "title": "Predicates", "issued": {"date-parts": [[2002]]}}
-    result = doi_pipeline.execute_doi(plan, fetcher=lambda *_: raw)
+    calls: list[str] = []
+
+    def resolve(doi: Any, _timeout: float) -> dict[str, Any]:
+        calls.append(doi.name)
+        return {"DOI": "10.1234/linked", "author": [{"family": "Lee"}], "title": "Predicates", "issued": {"date-parts": [[2002]]}}
+
+    result = doi_pipeline.execute_doi(plan, fetcher=resolve)
+    assert calls == ["10.1234/linked", "10.1234/unlinked"]
     assert result.exit_code == 1
-    first, second = json.loads(Path(plan.request.report).read_bytes())["results"]
-    assert first["status"] == "OK"
-    assert second["status"] == "MISMATCH"
-    assert "doi" in second["mismatched_fields"]
+    rows = json.loads(Path(plan.request.report).read_bytes())["results"]
+    assert [(row["line"], row["status"], row["mismatched_fields"]) for row in rows] == [(1, "OK", []), (3 + claim.count("\n"), "MISMATCH", ["doi"])]
 
 
 def test_checker_has_no_executable_command_entry_point() -> None:

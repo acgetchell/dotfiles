@@ -329,7 +329,7 @@ def _preserves_judgments(dispatch: dict[str, Any], receipt: dict[str, Any], payl
         original = deepcopy(original)
         for before, after in zip(rejected_entries(original["coverage_units"]), payload["coverage_units"], strict=False):
             if isinstance(before, dict) and isinstance(before.get("dependency_paths"), list):
-                paths = before["dependency_paths"]
+                paths = _recorded_text(before["dependency_paths"])
                 declared = _recorded_text(original.get("nearby_contract_owners"))
                 if all(path in after["dependency_paths"] for path in paths if path in declared):
                     before["dependency_paths"] = after["dependency_paths"]
@@ -345,7 +345,7 @@ def _preserves_judgments(dispatch: dict[str, Any], receipt: dict[str, Any], payl
 
 def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
     """Keep all invocations and each required path in first-read order."""
-    if receipt.get("retry_allowed") is False:
+    if receipt.get("retry_allowed") is False and not receipt.get("requires_dispatch_restore"):
         return False
     independent = dispatch["mode"] == "independent-review"
     for key, entries in rejected_read_ledgers(receipt["payload"]).items():
@@ -355,7 +355,7 @@ def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payloa
             return False
         if payload.get(key, [])[: len(entries)] != entries:
             return False
-    if receipt.get("invalid_locations"):
+    if receipt.get("invalid_locations") or receipt.get("requires_dispatch_restore"):
         return _only_reported_repairs(receipt, payload)
     return _preserves_judgments(dispatch, receipt, payload)
 
@@ -394,6 +394,11 @@ def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], subm
             msg = "rejected publication input bytes changed"
             raise ValueError(msg)
         history[path] = receipt["payload_digest"]
+    if receipt.get("requires_dispatch_restore") and not receipt["invalid_locations"]:
+        # Compilation has the parsed payload. The loop above already verified each original file's bytes.
+        unchanged = canonical_json(payload) == canonical_json(previous) if submitted_digest is None else submitted_digest == receipt["payload_digest"]
+        if unchanged:
+            return 0, history
     if submitted_digest == receipt["payload_digest"]:
         raise ValueError(receipt["error"])
     return len(original), history

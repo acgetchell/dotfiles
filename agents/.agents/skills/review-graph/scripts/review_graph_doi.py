@@ -255,7 +255,7 @@ def _verify_captured_input(content: bytes, path: Path, capture: ReviewSourceSnap
         _reject("retained input bytes do not match the captured source")
 
 
-def _matches_output(path: str, root: Path | None, output: str) -> bool:
+def matches_report_output(path: str, root: Path | None, output: str) -> bool:
     """Compare filesystem destinations without changing the keys of accepted evidence."""
     location = _artifact_location(path, root)
     return location is not None and not location.is_symlink() and location.resolve() == Path(output)
@@ -365,7 +365,7 @@ def plan_validation_outputs(
         if unit.doi_plan is None:
             continue
         output = unit.doi_plan.request.report
-        matching = [a.kind for a in unit.allowed_artifacts if _matches_output(a.path, repository_root, output)]
+        matching = [a.kind for a in unit.allowed_artifacts if matches_report_output(a.path, repository_root, output)]
         if matching != ["report"]:
             blockers[node].append(f"DOI JSON output {output} requires one allowed artifact with kind: report.")
         reports[node] = Path(output)
@@ -401,7 +401,7 @@ def _bound_report(record: dict[str, Any], execution: dict[str, Any], plan: DoiPl
     matches = [
         item
         for item in artifacts
-        if item["kind"] == "report" and item["path"] in execution.get("artifact_paths", []) and _matches_output(item["path"], root, plan.request.report)
+        if item["kind"] == "report" and item["path"] in execution.get("artifact_paths", []) and matches_report_output(item["path"], root, plan.request.report)
     ]
     if len(matches) != 1 or sum(item["path"] == matches[0]["path"] for item in artifacts) != 1:
         return None

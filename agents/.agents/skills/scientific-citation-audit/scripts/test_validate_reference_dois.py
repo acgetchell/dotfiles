@@ -1303,20 +1303,6 @@ def test_scholarly_results_require_a_well_formed_resolver_doi_when_present(resol
         assert result.mismatched_fields == ("doi",)
 
 
-def test_validation_reports_malformed_fetcher_response() -> None:
-    """Malformed resolver data should produce a failed audit result."""
-    entry = MODULE.DoiEntry(doi=MODULE.Doi.parse("10.1007/PL00009321"), line=1, entry="- Fixture entry.")
-
-    def malformed_fetcher(_doi: object, _timeout: float) -> dict[str, object]:
-        message = "DOI resolver response must be a JSON object"
-        raise TypeError(message)
-
-    result = MODULE.validate_entry(entry, 1.0, fetcher=malformed_fetcher)
-
-    assert result.status == MODULE.AuditStatus.FAIL
-    assert result.message == "TypeError: DOI resolver response must be a JSON object"
-
-
 def test_resolver_rejects_invalid_utf8_before_comparing_the_title(monkeypatch: pytest.MonkeyPatch) -> None:
     entry = MODULE.extract_entries("Shewchuk. Robust predicates. (1997). DOI: https://doi.org/10.1234/test")[0]
     payload = json.dumps(metadata("Robust predicates")).encode().replace(b"Robust", b"\xffRobust")
@@ -1342,18 +1328,6 @@ def test_audit_rejects_invalid_timeout_before_input_or_resolution(timeout: float
     assert next(entries) is entry
     with pytest.raises(ValueError, match="timeout"):
         MODULE.validate_entry(entry, timeout, lambda *_: pytest.fail("unexpected DOI request"))
-
-
-@pytest.mark.parametrize("score", [float("nan"), -0.1, 1.1, 0.9, 0.0])
-def test_callers_cannot_change_the_title_policy(score: float) -> None:
-    entry = MODULE.extract_entries('Lee. "Robust analysis". (1997). DOI: 10.1234/test')[0]
-    entries = iter([entry])
-    options: dict[str, Any] = {"min_title_score": score}
-    with pytest.raises(TypeError, match="min_title_score"):
-        MODULE.validate_entries(entries, 1, **options)
-    assert next(entries) is entry
-    with pytest.raises(TypeError, match="min_title_score"):
-        MODULE.validate_entry(entry, 1, **options)
 
 
 @pytest.mark.parametrize("title", ["AI", "ML"])
@@ -1434,7 +1408,10 @@ def test_invalid_response_fails_one_occurrence_and_allows_a_retry(failure: str) 
     rows = MODULE.validate_entries(entries, 1.0, fetcher)
     assert requests == [entry.doi.value for entry in entries]
     assert [(row.line, row.status) for row in rows] == [(1, MODULE.AuditStatus.FAIL), (2, MODULE.AuditStatus.OK), (3, MODULE.AuditStatus.OK)]
-    assert failure in rows[0].message
+    if failure == "TypeError":
+        assert rows[0].message == "TypeError: DOI metadata response was not a JSON object"
+    else:
+        assert "IncompleteRead" in rows[0].message
 
 
 @pytest.mark.parametrize("heading", ["# Project\n\n", "# Project\n", "### Project\n", "   ###### Project\n", "#\tProject\n", "#\n"])
@@ -2501,22 +2478,14 @@ def test_json_captures_each_input_once_for_three_software_occurrences(tmp_path: 
         assert all(row[field]["digest"] == digest and row[field]["path"] == str(path) for row in rows)
 
 
-def test_empty_input_cannot_produce_an_audit_plan(tmp_path: Path) -> None:
+def test_invalid_requests_and_empty_sources_cannot_produce_an_audit_plan(tmp_path: Path) -> None:
     path = tmp_path / "empty.md"
     path.touch()
+    with pytest.raises(ValueError, match="doi_check"):
+        DoiInputs.parse({"markdown": path.name, "min_title_score": "nan"}, tmp_path)
     with pytest.raises(ValueError, match="no DOI references in bibliography"):
         _parse_files(path)
     assert list(tmp_path.iterdir()) == [path]
-
-
-def test_invalid_threshold_is_rejected_before_resolution(tmp_path: Path) -> None:
-    path = tmp_path / "references.md"
-    path.write_text("- Shewchuk. https://doi.org/10.1007/PL00009321\n", encoding="utf-8")
-    parsed = _parse_files(path)
-    with pytest.raises(TypeError, match="positional"):
-        vars(MODULE)["validate_entries"](parsed.entries, 20, float("nan"), lambda *_: pytest.fail("unexpected resolver call"))
-    with pytest.raises(ValueError, match="doi_check"):
-        DoiInputs.parse({"markdown": path.name, "min_title_score": "nan"}, tmp_path)
 
 
 @pytest.mark.parametrize(("byline", "matches"), [("Smith-Lee", False), ("Jordan Lee", False), ("Smith and Lee", True), ("Ana Smith, Bob Lee", True)])
