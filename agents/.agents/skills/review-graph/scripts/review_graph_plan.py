@@ -750,7 +750,14 @@ class GraphPlan:
     retained_review_paths: tuple[str, ...] = field(default=(), kw_only=True)
     commit_handoffs: tuple[MetadataTransition, ...] = ()
     review_lifecycle: ReviewLifecycle = field(default_factory=ReviewLifecycle)
+    delivery_profile: str | None = None
     independent_review_after_audits: bool = False
+
+    def __post_init__(self) -> None:
+        """Unprofiled library plans retain their explicit scheduling policy."""
+        if self.delivery_profile not in (None, "routine", "certification"):
+            msg = "unknown review delivery profile"
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -1549,8 +1556,8 @@ def validate_routing_ledger(  # noqa: C901
             skill_id=item.skill_id,
             skill_path=item.skill_path,
             mode="independent-review" if active_entries[item.catalog_id].target_kind == "independent" else "audit",
-            static_references=item.static_references,
-            planned_paths=item.review_surface,
+            static_references=tuple(sorted(item.static_references)),
+            planned_paths=tuple(sorted(item.review_surface)),
         )
         for item in reused_decisions
     )
@@ -2571,6 +2578,7 @@ def plan_graph(  # noqa: PLR0913
     validator_skill_digest: str = "",
     validator_reference_digests: tuple[tuple[str, str], ...] = (),
     execution_profile: str = "grouped",
+    delivery_profile: str | None = None,
     independent_review_after_audits: bool = False,
     captured_path_line_bounds: tuple[tuple[str, int], ...] = (),
     captured_python_example_paths: tuple[str, ...] | None = None,
@@ -2703,6 +2711,7 @@ def plan_graph(  # noqa: PLR0913
         captured_path_inventory=path_inventory or {},
         pre_review_validation_nodes=early,
         review_lifecycle=review_lifecycle or ReviewLifecycle(),
+        delivery_profile=delivery_profile,
         independent_review_after_audits=independent_review_after_audits,
     )
     return _initialize_plan_control(plan, control_root=control_root, repository_root=repository_root) if review_lifecycle is None else plan
@@ -4552,12 +4561,13 @@ def review_source_state_blockers(  # noqa: PLR0911 - fail closed at each provena
     if (transition.source_state, transition.target_state, transition.artifact_digest) != (expectation.source_state, source_state, evidence.raw_result_digest):
         return ("audit reuse transition differs from original artifact or current source state",)
     identities = tuple(item for item in plan.reused_review_identities if item.evidence_id == evidence.evidence_id)
-    if {item.requirement_id for item in identities} != set(evidence.requirement_ids) or any(
-        (item.skill_id, item.skill_path, item.skill_digest, item.reference_digests, item.mode, item.planned_paths)
-        != (evidence.skill_id, evidence.skill_path, evidence.skill_digest, evidence.reference_digests, "audit", inputs.owned_paths)
-        for item in identities
-    ):
-        return ("audit reuse routed requirements, scope, or skill/reference identity changed",)
+    if changed := {item.requirement_id for item in identities} ^ set(evidence.requirement_ids):
+        return ("audit reuse routed requirements changed: " + ", ".join(sorted(changed)),)
+    expected = {key: getattr(evidence, key) for key in ("skill_id", "skill_path", "skill_digest", "reference_digests", "mode")}
+    expected["planned_paths"] = inputs.owned_paths
+    for item in identities:
+        if (changed_field := next((key for key, value in expected.items() if getattr(item, key) != value), None)) is not None:
+            return (f"audit reuse {item.requirement_id}: {changed_field} changed",)
     snapshots = {item.source_state: item for item in plan.reuse_source_snapshots}
     if len(snapshots) != len(plan.reuse_source_snapshots) or transition.source_state not in snapshots or source_state not in snapshots:
         return ("audit reuse requires unique origin and target source snapshots",)
@@ -6255,7 +6265,7 @@ def _planned_requirement(item: Mapping[str, Any], repository_root: Path | None) 
         return item
     directories = _validation_working_directories(item, repository_root)
     if len(directories) != 1 or any(item.get(key, []) != [] for key in ("commands", "allowed_artifacts")) or item.get("doi_plan") is not None:
-        msg = "doi_check requires one directory and planner-owned execution and artifacts"
+        msg = "doi_check requires commands: [], one working directory and planner-owned artifacts. See scientific-citation-audit/references/doi-validation.md"
         raise ValueError(msg)
     store = Path(_bounded_text_field(item, "isolation_root"))
     inputs = DoiInputs.parse(item["doi_check"], Path(directories[0]), repository_root=repository_root)
@@ -6320,6 +6330,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
     observed_metadata_transition: MetadataTransition | None = None,
     selection: CaptureSelection | None = None,
     control_root: Path | None = None,
+    delivery_profile: str | None = None,
 ) -> GraphPlan:
     """Resolve the planning document's routing and requirements into a graph.
 
@@ -6613,6 +6624,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         additional_nodes=(*routed_additional_nodes, *declared_additional_nodes),
         routing_assessment=routing_assessment,
         execution_profile=execution_profile,
+        delivery_profile=delivery_profile,
         independent_review_after_audits=_boolean_field(document, "independent_review_after_audits", default=False),
         budget=WorkerBudget(
             total=document.get("worker_budget", DEFAULT_TOTAL_FRESH_WORKER_BUDGET),

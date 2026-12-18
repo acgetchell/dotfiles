@@ -1,5 +1,6 @@
 """One evidence-bound final correction within a repair's affected verification."""
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -58,17 +59,33 @@ def verify_followup_origin(document: dict[str, Any], request: dict[str, Any]) ->
     return previous
 
 
-def verify_followup_finding(previous: dict[str, Any], request: dict[str, Any], records: list[dict[str, Any]]) -> None:
+def _source_diagnostic(previous: dict[str, Any], record: dict[str, Any]) -> list[str]:
+    """Only the failed early execution can attest a repository-relative path and line."""
+    if record["node_id"] not in previous["new_plan"]["pre_review_validation_nodes"] or record.get("failure_kind") != "source" or record["status"] != "failed":
+        return []
+    bounds = previous["capture"]["captured_path_line_bounds"]
+    for execution in record["executions"]:
+        if execution["result"] != "failed":
+            continue
+        match = re.fullmatch(r"([^:\r\n]+):([1-9]\d{0,8})(?::[1-9]\d*)?: \S.*", execution["evidence"])
+        if match and match[1] in previous["repair_epoch"]["changed_paths"] and int(match[2]) <= bounds.get(match[1], 0):
+            return [match[1]]
+    return []
+
+
+def verify_followup_finding(previous: dict[str, Any], request: dict[str, Any], records: list[dict[str, Any]]) -> list[str]:
     """Require a new finding in an already repaired path; historical findings cannot reopen work."""
     record = next((item for item in records if item["evidence_id"] == request["finding_evidence_id"]), None)
     footprint = set(previous["repair_epoch"]["changed_paths"])
     state = [previous["capture"][key] for key in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")]
-    if (
-        record is None
-        or record.get("mode") not in {"audit", "independent-review"}
-        or record.get("status") != "completed"
-        or record.get("observed_source_state") != state
-        or not any(finding["location"].split(":", 1)[0] in footprint and not finding.get("source_findings") for finding in record.get("findings", []))
-    ):
-        msg = "verification_followup.finding_evidence_id must name current completed review evidence with a finding in an already repaired path"
-        raise ValueError(msg)
+    if record is not None and record.get("observed_source_state") == state:
+        if record["mode"] == "validation" and (paths := _source_diagnostic(previous, record)):
+            return paths
+        if (
+            record["mode"] in {"audit", "independent-review"}
+            and record["status"] == "completed"
+            and any(finding["location"].split(":", 1)[0] in footprint and not finding.get("source_findings") for finding in record.get("findings", []))
+        ):
+            return list(previous["repair_epoch"]["changed_paths"])
+    msg = "verification_followup.finding_evidence_id requires current completed review evidence or an early source diagnostic in an already repaired path"
+    raise ValueError(msg)

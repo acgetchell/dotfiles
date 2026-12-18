@@ -2627,8 +2627,8 @@ def test_explicit_pointer_preserves_software_identity(tmp_path: Path, title: str
         (False, "Jordan / Deklerk", "Fixture Journal", {}, "authors"),
         (True, "Jordan + Deklerk", "Fixture Journal", {}, "authors"),
         (True, "Jordan Deklerk", "Other Journal", {}, "title"),
-        (False, "Jordan Deklerk", "Fixture Journal", {"edition": "2"}, "edition"),
-        (True, "Jordan Deklerk", "Fixture Journal", {"version": "3.1"}, "edition"),
+        (False, "Jordan Deklerk", "Fixture Journal", {"edition": "2"}, None),
+        (True, "Jordan Deklerk", "Fixture Journal", {"version": "3.1"}, None),
     ],
 )
 def test_live_and_replayed_identity_precedes_date_policy(byline: str, venue: str, extra: dict[str, str], dispute: str | None, *, online: bool) -> None:
@@ -2645,6 +2645,89 @@ def test_live_and_replayed_identity_precedes_date_policy(byline: str, venue: str
     if dispute is not None:
         assert dispute in result.mismatched_fields
     assert MODULE.verify_report_result(entry, result.to_json_object(), None).status == expected
+
+
+@pytest.mark.parametrize(
+    ("qualifier", "resolver", "field"),
+    [
+        ("", {"edition-number": "1"}, None),
+        ("Second edition.", {"edition": 2}, None),
+        ("2nd ed.", {"edition-number": "2"}, None),
+        ("Third edition.", {"edition": "2"}, "edition"),
+        ("2nd ed. 3rd ed.", {"edition": "2"}, "edition"),
+        ("", {"edition": "1", "edition-number": "2"}, "edition"),
+        ("Version 2.1.", {"version": "v2.1"}, None),
+        ("(v2.0).", {"version": "2.1"}, "edition"),
+    ],
+)
+def test_edition_claims_survive_replay(qualifier: str, resolver: dict[str, Any], field: str | None) -> None:
+    raw = {**metadata("Robust predicates"), **resolver}
+    (entry,) = MODULE.extract_entries(f"Shewchuk. Robust predicates. {qualifier} (1997). DOI: 10.1234/example")
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert result.mismatched_fields == ((field,) if field is not None else ())
+    assert result.status == ("MISMATCH" if field is not None else "OK")
+    row = result.to_json_object()
+    assert row["resolved_editions"] == resolver
+    assert MODULE.verify_report_result(entry, row, None) == result
+
+
+def test_fenced_software_occurrences_keep_each_claim_and_capture(tmp_path: Path) -> None:
+    path = tmp_path / "refs.md"
+    cff = tmp_path / "CITATION.cff"
+    cff.write_text(CFF)
+    title = SOFTWARE_TITLE
+    link = f"https://doi.org/{SOFTWARE_DOI}"
+    blocks = [
+        ("", "Adam Getchell", 2026, "v2.1", link, []),
+        ("text", "Adam Getchell", 2026, "v2.1", link, []),
+        ("text", "Other", 2026, "v2.1", link, ["authors"]),
+        ("text", "Adam Getchell", 2025, "v2.1", link, ["year"]),
+        ("", "Adam Getchell", 2026, "v2.0", link, ["edition"]),
+        ("text", "Adam Getchell", 2026, "v2.1", f"[10.1234/other]({link})", ["doi"]),
+    ]
+    text = "\n".join(f"```{tag}\n{name}. {year}. {title}. ({version}).\nZenodo. DOI: {url}\n```" for tag, name, year, version, url, _ in blocks)
+    path.write_text(text)
+    report = json.loads(_audit_report(path, lambda *_: {**software_metadata(), "version": "2.1"}, cff=cff, exit_code=1))
+    assert path.read_bytes() in [base64.b64decode(content) for content in report["captures"].values()]
+    parsed = _parse_files(path, cff)
+    # The mismatched link contributes both the printed DOI and the destination.
+    expected = [(4 * index + 3, block[-1]) for index, block in enumerate(blocks)]
+    expected.append((23, ["doi"]))
+    for entry, row, (line, fields) in zip(parsed.entries, report["results"], expected, strict=True):
+        assert entry.line == line
+        assert row["mismatched_fields"] == fields
+        assert row["status"] == ("MISMATCH" if fields else "OK")
+        assert MODULE.verify_report_result(entry, row, parsed.citation).status == row["status"]
+
+
+@pytest.mark.parametrize(
+    ("printed", "deposited", "expected"),
+    [
+        ("High-order finite-element methods", "High\u2010order finite\u2010element methods", "OK"),
+        ("3-D pre- and post-processing", "3\u2010D pre\u2010 and post\u2010processing", "OK"),
+        ("High-order finite-element methods", "High\u2010order finite\u2010element methods: Part II", "MISMATCH"),
+        ("Operation A+B", "Operation A\u2212B", "MISMATCH"),
+        ("Operation A-B", "Operation A\u2010B", "MISMATCH"),
+    ],
+)
+def test_subtitle_and_compound_hyphens(printed: str, deposited: str, expected: str) -> None:
+    (entry,) = MODULE.extract_entries(f'Shewchuk. "Suite: {printed}." (1997). DOI: 10.1234/work')
+    result = MODULE.validate_entry(entry, 1, lambda *_: {**metadata("Suite"), "subtitle": [deposited]})
+    assert result.status == expected
+    row = result.to_json_object()
+    assert row["resolved_subtitle"] == deposited
+    assert MODULE.verify_report_result(entry, row, None) == result
+
+
+@pytest.mark.parametrize("date", ["2002", "July 26, 2002", "February 31, 2002"])
+def test_full_dates_electronic_locators_and_related_reports(date: str) -> None:
+    raw = {**metadata("Robust predicates"), **_publication_dates(), "DOI": "10.1234/work"}
+    text = f'Shewchuk. "Robust predicates." Fixture Journal 12, no. 1 ({date}): e1001745. DOI: 10.1234/work. [Full version](https://example.com/report.pdf)'
+    (entry,) = MODULE.extract_entries(text)
+    assert "e1001745" in entry.entry
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert result.status == ("MISMATCH" if date.startswith("February") else "OK")
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
 
 
 def test_failed_lookup_replays_label_evidence_from_the_source() -> None:

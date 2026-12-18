@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 _BOUNDARY = re.compile(
     r"^\s*$|^ {0,3}(?:#{1,6}(?:[ \t]|$)"  # Blank lines and ATX headings.
+    r"|(?:`{3,}|~{3,})"  # Fenced bibliography blocks retain their physical line numbers.
     r"|(?:=+|-+)[ \t]*$"  # Setext underlines.
     r"|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$)"  # Thematic breaks.
 )
@@ -106,7 +107,11 @@ def _title_symbol(char: str) -> bool:
 
 def title_identity(title: str, *, short_name: bool = False) -> str:
     """Preserve mathematical syntax. Only top-level prose punctuation separates words."""
-    text = unicodedata.normalize("NFC", title).casefold().translate(_TITLE_TRANSLATION)
+    text = unicodedata.normalize("NFC", title).casefold()
+    # A typographic hyphen in a compound is distinct from a mathematical minus.
+    text = re.sub(r"(?<=\d)[\u2010\u2011](?=d\b)|(?<=[^\W\d_]{2})[\u2010\u2011](?=\s+(?:and|or)\b)", "-", text)
+    text = re.sub(r"(?<=[^\W\d_])[\u2010\u2011](?=[^\W\d_]{2})|(?<=[^\W\d_]{2})[\u2010\u2011](?=[^\W\d_])", "-", text)
+    text = text.translate(_TITLE_TRANSLATION)
     text = re.sub(r"(?<=\d)\s*:\s*(?=\d)", ":", text)
     tokens = []
     depth = 0
@@ -154,6 +159,23 @@ def _byline_parts(text: str) -> list[str]:
     return pieces
 
 
+_ORDINALS: tuple[str, ...] = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
+_EDITION = re.compile(
+    rf"\b(?:(?P<number>\d+(?:st|nd|rd|th)?|{'|'.join(_ORDINALS)})\s+(?:edition|edn|ed)\b\.?"
+    r"|(?:version\s*:?\s*v?|v)(?P<version>\d+(?:\.\d+)*(?:[-+][\w.-]*\w)?)(?![\w+-])"
+    r"|(?P<unknown>edition|edn|ed|version|revised|reprint)\b)",
+    re.IGNORECASE,
+)
+
+
+def edition_number(value: str) -> str:
+    """Normalize written and numeric ordinals without collapsing different editions."""
+    value = value.lower().strip()
+    if value in _ORDINALS:
+        return str(_ORDINALS.index(value) + 1)
+    return re.sub(r"(?<=\d)(st|nd|rd|th)$", "", value)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ParsedCitation:
     """Printed fields from one source. Parsing establishes boundaries, never agreement with another record."""
@@ -177,8 +199,9 @@ class ParsedCitation:
         """Require the whole printed title, including its operators and any continuation before the venue."""
         if title_identity(self.title) == title_identity(expected):
             # A resolver hint can locate the start of an unquoted title without establishing its end.
-            if not self.quoted and not _title_boundary(self.details) and (container is None or after_citation_venue(self.details, container) == self.details):
-                if self.details.lstrip().startswith(".") and not self.specifies_edition:
+            details = self.publication_details
+            if not self.quoted and not _title_boundary(details) and (container is None or after_citation_venue(details, container) == details):
+                if details.lstrip().startswith("."):
                     return TITLE_CONTINUATION
                 return "unquoted title may continue beyond the resolved title; verify the title variant against a primary record"
             return None
@@ -187,16 +210,29 @@ class ParsedCitation:
         return "quoted title differs at the author/title boundary; verify the title variant against a primary record"
 
     @property
-    def specifies_edition(self) -> bool:
-        """An edition in the publication details is a distinct claim from words in the work's title."""
-        return bool(re.search(r"\b(?:edition|edn|ed|version|revised|reprint)\b", _without_identifiers(self.details), re.IGNORECASE))
+    def work_details(self) -> str:
+        """Exclude only separate report annotations from this work's publication claims."""
+        details = self.details
+        if self.quoted:
+            details = re.sub(rf"\s+Also:\s+Technical Report,\s+{_MONTH}\s+[12]\d{{3}}\.?\s*$", "", details, flags=re.IGNORECASE)
+        if DISPLAYED_DOI.search(details):
+            report = r"(?:\(?Technical Report\b(?:\s+(?:No\.?\s+)?[\w-]*\d[\w-]*)?\)?|https?://\S+)"
+            details = re.sub(rf"\s+Full version(?:\s*:?\s*{report})?\.?\s*$", "", details, flags=re.IGNORECASE)
+        return details
+
+    @property
+    def edition_claims(self) -> tuple[tuple[str, str], ...]:
+        """Keep each explicit qualifier, including unsupported or competing claims."""
+        return tuple(
+            ("edition", edition_number(item["number"])) if item["number"] else ("version", str(item["version"] or ""))
+            for item in _EDITION.finditer(_without_identifiers(self.work_details))
+        )
 
     @property
     def publication_details(self) -> str:
-        """Keep a separately attributed technical report outside the quoted journal citation."""
-        if self.quoted:
-            return re.sub(rf"\s+Also:\s+Technical Report,\s+{_MONTH}\s+[12]\d{{3}}\.?\s*$", "", self.details, flags=re.IGNORECASE)
-        return self.details
+        """Separate editions and electronic locators from date and title comparisons."""
+        details = re.sub(r"\(\s*\)", "", _EDITION.sub(" ", self.work_details))
+        return re.sub(r"(?<=:)\s*e(?=\d+\b)", " ", details, flags=re.IGNORECASE)
 
 
 def _citation(byline: str, title: str, details: str, *, quoted: bool, primary: bool) -> ParsedCitation | None:
@@ -205,7 +241,7 @@ def _citation(byline: str, title: str, details: str, *, quoted: bool, primary: b
     if primary:
         prefix = re.sub(rf"\s+{NUMBERED_ISSUE}\.?$", "", prefix, flags=re.IGNORECASE)
     date_slot = re.search(r"\s+\(([12][0-9]{3})\)\.?$", prefix)
-    if primary and date_slot is None:
+    if date_slot is None:
         date_slot = re.search(r"\.\s+([12][0-9]{3})\.$", prefix)
     if date_slot:
         prefix = prefix[: date_slot.start()]
@@ -238,7 +274,7 @@ def _title_boundary(details: str) -> bool:
         re.match(
             r"^(?:[12]\d{3}\b|\d+(?:\.\d+|\(\d+\))?\s*[:(]|:\s*\d+\b(?:\s*[-\u2013\u2014]\s*\d+)?$|doi\b|<?https?://doi\.org/|(?:see\s+)?⟨?10\.\d{4,9}/|"
             r"[^,.;\d]+,\s*\d+\(\d+\),\s*\d+[-\u2013\u2014]\d+\b|arxiv:\s*\d{4}\.\d{4,5}(?:v\d+)?\b|"
-            r"(?:publisher|journal) (?:article|page|link)$|"
+            r"(?:publisher|journal) (?:article|page|link)$|zenodo\b|"
             r"(?:volume|vol|issue)\.?\s+\d+\b|(?:published(?: online| in print)?|issued)(?: on| in)?[\s:]+(?:\d|" + _MONTH + r"\b)|"
             r"(?:(?:publication|print|online) (?:date|year)|proceedings|date published|year of publication|date of publication)\b|in\s*:)",
             tail,
@@ -295,6 +331,8 @@ def parse_citation(text: str, *, title_hint: str, primary: bool = False) -> Pars
 def after_citation_venue(text: str, container: str) -> str:
     """Skip a matching venue, including dotted abbreviations and omitted connecting words."""
     offset = 0
+    if label := re.match(r"[\s.,]*(?:venue|imprint|publisher|journal|in)\s*:\s*", text, re.IGNORECASE):
+        offset = label.end()
     for word in identity_text(html.unescape(container)).split():
         local = re.match(r"[\W_]*(\w+)(\.?)", text[offset:])
         if local and (word == local[1].casefold() or (local[2] and word.startswith(local[1].casefold()))):
@@ -620,7 +658,9 @@ class PublicationMatch:
         """A date disposition can only settle the date of an identified publication."""
         if self.edition:
             return "edition", "verify the cited edition or version independently of its publication date"
-        if self.title_problem is not None or not self.publication_matches or (automatic and self.unconfirmed_venue):
+        if self.unconfirmed_venue and (automatic or not self.publication_matches):
+            return "venue", "verify the venue or imprint against the publisher listing"
+        if self.title_problem is not None or not self.publication_matches:
             return "title", "verify the complete local title and publication details against the cited edition"
         if self.byline is not BylineMatch.COMPLETE and (automatic or self.byline is not BylineMatch.FAMILY_FIRST):
             return "authors", "verify the complete local byline against the cited edition"
@@ -637,6 +677,7 @@ class PublicationIdentity:
     container: str | None = None
     given_names: tuple[str, ...] = ()
     display_names: bool = False
+    editions: tuple[tuple[str, str], ...] = ()
 
     def primary_byline_matches(self, byline: str | Sequence[str], *, archive: bool = False) -> bool:
         """Apply one contributor policy to labelled metadata and visible primary records."""
@@ -671,15 +712,17 @@ class PublicationIdentity:
             return self.matches_assertion(assertion[1], assertion[2])
         return fragment == self.year or self.primary_byline_matches(fragment) or title_identity(fragment) in {"", title_identity(self.title)}
 
-    def primary_problem(self, text: str, *, archive: bool = False, partial: bool = False) -> str | None:
+    def primary_problem(self, text: str, *, archive: bool = False, partial: bool = False, venue: str | None = None) -> str | None:
         """Check a whole primary listing, or a fragment of a complete publisher record."""
         if partial and self._partial_identity(text):
             return None
         citation = parse_citation(text, title_hint=self.title, primary=True)
-        if citation is None:
+        if citation is None or set(citation.edition_claims) != set(self.editions) or citation.title_problem(self.title, container=self.container) is not None:
             return "title"
-        if citation.specifies_edition or citation.title_problem(self.title, container=self.container) is not None:
-            return "title"
+        if venue is not None:
+            label = rf"[\s.,]*(?:Venue|Publisher|Imprint|Journal):\s+{re.escape(venue)}(?=\.\s+(?:Published|Publication year)\b)"
+            if not re.match(label, citation.publication_details, re.IGNORECASE):
+                return "venue"
         if archive and citation.author_date is not None and re.match(r"\s*[.,]?\s*(?:In\s*:|Proceedings\b)", citation.details, re.IGNORECASE):
             authors_match = not any(self.given_names) and proceedings_byline(citation.byline, self.authors)
         else:
@@ -694,15 +737,22 @@ class PublicationIdentity:
         """Compare the entire work once before applying the policy for a date discrepancy."""
         problem = citation.title_problem(self.title, container=self.container)
         details = citation.publication_details
-        accounted = self._accounted_details(_normalize_month_dates(details))
-        if problem is None and not citation.specifies_edition and (not citation.quoted or self.container is not None) and not accounted:
-            problem = TITLE_CONTINUATION
+        edition_conflict = not set(citation.edition_claims).issubset(self.editions)
+        venue = False
+        if problem is None and not self._accounted_details(_normalize_month_dates(details)):
+            venue = citation.quoted and (
+                self.container is None
+                or after_citation_venue(details, self.container) != details
+                or re.match(r"[\s.,]*(?:In:|Proceedings\b|Journal:|Publisher:|Imprint:)", details, re.IGNORECASE) is not None
+            )
+            if not venue and not edition_conflict:
+                problem = TITLE_CONTINUATION
         return PublicationMatch(
             title_problem=problem,
             byline=self._byline(citation.byline),
-            edition=citation.specifies_edition,
+            edition=edition_conflict,
             publication_matches=years.eligible == (self.year,) and years.identified,
-            unconfirmed_venue=self.container is None and not accounted,
+            unconfirmed_venue=venue,
         )
 
     def _accounted_details(self, details: str) -> bool:
@@ -718,7 +768,7 @@ class PublicationIdentity:
         if self.container is None:
             details = re.sub(r"^[\s.]*[^,.;\d]+,\s*(?=\d+\(\d+\),\s*\d+[-\u2013\u2014]\d+)", "", details)
         fields = (
-            rf"doi|see|archive|(?:publisher|journal) (?:article|page|link)|{_LOCATOR_LABEL}|"
+            rf"doi|see|archive|zenodo|(?:publisher|journal) (?:article|page|link)|{_LOCATOR_LABEL}|"
             r"published(?: online| in print)?|(?:publication|print|online) (?:date|year)|issued"
         )
         remainder = re.sub(rf"\b(?:{fields})\b(?:\s*#(?=\d))?", "", details, flags=re.IGNORECASE)
@@ -1602,7 +1652,13 @@ def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDe
 
 def _normalize_month_dates(text: str) -> str:
     """Recognize a month only when attached to an actual year slot."""
-    return re.sub(rf"\b{_MONTH}\.?\s+(?=[12]\d{{3}}\b)", "", text, flags=re.IGNORECASE)
+
+    def normalize(match: re.Match[str]) -> str:
+        months: tuple[str, ...] = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+        month = months.index(match.group(1)[:3].lower()) + 1
+        return str(match[3]) if _valid_date(int(match[3]), month, int(match[2] or 1)) else match.group()
+
+    return re.sub(rf"\b({_MONTH})\.?\s+(?:(\d{{1,2}}),\s+)?([12]\d{{3}})\b", normalize, text, flags=re.IGNORECASE)
 
 
 def _year_text(entry: str, *, exclude_title: str | None = None) -> str:
@@ -1694,7 +1750,7 @@ def _identified_date(details: str, dated: str, venue: str, author_date: str | No
         return bool(anchored and re.fullmatch(rf"(?:[\s.,:()0-9\u2013\u2014-]|\b{_LOCATOR_LABEL}\b)*", venue, re.IGNORECASE))
     if quoted and re.fullmatch(r"[^0-9():]+ \d+\.\d+ \(\d{4}\):\s*\d+[-\u2013\u2014]\d+", details):
         return bool(re.search(r"\([12]\d{3}\)", dated))
-    return (not details and author_date is not None) or bool(re.fullmatch(r"(?:[12]\d{3}|\([12]\d{3}\))", dated))
+    return (not details.strip(" ().,") and author_date is not None) or bool(re.fullmatch(r"(?:[12]\d{3}|\([12]\d{3}\))", dated))
 
 
 def _definition_dois(parsed: tuple[ReferenceDefinition, ...]) -> dict[int, list[str]]:

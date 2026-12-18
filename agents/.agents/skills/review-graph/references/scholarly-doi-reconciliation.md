@@ -196,6 +196,22 @@ publication years and an `INSUFFICIENT_CONTEXT` result with no other conflict.
 Only one similar word in a title of at least five words can differ after
 normalizing punctuation and dotted initials. Other disagreements stay open.
 
+A publisher can also confirm a missing final word in a deposited title of
+at least five words. Use the same title disposition and include the exact
+resolved container in `primary_record.venue`. This case supports multiple
+authors. The quoted local title and the publisher listing must agree on
+the entire title, ordered byline, venue, DOI and publication year.
+
+For a longer venue name or an imprint missing from the deposit, use
+`field: venue`, `disposition: retain-local-venue` and the exact resolved
+container as `resolver_value` (`null` when absent). Put the complete
+printed name in `primary_record.venue`. If the publication year is also
+disputed, use the year disposition with that same venue field. Retain
+a publisher excerpt that labels the venue directly after the title and
+any edition, for example `Venue: Example Journal. Publication year 2005.`
+Include the byline and DOI in that listing. When the deposit specifies
+an edition or version, the listing must confirm it too.
+
 For an author-only mismatch caused by a deposited family name containing
 part of the given name, use `field: family-name` and
 `disposition: retain-local-family-name`. Give the exact deposited family

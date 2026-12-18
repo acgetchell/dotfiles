@@ -12,7 +12,7 @@ Review notebooks as reproducible computational artifacts rather than scratchpads
 For notebook tooling exercised through [runtime-generated notebook fixtures](references/shared-notebooks.md#runtime-generated-notebook-fixtures), follow the fixture tests. For notebooks in the checkout, use the following steps.
 
 1. Locate the named notebooks or use `rg --files -g '*.ipynb'`.
-2. Inspect structure with `notebooks inspect`; follow [the shared workflow](references/shared-notebooks.md) for invocation and environment setup.
+2. Follow [shared inspection](references/shared-notebooks.md) with `notebooks inspect` or the graph's `notebook-inspect` operation.
 3. Read code through previews or `jq`, avoiding large outputs. Use `inspect --no-preview` to omit source text.
 4. Review fresh-kernel order, paths, inputs, outputs, secrets, environments, and generated artifacts.
 5. Edit with the consumer's notebook tools or `nbformat`, preserving existing IDs.

@@ -499,15 +499,19 @@ def test_compact_view_publishes_semantics_and_tampering_blocks_scheduling(tmp_pa
         runtime._dispatches_by_node(entries, plan=runtime._graph_plan(lifecycle["plan"]), source_state=tuple(lifecycle["source_state"]))
 
 
-def test_routine_independent_waits_for_finished_source_without_semantic_edges(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("profile", "barrier"), [("routine", True), ("routine", False), ("certification", False)])
+def test_routine_independent_waits_for_finished_source_without_semantic_edges(tmp_path: Path, profile: str, *, barrier: bool) -> None:
     git, repository, template, capture = _baseline_planning_inputs(tmp_path)
-    template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=True)
-    plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
+    template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=barrier)
+    template["routing_overrides"][0]["static_references"] = [
+        str(SKILL_ROOT / "review-graph/references" / name) for name in ("typed-results.md", "audit-context.md")
+    ]
+    plan = plan_from_document(bootstrap_document(capture, template), delivery_profile=profile, repository_root=repository)
     lifecycle, entries, dispatches = _materialize(tmp_path, capture, plan)
     lifecycle["current_source_state"] = lifecycle["source_state"]
     independent = next(entry for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "independent-review")
     ready = runtime.next_ready_nodes(lifecycle, journal_events=(), dispatch_set=entries)
-    assert independent["node_id"] not in ready["ready_node_ids"]
+    assert (independent["node_id"] not in ready["ready_node_ids"]) == barrier
     assert independent["dispatch"]["predecessor_evidence_ids"] == []
     assert "shared_inspection_evidence" not in independent["dispatch"]
     journal = tmp_path / "journal.jsonl"
@@ -517,6 +521,7 @@ def test_routine_independent_waits_for_finished_source_without_semantic_edges(tm
     events, _states, _head = runtime.read_execution_journal(journal, plan=plan, source_state=tuple(lifecycle["source_state"]))
     assert independent["node_id"] in runtime.next_ready_nodes(lifecycle, journal_events=events, dispatch_set=entries)["ready_node_ids"]
     # The coordinator repairs after initial audits, before launching independence.
+    template["independent_review_after_audits"] = True
     (repository / "tool.py").write_text("value = 2\n")
     advanced = runtime.advance_after_mutation(
         {
@@ -534,9 +539,15 @@ def test_routine_independent_waits_for_finished_source_without_semantic_edges(tm
             "state_verification_command": "capture_scope.py --mode baseline",
         }
     )
-    assert advanced["new_plan"]["independent_review_after_audits"]
+    assert advanced["new_plan"]["independent_review_after_audits"] == (profile == "routine")
+    assert advanced["new_plan"]["delivery_profile"] == profile
+    assert any(len(item["reference_digests"]) >= 2 for item in advanced["new_plan"]["reused_review_identities"])
     assert advanced["new_plan"]["review_lifecycle"]["repairs_completed"] == 1
     fresh = next(entry for entry in advanced["dispatch_set"]["dispatches"] if entry["dispatch"]["mode"] == "independent-review")
+    ready = runtime.next_ready_nodes(
+        {**advanced["lifecycle_input"], "current_source_state": advanced["new_source_state"]}, journal_events=(), dispatch_set=advanced["dispatch_set"]
+    )
+    assert (fresh["node_id"] not in ready["ready_node_ids"]) == (profile == "routine")
     assert fresh["dispatch"]["predecessor_evidence_ids"] == []
     assert not Path(independent["worker_payload_path"]).exists()
     assert not Path(fresh["worker_payload_path"]).exists()

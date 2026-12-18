@@ -664,7 +664,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
-      "path_patterns": ["scripts/**/*.py", "tools/**/*.py", "tests/fixtures/**/*.py"],
+      "path_patterns": ["scripts/**/*.py", "tools/**/*.py", "tooling/**/*.py", "tests/fixtures/**/*.py"],
       "semantic_triggers": ["Release, changelog, benchmark, CI, fixture, diagnostic, generated-artifact, or development subprocess behavior is material."]
     },
     {

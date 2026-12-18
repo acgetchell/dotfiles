@@ -19,7 +19,24 @@ writing, and Python publication receipts include full details plus the reference
 Pass the submitted bytes directly to the generated publication operation.
 For file-backed submissions, record each file in `publication_inputs` in
 operation order. Use an absolute external path. Leave this array empty or
-omit it for direct stdin. Keep inspection commands in `commands_executed`.
+omit it for direct stdin. Keep all inspection commands in `commands_executed`.
+For file-backed publish, append the exact dispatched argument vector joined
+with shell quoting, then ` < ` and the quoted input path. For example, if the
+worker view gives `["/env/bin/python", "/graph/review_graph_runtime.py", "publish-worker-payload", "--input", "/proof/a.worker-payload-contract.json"]`,
+include these fields in the completed payload saved as `/proof/submission.json`
+and run the final entry verbatim.
+
+```json
+{
+  "publication_inputs": [{"operation": "publish", "path": "/proof/submission.json"}],
+  "commands_executed": [
+    "cat src/example.rs",
+    "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/submission.json"
+  ]
+}
+```
+
+For a correction, keep the original ledger intact and append file inputs as shown below.
 
 ```json
 {

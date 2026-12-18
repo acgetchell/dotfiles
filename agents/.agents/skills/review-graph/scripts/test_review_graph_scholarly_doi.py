@@ -319,6 +319,56 @@ def test_unmatched_dispositions_do_not_hide_valid_ones(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("variant", ["title", "venue", "venue-year", "series", "imprint", "edition"])
+def test_publisher_confirmed_variants_reach_delivery(tmp_path: Path, variant: str) -> None:
+    original, _, resolution, capture = _scholarly_fixture(tmp_path)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    check = resolution["checks"][0]
+    occurrence = check["occurrences"][0]
+    check["occurrences"] = [occurrence]
+    doi = occurrence["doi"]
+    title = "A method for constructing Voronoi Diagrams"
+    deposited = title.removesuffix(" Diagrams") if variant == "title" else title
+    venue = "Example Press" if variant == "imprint" else "BIT Numerical Mathematics"
+    resolver = "BIT" if variant.startswith("venue") else venue
+    if variant == "series":
+        resolver = "Lecture Notes in Computing"
+        venue = f"Proceedings of Example Conference. {resolver}"
+    year = 2005 if variant in ("title", "venue") else 2018
+    authors = [{"family": "Lee", "given": "Avery"}, {"family": "Reed", "given": "Blair"}]
+    raw: dict[str, Any] = {"title": deposited, "DOI": doi, "issued": {"date-parts": [[year]]}, "author": authors}
+    if variant != "imprint":
+        raw["container-title"] = resolver
+    edition = ""
+    if variant == "edition":
+        raw["edition-number"] = "2"
+        edition = "Second edition. "
+    details = f"{venue}, 2005" if variant == "imprint" else f"{venue} 12, no. 1 (July 26, 2005): e1001745"
+    content = f'Avery Lee and Blair Reed. "{title}." {edition}{details}. DOI: {doi}'.encode()
+    source = {"path": str(tmp_path / "README.md"), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode()}
+    row = _observed_row(source, 1, raw)
+    _save_captured_report(original, capture, [row], content)
+    primary = occurrence["primary_record"]
+    primary.update(title=title, authors=["Lee", "Reed"] if variant == "edition" else ["Avery Lee", "Blair Reed"], authority="publisher")
+    if variant != "edition":
+        primary["venue"] = venue
+    if variant in ("title", "venue"):
+        occurrence.update(field=variant, disposition="retain-local-" + variant, resolver_value=deposited if variant == "title" else resolver)
+    excerpt = f"Avery Lee and Blair Reed. {title}. {edition}Venue: {venue}. Publication year 2005. DOI {doi}."
+    for listing in (
+        excerpt,
+        excerpt.replace(edition or venue, "Third edition." if edition else "Different Journal"),
+        excerpt.replace("Lee and", "Lee, Smith and"),
+        excerpt.replace("Avery Lee", "Casey Lee"),
+        excerpt.replace(title, title + " Part II"),
+    ):
+        primary.update(excerpt=listing, digest=fixture_digest(listing.encode()))
+        Path(primary["path"]).write_bytes(listing.encode())
+        if listing == excerpt:
+            validate_scholarly_doi_resolution(resolution, original, {})
+        assert delivery_doi_review(original, resolution, {})["reconciled"] == (listing == excerpt), row
+
+
 def test_publisher_title_disposition_binds_only_the_failed_bibliography(tmp_path: Path) -> None:
     original, resolution, row, text = _publisher_title_fixture(tmp_path)
     check = resolution["checks"][0]

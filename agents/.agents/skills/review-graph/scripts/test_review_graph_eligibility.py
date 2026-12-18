@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import review_graph_runtime as runtime
@@ -106,6 +106,16 @@ def test_compact_external_read_truncates_only_the_diagnostic(tmp_path: Path) -> 
     assert record["commands_executed"] == commands
 
 
+def _submission(path: Path, dispatch: dict[str, Any], payload: dict[str, Any], *, file_backed: bool) -> bytes:
+    if not file_backed:
+        return json.dumps(payload).encode()
+    payload["publication_inputs"] = [{"operation": "publish", "path": str(path)}]
+    command = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
+    payload["commands_executed"].append(command + " < " + shlex.quote(str(path)))
+    path.write_bytes(json.dumps(payload).encode())
+    return path.read_bytes()
+
+
 @pytest.mark.parametrize("context", ["proved", "unknown-command", "external-read", "uncertain"])
 def test_baseline_reports_blockers_before_accepting_and_preserves_only_proved_audits(  # noqa: C901, PLR0915 - complete lifecycle regression.
     tmp_path: Path, capsys: pytest.CaptureFixture[str], context: str
@@ -140,6 +150,11 @@ def test_baseline_reports_blockers_before_accepting_and_preserves_only_proved_au
         commands = [
             "sed -n '1,80p' tool.py\nsed -n '1,80p' state.rs",
             "sed -n '260,277p;501,513p;542,617p' tool.py\nsed -n '1441,$p' state.rs",
+            shlex.join(["jq", "keys", entry["worker_input_path"]]),
+            shlex.join(["jq", "keys", entry["worker_payload_contract_path"]]),
+            shlex.join(["jq", ".dispatch | keys", entry["worker_input_path"]]),
+            shlex.join(["jq", ".dispatch.requirement_ids,.dispatch.worker_payload_persistence", entry["worker_input_path"]]),
+            shlex.join(["jq", f".excerpts[] | select(.path=={json.dumps(dispatch['owned_paths'][0])})", shared["source_packet_path"]]),
             shlex.join(["jq", "keys", shared["source_packet_path"]]),
             shlex.join(["jq", ".budget, (.excerpts | length), (.excerpts[0]|keys)", shared["source_packet_path"]]),
             shlex.join(["jq", ".excerpts[] | {path, complete}", shared["source_packet_path"]]),
@@ -147,10 +162,20 @@ def test_baseline_reports_blockers_before_accepting_and_preserves_only_proved_au
             "\n".join(shlex.join(["cat", "--", path]) for path in [*payload["files_inspected"], *payload["nearby_contract_owners"], *framework]),
         ]
         instructions = json.loads(Path(entry["worker_execution_path"]).read_bytes())["instructions"]
+        assert commands[6] in instructions
         assert commands[-3] in instructions
         assert commands[-2] in instructions
         target = dispatch["skill_id"] == "python-cli-review"
         if target:
+            peer = next(item for item in entries["dispatches"] if item["node_id"] != entry["node_id"])
+            foreign = shlex.join(["jq", "keys", peer["worker_payload_contract_path"]])
+            rejected = [
+                foreign,
+                shlex.join(["jq", '.excerpts[] | select(.path=="missing")', shared["source_packet_path"]]),
+                shlex.join(["jq", ".excerpts[] | select(.path==$name)", shared["source_packet_path"]]),
+                shlex.join(["jq", ".dispatch | .[]", entry["worker_input_path"]]),
+            ]
+            assert not bind_runtime_reads(dispatch, {**payload, "commands_executed": rejected}).commands
             target_id = entry["node_id"]
             if context == "unknown-command":
                 commands.append(shlex.join([sys.executable, "-c", "pass # " + "long diagnostic " * 20]))
@@ -164,7 +189,8 @@ def test_baseline_reports_blockers_before_accepting_and_preserves_only_proved_au
         _execute_reads(repository, commands)
         payload["commands_executed"] = commands
         contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-        receipt = runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
+        submission = _submission(tmp_path / "external payload.json", dispatch, payload, file_backed=target and context == "proved")
+        receipt = runtime.publish_worker_payload_bytes(contract, submission)
         diagnostic = runtime._worker_payload_cli_output(receipt, full_output=False)["reuse_eligibility"]
         if target and context in {"unknown-command", "external-read"}:
             code = "unclassified-command" if context == "unknown-command" else "unbound-external-read"

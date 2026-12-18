@@ -189,7 +189,13 @@ to routing control. This runner deliberately provides no promotion switch.
 ## Account For The Whole Graph
 
 Set `REVIEW_GRAPH_USAGE_LEDGER` to `<proof-store>/usage.jsonl` for graph runtime
-commands. Keep the ledger outside the reviewed checkout. For standalone inputs
+commands. Keep the ledger outside the reviewed checkout. In stateless shells,
+set `"environment": {"REVIEW_GRAPH_USAGE_LEDGER": "/tmp/example-proof/usage.jsonl"}`
+in the bootstrap `--python-runner` policy alongside any existing cache settings.
+The frozen runner includes the assignment in generated commands. Execute
+and record those commands verbatim. A separate export, another variable,
+a changed destination or an added shell operation loses that binding.
+Only instrumented runtime operations write timings. For standalone inputs
 that do not identify the reviewed checkout, set `REVIEW_GRAPH_REPOSITORY_ROOT`
 to its absolute path if the proof store is in another Git worktree.
 The ledger stores timestamped `started` and `finished` events. Each completion

@@ -12,7 +12,7 @@ from review_graph_discovery import SourceDiscovery, bind_discovery
 from review_graph_files import open_regular_file
 from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
-from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, ledger_commands, shell_words, source_read_operands
+from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, excerpt_query, ledger_commands, shell_words, source_read_operands
 from review_graph_results import parse_json_object, read_json_object
 from review_graph_schema import load_schema, resolve_schema_ref, schema_diagnostics
 from review_graph_selection import CaptureSelection
@@ -434,29 +434,34 @@ def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], c
     return bindings
 
 
-def _packet_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | None:
-    """Bind literal metadata queries to the packet selected by this dispatch."""
-    packet = dispatch.get("shared_inspection_evidence", {})
-    if not packet or not command.lstrip().startswith("jq"):
-        return None
+def _json_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | None:
+    """Match literal queries on this node's sidecars or a verified inspection packet."""
     try:
-        words = literal_command_words(command)
+        words = literal_command_words(command) if command.lstrip().startswith("jq") else ()
     except ValueError:
         return None
-    if (
-        len(words) == 3
-        and words[0] == "jq"
-        and words[1] in {"keys", ".budget, (.excerpts | length), (.excerpts[0]|keys)", PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY}
-        and words[2] == packet.get("source_packet_path")
-        and file_identity(words[2]) == packet["source_packet_digest"]
-    ):
-        return {words[2]: packet["source_packet_digest"]}
-    return None
+    if len(words) != 3 or words[0] != "jq":
+        return None
+    _, query, path = words
+    if path in dispatch.get("protocol_input_paths", ()) and query in {
+        "keys",
+        ".dispatch | keys",
+        ".dispatch.requirement_ids,.dispatch.worker_payload_persistence",
+    }:
+        return {path: file_identity(path)}  # _protocol_input_bindings verifies the complete sidecar set.
+    packet = dispatch.get("shared_inspection_evidence") or {}
+    if path != packet.get("source_packet_path") or file_identity(path) != packet["source_packet_digest"]:
+        return None
+    if query not in {"keys", ".budget, (.excerpts | length), (.excerpts[0]|keys)", PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY}:
+        selected = next((name for name in dispatch.get("owned_paths", ()) if query == excerpt_query(name)), None)
+        if selected is None or not any(item["path"] == selected for item in read_json_object(Path(path))["excerpts"]):
+            return None
+    return {path: packet["source_packet_digest"]}
 
 
 def _operation_inputs(command: str, dispatch: dict[str, Any]) -> tuple[dict[str, str], SourceDiscovery | ArtifactRead | None] | None:
     """Bind a recognized inspection to its inputs and optional discovery query."""
-    if (inputs := _instruction_read(command, dispatch) or _packet_read(command, dispatch)) is not None:
+    if (inputs := _instruction_read(command, dispatch) or _json_read(command, dispatch)) is not None:
         return inputs, None
     if (artifact := bind_artifact_read(command, dispatch)) is not None:
         proof, inputs = artifact
@@ -547,6 +552,12 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     reads.update(publication)
     protocol_used = bool(publication)
     reads.update(dispatch.get("protocol_input_paths", []) if publication else ())
+    publish = dispatch.get("worker_payload_persistence", {}).get("publish_command")
+    redirects = {
+        shlex.join(publish) + " < " + shlex.quote(row["path"])
+        for row in publication_files(payload)
+        if publish and row["operation"] == "publish" and row["path"] in publication
+    }
     for command in payload.get("commands_executed", []):
         lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
@@ -565,7 +576,7 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
                 reads.update(operands)
             else:
                 classified = False
-        if classified and has_protocol:
+        if (classified and has_protocol) or command in redirects:
             protocol.append(command)  # Preserve the whole original execution, including newlines.
     if protocol_used or reads.intersection(dispatch.get("protocol_input_paths", [])):
         allowed.update(_protocol_input_bindings(dispatch))

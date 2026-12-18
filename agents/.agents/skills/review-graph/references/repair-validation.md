@@ -85,6 +85,12 @@ with `verification_followup` alongside the normal control input:
 
 The runtime binds the saved result to its immutable run-control repair origin,
 current plan/capture, and a current completed audit or independent-review finding.
+A failed pre-review validator can also supply the evidence ID. Classify a
+confirmed source defect as `failure_kind: source` and retain the failed
+execution's diagnostic at the start of `evidence`, for example
+`tool.py:12:5: E501 Line too long`. Use the repository-relative path and
+the actual line, with optional column. The correction covers only that
+repaired file. Rerun the same early checks against the new capture.
 Inherited historical findings cannot authorize a follow-up. The control receipt
 returns the same `repair_epoch` and permitted repaired paths. Keep execution
 quiescent and honor any stop decision. After the correction, capture and use

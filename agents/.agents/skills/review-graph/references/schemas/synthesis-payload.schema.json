@@ -525,13 +525,13 @@
                         "oneOf": [
                           {
                             "properties": {
-                              "field": {"const": "issuer-year"},
+                              "field": {"enum": ["issuer-year", "venue"]},
                               "resolver_value": {"type": "null"}
                             }
                           },
                           {
                             "properties": {
-                              "field": {"enum": ["year", "family-name", "title"]},
+                              "field": {"enum": ["year", "family-name", "title", "venue"]},
                               "resolver_value": {"type": "string", "minLength": 1}
                             }
                           }
@@ -546,14 +546,14 @@
                             "minimum": 1
                           },
                           "field": {
-                            "enum": ["year", "family-name", "issuer-year", "title"]
+                            "enum": ["year", "family-name", "issuer-year", "title", "venue"]
                           },
                           "resolver_value": {
                             "type": ["string", "null"],
                             "minLength": 1
                           },
                           "disposition": {
-                            "enum": ["retain-local-publication-year", "retain-local-family-name", "retain-local-issuer-year", "retain-local-title"]
+                            "enum": ["retain-local-publication-year", "retain-local-family-name", "retain-local-issuer-year", "retain-local-title", "retain-local-venue"]
                           },
                           "reviewer": {
                             "type": "string",
@@ -580,6 +580,7 @@
                             "oneOf": [{"required": ["excerpt"]}, {"required": ["kind"]}],
                             "properties": {
                               "kind": {"const": "publisher-metadata"},
+                              "venue": {"type": "string", "minLength": 1},
                               "path": {
                                 "type": "string",
                                 "minLength": 1

@@ -51,7 +51,7 @@ def test_initial_and_canonical_checks_allocate_their_own_evidence(tmp_path: Path
         (job,) = _parse_validation_additions(document, repo, [])
     else:
         (job,) = validation_requirements_from_document(document, repo)
-        for invalid in ({"commands": {}}, {"allowed_artifacts": ""}):
+        for invalid in ({"commands": {}}, {"allowed_artifacts": ""}, {"commands": ["check"]}, {"allowed_artifacts": [{"path": "caller.json"}]}):
             with pytest.raises(ValueError, match="planner-owned"):
                 validation_requirements_from_document({"validation_requirements": [{**proposal, **invalid}]}, repo)
     assert job.doi_plan is not None
@@ -517,9 +517,19 @@ def _public_doi_job(tmp_path: Path, *, nested: bool = False, native_capture: boo
         isolation_root=str(store),
     )
     template["pre_review_validation_requirement_ids"] = [requirement["requirement_id"]]
+    if nested:
+        del requirement["commands"], requirement["working_directories"]
+    else:
+        requirement["working_directories"] = ["."]
     planning = bootstrap_document(capture, template)
+    assert planning["validation_requirements"][0]["working_directories"] == ["."]
     plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repo)
     assert plan.dispatch_allowed, plan.blockers
+    unit = plan.coalesced_validation_units[0]
+    assert unit.doi_plan is not None
+    assert unit.doi_plan.occurrences == (("10.1234/test", 1),)
+    assert Path(unit.allowed_artifacts[0].path) == Path(unit.doi_plan.request.report)
+    assert Path(unit.doi_plan.request.report).parent == store
     lifecycle = {"plan": _json_plan(plan), "source_state": list(runtime.source_snapshot(capture).source_state)}
     bindings = runtime.materialize_dispatches(
         {
