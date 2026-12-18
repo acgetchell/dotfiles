@@ -830,7 +830,7 @@ class _ReviewContributions:
     handoffs: _IdentifiedRecords
 
     @classmethod
-    def from_payload(
+    def from_payload(  # noqa: PLR0913 - publication and replay share one parser with distinct source and diagnostic inputs.
         cls,
         payload: dict[str, Any],
         expectation: ReviewEvidenceExpectation,
@@ -838,6 +838,7 @@ class _ReviewContributions:
         store: Path | None,
         repository_root: Path | None = None,
         retained: dict[str, Any] | None = None,
+        invalid_locations: list[int] | None = None,
     ) -> _ReviewContributions:
         """Bind each request to its review identity both on publication and on evidence reload."""
         node_id = expectation.node_id
@@ -864,7 +865,7 @@ class _ReviewContributions:
                     )
             requirements.append(requirement)
         if problems:
-            raise _ReviewCorrectionError(_review_payload_schema({"mode": expectation.mode}), [], problems)
+            raise _ReviewCorrectionError(_review_payload_schema({"mode": expectation.mode}), invalid_locations or [], problems)
         contributions = cls(
             _finding_records({**payload, "findings": combined_findings(payload, expectation.coverage_reuse)}, node_id),
             _validation_records({"validation_requirements": requirements}),
@@ -1564,7 +1565,7 @@ def _compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  
     )
     store = Path(dispatch["worker_payload_path"]).parent if dispatch.get("worker_payload_path") else None
     root = Path(_required_text(dispatch, "repository_root")) if any("doi_check" in item for item in _records(payload, "validation_requirements")) else None
-    contributions = _ReviewContributions.from_payload(payload, expectation, store=store, repository_root=root)
+    contributions = _ReviewContributions.from_payload(payload, expectation, store=store, repository_root=root, invalid_locations=invalid_locations)
     if status == "no-findings" and contributions.findings:
         msg = "no-findings payload cannot contain findings"
         raise ValueError(msg)
@@ -5190,8 +5191,9 @@ def _review_submission(contract_document: dict[str, Any], payload_bytes: bytes) 
         except (OSError, ValueError, KeyError, TypeError) as storage_error:
             error.add_note(f"Could not retain rejected stdin submission: {storage_error}")
         else:
-            if isinstance(error, SchemaValidationError) and attempt is not None:
-                raise _SubmissionSchemaError(error, attempt[0], retry_allowed=attempt[1]) from error
+            if isinstance(error, SchemaValidationError) and contract_document.get("mode") in {"audit", "independent-review"}:
+                count, allowed = attempt or (1, False)
+                raise _SubmissionSchemaError(error, count, retry_allowed=allowed) from error
         raise
 
 
@@ -5746,7 +5748,8 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     retained = _dispatch_evidence_paths(plan, {entry["node_id"]: entry for entry in dispatches})
     retained.update(map(str, pending_writes))
     if operation_output_path is not None:
-        retained.add(str(operation_output_path))
+        result = operation_output_path.absolute()
+        retained.update((str(result), str(result.with_suffix(".launch.json"))))
     ownership = plan_validation_outputs(validation_units, Path(repository_root), retained=retained)
     if conflicts := sorted({problem for errors in ownership.blockers.values() for problem in errors}):
         raise ValueError("; ".join(conflicts))
@@ -10429,7 +10432,8 @@ def _reconcile_validation_locked(document: dict[str, Any], args: argparse.Namesp
     _require_running_review(document, args.journal)
     plan = _graph_plan(document["plan"])
     source_state = _state(document, "source_state")
-    capture = read_json_object(args.current_capture)
+    capture_bytes = _read_regular_file_no_follow(args.current_capture)
+    capture = parse_json_object(capture_bytes)
     if _capture_fingerprints(capture) != _current_metadata_state(document):
         msg = "validation reconciliation current capture differs from plan-bound source state"
         raise ValueError(msg)
@@ -10464,7 +10468,9 @@ def _reconcile_validation_locked(document: dict[str, Any], args: argparse.Namesp
         require_staged_doi_inputs((unit.doi_plan for unit in expanded.coalesced_validation_units if unit.doi_plan is not None), source_snapshot(capture))
     if replace(expanded, retained_review_paths=plan.retained_review_paths) == plan:
         return {"schema_version": 1, "status": "resolved", **reconciliation}
-    return _publish_validation_continuation(document, args, plan, expanded, entries, sources, records, head, status="expanded", journal_events=events)
+    return _publish_validation_continuation(
+        document, args, plan, expanded, entries, sources, records, head, capture_bytes=capture_bytes, status="expanded", journal_events=events
+    )
 
 
 def _migrate_validation_journal(
@@ -10554,6 +10560,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
     records: Sequence[EvidenceRecord],
     head: str | None,
     *,
+    capture_bytes: bytes,
     status: str,
     journal_events: tuple[dict[str, Any], ...],
     replaced_node_id: str | None = None,
@@ -10612,7 +10619,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
         paths["dispatches_path"]: (json.dumps(dispatches, indent=2, sort_keys=True) + "\n").encode(),
         paths["lifecycle_input_path"]: (json.dumps(lifecycle, indent=2, sort_keys=True) + "\n").encode(),
         paths["journal_path"]: "".join(canonical_json(event) + "\n" for event in migrated).encode(),
-        paths["current_capture_path"]: _read_regular_file_no_follow(args.current_capture),
+        paths["current_capture_path"]: capture_bytes,
         continuation_path: (json.dumps(continuation, indent=2, sort_keys=True) + "\n").encode(),
     }
 
@@ -10620,9 +10627,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
         if replay and path == paths["journal_path"]:
             _verify_replayed_journal(path, content, expanded, source_state)
             continue
-        check = (
-            (lambda: reservation.verify(outputs[paths["current_capture_path"]], document)) if reservation and path == continuation_path and not replay else None
-        )
+        check = (lambda: reservation.verify(capture_bytes, document)) if reservation and path == continuation_path and not replay else None
         _write_bytes_atomically_once(path, content, mode=0o600 if path == paths["journal_path"] else 0o444, before_link=check)
     return {
         "schema_version": 1,
@@ -10654,7 +10659,7 @@ def _validate_continuation_exclusions(exclusions: tuple[dict[str, str], ...], in
             raise ValueError(msg)
 
 
-def _partial_audit_context(document: dict[str, Any], args: argparse.Namespace, entry: dict[str, Any]) -> dict[str, Any]:
+def _partial_audit_context(document: dict[str, Any], capture: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
     """Bind partial-audit exclusions and inherited inputs to the original compiled audit evidence."""
     source = {key: entry[key] for key in ("artifact_path", "metadata_path")}
     bound_source = _load_evidence_source(source, require_normalized=True)
@@ -10664,7 +10669,7 @@ def _partial_audit_context(document: dict[str, Any], args: argparse.Namespace, e
         raise ValueError(msg)
     expectation, evidence = bound_source.expectation, bound_source.evidence
     inputs = bound_source.expectation.audit_input_identity
-    snapshot = source_snapshot(read_json_object(args.current_capture))
+    snapshot = source_snapshot(capture)
     snapshot.verify()
     if snapshot.source_state != expectation.source_state or snapshot.repository_root != entry["dispatch"]["repository_root"]:
         msg = "partial audit requires unchanged original source and repository"
@@ -10764,7 +10769,9 @@ def _replacement_plan(plan: GraphPlan, record: dict[str, Any], *, partial: bool 
 def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.Namespace, plan: GraphPlan, *, partial: bool = False) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915 - one serialized replacement transaction.
     """Publish the replacement plan and continuation under the caller's lock after checking current source state."""
     source_state = _state(document, "source_state")
-    if _capture_source_state(args.current_capture) != _current_metadata_state(document):
+    capture_bytes = _read_regular_file_no_follow(args.current_capture)
+    capture = parse_json_object(capture_bytes)
+    if _capture_fingerprints(capture) != _current_metadata_state(document):
         msg = "audit replacement requires unchanged source state"
         raise ValueError(msg)
     node_id = _required_text(document, "node_id")
@@ -10825,7 +10832,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
         "previous_journal_head": head,
         "originating_evidence_id" if partial else "invalidated_evidence_id": accepted[-1]["evidence"]["evidence_id"],
     }
-    context = _partial_audit_context(document, args, entries[node_id]) if partial else None
+    context = _partial_audit_context(document, capture, entries[node_id]) if partial else None
     # Classification is part of the transition identity, including every reason.
     identity_input = {**record, "partial_audit": context["partial_audit"]} if context is not None else record
     identity = digest_json(identity_input)[7:23]
@@ -10872,6 +10879,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
         sources,
         records,
         head,
+        capture_bytes=capture_bytes,
         status="audit-continued" if partial else "audit-replaced",
         journal_events=events,
         replaced_node_id=node_id,
@@ -11369,7 +11377,8 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
         if node is not None:
             original = previous["previous_evidence_id"] if previous is not None and previous["checks_started"] else _expected_evidence_id(node, plan)
             marker = _probe_reservation(plan, node_id, source_state, original)
-    if _capture_source_state(args.current_capture) != _current_metadata_state(document):
+    capture_bytes = _read_regular_file_no_follow(args.current_capture)
+    if _capture_fingerprints(parse_json_object(capture_bytes)) != _current_metadata_state(document):
         msg = "validation recovery requires unchanged source state" + _reservation_hint(marker)
         raise ValueError(msg)
     events, state, head = read_execution_journal(args.journal, plan=plan, source_state=source_state)
@@ -11443,7 +11452,7 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
             raise ValueError(msg)
         try:
             if probe_timeout:
-                _verify_probe_source(_read_regular_file_no_follow(args.current_capture), entries[node_id]["dispatch"]["repository_root"], document)
+                _verify_probe_source(capture_bytes, entries[node_id]["dispatch"]["repository_root"], document)
             execution_snapshots, reservation = _execution_failure_snapshots(document, entries[node_id], metadata, bound_source, marker)
         except (OSError, ValueError) as error:
             if not (hint := _reservation_hint(marker)):
@@ -11516,6 +11525,7 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
         retained_sources,
         retained_records,
         head,
+        capture_bytes=capture_bytes,
         status="recovered",
         journal_events=events,
         replaced_node_id=node_id,
@@ -13071,10 +13081,13 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
     name = f"{owner}.stdin-rejected.{digest_bytes(data).removeprefix('sha256:')}.json"
     with exclusive_regular_lock(target.with_name(f".{dispatch['node_id']}.stdin.lock")):
         attempts = stdin_rejections(dispatch)
-        if len(attempts) < 2 and not any(read_stdin_rejection(attempt, owner)[0]["payload_digest"] == receipt["payload_digest"] for attempt in attempts):
-            _write_bytes_atomically_once(target.with_name(name), data, mode=0o400)
-            return len(attempts) + 1, retry_allowed
-        return len(attempts), retry_allowed
+        if len(attempts) >= 2:
+            return len(attempts), False
+        first = read_stdin_rejection(attempts[0], owner)[0] if attempts else None
+        if first is not None and first["payload_digest"] == receipt["payload_digest"]:
+            return 1, first.get("retry_allowed") is True and retry_allowed
+        _write_bytes_atomically_once(target.with_name(name), data, mode=0o400)
+        return len(attempts) + 1, retry_allowed
 
 
 def _worker_payload_cli_output(receipt: dict[str, Any], *, full_output: bool) -> dict[str, Any]:

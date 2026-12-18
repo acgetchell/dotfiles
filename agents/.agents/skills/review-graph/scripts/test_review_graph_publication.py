@@ -1347,15 +1347,19 @@ def test_coverage_keeps_recipe_diagnostics_when_another_field_is_malformed(dispa
     assert not Path(entry["worker_payload_path"]).exists()
 
 
-def test_missing_doi_working_directory_is_rejected_before_publication(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_location", [False, True])
+def test_missing_doi_working_directory_is_rejected_before_publication(tmp_path: Path, *, bad_location: bool) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
+    if bad_location:
+        payload["findings"] = [{"location": "unread.py:2", "severity": "P2", "summary": "Issue", "evidence": "Fixture", "remediation": "Fix"}]
     request = payload["validation_requirements"][0]
     root = Path(request["working_directory"])
     request.update(working_directory=str(root / "missing"), doi_check={"markdown": str(root / "REFERENCES.md")})
     original = _submission(entry, payload, tmp_path / "first.json")
     with pytest.raises(runtime.SchemaValidationError, match="working directory") as failure:
         runtime.publish_worker_payload_bytes(contract, original)
-    (diagnostic,) = failure.value.diagnostics
+    *locations, diagnostic = failure.value.diagnostics
+    assert [item.path for item in locations] == (["$.findings[0].location"] if bad_location else [])
     assert diagnostic.path == "$.validation_requirements[0].doi_check"
     assert diagnostic.code == "doiCheck"
     assert getattr(failure.value, "retry_allowed", None) is False

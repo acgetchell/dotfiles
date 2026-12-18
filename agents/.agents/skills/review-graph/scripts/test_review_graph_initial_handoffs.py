@@ -1033,6 +1033,7 @@ def test_log_destination_is_bound_before_timing_preparation(tmp_path: Path, *, a
         "write-review." + "a" * 64 + ".json",
         "audit-001.worker-payload." + "a" * 64 + ".sealed.json",
         "synthesis-publication-plan.json",
+        "../result.launch.json",
     ],
 )
 def test_materialization_reserves_future_evidence_before_granting_outputs(tmp_path: Path, destination: str) -> None:
@@ -1042,9 +1043,9 @@ def test_materialization_reserves_future_evidence_before_granting_outputs(tmp_pa
         requires_isolation=True,
         isolation_root=str(tmp_path),
         working_directories=[str(tmp_path)],
-        allowed_artifacts=[{"path": str(store / destination), "kind": "log", "repository_status": "outside-repository"}],
+        allowed_artifacts=[{"path": str((store / destination).resolve()), "kind": "log", "repository_status": "outside-repository"}],
     )
     plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
     with pytest.raises(ValueError, match="overwrite retained review evidence"):
-        runtime.materialize_dispatches(_worker_input_document(store, plan))
+        runtime.materialize_dispatches(_worker_input_document(store, plan), operation_output_path=tmp_path / "result.json")
     assert not store.exists()

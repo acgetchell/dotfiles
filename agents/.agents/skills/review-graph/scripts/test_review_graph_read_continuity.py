@@ -269,9 +269,12 @@ def test_each_publication_input_requires_identical_bytes(tmp_path: Path, operati
     contract = json.loads(Path(audit["worker_payload_contract_path"]).read_bytes())
     path = tmp_path / name
     rows = [{"operation": operation, "path": str(path)}]
+    final = tmp_path / "final.json"
     if followed_by_publish:
-        rows.append({"operation": "publish", "path": str(path)})
+        rows.append({"operation": "publish", "path": str(final)})
     content = json.dumps({**_compact_audit_payload(audit), "publication_inputs": rows}).encode()
+    if followed_by_publish:
+        final.write_bytes(content)
     path.write_bytes(content + b"\n")
     with pytest.raises(ValueError, match="submitted worker payload bytes"):
         runtime.review_worker_payload_write(contract, content)
@@ -500,12 +503,31 @@ def test_redirected_cli_only_promises_recovery_for_verified_inputs(
         (rejection,) = runtime.stdin_rejections(entry["dispatch"])
         assert not json.loads(rejection.read_bytes())["retry_allowed"]
         assert "submitted worker payload bytes" in diagnostic["notes"][0]
+        source.write_bytes(content)
+        first.write_bytes(content)
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(content), encoding="utf-8"))
+        assert runtime.main(["publish-worker-payload", "--input", entry["worker_payload_contract_path"]]) == 2
+        assert not json.loads(capsys.readouterr().err)["retry_allowed"]
+        assert list(runtime.stdin_rejections(entry["dispatch"])) == [rejection]
         return
     assert len(runtime.stdin_rejections(entry["dispatch"])) == 1
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     payload.setdefault("publication_inputs", []).append({"operation": "publish", "path": str(second)})
     second.write_bytes(json.dumps(payload).encode())
     assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
+
+
+def test_unbound_submission_cannot_offer_a_correction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _lifecycle, entries = _worker_input_fixture(tmp_path)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    content = json.dumps({**_compact_audit_payload(entry), "unknown_field": True}).encode()
+    Path(entry["worker_input_path"]).unlink()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(content), encoding="utf-8"))
+    assert runtime.main(["publish-worker-payload", "--input", entry["worker_payload_contract_path"]]) == 2
+    diagnostic = json.loads(capsys.readouterr().err)
+    assert not diagnostic["retry_allowed"]
+    assert any("unknown_field" in item["path"] for item in diagnostic["diagnostics"])
+    assert not runtime.stdin_rejections(entry["dispatch"])
 
 
 def test_redirected_cli_reports_distinct_retained_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

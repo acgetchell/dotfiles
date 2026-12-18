@@ -2154,7 +2154,8 @@ def test_report_requires_the_canonical_capture_used_by_the_row(tmp_path: Path, s
     text = SOFTWARE_LINKS[0]
     rows = MODULE.validate_entries(MODULE.extract_entries(text), 1, lambda *_: software_metadata(), citation=software_citation)
     other = SoftwareCitation.from_bytes(tmp_path / "other.cff", software_citation.content + b"\n")
-    for missing_or_wrong in (None, other):
+    changed = SoftwareCitation.from_bytes(Path(software_citation.path), software_citation.content + b"\n")
+    for missing_or_wrong in (None, other, changed):
         with pytest.raises(ValueError, match=r"CITATION\.cff"):
             MODULE.json_report(source, text.encode(), missing_or_wrong, rows)
     report = MODULE.json_report(source, text.encode(), software_citation, rows)

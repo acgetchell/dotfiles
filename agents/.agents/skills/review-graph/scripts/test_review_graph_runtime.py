@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -3815,6 +3816,24 @@ def test_validation_requirement_bindings_can_share_one_exact_existing_execution(
     with pytest.raises(ValueError, match="cannot replace an existing origin binding"):
         _expanded_validation_plan(changed, one_plan, records, SKILL_ROOT.parents[2], authorization="review-only")
     assert expanded.validation_requirement_bindings
+
+
+def test_expansion_publishes_the_verified_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _plan, _sources, lifecycle, dispatch_path, capture_path, journal = _late_validation_fixture(tmp_path)
+    request = {**lifecycle, "artifact_store": str(tmp_path / "revision"), "validation_requirements": [_late_validation_plan()]}
+    original = capture_path.read_bytes()
+    expand = runtime._expanded_validation_plan
+
+    def change_after_check(*args: Any, **kwargs: Any) -> GraphPlan:
+        expanded = expand(*args, **kwargs)
+        capture_path.unlink()
+        capture_path.write_bytes(b"{}")
+        return expanded
+
+    monkeypatch.setattr(runtime, "_expanded_validation_plan", change_after_check)
+    args = Namespace(journal=journal, dispatches=dispatch_path, current_capture=capture_path)
+    result = runtime.reconcile_validation_requirements(request, args)
+    assert Path(result["current_capture_path"]).read_bytes() == original
 
 
 @pytest.mark.parametrize("exclude", [False, True])
