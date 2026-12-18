@@ -43,10 +43,9 @@ def _attempt_paths(manifest: Path, node: str, index: int) -> tuple[Path, Path]:
     return manifest.with_name(f"{node}.timing-{index}.launch.json"), manifest.with_name(f"{node}.timing-{index}.receipt.jsonl")
 
 
-def timing_evidence_paths(store: Path, node: str, attempts: int) -> set[Path]:
-    """Reserve the manifest, operator approval, policy, launches and receipts before dispatch."""
-    manifest = store / f"{node}.timing.json"
-    paths = {manifest, manifest.with_suffix(".approval.json"), store / f"{node}.shell-policy.json"}
+def timing_evidence_paths(manifest: Path, node: str, attempts: int) -> set[Path]:
+    """Enumerate every file produced by timing preparation or execution."""
+    paths = {manifest, manifest.with_suffix(".approval.json")}
     for index in range(attempts):
         paths.update(_attempt_paths(manifest, node, index))
     return paths

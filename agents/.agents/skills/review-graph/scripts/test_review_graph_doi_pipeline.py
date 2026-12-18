@@ -599,16 +599,20 @@ def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch:
     _publish_doi_outcome(entry, outcome, report, finished)
     if outcome == "staged-source":
         runtime.append_journal_event(args.journal, lifecycle, runtime.JournalEventRequest(node, "in-flight"))
-        result = runtime.resume_after_external_metadata(
-            {
-                **lifecycle,
-                "journal_path": str(args.journal),
-                "dispatches_path": str(args.dispatches),
-                "previous_capture": json.loads(Path(before["capture_path"]).read_bytes()),
-                "new_capture": json.loads(Path(after["capture_path"]).read_bytes()),
-                "artifact_store": str(tmp_path / "continued"),
-            }
-        )
+        request = {
+            **lifecycle,
+            "journal_path": str(args.journal),
+            "dispatches_path": str(args.dispatches),
+            "previous_capture": json.loads(Path(before["capture_path"]).read_bytes()),
+            "new_capture": json.loads(Path(after["capture_path"]).read_bytes()),
+            "artifact_store": str(tmp_path / "continued"),
+        }
+        resume = Namespace(operation="resume-after-external-metadata", output=report)
+        with pytest.raises(ValueError, match="retained review evidence"):
+            runtime._json_operation_output(request, resume)
+        assert not (tmp_path / "continued").exists()
+        resume.output = tmp_path / "resumed.json"
+        result = runtime._json_operation_output(request, resume)
         assert node in result["preserved_node_ids"]
         _assert_doi_staging(lifecycle, runtime._recovered_validation_entry(entry), report, outcome)
         return
@@ -664,6 +668,11 @@ def _assert_doi_recovery(lifecycle: dict[str, Any], entry: dict[str, Any], args:
     if occupied:
         _assert_occupied_report_blocks_recovery(request, args, report)
     else:
+        args.output = report
+        with pytest.raises(ValueError, match="retained review evidence"):
+            runtime.recover_validation_execution(request, args)
+        assert not (tmp_path / "retry").exists()
+        args.output = tmp_path / "recovered.json"
         recovered = runtime.recover_validation_execution(request, args)
         assert Path(recovered["dispatches_path"]).is_file()
         assert next((tmp_path / "retry").glob("execution-history-*/failure.jsonl")).read_bytes() == receipt

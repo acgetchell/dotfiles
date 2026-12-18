@@ -272,7 +272,7 @@ def require_fresh_doi_report(path: Path) -> None:
     raise ValueError(msg)
 
 
-def execute_doi(plan: DoiPlan, *, fetcher: Callable[[Doi, float], dict[str, Any]] = fetch_csl_json) -> DoiEvidence:
+def execute_doi(plan: DoiPlan, *, fetcher: Callable[[Doi, float], object] = fetch_csl_json) -> DoiEvidence:
     """Verify the snapshot before contacting a resolver. Never replace an existing artifact."""
     parsed = ParsedBibliography.read(plan.request.inputs)
     plan.verify_snapshot(parsed)

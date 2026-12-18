@@ -275,20 +275,22 @@ def test_staged_repair_can_fallback_and_finish(tmp_path: Path) -> None:
     assert all(path.read_bytes() == content for path, content in history.items())
 
 
-def test_staged_repair_protects_the_next_capture_from_validator_writes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("destination", ["repair-epoch-001/external-metadata/capture.json", "result.json"])
+def test_staged_repair_protects_publications_from_validator_writes(tmp_path: Path, destination: str) -> None:
     _, _, request, _, history = _staged_repair(tmp_path)
     store = Path(request["artifact_store"])
     store.mkdir()
-    capture = store / "repair-epoch-001/external-metadata/capture.json"
+    output = store / destination
     request["planning_template"]["validation_requirements"][0].update(
         working_directories=[str(store)],
         isolation_root=str(store),
         requires_isolation=True,
-        allowed_artifacts=[{"path": str(capture), "kind": "log", "repository_status": "outside-repository"}],
+        allowed_artifacts=[{"path": str(output), "kind": "log", "repository_status": "outside-repository"}],
     )
-    with pytest.raises(ValueError, match=r"capture\.json would overwrite retained review evidence"):
-        runtime.advance_after_mutation(request)
-    assert not capture.exists()
+    with pytest.raises(ValueError, match="would overwrite retained review evidence") as blocked:
+        runtime.advance_after_mutation(request, operation_output_path=store / "result.json")
+    assert str(output) in str(blocked.value)
+    assert not output.exists()
     assert not list(store.iterdir())
     assert all(path.read_bytes() == content for path, content in history.items())
 

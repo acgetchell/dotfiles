@@ -225,8 +225,11 @@ class CslMetadata:
         return self.reported_doi is not None and _doi_conflict(self.reported_doi, expected)
 
     @classmethod
-    def parse(cls, raw: dict[str, Any]) -> CslMetadata:
+    def parse(cls, raw: object) -> CslMetadata:
         """Parse CSL JSON from DOI content negotiation."""
+        if not isinstance(raw, dict):
+            msg = "DOI metadata response was not a JSON object"
+            raise TypeError(msg)
         title = plain_text(raw.get("title"))
         if not title:
             msg = "DOI metadata did not contain a title"
@@ -410,8 +413,8 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
     return entries
 
 
-def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:
-    """Fetch a CSL JSON object from doi.org using a socket timeout in seconds."""
+def fetch_csl_json(doi: Doi, timeout: float) -> object:
+    """Decode the resolver response for CslMetadata.parse using a socket timeout in seconds."""
     _positive_timeout(timeout)
     request = urllib.request.Request(
         f"https://doi.org/{quote(doi.name, safe='/', errors='surrogateescape')}",
@@ -420,11 +423,7 @@ def fetch_csl_json(doi: Doi, timeout: float) -> dict[str, Any]:
     context = ssl.create_default_context()
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:  # noqa: S310
         payload = response.read().decode("utf-8")
-    parsed = json.loads(payload, object_pairs_hook=_unique_csl_fields, parse_constant=_reject_csl_constant)
-    if not isinstance(parsed, dict):
-        msg = f"DOI metadata response was not a JSON object for {doi.value}"
-        raise TypeError(msg)
-    return parsed
+    return json.loads(payload, object_pairs_hook=_unique_csl_fields, parse_constant=_reject_csl_constant)
 
 
 def _reject_csl_constant(token: str) -> Never:
@@ -577,7 +576,7 @@ def author_score(author_names: Iterable[str], entry: str, title: str) -> float |
 
 
 def validate_entry(
-    entry: DoiEntry, timeout: float, fetcher: Callable[[Doi, float], dict[str, Any]] = fetch_csl_json, *, citation: SoftwareCitation | None = None
+    entry: DoiEntry, timeout: float, fetcher: Callable[[Doi, float], object] = fetch_csl_json, *, citation: SoftwareCitation | None = None
 ) -> DoiResult:
     """Audit one entry. Invalid timeouts raise ValueError before fetching."""
     return validate_entries((entry,), timeout, fetcher, citation=citation)[0]
@@ -695,7 +694,7 @@ def _retained_observation(row: dict[str, Any]) -> CslMetadata | str:
         or not all(isinstance(name, str) for name in given)
         or not isinstance(display, bool)
         or not isinstance(row.get("has_edition", False), bool)
-        or (display and any(given))
+        or (display and (not row["authors_complete"] or any(given)))
         or not isinstance(title, str)
         or not title.strip()
         or (container is not None and not isinstance(container, str))
@@ -864,7 +863,7 @@ def _reconcile_software(result: ResolvedDoi, citation: SoftwareCitation) -> Reso
 
 
 def validate_entries(
-    entries: Iterable[DoiEntry], timeout: float, fetcher: Callable[[Doi, float], dict[str, Any]] = fetch_csl_json, *, citation: SoftwareCitation | None = None
+    entries: Iterable[DoiEntry], timeout: float, fetcher: Callable[[Doi, float], object] = fetch_csl_json, *, citation: SoftwareCitation | None = None
 ) -> list[DoiResult]:
     """Return one audit result per entry in input order.
 

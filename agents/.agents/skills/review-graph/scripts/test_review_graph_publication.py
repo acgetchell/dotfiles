@@ -1030,6 +1030,22 @@ def test_validation_artifact_references_agree_before_and_after_publication(tmp_p
         }
 
 
+def test_blocked_before_timing_preserves_observations_without_proving_failed_launch(tmp_path: Path) -> None:
+    _entry, dispatch = _validation_fixture(tmp_path)
+    payload = {"schema_version": 4, "status": "blocked", "executions": [], "limitations": ["Executor unavailable before timing preparation"]}
+    document = {"dispatch": dispatch, "payload": payload}
+    digests = {side: digest_bytes(json.dumps(dispatch[f"workspace_{side}"]).encode()) for side in ("before", "after")}
+    _, metadata = runtime.compile_validation(document, workspace_digests=digests)
+    assert metadata["evidence"]["status"] == "blocked"
+    assert metadata["workspace_audit"]["observation_digests"] == digests
+    assert "blocked_timing" not in metadata["workspace_audit"]
+    manifest = Path(dispatch["timing_prerequisite"]["manifest_path"])
+    orphan = manifest.with_name(f"{dispatch['node_id']}.timing-0.receipt.jsonl")
+    orphan.write_text('{"event":"attempt-started"}\n')
+    with pytest.raises(ValueError, match="timing manifest and receipt"):
+        runtime.compile_validation(document, workspace_digests=digests)
+
+
 @pytest.mark.parametrize("omitted", ["executions", "artifact_paths"])
 def test_validation_publication_and_compilation_require_explicit_arrays(tmp_path: Path, omitted: str) -> None:
     entry, dispatch = _validation_fixture(tmp_path)

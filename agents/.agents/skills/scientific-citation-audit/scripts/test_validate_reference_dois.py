@@ -1377,6 +1377,16 @@ def test_replay_rejects_missing_resolver_fields(field: str) -> None:
         MODULE.verify_report_result(entry, row, None)
 
 
+def test_replay_rejects_display_names_on_incomplete_contributors() -> None:
+    entry = MODULE.extract_entries("https://doi.org/10.1234/one")[0]
+    result = MODULE.validate_entry(entry, 1, lambda *_: {"title": "Example", "author": [{"literal": "Lee"}, {}]})
+    row = result.to_json_object()
+    assert not row["authors_complete"]
+    assert MODULE.verify_report_result(entry, row, None) == result
+    with pytest.raises(ValueError, match="incomplete resolver metadata"):
+        MODULE.verify_report_result(entry, {**row, "resolved_display_names": True}, None)
+
+
 def test_marginal_title_score_has_one_live_and_replay_policy() -> None:
     entry = MODULE.extract_entries('Lee. "Robust analysis". (1997). DOI: 10.1234/test')[0]
     raw = metadata("Robust predicates", family="Lee")
@@ -1403,17 +1413,20 @@ def test_report_occurrences_own_their_source_metadata(tmp_path: Path) -> None:
     assert second["source"]["path"] == str(tmp_path.resolve() / "refs.md")
 
 
-def test_truncated_response_fails_one_occurrence_and_allows_a_retry() -> None:
+@pytest.mark.parametrize("failure", ["IncompleteRead", "TypeError"])
+def test_invalid_response_fails_one_occurrence_and_allows_a_retry(failure: str) -> None:
     entries = [
         MODULE.DoiEntry(MODULE.Doi.parse(doi), line, "Shewchuk. (1997). Robust predicates.")
         for line, doi in enumerate(("10.1234/one", "10.1234/two", "10.1234/one"), start=1)
     ]
     requests: list[str] = []
 
-    def fetcher(doi: Any, _timeout: float) -> dict[str, object]:
-        """Simulate a truncated first transfer and resolve the repeated DOI on its next request."""
+    def fetcher(doi: Any, _timeout: float) -> object:
+        """Resolve the repeated DOI on the next request after a failed transfer or malformed response."""
         requests.append(doi.value)
         if len(requests) == 1:
+            if failure == "TypeError":
+                return []
             partial_body = b"{"
             raise IncompleteRead(partial_body, 5)
         return metadata("Robust predicates")
@@ -1421,7 +1434,7 @@ def test_truncated_response_fails_one_occurrence_and_allows_a_retry() -> None:
     rows = MODULE.validate_entries(entries, 1.0, fetcher)
     assert requests == [entry.doi.value for entry in entries]
     assert [(row.line, row.status) for row in rows] == [(1, MODULE.AuditStatus.FAIL), (2, MODULE.AuditStatus.OK), (3, MODULE.AuditStatus.OK)]
-    assert "IncompleteRead" in rows[0].message
+    assert failure in rows[0].message
 
 
 @pytest.mark.parametrize("heading", ["# Project\n\n", "# Project\n", "### Project\n", "   ###### Project\n", "#\tProject\n", "#\n"])

@@ -3115,13 +3115,17 @@ def _audit_ordinary_execution(dispatch: dict[str, Any], payload: dict[str, Any],
     blocked = payload["status"] == "blocked"
     if workspace_digests is not None:
         audit["observation_digests"] = workspace_digests
-    doi = dispatch["validation_unit"].get("doi_plan") is not None
-    if not doi and not dispatch["validation_unit"]["commands"]:
+    unit = dispatch["validation_unit"]
+    doi = unit.get("doi_plan") is not None
+    attempts = 1 if doi else len(unit["commands"])
+    if not attempts:
         return
-    prerequisite = dispatch.get("timing_prerequisite")
-    unstarted = blocked and all(row.get("exit_code") is None for row in payload["executions"])
-    if unstarted and workspace_digests is None and (not prerequisite or not Path(prerequisite["manifest_path"]).exists(follow_symlinks=False)):
-        return
+    if blocked and all(row.get("exit_code") is None for row in payload["executions"]):
+        if not (prerequisite := dispatch.get("timing_prerequisite")):
+            return
+        paths = timing_evidence_paths(Path(prerequisite["manifest_path"]), unit["node_id"], attempts)
+        if not any(path.exists(follow_symlinks=False) for path in paths):
+            return
     try:
         manifest, receipts, started = verify_timing_receipts(dispatch, payload["executions"], blocked=blocked)
     except (KeyError, OSError) as error:
@@ -5299,7 +5303,8 @@ def _dispatch_evidence_paths(plan: GraphPlan, entries: Mapping[str, dict[str, An
             retained.add(str(path.parent / "validation-log-history"))
             retained.add(str(_doi_approval_path(path)))
             if node in attempts:
-                retained.update(map(str, timing_evidence_paths(path.parent, node, attempts[node])))
+                retained.add(str(path.parent / f"{node}.shell-policy.json"))
+                retained.update(map(str, timing_evidence_paths(path.parent / f"{node}.timing.json", node, attempts[node])))
     return retained
 
 
@@ -6890,7 +6895,7 @@ def _metadata_barrier_history(
     return "".join(canonical_json(event) + "\n" for event in migrated).encode(), resets
 
 
-def resume_after_external_metadata(document: dict[str, Any]) -> dict[str, Any]:
+def resume_after_external_metadata(document: dict[str, Any], *, operation_output_path: Path | None = None) -> dict[str, Any]:
     """Publish a new continuation while preserving original audit and Git provenance."""
     if "git_context_authorization" in document and document.get("prelaunch_denials"):
         msg = "prelaunch denials apply only to staging recovery, not a Git-context change"
@@ -6903,10 +6908,10 @@ def resume_after_external_metadata(document: dict[str, Any]) -> dict[str, Any]:
             **({"git_context_authorization": document["git_context_authorization"]} if "git_context_authorization" in document else {}),
         }
     )
-    return _resume_metadata(document, transition)
+    return _resume_metadata(document, transition, operation_output_path=operation_output_path)
 
 
-def resume_after_external_source(document: dict[str, Any]) -> dict[str, Any]:
+def resume_after_external_source(document: dict[str, Any], *, operation_output_path: Path | None = None) -> dict[str, Any]:
     """Reconcile attributed external edits without granting or spending agent repairs."""
     require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "resume-after-external-source")
     _require_running_review(document)
@@ -6920,7 +6925,7 @@ def resume_after_external_source(document: dict[str, Any]) -> dict[str, Any]:
         }
     )
     verify_live_source(document["new_capture"])
-    return _resume_metadata(document, transition)
+    return _resume_metadata(document, transition, operation_output_path=operation_output_path)
 
 
 def verify_post_handoff(document: dict[str, Any], *, operation_output_path: Path | None = None) -> dict[str, Any]:
@@ -6946,6 +6951,7 @@ def verify_post_handoff(document: dict[str, Any], *, operation_output_path: Path
         if output.is_relative_to(repository) or output.is_relative_to(Path(parent.identity.path).parent) or output in {journal, lock}:
             msg = "verification operation-result must be outside the reviewed repository, run control store, and journal paths"
             raise ValueError(msg)
+        _continuation_entries(_graph_plan(document["plan"]), _state(document, "source_state"), Path(document["dispatches_path"]), output)
     if journal.is_relative_to(repository) or lock.resolve() != lock:
         msg = "post-handoff verification requires an external journal with a regular lock path"
         raise ValueError(msg)
@@ -7082,13 +7088,13 @@ def _publish_post_handoff(  # noqa: PLR0913 - keep the verified authority and it
         raise
 
 
-def resume_after_authorized_commit(document: dict[str, Any]) -> dict[str, Any]:
+def resume_after_authorized_commit(document: dict[str, Any], *, operation_output_path: Path | None = None) -> dict[str, Any]:
     """Observe an explicitly authorized commit; this operation never mutates Git."""
     _require_running_review(document)
     require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "resume-after-authorized-commit")
     verify_live_commit(document["previous_capture"], document["new_capture"])
     transition = CommitHandoffTransition(source_snapshot(document["previous_capture"]), source_snapshot(document["new_capture"]), {})
-    return _resume_metadata(document, transition)
+    return _resume_metadata(document, transition, operation_output_path=operation_output_path)
 
 
 def _prepare_commit_handoff(  # noqa: PLR0913 - the continuation binds the complete accepted execution context.
@@ -8030,7 +8036,9 @@ def _require_repeatable_doi_plans(plan: GraphPlan, preserved: Mapping[str, objec
                 raise ValueError(msg) from error
 
 
-def _resume_metadata(document: dict[str, Any], transition: MetadataTransition, *, verification_policy: ReviewLifecycle | None = None) -> dict[str, Any]:
+def _resume_metadata(
+    document: dict[str, Any], transition: MetadataTransition, *, verification_policy: ReviewLifecycle | None = None, operation_output_path: Path | None = None
+) -> dict[str, Any]:
     """Share publication machinery while retaining distinct transition contracts."""
     root = _metadata_proof_store(document, transition)
     if transition.before.source_state != _current_metadata_state(document):
@@ -8038,7 +8046,7 @@ def _resume_metadata(document: dict[str, Any], transition: MetadataTransition, *
         raise ValueError(msg)
     plan = _graph_plan(document["plan"])
     state = _state(document, "source_state")
-    entries = _dispatches_by_node(read_json_object(Path(document["dispatches_path"])), plan=plan, source_state=state)
+    entries = _continuation_entries(plan, state, Path(document["dispatches_path"]), operation_output_path)
     events, lifecycle, head = _journal_snapshot(
         Path(document["journal_path"]),
         plan,
@@ -8298,8 +8306,16 @@ def _updated_review_control_policy(document: dict[str, Any], policy: ReviewLifec
     return replace(policy, stop_reason=reason)
 
 
-def _reserve_control_paths(plan: GraphPlan, entries: Mapping[str, dict[str, Any]], paths: Iterable[Path]) -> None:
-    """A control transition keeps both planned DOI reports and the original shell grants."""
+def _continuation_entries(plan: GraphPlan, source_state: tuple[str, str, str], dispatches: Path, output: Path | None) -> dict[str, dict[str, Any]]:
+    """Reserve a CLI result against the original grants before a continuation or replay."""
+    entries = _dispatches_by_node(read_json_object(dispatches), plan=plan, source_state=source_state)
+    if output is not None:
+        _reserve_publication_paths(plan, entries, (output,))
+    return entries
+
+
+def _reserve_publication_paths(plan: GraphPlan, entries: Mapping[str, dict[str, Any]], paths: Iterable[Path]) -> None:
+    """Keep both planned DOI reports and the original shell grants available."""
     protected = ReviewInputs(paths)
     for unit in plan.coalesced_validation_units:
         if unit.doi_plan is not None:
@@ -8319,7 +8335,7 @@ def review_control(document: dict[str, Any], args: argparse.Namespace, *, operat
             msg = "review control operation-result must be outside the reviewed repository"
             raise ValueError(msg)
         operation_output_path = _review_control_output_destination(args, operation_output_path)
-        _reserve_control_paths(plan, entries, (operation_output_path,))
+        _reserve_publication_paths(plan, entries, (operation_output_path,))
     with run_control_lock(plan.review_lifecycle.run_control, journal=args.journal):
         return _review_control_locked(
             document, args, plan=plan, entries=entries, capture=capture, repository=repository, operation_output_path=operation_output_path
@@ -8626,7 +8642,7 @@ def _publish_review_control(  # noqa: PLR0913
             )
             + "\n"
         ).encode()
-    _reserve_control_paths(plan, entries, {*pending, *paths.reserved, _journal_stop_path(args.journal)})
+    _reserve_publication_paths(plan, entries, {*pending, *paths.reserved, _journal_stop_path(args.journal)})
     _publish_review_control_transaction(
         args,
         store,
@@ -8893,7 +8909,7 @@ def _retain_interleaved_repair(result: dict[str, Any], history: bytes) -> dict[s
     }
 
 
-def advance_after_mutation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915 - one ordered repair transaction.
+def advance_after_mutation(document: dict[str, Any], *, operation_output_path: Path | None = None) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
     """Close one repair epoch, recapture once, and emit a fresh final-state graph."""
     raw_plan = document.get("plan")
     previous_capture = document.get("previous_capture")
@@ -9015,6 +9031,8 @@ def advance_after_mutation(document: dict[str, Any]) -> dict[str, Any]:  # noqa:
         verify_live_source(new_capture)
     continuation = _ContinuationPaths.at(artifact_store)
     publications = {*continuation.reserved, artifact_store / "repair-transition.json"}
+    if operation_output_path is not None:
+        publications.add(operation_output_path)
     if metadata is not None:
         # The two stages publish in sequence. Reject a conflicting grant before either one writes.
         staged = artifact_store / "external-metadata"
@@ -10428,7 +10446,7 @@ def _reconcile_validation_locked(document: dict[str, Any], args: argparse.Namesp
         msg = "validation reconciliation current capture differs from plan-bound source state"
         raise ValueError(msg)
     events, state, head = read_execution_journal(args.journal, plan=plan, source_state=source_state)
-    entries = _dispatches_by_node(read_json_object(args.dispatches), plan=plan, source_state=source_state)
+    entries = _continuation_entries(plan, source_state, args.dispatches, getattr(args, "output", None))
     journal_evidence = _accepted_journal_sources(plan, source_state, events, entries, include_blocked=True)
     sources, records = journal_evidence.sources, journal_evidence.records
     if blockers := _metadata_evidence_blockers(document, records, scheduling_plan=plan):
@@ -10764,6 +10782,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     reason = _required_text(document, "reason")
     request_identity = digest_json(document)
     marker = _audit_replacement_marker(plan)
+    entries = _continuation_entries(plan, source_state, args.dispatches, getattr(args, "output", None))
     if marker.exists() or marker.is_symlink():
         prior = read_control_document(marker)
         if prior["request_identity"] != request_identity:
@@ -10776,7 +10795,6 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
         return parse_json_object(result_bytes)
     _require_running_review(document, args.journal)
     events, state, head = read_execution_journal(args.journal, plan=plan, source_state=source_state)
-    entries = _dispatches_by_node(read_json_object(args.dispatches), plan=plan, source_state=source_state)
     node = next((node for node in plan.actual_worker_nodes if node.node_id == node_id), None)
     statuses = {"accepted", "blocked"} if partial else {"invalidated"}
     if node is None or node.mode != "audit" or state.get(node_id) not in statuses:
@@ -11368,7 +11386,7 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
         msg = "validation recovery requires unchanged source state" + _reservation_hint(marker)
         raise ValueError(msg)
     events, state, head = read_execution_journal(args.journal, plan=plan, source_state=source_state)
-    entries = _dispatches_by_node(read_json_object(args.dispatches), plan=plan, source_state=source_state)
+    entries = _continuation_entries(plan, source_state, args.dispatches, getattr(args, "output", None))
     unit = next((item for item in plan.coalesced_validation_units if item.node_id == node_id), None)
     expected_status = "accepted" if checks_started else "blocked"
     if unit is None or state.get(node_id) != expected_status or not unit.execution_ids or unit.planning_blocker is not None:
@@ -12907,15 +12925,15 @@ def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -
     if args.operation == "routing-projection":
         return build_routing_projection_document(document, catalog_path=args.catalog, skill_roots=tuple(args.skill_root or (DEFAULT_SKILL_ROOT,)))
     if args.operation == "advance-after-mutation":
-        return advance_after_mutation(document)
+        return advance_after_mutation(document, operation_output_path=args.output)
     if args.operation == "resume-after-external-metadata":
-        return resume_after_external_metadata(document)
+        return resume_after_external_metadata(document, operation_output_path=args.output)
     if args.operation == "verify-post-handoff":
         return verify_post_handoff(document, operation_output_path=args.output)
     if args.operation == "resume-after-external-source":
-        return resume_after_external_source(document)
+        return resume_after_external_source(document, operation_output_path=args.output)
     if args.operation == "resume-after-authorized-commit":
-        return resume_after_authorized_commit(document)
+        return resume_after_authorized_commit(document, operation_output_path=args.output)
     if args.operation == "reconcile-handoffs":
         return reconcile_handoffs(document)
     if args.operation in {
