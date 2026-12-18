@@ -383,7 +383,7 @@ def test_sibling_output_cannot_replace_publication_evidence(tmp_path: Path, dest
     assert not Path(entry["worker_payload_path"]).exists()
 
 
-@pytest.mark.parametrize("defect", ["commands", "limitations", "git_dependencies", "repair"])
+@pytest.mark.parametrize("defect", ["commands", "limitations", "git_dependencies", "repair", "remove-placeholder", "reorder"])
 def test_schema_retry_preserves_valid_evidence_inside_malformed_collections(tmp_path: Path, defect: str) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     command = "uv build"
@@ -392,6 +392,8 @@ def test_schema_retry_preserves_valid_evidence_inside_malformed_collections(tmp_
     commands = payload["validation_requirements"][0]["commands"]
     if defect == "git_dependencies":
         payload["unexpected"] = True
+    elif defect in {"remove-placeholder", "reorder"}:
+        payload["limitations"] = [None, "Missing validation", "Windows checks not run"]
     else:
         commands.append(None)
         payload["limitations"].append(None)
@@ -402,11 +404,15 @@ def test_schema_retry_preserves_valid_evidence_inside_malformed_collections(tmp_
     payload.pop("unexpected", None)
     if defect == "git_dependencies":
         del payload["git_dependencies"]
+    elif defect in {"remove-placeholder", "reorder"}:
+        payload["limitations"].pop(0)
+        if defect == "reorder":
+            payload["limitations"].reverse()
     else:
         commands[:] = ["true" if defect == "commands" else command, "true"]
         payload["limitations"] = ["Other" if defect == "limitations" else "Missing validation", "Awaiting validation"]
     corrected = _submission(entry, payload, tmp_path / "second.json")
-    if defect == "repair":
+    if defect in {"repair", "remove-placeholder"}:
         assert runtime.publish_worker_payload_bytes(contract, corrected)["status"] == "published"
         assert Path(entry["worker_payload_path"]).read_bytes() == corrected
     else:
@@ -469,6 +475,7 @@ def test_doi_retry_cannot_rewrite_evidence(tmp_path: Path, change: str) -> None:
     payload["findings"][0]["location"] = f"{payload['files_inspected'][0]}:1"
     match change:
         case "input":
+            (Path(entry["dispatch"]["repository_root"]) / "other.cff").write_bytes(CFF_CONTENT)
             requirement["doi_check"]["citation_cff"] = "other.cff"
         case "sibling":
             commands[1] = "echo changed"
@@ -1030,8 +1037,12 @@ def test_validation_artifact_references_agree_before_and_after_publication(tmp_p
         }
 
 
-def test_blocked_before_timing_preserves_observations_without_proving_failed_launch(tmp_path: Path) -> None:
+@pytest.mark.parametrize("partial", [False, True])
+def test_blocked_before_timing_preserves_observations_without_proving_failed_launch(tmp_path: Path, *, partial: bool) -> None:
     _entry, dispatch = _validation_fixture(tmp_path)
+    manifest = Path(dispatch["timing_prerequisite"]["manifest_path"])
+    if partial:
+        manifest.with_name(f"{dispatch['node_id']}.timing-0.launch.json").write_text("{}")
     payload = {"schema_version": 4, "status": "blocked", "executions": [], "limitations": ["Executor unavailable before timing preparation"]}
     document = {"dispatch": dispatch, "payload": payload}
     digests = {side: digest_bytes(json.dumps(dispatch[f"workspace_{side}"]).encode()) for side in ("before", "after")}
@@ -1039,7 +1050,6 @@ def test_blocked_before_timing_preserves_observations_without_proving_failed_lau
     assert metadata["evidence"]["status"] == "blocked"
     assert metadata["workspace_audit"]["observation_digests"] == digests
     assert "blocked_timing" not in metadata["workspace_audit"]
-    manifest = Path(dispatch["timing_prerequisite"]["manifest_path"])
     orphan = manifest.with_name(f"{dispatch['node_id']}.timing-0.receipt.jsonl")
     orphan.write_text('{"event":"attempt-started"}\n')
     with pytest.raises(ValueError, match="timing manifest and receipt"):

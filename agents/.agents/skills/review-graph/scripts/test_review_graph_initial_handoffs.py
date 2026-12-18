@@ -1024,6 +1024,13 @@ def test_log_destination_is_bound_before_timing_preparation(tmp_path: Path, *, a
         allowed_artifacts=[{"path": str(log), "kind": "log", "repository_status": "outside-repository"}],
     )
     plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
+    if alias:
+        log.unlink()
+        log.symlink_to("different.log")
+        with pytest.raises(ValueError, match="bound log target"):
+            runtime.materialize_dispatches(_worker_input_document(tmp_path / "unbound", plan))
+        log.unlink()
+        log.symlink_to("ci.log")
     entries = runtime.materialize_dispatches(_worker_input_document(tmp_path / "proof", plan))
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "validation")
     dispatch = entry["dispatch"]

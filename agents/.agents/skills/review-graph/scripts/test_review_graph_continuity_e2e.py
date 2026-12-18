@@ -780,6 +780,11 @@ def test_frozen_validator_handoffs_release_source_review_without_metadata_ci_rep
             assert archive["original_digest_mode"] == "symlink-target-v1"
             assert Path(archive["path"]).read_bytes() == b"ci.log"
             original = Path(archive["original_path"])
+            target = next(item for item in result["validation_log_archives"] if item["original_path"] == str(original.resolve()))
+            assert target["original_digest_mode"] == "content-sha256-v1"
+            assert Path(target["path"]).read_bytes() == b"passed"
+            original.write_bytes(b"later execution")
+            assert Path(target["path"]).read_bytes() == b"passed"
             original.unlink()
             original.symlink_to("replacement.log")
             assert Path(archive["path"]).read_bytes() == b"ci.log"

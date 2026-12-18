@@ -461,6 +461,15 @@
         "cache_paths": {
           "$ref": "#/$defs/stringArray"
         },
+        "continuation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dispatches_path", "journal_path"],
+          "properties": {
+            "dispatches_path": {"type": "string", "minLength": 1},
+            "journal_path": {"type": "string", "minLength": 1}
+          }
+        },
         "execution_prerequisites": {
           "type": "array",
           "items": {

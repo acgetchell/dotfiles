@@ -592,11 +592,10 @@ def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch:
     code = _timer(monkeypatch).main(argv[argv.index("--input") :])
     assert code == (2 if permission_denied else int(outcome != "pass"))
     receipt = Path(launch["receipt_path"]).read_bytes()
-    finished = json.loads(receipt.splitlines()[1])
     if outcome == "staged-source":
         _run_test_git("git", "-C", dispatch["repository_root"], "add", "state.rs")
     after = _observe_public_job(entry, "after")
-    _publish_doi_outcome(entry, outcome, report, finished)
+    _publish_doi_outcome(entry, outcome, report, json.loads(receipt.splitlines()[1]))
     if outcome == "staged-source":
         runtime.append_journal_event(args.journal, lifecycle, runtime.JournalEventRequest(node, "in-flight"))
         request = {
@@ -636,7 +635,27 @@ def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch:
     if permission_denied:
         _assert_doi_recovery(lifecycle, entry, args, receipt, occupied=outcome == "occupied")
     else:
+        _assert_retained_preflight(lifecycle, args, entry)
         _assert_doi_staging(lifecycle, entry, report, outcome)
+
+
+def _assert_retained_preflight(lifecycle: dict[str, Any], args: Namespace, entry: dict[str, Any]) -> None:
+    """Only a journal-bound accepted execution can occupy a planned report during preflight."""
+    request = {
+        "plan": lifecycle["plan"],
+        "repository_root": entry["dispatch"]["repository_root"],
+        "cache_paths": [],
+        "command_policy": [],
+        "execution_prerequisites": [{"node_id": entry["node_id"], "executables": [sys.executable], "native_available": True, "reason": "fixture"}],
+    }
+    fresh = runtime.preflight_validation(request)
+    assert any("already exists" in issue for issue in fresh["units"][0]["configuration_errors"])
+    request["continuation"] = {"dispatches_path": str(args.dispatches), "journal_path": str(args.journal.with_suffix(".empty"))}
+    assert runtime.preflight_validation(request)["status"] == "blocked"
+    request["continuation"] = {"dispatches_path": str(args.dispatches), "journal_path": str(args.journal)}
+    retained = runtime.preflight_validation(request)
+    assert retained["status"] == "ready", retained
+    assert retained["units"][0]["configuration_errors"] == []
 
 
 def _assert_doi_recovery(lifecycle: dict[str, Any], entry: dict[str, Any], args: Namespace, receipt: bytes, *, occupied: bool) -> None:

@@ -256,6 +256,7 @@ from review_graph_timing import (
     timing_documents,
     timing_evidence_paths,
     timing_prerequisite,
+    timing_requires_verification,
     timing_shell,
     verify_doi_receipt,
     verify_saved_execution,
@@ -3120,13 +3121,11 @@ def _audit_ordinary_execution(dispatch: dict[str, Any], payload: dict[str, Any],
     attempts = 1 if doi else len(unit["commands"])
     if not attempts:
         return
-    if blocked and all(row.get("exit_code") is None for row in payload["executions"]):
-        if not (prerequisite := dispatch.get("timing_prerequisite")):
-            return
-        paths = timing_evidence_paths(Path(prerequisite["manifest_path"]), unit["node_id"], attempts)
-        if not any(path.exists(follow_symlinks=False) for path in paths):
-            return
     try:
+        if blocked and all(row.get("exit_code") is None for row in payload["executions"]):
+            prerequisite = dispatch.get("timing_prerequisite")
+            if not prerequisite or not timing_requires_verification(Path(prerequisite["manifest_path"]), unit["node_id"], attempts):
+                return
         manifest, receipts, started = verify_timing_receipts(dispatch, payload["executions"], blocked=blocked)
     except (KeyError, OSError) as error:
         msg = ("DOI " if doi else "") + "validation requires its timing manifest and receipt"
@@ -11014,6 +11013,30 @@ def _preflight_outputs(unit: ValidationUnit, repository_root: Path) -> tuple[lis
     return observations, blockers
 
 
+def _retained_doi_nodes(plan: GraphPlan, continuation: dict[str, str], repository: Path) -> set[str]:
+    """Exempt only the exact reports already accepted in this continuation's journal."""
+    dispatches = read_json_object(Path(continuation["dispatches_path"]))
+    state = _state(dispatches, "source_state")
+    entries = _dispatches_by_node(dispatches, plan=plan, source_state=state)
+    events, _, _ = read_execution_journal(Path(continuation["journal_path"]), plan=plan, source_state=state)
+    journal = _accepted_journal_sources(plan, state, events, entries)
+    retained: set[str] = set()
+    for record in journal.records:
+        if not isinstance(record, VerifiedValidationRecord) or (doi := record.expectation.validation_unit.doi_plan) is None:
+            continue
+        payload = record.record.payload
+        if not payload.executions or payload.executions[0].outcome.exit_code not in (0, 1):
+            continue
+        if any(
+            item.path == doi.request.report
+            and item.digest_mode == "content-sha256-v1"
+            and _live_artifact_identity(item, repository) == (item.digest, item.digest_mode)
+            for item in payload.artifacts
+        ):
+            retained.add(record.record.node_id)
+    return retained
+
+
 def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
     """Inspect launch prerequisites without running recipes or changing the plan."""
     require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "preflight-validation")
@@ -11057,6 +11080,8 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C
         for binding in plan.software_doi_rechecks
         if (doi := planned[binding.original.node_id].doi_plan) is not None and doi.request.report == binding.original_report
     }
+    if "continuation" in document:
+        originals.update(_retained_doi_nodes(plan, document["continuation"], repository_root))
     doi_errors = plan_validation_outputs(planned, repository_root, fresh=planned.keys() - originals, retained=plan.retained_review_paths)
     for unit in plan.coalesced_validation_units:
         blockers = [unit.planning_blocker] if unit.planning_blocker is not None else []

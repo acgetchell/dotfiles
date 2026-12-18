@@ -21,6 +21,8 @@ def declared_outputs(
 ) -> dict[Path, str]:
     """Anchor artifacts at the checkout and effects at the validator's workspace."""
     effects = tuple(effects)
+    artifacts = tuple(artifacts)
+    logs = {root / path for path, kind in artifacts if kind == "log"}
     grants = {output_path(root, path, effect=True, requires_isolation=requires_isolation, isolation_root=isolation_root): "existing" for path in effects}
     for path, kind in artifacts:
         target = output_path(root, path, effect=False, requires_isolation=requires_isolation, isolation_root=isolation_root)
@@ -28,10 +30,12 @@ def declared_outputs(
             msg = f"ambiguous isolated artifact and effect: {path}"
             raise ValueError(msg)
         if kind == "log":
-            # Historical logs can be directories or links within the declared
-            # isolation root. Freeze the actual destination in the launch.
+            # A linked log grants its captured target, never a new destination.
             resolved = target.resolve()
             if isolation_root is not None and resolved.is_relative_to(Path(isolation_root).resolve()):
+                if target.is_symlink() and resolved not in logs:
+                    msg = f"validator write paths lack a bound log target for {target}"
+                    raise ValueError(msg)
                 target = resolved
             shape = "log"
         else:

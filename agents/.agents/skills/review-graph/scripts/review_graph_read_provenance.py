@@ -272,6 +272,10 @@ def _preserves_items(root: dict[str, Any], field: dict[str, Any], original: Any,
     if field.get("uniqueItems"):
         entries = list({canonical_json(item): item for item in entries}.values())
     replacements = corrected if isinstance(corrected, list) else []
+    if field["items"].get("type") == "string" and len(replacements) < len(entries):
+        # Removing a placeholder can move later text, but cannot change its order or multiplicity.
+        remaining = iter(replacements)
+        return all(value in remaining for value in entries if isinstance(value, str) and value.strip())
     if len(replacements) < len(entries) and ("properties" in field["items"] or "oneOf" in field["items"]):
         return False  # A malformed finding or validation record retains its slot.
     return all(_preserves_field(root, field["items"], value, replacements[index] if index < len(replacements) else None) for index, value in enumerate(entries))

@@ -24,6 +24,9 @@ authorize dedicated directories. An untyped effect names an exact file
 unless it points to an existing directory. Declare a directory artifact for
 a new output tree. Isolated relative effects use the isolation root.
 Relative artifacts use the checkout. Use private trees without hard links.
+For a log symlink inside the isolation root, the planner records both the
+link and its destination. The archive retains the link text and the output
+bytes separately. Changing the link to an undeclared target requires replanning.
 Keep the declared paths and their parents under exclusive control from
 preparation through cleanup. The launcher assumes other processes cannot
 replace those paths between filesystem checks.

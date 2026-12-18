@@ -5773,6 +5773,22 @@ def _verified_artifact_status(  # noqa: C901, PLR0912, PLR0915
     return "repository-rule", provenance
 
 
+def _bind_log_targets(artifacts: list[ValidationArtifact], isolation_root: str | None) -> tuple[ValidationArtifact, ...]:
+    """Preserve an isolated log link and the bytes at its granted destination separately."""
+    if isolation_root is None:
+        return tuple(artifacts)
+    root = Path(isolation_root).resolve()
+    declared = {item.path for item in artifacts}
+    targets = {}
+    for item in artifacts:
+        if item.kind != "log" or item.repository_status != "outside-repository" or not Path(item.path).is_symlink():
+            continue
+        target = Path(item.path).resolve()
+        if target.is_relative_to(root) and str(target) not in declared:
+            targets[target] = ValidationArtifact(str(target), "log", item.repository_status, item.status_source)
+    return (*artifacts, *targets.values())
+
+
 def _allowed_artifacts_field(item: Mapping[str, Any], repository_root: Path | None, isolation_root: str | None) -> tuple[ValidationArtifact, ...]:
     """Parse artifact declarations, checking path ownership and paired digest and digest-mode fields."""
     value = item.get("allowed_artifacts", [])
@@ -5816,7 +5832,7 @@ def _allowed_artifacts_field(item: Mapping[str, Any], repository_root: Path | No
                 status_rule=status_rule,
             )
         )
-    return tuple(result)
+    return _bind_log_targets(result, isolation_root)
 
 
 def _boolean_field(item: Mapping[str, Any], name: str, *, default: bool, label: str | None = None) -> bool:

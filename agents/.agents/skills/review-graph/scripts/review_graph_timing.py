@@ -51,6 +51,18 @@ def timing_evidence_paths(manifest: Path, node: str, attempts: int) -> set[Path]
     return paths
 
 
+def timing_requires_verification(manifest: Path, node: str, attempts: int) -> bool:
+    """The manifest commits preparation. Any receipt requires verification even without it."""
+    receipts = (_attempt_paths(manifest, node, index)[1] for index in range(attempts))
+    for path in (manifest, *receipts):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
 def timing_documents(dispatch: dict[str, Any], policy: object) -> tuple[dict[Path, bytes], dict[str, Any]]:
     """Construct immutable launches without executing or splitting any command."""
     return _timing_documents(dispatch, policy, fresh=True)
