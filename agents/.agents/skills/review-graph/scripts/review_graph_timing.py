@@ -10,7 +10,7 @@ from typing import Any
 
 from review_graph_citations import DoiPlan
 from review_graph_files import open_regular_file
-from review_graph_integrity import canonical_json, digest_bytes, digest_json
+from review_graph_integrity import canonical_json, digest_bytes, digest_json, parse_sha256_digest
 from review_graph_results import parse_json_object
 from review_graph_schema import valid_elapsed_duration
 from review_graph_session import runtime_command
@@ -19,22 +19,17 @@ from review_graph_validation_outputs import command_write_paths
 
 def timing_prerequisite(contract_path: Path, node_id: str, *, doi: bool = False) -> dict[str, Any]:
     """Describe the operator's remaining shell-policy choice without choosing one."""
+    manifest = contract_path.parent / f"{node_id}.timing.json"
+    prepare = runtime_command(Path(__file__).with_name("review_graph_runtime.py"), "prepare-validation-timing", "--input", str(contract_path))
     if doi:
         return {
-            "manifest_path": str(contract_path.parent / f"{node_id}.timing.json"),
-            "prepare_command": runtime_command(Path(__file__).with_name("review_graph_runtime.py"), "prepare-validation-timing", "--input", str(contract_path)),
+            "manifest_path": str(manifest),
+            "prepare_command": prepare,
             "instruction": "Use the bound Python DOI plan. The receipt key is its operation ID. No shell policy is needed.",
         }
     return {
-        "manifest_path": str(contract_path.parent / f"{node_id}.timing.json"),
-        "prepare_command": runtime_command(
-            Path(__file__).with_name("review_graph_runtime.py"),
-            "prepare-validation-timing",
-            "--input",
-            str(contract_path),
-            "--shell-policy",
-            str(contract_path.parent / f"{node_id}.shell-policy.json"),
-        ),
+        "manifest_path": str(manifest),
+        "prepare_command": [*prepare, "--shell-policy", str(contract_path.parent / f"{node_id}.shell-policy.json")],
         "policy_shape": {"shell_argv": ["<absolute-execution-tool-shell>", "<exact-invocation-flags>"]},
         "instruction": (
             "Choose the execution tool's exact shell/argv policy, including login/profile flags. "
@@ -90,21 +85,19 @@ def _timing_documents(dispatch: dict[str, Any], policy: object, *, fresh: bool) 
         raise ValueError(msg)
     manifest_path = Path(dispatch["timing_prerequisite"]["manifest_path"])
     unit = dispatch["validation_unit"]
-    doi_plan = unit.get("doi_plan")
-    if doi_plan is not None:
+    if (doi_plan := unit.get("doi_plan")) is not None:
         if policy is not None or unit["commands"] or unit.get("canonical_recipe") is not None:
             msg = "DOI execution cannot include commands or a shell policy"
             raise ValueError(msg)
         plan = DoiPlan.from_document(doi_plan)
-        operations = [plan.operation_id]
-        shell = []
+        operations = [(plan.operation_id, {"doi_plan": plan.to_document()})]
     else:
-        operations = unit["commands"]
         shell = timing_shell(policy, fresh=fresh)
-    grants = command_write_paths(dispatch, fresh=fresh) if doi_plan is None else {}
+        grants = command_write_paths(dispatch, fresh=fresh)
+        operations = [(command, {"argv": [*shell, command], "write_paths": grants}) for command in unit["commands"]]
     writes: dict[Path, bytes] = {}
     launches = []
-    for command, directory in zip(operations, unit["working_directories"], strict=True):
+    for (command, spec), directory in zip(operations, unit["working_directories"], strict=True):
         if not Path(directory).is_absolute() or (fresh and not Path(directory).is_dir()):
             msg = "timing launch requires an existing absolute dispatched working directory"
             raise ValueError(msg)
@@ -113,11 +106,7 @@ def _timing_documents(dispatch: dict[str, Any], policy: object, *, fresh: bool) 
         if fresh and receipt_path.exists(follow_symlinks=False):
             msg = "timing receipt already exists; recover its result without rerunning validation"
             raise ValueError(msg)
-        launch = {
-            "schema_version": 1,
-            "working_directory": directory,
-            **({"doi_plan": doi_plan} if doi_plan is not None else {"argv": [*shell, command], "write_paths": grants}),
-        }
+        launch = {"schema_version": 1, "working_directory": directory, **spec}
         content = (canonical_json(launch) + "\n").encode()
         writes[launch_path] = content
         launch_digest = digest_bytes(content)
@@ -174,6 +163,17 @@ def _seconds(value: object) -> Decimal:
         raise ValueError(msg) from error
 
 
+def _doi_report_digest(finished: dict[str, Any]) -> str | None:
+    """Only a completed lookup or discrepancy can carry a published report."""
+    if finished["status"] == "completed" and finished["exit_code"] in (0, 1):
+        if "failure" not in finished:
+            return parse_sha256_digest(finished.get("report_digest"), "DOI timing receipt report_digest")
+    elif "report_digest" not in finished:
+        return None
+    msg = "DOI timing receipt combines a report with an execution failure"
+    raise ValueError(msg)
+
+
 def _verify_attempt(raw: bytes, spec: dict[str, Any], execution: dict[str, Any] | None, *, blocked: bool) -> str | None:
     """Check the complete two-event receipt, including attempts where the shell never started."""
     lines = raw.splitlines()
@@ -217,13 +217,7 @@ def _verify_attempt(raw: bytes, spec: dict[str, Any], execution: dict[str, Any] 
     ):
         msg = "validation timing receipt differs from its execution"
         raise ValueError(msg)
-    elif "doi_plan" in spec and execution["exit_code"] in (0, 1):
-        digest = finished.get("report_digest")
-        if not isinstance(digest, str):
-            msg = "timed DOI execution requires a report digest"
-            raise ValueError(msg)
-        return digest
-    return None
+    return _doi_report_digest(finished) if "doi_plan" in spec else None
 
 
 def verify_doi_receipt(plan: DoiPlan, execution: dict[str, Any], receipt: object) -> str | None:

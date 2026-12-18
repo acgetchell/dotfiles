@@ -11,13 +11,13 @@ import time
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, assert_never
+from typing import TYPE_CHECKING, assert_type
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from typing import TextIO
 
-    from doi_pipeline import DoiPlan
+    from doi_pipeline import DoiEvidence, DoiPlan
 
 
 def _doi_contract() -> type[DoiPlan]:
@@ -161,12 +161,11 @@ class _LaunchFailed:
 
 
 @dataclass(frozen=True, slots=True)
-class _Completed:
-    """The child exited or was terminated by a signal."""
+class _DoiFailure:
+    """The DOI operation failed before it could publish a report."""
 
-    exit_code: int
-    report_digest: str | None = None
-    failure: dict[str, object] | None = None
+    diagnostic: str
+    errno: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +216,7 @@ def _start_confined(launch: Launch, grants: dict[str, str], environment: dict[st
     return child
 
 
-def _run(launch: Launch) -> _LaunchFailed | _Completed | _Interrupted:
+def _run(launch: Launch) -> int | _LaunchFailed | _Interrupted:
     """Return one terminal outcome with only the evidence this path can produce."""
     resources = contextlib.ExitStack()
     try:
@@ -229,7 +228,7 @@ def _run(launch: Launch) -> _LaunchFailed | _Completed | _Interrupted:
             return _LaunchFailed(type(error).__name__, error.errno if isinstance(error, OSError) else None)
 
         try:
-            return _Completed(process.wait())
+            return process.wait()
         except KeyboardInterrupt:
             try:
                 code = _stop(process)
@@ -244,17 +243,16 @@ def _run(launch: Launch) -> _LaunchFailed | _Completed | _Interrupted:
             print(f"run_timed: validator cleanup failed: {error}", file=sys.stderr)
 
 
-def _run_doi(launch: DoiLaunch) -> _Completed | _Interrupted:
+def _run_doi(launch: DoiLaunch) -> DoiEvidence | _DoiFailure | _Interrupted:
     from doi_pipeline import execute_doi  # noqa: PLC0415 - already loaded from the adjacent skill.
 
     try:
         with contextlib.chdir(launch.working_directory):
-            evidence = execute_doi(launch.plan)
-        return _Completed(evidence.exit_code, evidence.report_digest)
+            return execute_doi(launch.plan)
     except Exception as error:  # noqa: BLE001 - every started operation needs a terminal failure receipt.
         diagnostic = f"{type(error).__name__}: {error}" if isinstance(error, (OSError, ValueError)) else type(error).__name__
         print(f"DOI execution failed: {diagnostic}", file=sys.stderr)
-        return _Completed(2, failure={"diagnostic": diagnostic, "errno": error.errno if isinstance(error, OSError) else None})
+        return _DoiFailure(diagnostic, error.errno if isinstance(error, OSError) else None)
     except KeyboardInterrupt:
         return _Interrupted(130)
 
@@ -278,18 +276,20 @@ def execute(launch: Launch | DoiLaunch, stream: TextIO) -> int:
         case _LaunchFailed(error_type, errno):
             event.update(status="launch-failed", command_started=False, exit_code=None, error_type=error_type, errno=errno)
             status = 2
-        case _Completed(code, report_digest, failure):
-            if failure is not None:
-                event["failure"] = failure
-            if report_digest is not None:
-                event["report_digest"] = report_digest
+        case int(code):
             event.update(status="completed", command_started=True, exit_code=code)
             status = 128 - code if os.name == "posix" and code < 0 else code
+        case _DoiFailure(diagnostic, errno):
+            event.update(status="completed", command_started=True, exit_code=2, failure={"diagnostic": diagnostic, "errno": errno})
+            status = 2
         case _Interrupted(code):
             event.update(status="interrupted", command_started=True if code is not None else None, exit_code=code)
             status = 130
-        case _ as unreachable:
-            assert_never(unreachable)
+        case report:
+            # Keep the standalone shell timer independent of the citation skill.
+            assert_type(report, "DoiEvidence")
+            event.update(status="completed", command_started=True, exit_code=report.exit_code, report_digest=report.report_digest)
+            status = report.exit_code
     try:
         _record(stream, event)
     except OSError:

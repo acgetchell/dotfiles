@@ -356,7 +356,9 @@ def test_checker_has_no_executable_command_entry_point() -> None:
         runpy.run_module("validate_reference_dois", run_name="__main__")
 
 
-@pytest.mark.parametrize("defect", ["boolean", "float", "second-mode", "missing-digest", "invalid-row"])
+@pytest.mark.parametrize(
+    "defect", ["boolean", "float", "second-mode", "missing-digest", "invalid-row", "mixed-result", "bad-report-digest", "failed-with-report"]
+)
 def test_receipt_matches_the_exact_admitted_launch(tmp_path: Path, defect: str) -> None:
     plan = _plan(tmp_path)
     doc = plan.to_document()
@@ -371,6 +373,12 @@ def test_receipt_matches_the_exact_admitted_launch(tmp_path: Path, defect: str) 
     assert verify_doi_receipt(plan, job, receipt()) == digest
     if defect == "second-mode":
         start["argv"] = None
+    elif defect == "mixed-result":
+        finish["failure"] = {"diagnostic": "PermissionError", "errno": 1}
+    elif defect == "bad-report-digest":
+        finish["report_digest"] = "not a digest"
+    elif defect == "failed-with-report":
+        finish["exit_code"] = job["exit_code"] = 2
     elif defect == "missing-digest":
         doc["markdown_digest"] = None
     elif defect == "invalid-row":
@@ -504,6 +512,28 @@ def _public_doi_job(tmp_path: Path, *, nested: bool = False) -> tuple[dict[str, 
     args.current_capture.write_text(json.dumps(capture))
     entry = next(item for item in bindings["dispatches"] if item["result_contract"] == "compact-validation")
     return lifecycle, args, entry
+
+
+def test_control_and_replay_leave_the_planned_doi_report_available(tmp_path: Path) -> None:
+    lifecycle, args, entry = _public_doi_job(tmp_path)
+    report = Path(entry["dispatch"]["validation_unit"]["doi_plan"]["request"]["report"])
+    report.parent.mkdir(exist_ok=True)
+    store = tmp_path / "control"
+    request = {**lifecycle, "action": "stop", "reason": "Stop this review", "artifact_store": str(store)}
+    args.output = report
+    with pytest.raises(ValueError, match="retained review evidence"):
+        runtime.review_control(request, args, operation_output_path=args.output)
+    assert not report.exists()
+    assert not store.exists()
+
+    args.output = tmp_path / "result.json"
+    stopped = runtime.review_control(request, args, operation_output_path=args.output)
+    assert stopped["status"] == "stopped"
+    assert args.output.read_bytes() == (json.dumps(stopped, indent=2, sort_keys=True) + "\n").encode()
+    args.output = report
+    with pytest.raises(ValueError, match="retained review evidence"):
+        runtime.review_control(request, args, operation_output_path=args.output)
+    assert not report.exists()
 
 
 def _observe_public_job(entry: dict[str, Any], phase: str) -> dict[str, Any]:

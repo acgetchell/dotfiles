@@ -354,14 +354,19 @@ def test_typed_report_identity_uses_the_repository_root(tmp_path: Path, kind: st
     assert not output.exists()
 
 
-def test_preflight_absent_permitted_output_is_ready_and_not_created(tmp_path: Path) -> None:
+def test_preflight_checks_permitted_output_status_without_creating_it(tmp_path: Path) -> None:
     request = _preflight_request(tmp_path)
     isolation_root = tmp_path.parent / f"{tmp_path.name}-isolated"
     artifact = ValidationArtifact(str(isolation_root / "never-created-output"), "build", "outside-repository", "isolated-output-directory")
-    request["plan"]["coalesced_validation_units"][0].update(allowed_artifacts=[asdict(artifact)], isolation_root=str(isolation_root))
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(allowed_artifacts=[asdict(artifact)], isolation_root=str(isolation_root))
     report = runtime.preflight_validation(request)
     assert report["status"] == "ready"
     assert report["units"][0]["output_observations"] == [{"path": artifact.path, "exists": False, "repository_status": "outside-repository", "required": False}]
+    unit["allowed_artifacts"] = [asdict(replace(artifact, repository_status="ignored", status_source="repository-rule", status_rule=".gitignore:1:build/"))]
+    blocked = runtime.preflight_validation(request)
+    assert blocked["status"] == "blocked"
+    assert blocked["units"][0]["configuration_errors"] == [f"permitted output status differs from plan: {artifact.path}"]
     assert not Path(artifact.path).exists()
 
 
@@ -648,7 +653,8 @@ def test_completed_doi_report_is_reserved_during_expansion(tmp_path: Path, alias
 def test_worker_cannot_claim_an_existing_plan_input_or_report(tmp_path: Path, destination: str) -> None:
     report = tmp_path / "report.json"
     plan = _planned_report(tmp_path, report)
-    planned = {"refs": ("planned-validator", "digest", {"doi_plan": plan})}
+    identity = {**_late_validation_plan(), "commands": [], "working_directories": [str(tmp_path)], "doi_plan": plan.to_document()}
+    planned = {"refs": runtime._PlannedValidation.parse(identity, "digest", tmp_path)}
     report.write_bytes(b"retained evidence")
     output = destination if "$" in destination else tmp_path / destination
     late = {"working_directory": str(tmp_path), "commands": ["coverage json"], "output_paths": [str(output)]}
@@ -675,8 +681,8 @@ def test_relative_retained_path_protects_the_checkout_from_an_external_coordinat
 
 
 def test_preflight_rejects_an_unresolved_external_output(tmp_path: Path) -> None:
-    repo, proof = tmp_path / "repository", tmp_path / "proof"
-    repo.mkdir()
+    repo = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    proof = tmp_path / "proof"
     proof.mkdir()
     source = proof / "submission.json"
     source.write_bytes(b"immutable input")
@@ -687,6 +693,7 @@ def test_preflight_rejects_an_unresolved_external_output(tmp_path: Path) -> None
     unit.update(canonical_recipe=None, requires_isolation=True, isolation_root=str(proof), allowed_artifacts=[asdict(artifact)])
     result = runtime.preflight_validation(request)
     assert result["status"] == "blocked", result
+    assert f"permitted output status differs from plan: {artifact.path}" in result["units"][0]["configuration_errors"]
     assert source.read_bytes() == b"immutable input"
 
 
@@ -704,7 +711,7 @@ def test_existing_writer_is_rechecked_when_a_specialist_adds_an_input(tmp_path: 
         isolation_root=None,
     )
     dispatch = {"repository_root": str(tmp_path)}
-    jobs = {"prior": ("worker", "digest", planned)}
+    jobs = {"prior": runtime._PlannedValidation.parse(planned, "digest", tmp_path)}
     source = tmp_path / "REFERENCES.md"
     before = source.read_bytes()
     if destination == "independent.json":
@@ -764,7 +771,7 @@ def test_fresh_report_cannot_become_an_output_directory(tmp_path: Path) -> None:
 def test_new_publication_inputs_cannot_be_under_existing_grants(tmp_path: Path) -> None:
     planned = _late_validation_plan()
     planned["allowed_artifacts"] = [{"path": str(tmp_path / "output"), "kind": "build"}]
-    plans = {"prior": ("validator", "digest", planned)}
+    plans = {"prior": runtime._PlannedValidation.parse(planned, "digest", tmp_path)}
     reads = runtime.AuditInputIdentity((), (), (), (), runtime_inputs=((str(tmp_path / "output" / "submission.json"), "digest"),))
     with pytest.raises(ValueError, match="retained review evidence"):
         runtime._check_review_corrections({"repository_root": str(tmp_path)}, (), plans, [], reads)

@@ -566,7 +566,7 @@ class ValidationUnit:
             msg = "validation unit requirement_plans must contain six strings and an optional evidence ID"
             raise ValueError(msg)
         _validate_coverage_product_pins(self.allowed_artifacts)
-        _check_doi_unit(self)
+        validation_operation(self.commands, self.working_directories, self.doi_plan, self.canonical_recipe)
 
     @property
     def needs_workspace_snapshots(self) -> bool:
@@ -2112,20 +2112,17 @@ def coalesce_review_requirements(
     return tuple(nodes), tuple(sorted(mappings))
 
 
-def _check_doi_unit(unit: ValidationRequirement | ValidationUnit) -> None:
-    """Never route a DOI request through the general shell executor."""
-    if any(SHA256_DIGEST_RE.fullmatch(command) for command in unit.commands):
+def validation_operation(commands: tuple[str, ...], directories: tuple[str, ...], plan: DoiPlan | None, recipe: str | None) -> tuple[str, ...] | DoiPlan:
+    """Recover the one operation represented by a plan or its execution sidecar."""
+    if any(SHA256_DIGEST_RE.fullmatch(command) for command in commands):
         msg = "digest-only execution IDs are reserved for structured operations"
         raise ValueError(msg)
-    if unit.doi_plan is not None and (
-        not isinstance(unit.doi_plan, DoiPlan)
-        or unit.commands
-        or unit.canonical_recipe is not None
-        or len(unit.working_directories) != 1
-        or not Path(unit.working_directories[0]).is_absolute()
-    ):
+    if plan is None:
+        return commands
+    if not isinstance(plan, DoiPlan) or commands or recipe is not None or len(directories) != 1 or not Path(directories[0]).is_absolute():
         msg = "a DOI plan requires one working directory and no commands or recipe"
         raise ValueError(msg)
+    return plan
 
 
 def _validation_group_key(item: ValidationRequirement) -> tuple[object, ...]:
@@ -2202,7 +2199,7 @@ def _check_requirement(item: ValidationRequirement) -> None:
     if len(item.source_state) != 3:
         msg = f"validation requirement {item.requirement_id} must name three source fingerprints"
         raise ValueError(msg)
-    _check_doi_unit(item)
+    validation_operation(item.commands, item.working_directories, item.doi_plan, item.canonical_recipe)
     if len(item.execution_ids) != len(item.working_directories):
         msg = f"validation requirement {item.requirement_id} must map every command to a working directory"
         raise ValueError(msg)
@@ -3475,21 +3472,7 @@ def _independent_review_native_blockers(  # noqa: C901, PLR0912, PLR0915
 
 def _validation_environment_identity(unit: ValidationUnit) -> str:
     """Serialize the execution environment and artifact policy as canonical JSON for comparison."""
-    return json.dumps(
-        {
-            "artifact_owner": unit.artifact_owner,
-            "allowed_artifacts": [asdict(artifact) for artifact in unit.allowed_artifacts],
-            "environment": unit.environment,
-            "features": list(unit.features),
-            "isolation_root": unit.isolation_root,
-            "mutation_lock": unit.mutation_lock,
-            "platform": unit.platform,
-            "toolchain": unit.toolchain,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
+    return canonical_json(_validation_environment_fields(unit))
 
 
 def _validation_reused_evidence_blockers(body: str, expectation: ValidationEvidenceExpectation, evidence: ValidationEvidence) -> tuple[str, ...]:
