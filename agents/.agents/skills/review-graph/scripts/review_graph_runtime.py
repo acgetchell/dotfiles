@@ -814,11 +814,10 @@ def _predecessor_body(dispatch: dict[str, Any], evidence: ReviewEvidence) -> str
 type _IdentifiedRecords = tuple[tuple[str, dict[str, Any]], ...]
 
 
-def _review_doi_plan(raw: dict[str, Any], store: Path, node_id: str, root: Path | None, retained: dict[str, Any] | None = None) -> DoiPlan:
-    """Derive one snapshot for publication, rejection or historical replay."""
-    parse = DoiInputs.parse if retained is None else DoiInputs.resolve
-    inputs = parse(raw["doi_check"], Path(_required_text(raw, "working_directory")), repository_root=root)
-    return plan_doi_check(inputs, store=store, node_id=node_id, requirement_id=_required_text(raw, "requirement_id"), retained=retained)
+def _review_doi_directory(raw: dict[str, Any], root: Path | None) -> Path:
+    """Bind relative directories to the dispatch root without following links on replay."""
+    directory = Path(_required_text(raw, "working_directory"))
+    return root / directory if root is not None else directory
 
 
 @dataclass(frozen=True)
@@ -851,8 +850,11 @@ class _ReviewContributions:
                     msg = "doi_check requires a bound proof store and cannot override commands"
                     raise ValueError(msg)
                 try:
-                    plan = _review_doi_plan(raw, store, node_id, repository_root, retained)
-                    del requirement["doi_check"]
+                    directory = _review_doi_directory(raw, repository_root)
+                    parse = DoiInputs.parse if retained is None else DoiInputs.resolve
+                    inputs = parse(requirement.pop("doi_check"), directory, repository_root=repository_root)
+                    plan = plan_doi_check(inputs, store=store, node_id=node_id, requirement_id=_required_text(raw, "requirement_id"), retained=retained)
+                    requirement["working_directory"] = str(directory)
                     requirement["doi_plan"] = plan.to_document()
                 except (OSError, ValueError) as error:
                     problems.append(
@@ -881,11 +883,12 @@ def _review_doi_plans(normalized: dict[str, Any]) -> dict[str, Any]:
 
 
 def _retained_contributions(
-    payload: dict[str, Any], expectation: ReviewEvidenceExpectation, store: Path, normalized: dict[str, Any], content: bytes
+    payload: dict[str, Any], expectation: ReviewEvidenceExpectation, store: Path, metadata: dict[str, Any], content: bytes
 ) -> _ReviewContributions:
     """Verify the structured snapshots against the immutable review without reopening live citations."""
-    plans = _review_doi_plans(normalized)
-    contributions = _ReviewContributions.from_payload(payload, expectation, store=store, retained=plans)
+    plans = _review_doi_plans(metadata["normalized_record"])
+    root = Path(_required_text(metadata, "doi_repository_root")) if "doi_repository_root" in metadata else None
+    contributions = _ReviewContributions.from_payload(payload, expectation, store=store, repository_root=root, retained=plans)
     if plans:
         sections, blockers = NativeHeadings(content.decode("utf-8")).section_bodies(_REVIEW_RESULT_SECTIONS)
         if blockers or sections is None or sections["## Validation Requirements"] != _validation_body(contributions.validations):
@@ -1673,6 +1676,8 @@ def _compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  
         "artifact_digest": evidence.raw_result_digest,
         "normalized_record": _review_normalized_record(payload, expectation, evidence, contributions),
     }
+    if root is not None:
+        metadata["doi_repository_root"] = str(root)
     if mode == "audit":
         metadata["reuse_eligibility"] = reuse_eligibility(metadata["normalized_record"], dispatch.get("repository_root", "."))
     if mode == "synthesis" and any({"software_doi_resolution", "scholarly_doi_resolution"} & item.keys() for item in payload["validation_reconciliation"]):
@@ -2673,6 +2678,9 @@ def _validation_normalized_record(
         if evidence.status in {"passed", "failed"}:
             (execution,) = record["executions"]
             timed_digest = verify_doi_receipt(binding, execution, audit.get("doi_receipt"))
+            if timed_digest is None and record.get("failure_kind") == "source":
+                msg = "a DOI source failure requires a completed report"
+                raise ValueError(msg)
             if timed_digest is not None:
                 if capture is None:
                     msg = "completed DOI validation requires a source capture"
@@ -3963,7 +3971,7 @@ def _load_evidence_source_once(  # noqa: C901, PLR0912, PLR0915
                 if expectation.mode == "synthesis":
                     require_schema(payload, _SYNTHESIS_PAYLOAD_SCHEMA)
                     validate_synthesis(payload, expectation.predecessor_evidence_ids, metadata.get("synthesis_bundle"))
-                contributions = _retained_contributions(payload, expectation, artifact_path.parent, normalized, content)
+                contributions = _retained_contributions(payload, expectation, artifact_path.parent, metadata, content)
                 recomputed = _review_normalized_record(payload, expectation, evidence, contributions)
             report_json = canonical_json(recomputed)
             if canonical_json(normalized) != report_json:
@@ -13028,7 +13036,8 @@ def _rejected_snapshots(dispatch: dict[str, Any], payload: dict[str, Any], error
     for item in rejected_entries(payload.get("validation_requirements")):
         if isinstance(item, dict) and "doi_check" in item:
             try:
-                inputs = DoiInputs.parse(item["doi_check"], Path(_required_text(item, "working_directory")), repository_root=Path(dispatch["repository_root"]))
+                root = Path(dispatch["repository_root"])
+                inputs = DoiInputs.parse(item["doi_check"], _review_doi_directory(item, root), repository_root=root)
                 snapshots.append(ParsedBibliography.read(inputs).snapshot.to_document())
             except OSError, TypeError, ValueError:
                 return None

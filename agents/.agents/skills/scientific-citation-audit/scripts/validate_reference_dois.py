@@ -262,8 +262,8 @@ class YearDisagreement:
     dates: tuple[tuple[str, str], ...]
 
     @property
-    def online(self) -> str:
-        """The publisher must corroborate the observed online year when one was supplied."""
+    def required_online_year(self) -> str:
+        """An online date must explain the disputed year unless the resolver explicitly identifies it."""
         return dict(self.dates).get("published-online", self.preferred)
 
     def explains(self, *, field: str, value: str, printed: str) -> bool:
@@ -304,7 +304,7 @@ class _DoiReport:
     @property
     def complete_lookup(self) -> bool:
         """An incomplete resolver record cannot establish a completed scholarly lookup."""
-        return self.metadata is not None and self.metadata.authors_complete and self.metadata.year is not None
+        return self.metadata is not None and self.metadata.authors_complete and self.metadata.year is not None and not self.metadata.ambiguous_publication_date
 
     @property
     def resolved_title(self) -> str | None:

@@ -756,13 +756,33 @@ def test_second_incomplete_provenance_attempt_exhausts_the_single_correction(tmp
     assert not Path(entry["worker_payload_path"]).exists()
 
 
-@pytest.mark.parametrize("flags", ["-ni", "-in", "-i -n", "-n -i", "--max-columns 210", "--max-columns=210", "-M 210", "-M210"])
+@pytest.mark.parametrize(
+    "flags", ["-ni", "-in", "-i -n", "-n -i", "--max-columns 210", "--max-columns=210", "-M 210", "-M210", "--max-columns=18446744073709551615", "-M000210"]
+)
 def test_bounded_search_preserves_explicit_operands(flags: str) -> None:
     assert source_read_operands(f"rg {flags} pattern README.md 'two words.md'") == ("README.md", "two words.md")
     assert source_read_operands(f"rg {flags} pattern") is None
 
 
-@pytest.mark.parametrize("flags", ["-nZ", "-nM", "-ne", "-ni1", "-M", "-M -1", "--max-columns=", "--max-columns=wide", "--max-columns -1", "--max-columns ٣"])
+@pytest.mark.parametrize(
+    "flags",
+    [
+        "-nZ",
+        "-nM",
+        "-ne",
+        "-ni1",
+        "-M",
+        "-M -1",
+        "--max-columns=",
+        "--max-columns=wide",
+        "--max-columns -1",
+        "--max-columns ٣",
+        "--max-columns=18446744073709551616",
+        "--max-columns 18446744073709551616",
+        "-M18446744073709551616",
+        "-M " + "9" * 5000,
+    ],
+)
 def test_ambiguous_search_is_ineligible(flags: str) -> None:
     assert source_read_operands(f"rg {flags} pattern README.md") is None
 

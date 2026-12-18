@@ -63,7 +63,7 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
     original_payload = json.dumps(payload).encode()
     Path(audit["worker_payload_path"]).write_bytes(original_payload)
     assert _shell(own, repository) == original_payload
-    publication = json.loads(subprocess.run(publish, input=original_payload, check=True, capture_output=True, cwd=repository).stdout)  # noqa: S603 - fixture.
+    publication = json.loads(subprocess.run(publish, input=original_payload, check=True, capture_output=True, cwd=repository, timeout=60).stdout)  # noqa: S603 - fixture.
     assert publication["reuse_eligibility"]["status"] == "no-known-ledger-blockers"
     journal = tmp_path / "journal.jsonl"
     compiled = tmp_path / "compiled.json"

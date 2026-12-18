@@ -559,8 +559,10 @@ source bytes and allocates a new report. Respect the existing
 For staged reviews, both Markdown and CFF must match the retained index.
 An interrupted lookup leaves the report slot empty. Preserve its timing
 receipt and use fresh dispatch paths for any authorized retry.
-Missing evidence blocks recovery. Retain the attempt and follow the typed
-rejection before considering a rerun.
+If the report was published but its terminal receipt could not be written,
+preserve both files. A diagnostic on stderr cannot complete the receipt.
+Use the authorized bootstrap replan above for a new report and receipt.
+Never replay the occupied launch or edit the original evidence.
 
 If the branch name changed between the two observations, retain the complete
 timed attempt as history and revalidate on the new branch. The HEAD, base,

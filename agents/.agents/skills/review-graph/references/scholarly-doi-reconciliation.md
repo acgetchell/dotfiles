@@ -86,7 +86,9 @@ An excerpt must identify one complete, visible listing. The checker reads the
 entire listing for competing dates, identifiers and title continuations.
 Scripts, templates, the HTML hidden attribute and inline styles that hide
 text cannot supply evidence. The reader does not render external stylesheets.
-An explicit online date must agree with the resolver observation. A publisher
+For a year disposition, an explicit online date must agree with the resolver's
+online date. If the resolver supplied only an issued year, a different online
+year introduces a third date that this disposition cannot explain. A publisher
 citation in the document head cannot override a contradictory visible
 publication date for that work. Date ranges require further evidence.
 

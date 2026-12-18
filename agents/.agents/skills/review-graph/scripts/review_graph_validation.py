@@ -573,6 +573,17 @@ class VerifiedValidationRecord:
         proven = self.retained.launch_blocked if self.retained is not None else self.ordinary_launch_blocked
         return proven and self.record.status is ValidationStatus.BLOCKED
 
+    def _completed_doi(self) -> bool:
+        """Preserve a verified discrepancy as negative evidence, never as a pass."""
+        record = self.record
+        return (
+            self.expectation.validation_unit.doi_plan is not None
+            and not record.limitations
+            and not bool(record.git_dependencies)
+            and (record.status == ValidationStatus.PASSED or (record.status == ValidationStatus.FAILED and record.failure_kind == FailureKind.SOURCE))
+            and self.to_document().get("doi_lookup_complete") is True
+        )
+
     def _staging_blockers(self) -> list[dict[str, str]]:
         """Never infer execution against the final index from a later observation of it."""
         fingerprints = self.evidence.fingerprints
@@ -584,8 +595,9 @@ class VerifiedValidationRecord:
             return [{"reason_code": "validation-selection-changed", "reason": "Execution did not prove the captured tracked/nonignored membership."}]
         if fingerprints.before == fingerprints.after:
             return []
-        if not fingerprints.metadata_transitions or self.record.status != ValidationStatus.PASSED:
-            return [{"reason_code": "validation-retry", "reason": "Only a verified pass across staging can release the gate."}]
+        completed_doi = self._completed_doi()
+        if not fingerprints.metadata_transitions or (self.record.status != ValidationStatus.PASSED and not completed_doi):
+            return [{"reason_code": "validation-retry", "reason": "Staging requires a verified pass or a completed DOI discrepancy."}]
         transition = fingerprints.metadata_transitions[-1]
         record = self.record
         if (
@@ -594,8 +606,9 @@ class VerifiedValidationRecord:
             or transition.after.source_state != fingerprints.after
             or transition.before.branch != transition.after.branch
             or transition.before.capture_mode == "staged"
-            or record.git_dependencies is None
-            or any(dependency.kind != GitDependencyKind.INPUT_SELECTION for dependency in record.git_dependencies)
+            # The structured DOI plan binds the complete set of inputs without a worker Git declaration.
+            or (record.git_dependencies is None and not completed_doi)
+            or any(dependency.kind != GitDependencyKind.INPUT_SELECTION for dependency in record.git_dependencies or ())
             or (record.contract_binding and record.contract_binding.contract.git_inputs)
             or record.native_ci_heads
         ):
@@ -605,7 +618,7 @@ class VerifiedValidationRecord:
                     "reason": "Validation crossed a branch change or lacks proof of source-only Git inputs across staging.",
                 }
             ]
-        if record.git_dependencies and transition.before.repository_selection_paths != transition.after.repository_selection_paths:
+        if bool(record.git_dependencies) and transition.before.repository_selection_paths != transition.after.repository_selection_paths:
             return [{"reason_code": "validation-selection-changed", "reason": "Tracked/nonignored membership changed during validation."}]
         return []
 
@@ -618,16 +631,7 @@ class VerifiedValidationRecord:
     ) -> list[dict[str, str]]:
         """A completed Python check reads its exact bibliography, independent of Git staging."""
         plan = unit.doi_plan
-        record = self.record
-        if (
-            plan is None
-            or original.repository_root != target.repository_root
-            or record.limitations
-            or bool(record.git_dependencies)
-            or record.status not in {ValidationStatus.PASSED, ValidationStatus.FAILED}
-            or (record.status == ValidationStatus.FAILED and record.failure_kind != FailureKind.SOURCE)
-            or self.to_document().get("doi_lookup_complete") is not True
-        ):
+        if plan is None or original.repository_root != target.repository_root or not self._completed_doi():
             return [{"reason_code": "validation-retry", "reason": "Only a completed source-bound DOI observation can survive staging."}]
         before = dict(original.repository_path_fingerprints)
         after = dict(target.repository_path_fingerprints)

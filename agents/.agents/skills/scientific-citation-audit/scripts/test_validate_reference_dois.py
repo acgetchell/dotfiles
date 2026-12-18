@@ -2671,6 +2671,8 @@ def test_one_deposited_author_cannot_consume_two_contributors(field: str, printe
         ("Bounds on f(x,y)", "Bounds on f(x y)"),
         ("Bounds for x/(y+z)", "Bounds for x/y+z"),
         ("Bounds for (x+y)*z", "Bounds for x+y*z"),
+        ("Threshold at .5", "Threshold at 5"),
+        ("Threshold at .5", "Threshold at .5"),
         ("A bound for n!", "A bound for n"),
         ("Bounds for x/(y+z)", "Bounds for x/(y+z)"),
         ("Bounds for [x+y]*z", "Bounds for x+y*z"),
@@ -2855,6 +2857,12 @@ def test_visible_publisher_item_after_hidden_entry(nested: str) -> None:
 def test_anchor_preserves_terminal_apostrophe() -> None:
     (entry,) = MODULE.extract_entries('<a href="https://doi.org/10.1234/paper\'">View</a>')
     assert entry.doi.name == "10.1234/paper'"
+
+
+@pytest.mark.parametrize("wrapper", ["*", "**", "_"])
+def test_emphasized_resolver_drops_sentence_punctuation(wrapper: str) -> None:
+    (entry,) = MODULE.extract_entries(f"{wrapper}https://doi.org/10.1234/paper.{wrapper}")
+    assert entry.doi.name == "10.1234/paper"
 
 
 def test_raw_resolver_url_ends_before_an_ordinary_link() -> None:

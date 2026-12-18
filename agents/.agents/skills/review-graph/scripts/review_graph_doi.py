@@ -842,7 +842,8 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
         return year in dates.labelled_print and dates.consistent_with(printed=year, online=year)
     if online is not None:
         return year in dates.printed and dates.consistent_with(printed=year, online=online)
-    return len(dates.printed) <= 1 and len(dates.online) <= 1 and (year in dates.printed or year in dates.online)
+    observed = dates.printed | dates.online
+    return len(dates.printed) <= 1 and len(dates.online) <= 1 and year in observed and dates.unlabelled <= observed
 
 
 def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str, require_print: bool = False) -> None:
@@ -850,7 +851,7 @@ def _primary_excerpt(primary: dict[str, Any], *, row: dict[str, Any], field: str
     identity = _primary_identity(primary, row, field)
     content = _retained_primary(primary)
     expected = bibliography.Doi(row["doi"]).identity
-    online = row["assessment"].year_disagreement.online if require_print else None
+    online = row["assessment"].year_disagreement.required_online_year if require_print else None
     metadata = primary.get("kind") == "publisher-metadata"
     if metadata and (field != "year" or primary["authority"] != "publisher" or "excerpt" in primary or "edition_record" in primary):
         msg = "publisher metadata supports only publisher year dispositions"

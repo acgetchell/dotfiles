@@ -128,6 +128,13 @@ def _flag_cluster(word: str, flags: set[str] | frozenset[str]) -> bool:
     return word.startswith("-") and len(word) > 2 and all(f"-{flag}" in flags for flag in word[1:])
 
 
+def _rg_count(value: str) -> bool:
+    """Validate unsigned 64-bit counts without converting unbounded integers."""
+    digits = value.lstrip("0")
+    limit = str(2**64 - 1)
+    return value.isascii() and value.isdecimal() and (len(digits), digits) <= (len(limit), limit)
+
+
 def _rg_arguments(args: list[str]) -> list[str] | None:
     """Return explicit search paths after a supported ripgrep pattern and options, or None for an unrecognized invocation."""
     pattern = False
@@ -146,12 +153,13 @@ def _rg_arguments(args: list[str]) -> list[str] | None:
             if index + 1 >= len(args):
                 return None
             value = args[index + 1]
-            if (word in _RG_COUNTS and not (value.isascii() and value.isdecimal())) or (word == "--color" and value not in {"never", "always", "auto", "ansi"}):
+            if (word in _RG_COUNTS and not _rg_count(value)) or (word == "--color" and value not in {"never", "always", "auto", "ansi"}):
                 return None
             pattern |= word in {"-e", "--regexp"}
             index += 2
             continue
-        if re.fullmatch(r"-[ABCmM][0-9]+|--(?:after-context|before-context|context|max-count|max-columns)=[0-9]+|--color=(?:never|always|auto|ansi)", word):
+        count = re.fullmatch(r"(?:-[ABCmM]|--(?:after-context|before-context|context|max-count|max-columns)=)([0-9]+)", word)
+        if (count and _rg_count(count[1])) or re.fullmatch(r"--color=(?:never|always|auto|ansi)", word):
             index += 1
             continue
         return None

@@ -129,7 +129,10 @@ def _write_doi_inputs(directory: Path, inputs: dict[str, str], cff: str | None) 
 
 
 @pytest.mark.parametrize("cff", [None, "citation files/CITATION.cff"])
-def test_planner_owns_doi_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cff: str | None) -> None:
+@pytest.mark.parametrize("relative", [True, False])
+def test_planner_owns_doi_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cff: str | None, *, relative: bool
+) -> None:
     lifecycle, entries, paths = _continuation_fixture(tmp_path, repository=_doi_repository(tmp_path))
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
     payload = _doi_payload(entry)
@@ -139,6 +142,8 @@ def test_planner_owns_doi_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         inputs["citation_cff"] = cff
     directory = Path(requirement["working_directory"])
     _write_doi_inputs(directory, inputs, cff)
+    if relative:
+        requirement["working_directory"] = "."
     requirement["doi_check"] = inputs
     original = _submission(entry, payload, tmp_path / "submission.json")
     assert _publish_cli(entry, original, monkeypatch) == 0, capsys.readouterr().err
@@ -1372,6 +1377,8 @@ def test_correction_binds_original_doi_inputs(tmp_path: Path, source: str) -> No
     entry, contract, payload = _doi_submission(tmp_path)
     request = payload["validation_requirements"][0]
     request["doi_check"]["citation_cff"] = "CITATION.cff"
+    if source == "CITATION.cff":
+        request["working_directory"] = "."
     payload["findings"] = [{"location": "absent.py:1", "severity": "P2", "summary": "Issue", "evidence": "Fixture", "remediation": "Fix"}]
     before = _submission(entry, payload, tmp_path / "first.json")
     with pytest.raises(runtime.SchemaValidationError, match="location"):
@@ -1379,7 +1386,7 @@ def test_correction_binds_original_doi_inputs(tmp_path: Path, source: str) -> No
     (receipt,) = runtime.stdin_rejections(contract)
     retained = receipt.read_bytes()
     assert json.loads(retained)["retry_allowed"] is True
-    path = Path(request["working_directory"]) / source
+    path = Path(entry["dispatch"]["repository_root"]) / source
     path.write_bytes(path.read_bytes().replace(b"zenodo.123", b"zenodo.456"))
     payload["findings"][0]["location"] = f"{payload['files_inspected'][0]}:1"
     with pytest.raises(ValueError, match="DOI inputs changed"):

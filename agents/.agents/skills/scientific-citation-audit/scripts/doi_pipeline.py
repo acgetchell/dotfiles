@@ -255,9 +255,9 @@ def require_fresh_doi_report(path: Path) -> None:
     except FileNotFoundError:
         return
     except OSError as error:
-        msg = f"Cannot verify a fresh DOI report path at {path}. Choose a different literal path."
+        msg = f"Cannot verify a fresh DOI report path at {path}. Replan with a fresh report directory."
         raise ValueError(msg) from error
-    msg = f"DOI JSON output {path} already exists. Choose a fresh literal report path."
+    msg = f"DOI JSON output {path} already exists. Preserve it and replan with a fresh report directory."
     raise ValueError(msg)
 
 

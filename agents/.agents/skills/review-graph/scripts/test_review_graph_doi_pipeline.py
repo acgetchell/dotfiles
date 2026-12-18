@@ -64,7 +64,7 @@ def test_initial_and_canonical_checks_allocate_their_own_evidence(tmp_path: Path
 
 
 def _plan(directory: Path, *, cff: bool = False) -> DoiPlan:
-    inputs = {"markdown": "research & $notes > sample.md"}
+    inputs = {"markdown": "research & $notes > sample.md" if sys.platform != "win32" else "research & $notes ; sample.md"}
     content = b"Lee. Robust predicates. (2002). DOI: https://doi.org/10.1234/test"
     if cff:
         inputs["citation_cff"] = "citation file.cff"
@@ -188,6 +188,29 @@ def _assert_outcome(failure: str, calls: list[str], output: Path, dispatch: dict
             verify_timing_receipts(dispatch, [execution], blocked=False)
 
 
+@pytest.mark.parametrize("error", [TypeError("private details"), KeyError("private details")])
+def test_unexpected_doi_failure_finishes_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    import doi_pipeline  # noqa: PLC0415
+
+    plan = _plan(tmp_path)
+    timer = _timer(monkeypatch)
+
+    def fail(_plan: DoiPlan) -> None:
+        raise error
+
+    monkeypatch.setattr(doi_pipeline, "execute_doi", fail)
+    receipt = tmp_path / "timing"
+    with receipt.open("x") as stream:
+        assert timer.execute(timer.DoiLaunch(plan, str(tmp_path)), stream) == 2
+    started, finished = map(json.loads, receipt.read_bytes().splitlines())
+    assert started["event"] == "attempt-started"
+    assert finished["event"] == "finished"
+    assert finished["exit_code"] == 2
+    assert finished["failure"] == {"diagnostic": type(error).__name__, "errno": None}
+    assert "report_digest" not in finished
+    assert not Path(plan.request.report).exists()
+
+
 def test_report_survives_a_failed_final_receipt_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import doi_pipeline  # noqa: PLC0415 - loaded by the installed citation skill.
 
@@ -210,7 +233,17 @@ def test_report_survives_a_failed_final_receipt_write(tmp_path: Path, monkeypatc
     event = json.loads(capsys.readouterr().err)
     assert event["event"] == "finished"
     assert event["exit_code"] == 1
-    assert event["report_digest"] == runtime.digest_bytes(Path(plan.request.report).read_bytes())
+    saved = Path(plan.request.report).read_bytes()
+    assert event["report_digest"] == runtime.digest_bytes(saved)
+    execution = {"command": plan.operation_id, "working_directory": str(tmp_path), "exit_code": 1, "elapsed": f"{event['elapsed_seconds']}s"}
+    with pytest.raises(ValueError, match="receipt"):
+        verify_doi_receipt(plan, execution, receipt.read_text())
+    with pytest.raises(ValueError, match="already exists"):
+        execute(plan, fetcher=lambda *_: pytest.fail("must not repeat a sealed launch"))
+    retry = plan_doi_check(plan.request.inputs, store=tmp_path / "retry", node_id="audit-1", requirement_id="sources")
+    assert retry.request.report != plan.request.report
+    assert execute(retry, fetcher=lambda *_: {}).exit_code == 1
+    assert Path(plan.request.report).read_bytes() == saved
 
 
 def test_resolver_interruption_leaves_the_reserved_report_available(tmp_path: Path) -> None:
@@ -453,11 +486,24 @@ def _observe_public_job(entry: dict[str, Any], phase: str) -> dict[str, Any]:
     return observation
 
 
-@pytest.mark.parametrize("outcome", ["denied", "occupied", "pass", "source", "inconclusive", "misclassified"])
+def _publish_doi_outcome(entry: dict[str, Any], outcome: str, report: Path, finished: dict[str, Any]) -> None:
+    code = finished["exit_code"]
+    payload = _execution_payload(entry, "failed" if code else "passed", code, f"{finished['elapsed_seconds']}s")
+    if code == 2:
+        payload["failure_kind"] = "source" if outcome == "no-report" else "infrastructure"
+        payload["executions"][0]["evidence"] = finished["failure"]["diagnostic"]
+    else:
+        payload["executions"][0]["artifact_paths"] = [str(report)]
+        if code:
+            payload["failure_kind"] = "source" if outcome in {"misclassified", "staged-source"} else outcome
+    _publish(entry, payload)
+
+
+@pytest.mark.parametrize("outcome", ["denied", "occupied", "no-report", "pass", "source", "staged-source", "inconclusive", "misclassified"])
 def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     import doi_pipeline  # noqa: PLC0415
 
-    permission_denied = outcome in {"denied", "occupied"}
+    permission_denied = outcome in {"denied", "occupied", "no-report"}
     lifecycle, args, entry = _public_doi_job(tmp_path)
     dispatch = entry["dispatch"]
     node = entry["node_id"]
@@ -477,7 +523,7 @@ def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch:
         def resolve(doi: Any, _timeout: float) -> dict[str, Any]:
             if outcome in {"inconclusive", "misclassified"}:
                 raise TimeoutError
-            year = 2003 if outcome == "source" else 2002
+            year = 2003 if outcome in {"source", "staged-source"} else 2002
             return {"DOI": doi.name, "title": ["Robust predicates"], "author": [{"family": "Lee"}], "issued": {"date-parts": [[year]]}}
 
         return execute(plan, fetcher=resolve)
@@ -488,60 +534,81 @@ def test_public_doi_staging_and_permission_recovery(tmp_path: Path, monkeypatch:
     assert code == (2 if permission_denied else int(outcome != "pass"))
     receipt = Path(launch["receipt_path"]).read_bytes()
     finished = json.loads(receipt.splitlines()[1])
+    if outcome == "staged-source":
+        _run_test_git("git", "-C", dispatch["repository_root"], "add", "state.rs")
     after = _observe_public_job(entry, "after")
-    payload = _execution_payload(entry, "failed" if code else "passed", code, f"{finished['elapsed_seconds']}s")
-    if permission_denied:
-        payload["failure_kind"] = "infrastructure"
-        payload["executions"][0]["evidence"] = finished["failure"]["diagnostic"]
-    else:
-        payload["executions"][0]["artifact_paths"] = [str(report)]
-        if code:
-            payload["failure_kind"] = "source" if outcome == "misclassified" else outcome
-    _publish(entry, payload)
-    runtime._compile_node_from_files(
-        lifecycle,
-        Namespace(
-            **vars(args),
-            node_id=node,
-            payload=None,
-            status=None,
-            limitation=None,
-            output=tmp_path / "compiled.json",
-            before_capture=Path(before["capture_path"]),
-            after_capture=Path(after["capture_path"]),
-            workspace_before=Path(before["workspace_path"]),
-            workspace_after=Path(after["workspace_path"]),
-        ),
+    _publish_doi_outcome(entry, outcome, report, finished)
+    if outcome == "staged-source":
+        runtime.append_journal_event(args.journal, lifecycle, runtime.JournalEventRequest(node, "in-flight"))
+        result = runtime.resume_after_external_metadata(
+            {
+                **lifecycle,
+                "journal_path": str(args.journal),
+                "dispatches_path": str(args.dispatches),
+                "previous_capture": json.loads(Path(before["capture_path"]).read_bytes()),
+                "new_capture": json.loads(Path(after["capture_path"]).read_bytes()),
+                "artifact_store": str(tmp_path / "continued"),
+            }
+        )
+        assert node in result["preserved_node_ids"]
+        _assert_doi_staging(lifecycle, runtime._recovered_validation_entry(entry), report, outcome)
+        return
+    compile_args = Namespace(
+        **vars(args),
+        node_id=node,
+        payload=None,
+        status=None,
+        limitation=None,
+        output=tmp_path / "compiled.json",
+        before_capture=Path(before["capture_path"]),
+        after_capture=Path(after["capture_path"]),
+        workspace_before=Path(before["workspace_path"]),
+        workspace_after=Path(after["workspace_path"]),
     )
+    if outcome == "no-report":
+        with pytest.raises(ValueError, match="a DOI source failure requires a completed report"):
+            runtime._compile_node_from_files(lifecycle, compile_args)
+        return
+    runtime._compile_node_from_files(lifecycle, compile_args)
     if permission_denied:
-        request = {
-            **lifecycle,
-            "node_id": node,
-            "artifact_store": str(tmp_path / "retry"),
-            "failure_kind": "executor-permission",
-            "checks_started": True,
-            "environment": "permitted executor",
-            "remedy": "Use the permitted executor.",
-            "reason": "The DOI operation was denied.",
-            "permission_change": "executor permission granted",
-            "executor_permissions": "require_escalated",
-            "failure_evidence": {
-                "before_capture": before["capture_path"],
-                "after_capture": after["capture_path"],
-                "workspace_before": before["workspace_path"],
-                "workspace_after": after["workspace_path"],
-                "diagnostic": finished["failure"]["diagnostic"],
-            },
-        }
-        if outcome == "occupied":
-            _assert_occupied_report_blocks_recovery(request, args, report)
-        else:
-            recovered = runtime.recover_validation_execution(request, args)
-            assert Path(recovered["dispatches_path"]).is_file()
-            assert next((tmp_path / "retry").glob("execution-history-*/failure.jsonl")).read_bytes() == receipt
-            assert not report.exists()
+        _assert_doi_recovery(lifecycle, entry, args, receipt, occupied=outcome == "occupied")
     else:
         _assert_doi_staging(lifecycle, entry, report, outcome)
+
+
+def _assert_doi_recovery(lifecycle: dict[str, Any], entry: dict[str, Any], args: Namespace, receipt: bytes, *, occupied: bool) -> None:
+    node = entry["node_id"]
+    report = Path(entry["dispatch"]["validation_unit"]["doi_plan"]["request"]["report"])
+    observations = entry["dispatch"]["validation_observations"]
+    before, after = observations["before"], observations["after"]
+    finished = json.loads(receipt.splitlines()[1])
+    tmp_path = args.journal.parent
+    request = {
+        **lifecycle,
+        "node_id": node,
+        "artifact_store": str(tmp_path / "retry"),
+        "failure_kind": "executor-permission",
+        "checks_started": True,
+        "environment": "permitted executor",
+        "remedy": "Use the permitted executor.",
+        "reason": "The DOI operation was denied.",
+        "permission_change": "executor permission granted",
+        "executor_permissions": "require_escalated",
+        "failure_evidence": {
+            "before_capture": before["capture_path"],
+            "after_capture": after["capture_path"],
+            "workspace_before": before["workspace_path"],
+            "workspace_after": after["workspace_path"],
+            "diagnostic": finished["failure"]["diagnostic"],
+        },
+    }
+    if occupied:
+        _assert_occupied_report_blocks_recovery(request, args, report)
+    else:
+        recovered = runtime.recover_validation_execution(request, args)
+        assert Path(recovered["dispatches_path"]).is_file()
+        assert next((tmp_path / "retry").glob("execution-history-*/failure.jsonl")).read_bytes() == receipt
+        assert not report.exists()
 
 
 def _assert_occupied_report_blocks_recovery(request: dict[str, Any], args: Namespace, report: Path) -> None:
@@ -559,9 +626,11 @@ def _assert_doi_staging(lifecycle: dict[str, Any], entry: dict[str, Any], report
     node = entry["node_id"]
     saved = report.read_bytes()
     record = runtime.load_validation_record(metadata_path=Path(entry["metadata_path"]), artifact_path=Path(entry["artifact_path"]))
-    _run_test_git("git", "-C", str(repo), "add", "state.rs")
+    if outcome != "staged-source":
+        _run_test_git("git", "-C", str(repo), "add", "state.rs")
     target = runtime.source_snapshot(_scope_data("git", repo, "baseline", None, ()))
-    assert record.record.source_state != target.source_state
+    assert record.evidence.fingerprints.before != target.source_state
+    assert (record.record.source_state == target.source_state) is (outcome == "staged-source")
     graph = runtime._graph_plan(lifecycle["plan"])
     if outcome in {"inconclusive", "misclassified"}:
         assert runtime.validation_applicability(record, target=target, current_unit=record.expectation.validation_unit)
@@ -570,14 +639,14 @@ def _assert_doi_staging(lifecycle: dict[str, Any], entry: dict[str, Any], report
         assert report.read_bytes() == saved
         return
     assert not runtime.validation_applicability(record, target=target, current_unit=record.expectation.validation_unit)
-    if outcome == "source":
+    if outcome in {"source", "staged-source"}:
         validation: dict[str, Any] = {"node_id": node, "execution": "local", "status": "failed", "required": True}
         runtime._delivery_validation_blockers([validation], [record], {}, target)
         assert validation["scholarly_doi"]["evidence_id"] == record.record.evidence_id
         assert validation["scholarly_doi"]["checks"]
     original = record.record.source_inputs
     assert original is not None
-    transition = runtime.ExternalMetadataTransition(original, target)
+    transition = record.evidence.fingerprints.metadata_transitions[-1] if outcome == "staged-source" else runtime.ExternalMetadataTransition(original, target)
     transition.verify()
     decisions = runtime._metadata_resume_decisions(graph, {node: "accepted"}, {node: record}, transition, require_current_validation=True)
     assert next(item for item in decisions if item["node_id"] == node)["disposition"] == "preserved"

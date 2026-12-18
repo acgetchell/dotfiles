@@ -108,10 +108,10 @@ def title_identity(title: str) -> str:
     text = unicodedata.normalize("NFC", title).casefold().translate(_TITLE_TRANSLATION)
     tokens = []
     depth = 0
-    for match in re.finditer(r"\d+(?:\.\d+)+|\w+|\S", text):
+    for match in re.finditer(r"\d+(?:\.\d+)+|(?P<fraction>\.\d+)|\w+|\S", text):
         token = match[0]
         category = unicodedata.category(token[0])
-        if depth or token[0].isalnum() or _title_symbol(token[0]):
+        if depth or token[0].isalnum() or _title_symbol(token[0]) or match["fraction"]:
             tokens.append(token)
         if category == "Ps":
             depth += 1
@@ -1778,7 +1778,9 @@ def _display_claims(rendered: _RenderedInline) -> Iterator[_PrintedClaim]:
     urls = dict(raw_doi_urls(visible.text))
     # Adjacent link labels cannot extend a raw resolver URL. Explicit
     # declarations still use the complete rendered name across formatting.
-    urls.update((start, url) for start, url in rendered.literal_urls if start not in fields and start in urls)
+    for start, literal in rendered.literal_urls:
+        if start not in fields and start in urls and urls[start].startswith(literal):
+            urls[start] = literal
     cursor = 0
     for match, _ in displayed_dois(visible.text):
         start = match.start()
@@ -2139,8 +2141,16 @@ class PublicationPassage:
         identifiers = self.links | self.printed
         if self.scope == "article":
             return has_head or expected in identifiers or identity_text(identity.title) in identity_text(self.text)
-        if identifiers or self.scope == "h1":
+        if self.scope == "h1":
             return True
+        if identifiers:
+            # A link to this very record can be navigation rather than an asserted title.
+            return not (
+                has_head
+                and self.links == {expected}
+                and not (self.printed or self.assertions)
+                and re.fullmatch(r"(?:read|view|download) (?:the )?(?:full[ -]text|article|pdf)", self.text, re.IGNORECASE)
+            )
         # Page navigation and abstract prose supply no bibliographic assertions.
         return bool(
             re.search(rf"\b(?:{_DATE_LABEL}|authors?|byline|edition|edn|version|volume|issue|reprint|title|doi)\b", self.text, re.IGNORECASE)

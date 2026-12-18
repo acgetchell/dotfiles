@@ -185,7 +185,11 @@ def _matches_launch(started: dict[str, Any], spec: dict[str, Any]) -> bool:
 
 def _verify_attempt(raw: bytes, spec: dict[str, Any], execution: dict[str, Any] | None, *, blocked: bool) -> str | None:
     """Check the complete two-event receipt, including attempts where the shell never started."""
-    start_line, finish_line = raw.splitlines()
+    lines = raw.splitlines()
+    if len(lines) != 2:
+        msg = "incomplete or repeated timing receipt. Preserve the attempt and replan with a fresh artifact store."
+        raise ValueError(msg)
+    start_line, finish_line = lines
     started, finished = parse_json_object(start_line), parse_json_object(finish_line)
     if (
         not raw.endswith(b"\n")

@@ -130,6 +130,7 @@ def test_direct_dispatch_uses_planned_branch_selection_without_a_capture_command
     capture, choices = _fixture(tmp_path)
     repo = Path(capture["repository_root"])
     document = bootstrap_document(capture, starter_template(capture, choices))
+    document["validation_requirements"][0]["capture_command"] = "display only"
     plan = plan_from_document(document, repository_root=repo)
     bindings = materialize_dispatches(
         {

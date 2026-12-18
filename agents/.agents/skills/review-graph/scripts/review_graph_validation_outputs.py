@@ -45,11 +45,8 @@ def declared_outputs(
     return {path: ("directory" if path.is_dir() else "file") if kind == "existing" else kind for path, kind in grants.items()}
 
 
-def command_write_paths(dispatch: dict[str, Any], *, fresh: bool) -> dict[str, str]:
-    """Check live roots before launch. Replay the sealed grants after outputs change."""
-    reserved: dict[str, str] = dict(dispatch["timing_prerequisite"].get("write_paths", {}))
-    if not fresh:
-        return reserved
+def dispatch_write_paths(dispatch: dict[str, Any]) -> dict[str, str]:
+    """Compute the exact output grants for a dispatch before launch."""
     unit = dispatch["validation_unit"]
     grants = declared_outputs(
         Path(dispatch.get("repository_root", ".")),
@@ -58,7 +55,15 @@ def command_write_paths(dispatch: dict[str, Any], *, fresh: bool) -> dict[str, s
         requires_isolation=unit.get("requires_isolation", False),
         isolation_root=unit.get("isolation_root"),
     )
-    resolved = {str(path): kind for path, kind in grants.items()}
+    return {str(path): kind for path, kind in grants.items()}
+
+
+def command_write_paths(dispatch: dict[str, Any], *, fresh: bool) -> dict[str, str]:
+    """Check live roots before launch. Replay the sealed grants after outputs change."""
+    reserved: dict[str, str] = dict(dispatch["timing_prerequisite"].get("write_paths", {}))
+    if not fresh:
+        return reserved
+    resolved = dispatch_write_paths(dispatch)
     if resolved != reserved:
         msg = "validator write paths differ from the reserved dispatch outputs"
         raise ValueError(msg)

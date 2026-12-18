@@ -13,6 +13,7 @@ from review_graph_integrity import digest_bytes, digest_json
 from review_graph_plan import GraphPlan, plan_from_document
 from review_graph_runtime import build_routing_projection_document, compile_validation, main, materialize_dispatches, publish_worker_payload_bytes
 from review_graph_timing import _seconds, timing_documents
+from review_graph_validation_outputs import dispatch_write_paths
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 ROUTING_CATALOG = Path(__file__).resolve().parents[1] / "references" / "routing-catalog.json"
@@ -92,10 +93,7 @@ def _compile_timed_fixture(document: dict[str, Any], *, store: Path | None = Non
     unit = dispatch["validation_unit"]
     if store is not None:
         dispatch.update(mode="validation", node_id=unit["node_id"], source_state=unit["source_state"])
-        dispatch["timing_prerequisite"] = {
-            "manifest_path": str(store / "fixture.timing.json"),
-            "write_paths": {str(Path(dispatch.get("repository_root", ".")) / a["path"]): "file" for a in unit.get("allowed_artifacts", [])},
-        }
+        dispatch["timing_prerequisite"] = {"manifest_path": str(store / "fixture.timing.json"), "write_paths": dispatch_write_paths(dispatch)}
     if unit["commands"] and any(row["exit_code"] is not None for row in payload["executions"]):
         _fixture_receipts({"dispatch": dispatch}, payload)
     return compile_validation(document)

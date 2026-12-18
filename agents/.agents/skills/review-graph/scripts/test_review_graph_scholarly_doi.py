@@ -1528,7 +1528,7 @@ def test_synthesis_and_delivery_require_the_same_completed_lookup(tmp_path: Path
     assert (original, path.read_bytes()) == before
 
 
-@pytest.mark.parametrize("scenario", ["complete", "transport", "missing", "mixed"])
+@pytest.mark.parametrize("scenario", ["complete", "transport", "missing", "ambiguous", "mixed"])
 def test_completed_lookup_requires_verified_rows_before_correcting_inconclusive_classification(tmp_path: Path, scenario: str) -> None:
     original, resolution, path, rows = _three_disagreements(tmp_path)
     original["failure_kind"] = "inconclusive"
@@ -1541,6 +1541,11 @@ def test_completed_lookup_requires_verified_rows_before_correcting_inconclusive_
     elif scenario == "missing":
         rows[1] = _observed_row(source, 3, {"title": "Matrix Computations", "issued": {"date-parts": [[2012]]}})
         assert rows[1]["resolved_authors"] == []
+    elif scenario == "ambiguous":
+        rows[1] = _observed_row(
+            source, 3, {"title": "Matrix Computations", "author": [{"family": "Golub"}, {"family": "Van Loan"}], "issued": {"date-parts": [[2012, 19]]}}
+        )
+        assert rows[1]["resolved_year"] == "2012"
     elif scenario == "mixed":
         # Retain three independent observations. A repeated DOI would reuse the same resolver response.
         content = base64.b64decode(source["content_base64"]).splitlines(keepends=True)
@@ -1573,10 +1578,28 @@ def test_completed_lookup_requires_verified_rows_before_correcting_inconclusive_
     assert (path.read_bytes(), journal.read_bytes()) == before
 
 
+def _publisher_body(defect: str, primary: dict[str, Any]) -> str:
+    body = "<h1>Matrix Computations</h1><p>2013</p>"
+    if defect in {"navigation", "foreign-navigation", "navigation-date"}:
+        destination = "10.1234/other" if defect == "foreign-navigation" else primary["doi"]
+        label = "Read full text. Published 2009" if defect == "navigation-date" else "Read full text"
+        body += f'<p><a href="https://doi.org/{destination}">{label}</a></p>'
+    if defect == "separate-articles":
+        body = "<article>Matrix Computations</article><article>2013</article>"
+    if defect.startswith("body-"):
+        date_claim = "Print publication date: 2007" if defect == "body-print" else "Published online 2011"
+        body = f"<article>Golub, Van Loan. Matrix Computations. {date_claim}. DOI {primary['doi']}.</article>"
+    return body
+
+
 @pytest.mark.parametrize(
     "defect",
     [
         "none",
+        "navigation",
+        "foreign-navigation",
+        "navigation-date",
+        "unexplained-online",
         "reversed",
         "template",
         "noscript",
@@ -1623,6 +1646,7 @@ def test_publisher_metadata_is_one_complete_digest_bound_record(tmp_path: Path, 
         "partial-doi": (3, primary["doi"], primary["doi"] + ".2"),
         "title": (0, "Matrix", "Vector"),
         "dates": (4, "2013", "2012"),
+        "unexplained-online": (5, "2012", "2019"),
         "year-range": (4, "2013/10", "2013-2014"),
     }
     if defect in replacements:
@@ -1643,19 +1667,14 @@ def test_publisher_metadata_is_one_complete_digest_bound_record(tmp_path: Path, 
             tags.insert(3, "</article><article>")
     boundaries = {"outside": "</head><body>", "duplicate-head": "</head><head>", "overlap": "<body>", "extra-end": "</head>"}
     tags.insert(4, boundaries.get(defect, ""))
-    body = "<h1>Matrix Computations</h1><p>2013</p>"
-    if defect == "separate-articles":
-        body = "<article>Matrix Computations</article><article>2013</article>"
-    if defect.startswith("body-"):
-        date_claim = "Print publication date: 2007" if defect == "body-print" else "Published online 2011"
-        body = f"<article>Golub, Van Loan. Matrix Computations. {date_claim}. DOI {primary['doi']}.</article>"
+    body = _publisher_body(defect, primary)
     content = ("<html><head>" + "".join(tags) + "</head><body>" + body + "</body></html>").encode()
     Path(primary["path"]).write_bytes(content)
     if defect != "digest":
         primary["digest"] = fixture_digest(content)
     command, submission = _routine_submission(_routine_command(tmp_path, original), tmp_path, resolution)
     report = _routine_report(command, submission, tmp_path / "delivery.json")
-    assert report["repository_readiness"] == ("verification-complete" if defect == "none" else "blocked")
+    assert report["repository_readiness"] == ("verification-complete" if defect in {"none", "navigation"} else "blocked")
 
 
 @pytest.mark.parametrize("suffix", ["⟩", "⟩-other", "-other⟩", "⟩⟩", ";⟩", ".⟩", ",⟩", ")⟩"])
@@ -2178,6 +2197,7 @@ def test_ieee_local_edition_requires_the_complete_designation(local: str, expect
         ("Journal of Surveys, 2021.", False),
         ("Journal of Surveys, submitted 2020. Published 2021.", False),
         ("Tome 11 (2020).", True),
+        ("Published 2020. Fixture Journal (2021).", False),
         ("Volume 11 • Issue 3 • July 2020", True),
         ("Journal of Surveys, 2021. Volume 11 • Issue 3 • July 2020", False),
         ("Journal of Surveys, 2020. Volume 11 • Issue 3 • July 2021", False),
@@ -2402,6 +2422,9 @@ def test_delivery_read_errors_do_not_expose_paths(tmp_path: Path, monkeypatch: p
     assert delivery["reconciled"] is False
     assert delivery["error"] == "The retained DOI evidence could not be read."
     result = delivery["checks"][0]
+    # The report path is part of the original execution identity. No diagnostic may repeat it.
+    assert result["original_report"] == check["original_report"]
+    assert json.dumps(delivery).count(json.dumps(str(target))[1:-1]) == int(blocked == "report")
     if blocked == "primary":
         assert result["accepted_dispositions"] == [check["occurrences"][1]]
         assert result["unresolved_occurrences"][0]["diagnostic"] == "The retained primary record could not be read."

@@ -250,8 +250,8 @@ def _run_doi(launch: DoiLaunch) -> _Completed | _Interrupted:
     try:
         evidence = execute_doi(launch.plan)
         return _Completed(evidence.exit_code, evidence.report_digest)
-    except (OSError, ValueError) as error:
-        diagnostic = f"{type(error).__name__}: {error}"
+    except Exception as error:  # noqa: BLE001 - every started operation needs a terminal failure receipt.
+        diagnostic = f"{type(error).__name__}: {error}" if isinstance(error, (OSError, ValueError)) else type(error).__name__
         print(f"DOI execution failed: {diagnostic}", file=sys.stderr)
         return _Completed(2, failure={"diagnostic": diagnostic, "errno": error.errno if isinstance(error, OSError) else None})
     except KeyboardInterrupt:

@@ -373,7 +373,7 @@ def test_interrupted_startup_does_not_claim_an_execution(tmp_path: Path, monkeyp
     assert finished["exit_code"] is None
 
 
-@pytest.mark.parametrize("fault", ["later-grant", "exec"])
+@pytest.mark.parametrize("fault", ["preflight", "later-grant", "exec"])
 def test_failed_confinement_preserves_unstarted_workspace(tmp_path: Path, fault: str) -> None:
     if sys.platform not in {"linux", "darwin"}:
         pytest.skip("Graph write isolation runs on Linux and macOS")
@@ -384,9 +384,11 @@ def test_failed_confinement_preserves_unstarted_workspace(tmp_path: Path, fault:
     binary.chmod(0o700)
     grants = [(str(tmp_path / "new" / "report"), "file"), (str(tmp_path / "build"), "directory")]
     argv = (str(binary),)
-    if fault == "later-grant":
+    if fault != "exec":
         argv = (sys.executable, "-c", "from pathlib import Path; Path('build/started').touch()")
-        grants.append((str(retained), "directory"))
+        # This child passes preflight, then its parent becomes the first file placeholder.
+        conflict = retained if fault == "preflight" else tmp_path / "new/report/child"
+        grants.append((str(conflict), "directory"))
     launch = run_timed.Launch(argv, str(tmp_path), tuple(grants))
     with (tmp_path / "receipt").open("x", encoding="utf-8") as stream:
         assert run_timed.execute(launch, stream) == 2
@@ -395,7 +397,7 @@ def test_failed_confinement_preserves_unstarted_workspace(tmp_path: Path, fault:
     assert not (tmp_path / "new").exists()
     assert not (tmp_path / "build").exists()
     assert retained.read_bytes() == b"original"
-    if fault == "later-grant":
+    if fault != "exec":
         valid = run_timed.Launch(argv, str(tmp_path), tuple(grants[:-1]))
         with (tmp_path / "retry").open("x", encoding="utf-8") as stream:
             assert run_timed.execute(valid, stream) == 0
