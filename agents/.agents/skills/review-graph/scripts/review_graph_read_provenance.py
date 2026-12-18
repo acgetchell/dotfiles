@@ -1,7 +1,8 @@
 """Bind external instruction and own-protocol reads independently of source paths."""
 
-import re
+import base64
 import shlex
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, ledger_commands, shell_words, source_read_operands
 from review_graph_results import parse_json_object, read_json_object
-from review_graph_schema import load_schema, schema_diagnostics
+from review_graph_schema import load_schema, resolve_schema_ref, schema_diagnostics
 from review_graph_selection import CaptureSelection
 from review_graph_user_instruction import user_read_identity
 
@@ -112,7 +113,6 @@ def _capture_output(command: str, dispatch: dict[str, Any]) -> str | None:  # no
     try:
         file_identity(path)
         snapshot = source_snapshot(read_json_object(Path(path)))
-        snapshot.verify()
         if not _capture_arguments_match(words[len(executable) :], snapshot.requested_paths):
             return None
     except OSError, ValueError, TypeError:
@@ -177,39 +177,26 @@ def _payload_input(path: str, dispatch: dict[str, Any], payload: dict[str, Any])
     return {path: digest}
 
 
-def _redirect(command: str, prefix: str) -> str | None:
-    """Recognize one literal stdin redirect on the exact generated command."""
-    command = command.lstrip(" \t")
-    if not command.startswith(prefix):
-        return None
-    suffix = command[len(prefix) :]
-    redirect = re.match(r"(?:[ \t]+0|[ \t]*)<(?![<&])", suffix)
-    if redirect is None:
-        return None
-    try:
-        (path,) = literal_command_words(suffix[redirect.end() :])
-    except ValueError as error:
-        msg = f"publication stdin redirect requires one literal path: {suffix.strip()}"
-        raise ValueError(msg) from error
-    return path
+def rejected_entries(value: Any) -> list[Any]:
+    """Recover the ordered slots of a rejected flat collection, including redundant array wrappers.
 
-
-def _publication_prefixes(dispatch: dict[str, Any]) -> tuple[str, ...]:
-    """Use the same generated commands for byte verification and input binding."""
-    persistence = dispatch.get("worker_payload_persistence", {})
-    return tuple(shlex.join(persistence[key]) for key in ("publish_command", "command", "review_command") if key in persistence)
-
-
-def _ledger_entries(value: Any) -> list[Any]:
-    """A rejected scalar records one entry, including any embedded newlines."""
-    if value is None:
-        return []
-    return value if isinstance(value, list) else [value]
+    None at the field boundary is absent. Inside an array it occupies a repairable slot.
+    Objects, strings (including newlines), and duplicates stay intact.
+    """
+    pending = [] if value is None else [value]
+    entries = []
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(reversed(item))
+        else:
+            entries.append(item)
+    return entries
 
 
 def _recorded_text(value: Any) -> list[str]:
     """Keep every string in order. Malformed non-text entries remain in the immutable receipt."""
-    return [entry for entry in _ledger_entries(value) if isinstance(entry, str)]
+    return [entry for entry in rejected_entries(value) if isinstance(entry, str)]
 
 
 def rejected_read_ledgers(payload: dict[str, Any]) -> dict[str, list[str]]:
@@ -217,42 +204,20 @@ def rejected_read_ledgers(payload: dict[str, Any]) -> dict[str, list[str]]:
     return {key: _recorded_text(payload.get(key)) for key in ("files_inspected", "nearby_contract_owners", "commands_executed")}
 
 
-def _publications(dispatch: dict[str, Any], payload: dict[str, Any], *, start: int = 0) -> list[tuple[str, str | None]]:
-    """Recognize generated invocations in order without changing the recorded ledger."""
-    prefixes = _publication_prefixes(dispatch)
-    if not prefixes:
-        return []
-    commands = _recorded_text(payload.get("commands_executed"))
-    invocations = []
-    for entry in commands[start:]:
-        for line in ledger_commands(entry):
-            for prefix in prefixes:
-                path = _redirect(line, prefix)
-                if line == prefix or path is not None:
-                    invocations.append((line, path))
-                    break
-    return invocations
-
-
-def _last_publication(dispatch: dict[str, Any], payload: dict[str, Any]) -> tuple[str, str | None] | None:
-    invocations = _publications(dispatch, payload)
-    return invocations[-1] if invocations else None
-
-
-def _verify_redirect(dispatch: dict[str, Any], path: str, digest: str) -> None:
-    if Path(path).is_relative_to(dispatch["repository_root"]) or file_identity(path) != digest:
-        msg = "protocol payload input differs from the submitted worker payload bytes or is not external"
+def publication_files(payload: dict[str, Any]) -> list[dict[str, str]]:
+    """Require explicit file inputs, including on a schema-rejected submission."""
+    rows = payload.get("publication_inputs", [])
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict)
+        or row.keys() != {"operation", "path"}
+        or row["operation"] not in ("review", "publish", "persist")
+        or not isinstance(row["path"], str)
+        or not Path(row["path"]).is_absolute()
+        for row in rows
+    ):
+        msg = f"publication inputs require an operation and an absolute path: {rows}"
         raise ValueError(msg)
-
-
-def submitted_redirect(dispatch: dict[str, Any], payload: dict[str, Any], content: bytes) -> str | None:
-    """Bind the last publication to the original stdin bytes whenever they are available."""
-    last = _last_publication(dispatch, payload)
-    if last is None or last[1] is None:
-        return None
-    path = last[1]
-    _verify_redirect(dispatch, path, digest_bytes(content))
-    return path
+    return [{"operation": row["operation"], "path": row["path"]} for row in rows]
 
 
 def isolation_attempts(document: dict[str, Any]) -> list[str]:
@@ -268,7 +233,7 @@ def correction_owner(dispatch: dict[str, Any]) -> str:
 
 
 def stdin_rejections(dispatch: dict[str, Any]) -> list[Path]:
-    """Find only the active worker's retained redirected submissions."""
+    """Find only the active worker's retained submissions."""
     if "worker_payload_path" not in dispatch or "node_id" not in dispatch:
         return []
     return list(Path(dispatch["worker_payload_path"]).parent.glob(f"{correction_owner(dispatch)}.stdin-rejected.*.json"))
@@ -280,106 +245,193 @@ def read_stdin_rejection(receipt_path: Path, owner: str) -> tuple[dict[str, Any]
         content = stream.read()
     digest = digest_bytes(content)
     if receipt_path.name != f"{owner}.stdin-rejected.{digest.removeprefix('sha256:')}.json":
-        msg = "redirected publication rejection receipt digest changed"
+        msg = "publication rejection receipt digest changed"
         raise ValueError(msg)
     return parse_json_object(content), digest
 
 
-def _preserves_results(schema: dict[str, Any], key: str, receipt: dict[str, Any], corrected: list[dict[str, Any]]) -> bool:
-    """Preserve valid fields in each result, including failed checks and their requirements."""
-    original = _ledger_entries(receipt["payload"].get(key))
-    if len(original) > len(corrected):
+def _only_reported_repairs(receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """Reconstruct the only permitted correction from the sealed receipt and compare the whole submission."""
+    expected: dict[str, Any] = deepcopy(receipt["payload"])
+    # File operations are verified separately. Inspection commands cannot change.
+    if "publication_inputs" in payload:
+        expected["publication_inputs"] = payload["publication_inputs"]
+    try:
+        for index in receipt["invalid_locations"]:
+            expected["findings"][index]["location"] = payload["findings"][index]["location"]
+    except IndexError, KeyError, TypeError:
         return False
-    item = schema["properties"][key]["items"]
-    # A validation requirement may carry explicit commands or a planned digest.
-    fields = {name: field for shape in item.get("oneOf", [item]) for name, field in shape["properties"].items()}
-    for index, result in enumerate(original):
-        if not isinstance(result, dict):
-            continue  # The corrected payload passed schema validation. Preserve the slot and compare its siblings.
-        for name, value in result.items():
-            if key == "findings" and name == "location" and index in receipt["invalid_locations"]:
-                continue
-            if name in fields and value != corrected[index].get(name) and not schema_diagnostics(value, {**fields[name], "$defs": schema.get("$defs", {})}):
-                return False
-    return True
+    return canonical_json(expected) == canonical_json(payload)
 
 
-def _preserves_history(mode: str, receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
+def _preserves_items(root: dict[str, Any], field: dict[str, Any], original: Any, corrected: Any) -> bool:
+    """Keep ordered evidence after repairing an array's shape."""
+    # A scalar command still records one invocation. Deduplication is legal only
+    # for arrays whose schema requires unique values, never for command ledgers.
+    entries = rejected_entries(original)
+    if field.get("uniqueItems"):
+        entries = list({canonical_json(item): item for item in entries}.values())
+    replacements = corrected if isinstance(corrected, list) else []
+    if field["items"].get("type") == "string" and len(replacements) < len(entries):
+        # Removing a placeholder can move later text, but cannot change its order or multiplicity.
+        remaining = iter(replacements)
+        return all(value in remaining for value in entries if isinstance(value, str) and value.strip())
+    if len(replacements) < len(entries) and ("properties" in field["items"] or "oneOf" in field["items"]):
+        return False  # A malformed finding or validation record retains its slot.
+    return all(_preserves_field(root, field["items"], value, replacements[index] if index < len(replacements) else None) for index, value in enumerate(entries))
+
+
+def _preserves_field(root: dict[str, Any], field: dict[str, Any], original: Any, corrected: Any) -> bool:
+    """Keep every valid value in place when repairing a malformed container."""
+    if canonical_json(original) == canonical_json(corrected):
+        return True
+    if "$ref" in field:
+        field = resolve_schema_ref(root, field["$ref"])
+    if not schema_diagnostics(original, {**field, "$defs": root.get("$defs", {})}):
+        return False
+    if "items" in field:
+        return _preserves_items(root, field, original, corrected)
+    if isinstance(original, list):
+        # A wrapped scalar can be unwrapped only when it identifies one value.
+        entries = rejected_entries(original)
+        return len(entries) == 1 and _preserves_field(root, field, entries[0], corrected)
+    if isinstance(original, dict):
+        # Validation requirements and Git dependencies have multiple allowed shapes.
+        fields = {key: spec for shape in field.get("oneOf", [field]) for key, spec in shape.get("properties", {}).items()}
+        values = corrected if isinstance(corrected, dict) else {}
+        return bool(fields) and all(_preserves_field(root, fields[key], value, values.get(key)) for key, value in original.items() if key in fields)
+    # A non-text placeholder in a record slot carries no record fields.
+    # Retain free text and scalar attestations even when the schema rejects them.
+    placeholder = bool(field.get("type") == "object" and isinstance(corrected, dict) and not isinstance(original, str))
+    return placeholder or original is None or (isinstance(original, str) and not original.strip())
+
+
+def permits_attestation_repair(dispatch: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """A supplied attestation can be unwrapped, never reversed or coerced."""
+    schema = _judgment_schema(dispatch)
+    facts = {"source_mutated": False, "git_mutated": False, "command_policy_attested": True}
+    facts.update({key: field["const"] for key, field in schema["properties"].items() if isinstance(field.get("const"), bool)})
+    return all(len(values := rejected_entries(payload[key])) == 1 and values[0] is facts[key] for key in payload.keys() & facts.keys())
+
+
+def _judgment_schema(dispatch: dict[str, Any]) -> dict[str, Any]:
+    name = "independent-payload" if dispatch["mode"] == "independent-review" else "review-payload"
+    return load_schema(Path(__file__).resolve().parents[1] / "references/schemas" / f"{name}.schema.json")
+
+
+def _preserves_judgments(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """Use the same repair rule for audit and independent-review evidence."""
+    schema = _judgment_schema(dispatch)
+    original: dict[str, Any] = receipt["payload"]
+    # Coverage partitions can repair missing or misspelled dependency
+    # references. The underlying read ledgers remain immutable.
+    if "coverage_units" in original and "coverage_units" in payload:
+        original = deepcopy(original)
+        for before, after in zip(rejected_entries(original["coverage_units"]), payload["coverage_units"], strict=False):
+            if isinstance(before, dict) and isinstance(before.get("dependency_paths"), list):
+                paths = _recorded_text(before["dependency_paths"])
+                declared = _recorded_text(original.get("nearby_contract_owners"))
+                if all(path in after["dependency_paths"] for path in paths if path in declared):
+                    before["dependency_paths"] = after["dependency_paths"]
+    checked_separately = {"publication_inputs", "commands_executed", "files_inspected", "nearby_contract_owners"}
+    # Reassessments are inadmissible unless requested by the immutable dispatch.
+    if not (dispatch.get("coverage_reuse") or {}).get("validation_reassessment"):
+        checked_separately.add("validation_reassessments")
+    return all(
+        _preserves_field(schema, schema["properties"][key], original[key], payload.get(key))
+        for key in (original.keys() & schema["properties"].keys()) - checked_separately
+    )
+
+
+def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
     """Keep all invocations and each required path in first-read order."""
-    independent = mode == "independent-review"
+    if receipt.get("retry_allowed") is False and not receipt.get("requires_dispatch_restore"):
+        return False
+    independent = dispatch["mode"] == "independent-review"
     for key, entries in rejected_read_ledgers(receipt["payload"]).items():
         if key == "files_inspected" or (independent and key == "nearby_contract_owners"):
             entries = list(dict.fromkeys(entries))
+        if key == "commands_executed" and payload.get(key, []) != entries:
+            return False
         if payload.get(key, [])[: len(entries)] != entries:
             return False
-    name = "independent-payload" if independent else "review-payload"
-    schema = load_schema(Path(__file__).resolve().parents[1] / "references/schemas" / f"{name}.schema.json")
-    keys = ("findings",) if independent else ("findings", "validation_requirements", "validation_limits")
-    return all(_preserves_results(schema, key, receipt, payload.get(key, [])) for key in keys)
+    if receipt.get("invalid_locations") or receipt.get("requires_dispatch_restore"):
+        return _only_reported_repairs(receipt, payload)
+    return _preserves_judgments(dispatch, receipt, payload)
 
 
-def _historical_publication(dispatch: dict[str, Any], payload: dict[str, Any], *, submitted_digest: str | None = None) -> tuple[int, dict[str, dict[str, str]]]:
-    """Bind redirected reads only within the retained prefix of the command ledger."""
+def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], submitted_digest: str | None) -> tuple[int, dict[str, str]]:
+    """Bind the first submission and enforce one correction for every transport."""
     attempts = stdin_rejections(dispatch)
     if not attempts:
         return 0, {}
     if len(attempts) > 1:
-        msg = "redirected publication correction exhausted; retain both rejected submissions"
+        msg = "publication correction exhausted. Retain both rejected submissions."
         raise ValueError(msg)
     receipt_path = attempts[0]
     owner = correction_owner(dispatch)
     receipt, digest = read_stdin_rejection(receipt_path, owner)
     previous = receipt["payload"]
-    invocations = _publications(dispatch, previous)
+    content = base64.b64decode(receipt["content_base64"], validate=True)
     if (
-        not invocations
-        or invocations[-1][1] is None
-        or receipt["node_id"] != dispatch["node_id"]
+        receipt["node_id"] != dispatch["node_id"]
         or receipt["owner"] != owner
         or receipt["contract_digest"] != digest_json(read_json_object(Path(dispatch["worker_payload_persistence"]["input_path"])))
-        or receipt["input_path"] != invocations[-1][1]
-        or not _preserves_history(dispatch["mode"], receipt, payload)
+        or digest_bytes(content) != receipt["payload_digest"]
+        or canonical_json(parse_json_object(content)) != canonical_json(previous)
+        or not _preserves_history(dispatch, receipt, payload)
     ):
-        msg = "redirected correction requires this node's original rejection, findings, validation requirements, failed checks and read history"
+        msg = "publication correction requires this node's original rejection, findings, validation requirements, failed checks and read history"
         raise ValueError(msg)
-    history = {}
-    for command, path in invocations:
-        if path is None:
-            continue
-        inputs = _payload_input(path, dispatch, previous)
-        if inputs[path] != receipt["payload_digest"]:
+    original = publication_files(previous)
+    if payload.get("publication_inputs", [])[: len(original)] != original or receipt["input_path"] != (original[-1]["path"] if original else None):
+        msg = "publication correction requires this node's original input and read history"
+        raise ValueError(msg)
+    history: dict[str, str] = {str(receipt_path): digest}
+    for row in original:
+        path = row["path"]
+        if file_identity(path) != receipt["payload_digest"]:
             msg = "rejected publication input bytes changed"
             raise ValueError(msg)
-        history[command] = {**inputs, str(receipt_path): digest}
+        history[path] = receipt["payload_digest"]
+    if receipt.get("requires_dispatch_restore") and not receipt["invalid_locations"]:
+        # Compilation has the parsed payload. The loop above already verified each original file's bytes.
+        unchanged = canonical_json(payload) == canonical_json(previous) if submitted_digest is None else submitted_digest == receipt["payload_digest"]
+        if unchanged:
+            return 0, history
     if submitted_digest == receipt["payload_digest"]:
-        # A semantic preflight can reject after read binding. Keep the original
-        # diagnostic on an exact replay without authorizing a new publication.
         raise ValueError(receipt["error"])
-    prefix = len(_recorded_text(previous["commands_executed"]))
-    if not _publications(dispatch, payload, start=prefix):
-        msg = "redirected correction requires a new publication command"
+    return len(original), history
+
+
+def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], content: bytes | None = None) -> dict[str, str]:
+    """Bind structured publication records to exact stdin bytes and immutable history."""
+    digest = digest_bytes(content) if content is not None else None
+    rows = publication_files(payload)
+    prefix, bindings = _original_submission(dispatch, payload, digest)
+    correction = bool(bindings)
+    current = rows[prefix:]
+    for row in current:
+        path = row["path"]
+        if digest is not None:
+            if Path(path).is_relative_to(dispatch["repository_root"]) or file_identity(path) != digest:
+                msg = "protocol payload input differs from the submitted worker payload bytes or is not external"
+                raise ValueError(msg)
+            bindings[path] = digest
+        else:
+            bindings.update(_payload_input(path, dispatch, payload))
+    if (
+        correction
+        and rows
+        and (
+            not current
+            or current[-1]["operation"] not in {"publish", "persist"}
+            or any(row["operation"] != "review" or row["path"] != current[-1]["path"] for row in current[:-1])
+        )
+    ):
+        msg = "publication correction requires optional review and one terminal publication of the same corrected file"
         raise ValueError(msg)
-    return prefix, history
-
-
-def verify_submitted_redirects(dispatch: dict[str, Any], payload: dict[str, Any], content: bytes) -> None:
-    """Only a verified prior rejection may differ from the current stdin bytes."""
-    digest = digest_bytes(content)
-    prefix, _history = _historical_publication(dispatch, payload, submitted_digest=digest)
-    for _command, path in _publications(dispatch, payload, start=prefix):
-        if path is not None:
-            _verify_redirect(dispatch, path, digest)
-
-
-def _publication_inputs(command: str, dispatch: dict[str, Any], payload: dict[str, Any]) -> dict[str, str] | None:
-    """Identify inputs to a recognized publication command, returning None for an unrelated command."""
-    publications = _publication_prefixes(dispatch)
-    if command in publications:
-        return {}
-    for prefix in publications:
-        if (path := _redirect(command, prefix)) is not None:
-            return _payload_input(path, dispatch, payload)
-    return None
+    return bindings
 
 
 def _packet_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | None:
@@ -402,13 +454,8 @@ def _packet_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | Non
     return None
 
 
-def _operation_inputs(
-    command: str, dispatch: dict[str, Any], payload: dict[str, Any], history: dict[str, dict[str, str]]
-) -> tuple[dict[str, str], SourceDiscovery | ArtifactRead | None] | None:
-    """Bind a recognized worker operation to its inputs and optional discovery query, or return None."""
-    if (inputs := history.get(command) or _publication_inputs(command, dispatch, payload)) is not None:
-        inputs.update((path, file_identity(path)) for path in dispatch.get("protocol_input_paths", []))
-        return inputs, None
+def _operation_inputs(command: str, dispatch: dict[str, Any]) -> tuple[dict[str, str], SourceDiscovery | ArtifactRead | None] | None:
+    """Bind a recognized inspection to its inputs and optional discovery query."""
     if (inputs := _instruction_read(command, dispatch) or _packet_read(command, dispatch)) is not None:
         return inputs, None
     if (artifact := bind_artifact_read(command, dispatch)) is not None:
@@ -495,13 +542,16 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     protocol: list[str] = []
     discoveries: list[SourceDiscovery] = []
     artifacts: list[ArtifactRead] = []
-    protocol_used = False
-    prefix, history = _historical_publication(dispatch, payload)
-    for index, command in enumerate(payload.get("commands_executed", [])):
+    publication = bind_publication_inputs(dispatch, payload)
+    allowed.update(publication)
+    reads.update(publication)
+    protocol_used = bool(publication)
+    reads.update(dispatch.get("protocol_input_paths", []) if publication else ())
+    for command in payload.get("commands_executed", []):
         lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
         for line in lines:
-            if (operation := _operation_inputs(line, dispatch, payload, history if index < prefix else {})) is not None:
+            if (operation := _operation_inputs(line, dispatch)) is not None:
                 inputs, query = operation
                 allowed.update(inputs)
                 reads.update(inputs)

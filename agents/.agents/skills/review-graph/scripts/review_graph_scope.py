@@ -1,8 +1,11 @@
 """Policy-backed, per-specialist exclusions remain distinct from missing reads."""
 
+__lazy_modules__ = ("review_graph_citations",)
+
 from pathlib import PurePosixPath
 from typing import Any
 
+from review_graph_citations import DoiPlan
 from review_graph_coverage import reused_paths
 
 CPP_SOURCE_SUFFIXES = (".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".ixx", ".cppm")
@@ -75,16 +78,25 @@ def excluded_paths(records: tuple[dict[str, str], ...], catalog_ids: tuple[str, 
     return {item["path"] for item in records if item["catalog_id"] in catalog_ids}
 
 
-def validate_partial_obligations(context: dict[str, Any] | None, payload: dict[str, Any]) -> None:
+def _obligation(row: dict[str, Any]) -> dict[str, Any]:
+    """Compare normalized requirements apart from identifiers allocated by each worker's planner."""
+    if "doi_plan" in row:
+        plan = row["doi_plan"]
+        return {**row, "doi_plan": (plan if isinstance(plan, DoiPlan) else DoiPlan.from_document(plan)).snapshot}
+    return {key: value for key, value in row.items() if key != "handoff_id"}
+
+
+def validate_partial_obligations(
+    context: dict[str, Any] | None, validations: tuple[tuple[str, dict[str, Any]], ...], handoffs: tuple[tuple[str, dict[str, Any]], ...]
+) -> None:
     """An inspection continuation cannot silently revise inherited obligations."""
     if context is None or not context.get("partial_audit"):
         return
-    for original_field, field in (("original_validation_requirements", "validation_requirements"), ("original_handoffs", "handoffs")):
-        for original in context[original_field]:
-            obligation = {key: value for key, value in original.items() if key != "handoff_id"}
-            if obligation not in payload.get(field, []):
-                msg = "partial audit must preserve original validation requirements and routing handoffs exactly"
-                raise ValueError(msg)
+    for field, records in (("original_validation_requirements", validations), ("original_handoffs", handoffs)):
+        current = [_obligation(row) for _, row in records]
+        if any(_obligation(row) not in current for row in context[field]):
+            msg = "partial audit must preserve original validation requirements and routing handoffs exactly"
+            raise ValueError(msg)
 
 
 def partial_coverage_units(record: dict[str, Any], owned: tuple[str, ...], excluded: set[str]) -> list[dict[str, Any]]:

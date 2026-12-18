@@ -13,6 +13,7 @@ from review_graph_plan import plan_from_document
 from test_support_review_graph import (
     ROUTING_CATALOG,
     SKILL_ROOT,
+    _compile_timed_fixture,
     _complete_structural_fixture_routing,
     _finalize_fixture_proof,
     _materialize,
@@ -63,7 +64,7 @@ def _staged_repair(tmp_path: Path, dependency: str = "source") -> tuple[str, Pat
     sources = [{key: audit[key] for key in ("artifact_path", "metadata_path")}]
     validator = next(item for item in entries["dispatches"] if item["result_contract"] == "compact-validation")
     unit = validator["dispatch"]["validation_unit"]
-    content, metadata = runtime.compile_validation(
+    content, metadata = _compile_timed_fixture(
         {
             "dispatch": {**validator["dispatch"], "before_state": lifecycle["source_state"], "after_state": lifecycle["source_state"]},
             "payload": {

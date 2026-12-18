@@ -9,7 +9,7 @@ authors = [{ name = "Adam Getchell", email = "adam@adamgetchell.org" }]
 
 [tool.uv]
 package = false
-required-version = "==0.13.15"
+required-version = "==0.13.16"
 # The source distribution does not bundle Semgrep's native engine.
 no-build-package = ["semgrep"]
 override-dependencies = [
@@ -226,6 +226,8 @@ disable = [
 minversion = "8.0"
 addopts = ["-ra", "--strict-markers", "--strict-config", "--color=yes"]
 testpaths = ["agents/.agents/skills", "scripts"]
+# Release passing cases immediately. The private session root removes failures at teardown.
+tmp_path_retention_policy = "failed"
 python_files = ["test_*.py", "*_test.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
@@ -236,7 +238,7 @@ build = [
   "cython==3.3.2",
   "hatchling==1.33.0",
   "requests==2.34.2",
-  "semver==3.2.1",
+  "semver==3.2.2",
   "setuptools==84.2.1",
   "wheel==0.48.0",
 ]
@@ -255,7 +257,7 @@ dev = [
 ]
 test = ["pytest==9.2.0"]
 tooling = [
-    "markdown-it-py==4.3.0",
+    "markdown-it-py==4.4.0",
     "research-repo-tools==0.3.7",
 ]
 

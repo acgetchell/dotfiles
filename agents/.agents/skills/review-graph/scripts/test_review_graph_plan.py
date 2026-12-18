@@ -1766,6 +1766,15 @@ def _validation_requirement(requirement_id: str, *, command: str = "just ci", ev
     )
 
 
+def test_plan_owns_its_capture_selection() -> None:
+    request: dict[str, Any] = {"capture_mode": "worktree", "requested_paths": ["state.rs"]}
+    plan = plan_graph((_review_requirement(1),), (_validation_requirement("V01", baseline=True),), (_synthesis(),), capture=request)
+    digest = runtime.graph_plan_digest(plan)
+    request["requested_paths"][0] = "other.rs"
+    assert plan.capture_request["requested_paths"] == ["state.rs"]
+    assert runtime.graph_plan_digest(plan) == digest
+
+
 def test_validation_requirement_edits_bind_each_command_to_its_directory() -> None:
     original = _validation_requirement("check-source")
     edited = replace(original, commands=("just check", "just ci"), working_directories=(".", "source"))
@@ -3244,6 +3253,10 @@ def test_validation_native_artifact_references_require_matching_content_identity
     content = _validation_result_payload(expectation, evidence).replace(b"  - Log or artifact: none", f"  - Log or artifact: {reference}".encode(), 1)
 
     assert not _validation_native_result_blockers(content, expectation, evidence)
+
+    for malformed in (reference.replace('"path":', '"path":"unapproved","path":'), reference.replace('"content-sha256-v1"', "[]")):
+        invalid = _replace_in_native_section(content, "## Executions", "## Reused Evidence", reference, malformed)
+        assert any("artifact reference" in blocker for blocker in _validation_native_result_blockers(invalid, expectation, evidence))
 
     mismatched_digest = "sha256:" + "b" * 64
     mismatched_reference_value = reference.replace(artifact_digest, mismatched_digest)

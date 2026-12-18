@@ -851,7 +851,6 @@ def persist_capture(manifest: dict[str, Any], output: Path) -> dict[str, Any]:
     from review_graph_runtime import _write_bytes_atomically_once  # noqa: PLC0415 - shared durable artifact writer, loaded only for persistence.
 
     snapshot = source_snapshot(manifest)
-    snapshot.verify()
     path = output.absolute()
     if path.resolve() != path or path.is_relative_to(Path(snapshot.repository_root)):
         msg = "capture output must be an absolute external artifact path without symlinks"

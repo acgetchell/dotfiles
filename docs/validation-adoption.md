@@ -71,7 +71,7 @@ linux check -> environment/skill checks -> timed ci (uv offline; includes python
 linux smoke -> environment/skill checks -> timed graph publication/final proof
 Validation timing (Linux and Windows)
   checkout -> native shells/Python/Just/uv -> test-validation-timing
-  Windows only -> root locked Semgrep engine smoke
+  Windows only -> root locked Semgrep engine smoke -> Python portability fixtures
 GitHub Actions Security Analysis (separate zizmor workflow)
   checkout -> uv -> zizmor-check --require-online findings gate
   -> SARIF generation -> permitted SARIF upload
@@ -86,8 +86,8 @@ timed gate is not read-only or guaranteed to avoid synchronization.
 
 The jobs retain their existing names and native coverage. No required validator
 was removed or assigned to a different job. macOS and Linux run complete local
-CI; Windows retains its native executor/timing and scanner checks. An offline
-audit is not evidence of the separate authenticated online audit.
+CI. Windows runs native timing, scanner, and Python portability checks. The
+authenticated online audit requires its own evidence.
 
 ## Validator owners
 
@@ -118,6 +118,7 @@ the selected source inventory, policy and consumer assertions.
 | Linux installation, repeatability and installed environment | `bin/linux-review.sh`, `scripts/linux_review.py` | `Linux portable review`, before CI |
 | Native executor shells/timing | `test-validation-timing`, `review-validator/scripts/test_run_timed.py` | Linux and Windows timing jobs; also covered by the platform-applicable CI tests |
 | Native Windows scanner | `scripts/semgrep_smoke.py`, root dev lock | Windows timing job; requires one expected finding and no scanner errors |
+| Native Windows portability | `agents/.agents/skills/python-build-portability/scripts/test_windows_boundaries.py` | Windows timing job, after the scanner smoke test |
 | Graph publication/final proof | `review-graph/scripts/review_graph_smoke.py` | Linux smoke after CI; `review-environment-smoke` is the local entry point |
 
 `python-ci` runs Python checks and tests. `python-baseline-check`, `python-typecheck`,

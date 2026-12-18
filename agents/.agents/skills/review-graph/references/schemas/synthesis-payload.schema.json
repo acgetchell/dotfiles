@@ -246,44 +246,40 @@
           {
             "additionalProperties": false,
             "properties": {
-              "commands": {
-                "items": {
-                  "type": "string"
-                },
-                "minItems": 1,
-                "type": "array"
-              },
-              "dependency_policy": {
-                "enum": [
-                  "stop-on-failure",
-                  "continue-independent"
-                ]
-              },
-              "environment": {
-                "type": "string"
-              },
+              "commands": {"items": {"type": "string"}, "minItems": 1, "type": "array"},
+              "output_paths": {"items": {"type": "string", "minLength": 1}, "minItems": 1, "type": "array", "uniqueItems": true},
+              "dependency_policy": {"enum": ["stop-on-failure", "continue-independent"]},
+              "environment": {"type": "string"},
               "expected_evidence": {"$ref": "#/$defs/rationaleLine"},
-              "owner": {
-                "type": "string"
-              },
+              "owner": {"type": "string"},
               "reason": {"$ref": "#/$defs/rationaleLine"},
-              "requirement_id": {
-                "type": "string"
-              },
-              "working_directory": {
-                "type": "string"
-              }
+              "requirement_id": {"type": "string"},
+              "working_directory": {"type": "string"}
             },
-            "required": [
-              "requirement_id",
-              "owner",
-              "reason",
-              "commands",
-              "working_directory",
-              "environment",
-              "expected_evidence",
-              "dependency_policy"
-            ],
+            "required": ["requirement_id", "owner", "reason", "commands", "working_directory", "environment", "expected_evidence", "dependency_policy"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "doi_check": {
+                "additionalProperties": false,
+                "properties": {
+                  "markdown": {"minLength": 1, "type": "string"},
+                  "citation_cff": {"minLength": 1, "type": "string"}
+                },
+                "required": ["markdown"],
+                "type": "object"
+              },
+              "dependency_policy": {"enum": ["stop-on-failure", "continue-independent"]},
+              "environment": {"type": "string"},
+              "expected_evidence": {"$ref": "#/$defs/rationaleLine"},
+              "owner": {"type": "string"},
+              "reason": {"$ref": "#/$defs/rationaleLine"},
+              "requirement_id": {"type": "string"},
+              "working_directory": {"type": "string"}
+            },
+            "required": ["requirement_id", "owner", "reason", "doi_check", "working_directory", "environment", "expected_evidence", "dependency_policy"],
             "type": "object"
           },
           {
@@ -579,10 +575,11 @@
                               "doi",
                               "title",
                               "authors",
-                              "publication_year",
-                              "excerpt"
+                              "publication_year"
                             ],
+                            "oneOf": [{"required": ["excerpt"]}, {"required": ["kind"]}],
                             "properties": {
+                              "kind": {"const": "publisher-metadata"},
                               "path": {
                                 "type": "string",
                                 "minLength": 1

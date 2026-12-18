@@ -461,6 +461,15 @@
         "cache_paths": {
           "$ref": "#/$defs/stringArray"
         },
+        "continuation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dispatches_path", "journal_path"],
+          "properties": {
+            "dispatches_path": {"type": "string", "minLength": 1},
+            "journal_path": {"type": "string", "minLength": 1}
+          }
+        },
         "execution_prerequisites": {
           "type": "array",
           "items": {
@@ -733,7 +742,6 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "log_path",
             "diagnostic",
             "before_capture",
             "after_capture",
@@ -1494,7 +1502,7 @@
           "type": "string"
         },
         "validation_requirements": {
-          "description": "New full validationRequirement objects from planning-input-v1; each is validated against that definition and the accepted review's exact command, working-directory, environment and dependency identity.",
+          "description": "New validationRequirement objects from planning-input-v1. For a pending DOI check, omit commands, working_directories, isolation_root and allowed_artifacts. The planner derives the typed doi_plan from the accepted request. The complete plan must match the accepted execution identity.",
           "items": {
             "type": "object"
           },

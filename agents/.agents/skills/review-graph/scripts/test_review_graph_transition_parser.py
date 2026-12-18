@@ -67,7 +67,6 @@ def test_source_snapshot_cannot_restore_an_unknown_mode_or_relabel_a_retained_in
     }
     staged = source_snapshot({**manifest, "repository_state_fingerprint": snapshot_fingerprint(manifest)})
     assert isinstance(staged, StagedIndexSnapshot)
-    staged.verify()
     assert staged.capture_mode is CaptureMode.STAGED
     with pytest.raises(ValueError, match="retained index requires a staged selection"):
         replace(staged, capture_mode=CaptureMode.WORKTREE)

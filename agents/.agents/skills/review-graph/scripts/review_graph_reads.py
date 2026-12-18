@@ -42,9 +42,9 @@ _RG_FLAGS = frozenset(
         "--no-config",
     }
 )
-_RG_COUNTS = frozenset({"-A", "-B", "-C", "-m", "--after-context", "--before-context", "--context", "--max-count"})
+_RG_COUNTS = frozenset({"-A", "-B", "-C", "-m", "-M", "--max-columns", "--after-context", "--before-context", "--context", "--max-count"})
 _SED_RANGE = r"[1-9][0-9]*(?:,[1-9][0-9]*)?p"
-_SED_PRINT = re.compile(rf"(?:{_SED_RANGE};)*(?:{_SED_RANGE}|[1-9][0-9]*,\$p)")
+_SED_PRINT = re.compile(rf"(?:{_SED_RANGE};)*(?:{_SED_RANGE}|(?:[1-9][0-9]*,)?\$p)")
 
 
 def ledger_commands(entry: str) -> list[str]:
@@ -123,6 +123,18 @@ def path_only_inventory(command: str) -> bool:
     return files
 
 
+def _flag_cluster(word: str, flags: set[str] | frozenset[str]) -> bool:
+    """Only group short switches whose individual forms take no argument."""
+    return word.startswith("-") and len(word) > 2 and all(f"-{flag}" in flags for flag in word[1:])
+
+
+def _rg_count(value: str) -> bool:
+    """Validate unsigned 64-bit counts without converting unbounded integers."""
+    digits = value.lstrip("0")
+    limit = str(2**64 - 1)
+    return value.isascii() and value.isdecimal() and (len(digits), digits) <= (len(limit), limit)
+
+
 def _rg_arguments(args: list[str]) -> list[str] | None:
     """Return explicit search paths after a supported ripgrep pattern and options, or None for an unrecognized invocation."""
     pattern = False
@@ -134,19 +146,20 @@ def _rg_arguments(args: list[str]) -> list[str] | None:
             break
         if not word.startswith("-"):
             break
-        if word in _RG_FLAGS:
+        if word in _RG_FLAGS or _flag_cluster(word, _RG_FLAGS):
             index += 1
             continue
         if word in _RG_COUNTS or word in {"-e", "--regexp", "--color"}:
             if index + 1 >= len(args):
                 return None
             value = args[index + 1]
-            if (word in _RG_COUNTS and not value.isdecimal()) or (word == "--color" and value not in {"never", "always", "auto", "ansi"}):
+            if (word in _RG_COUNTS and not _rg_count(value)) or (word == "--color" and value not in {"never", "always", "auto", "ansi"}):
                 return None
             pattern |= word in {"-e", "--regexp"}
             index += 2
             continue
-        if re.fullmatch(r"-[ABCm]\d+|--(?:after-context|before-context|context|max-count)=\d+|--color=(?:never|always|auto|ansi)", word):
+        count = re.fullmatch(r"(?:-[ABCmM]|--(?:after-context|before-context|context|max-count|max-columns)=)([0-9]+)", word)
+        if (count and _rg_count(count[1])) or re.fullmatch(r"--color=(?:never|always|auto|ansi)", word):
             index += 1
             continue
         return None
@@ -205,7 +218,7 @@ def _single_source_read_operands(command: str) -> tuple[str, ...] | None:  # noq
         flags = {"cat": {"-n", "-b", "-s"}, "head": set(), "tail": set(), "wc": {"-l", "-c", "-w", "-m"}}[name]
         while args and args[0].startswith("-") and args[0] != "--":
             word = args.pop(0)
-            if word in flags:
+            if word in flags or (name == "wc" and _flag_cluster(word, flags)):
                 continue
             if name in {"head", "tail"} and word == "-n" and args and args[0].isdecimal():
                 args.pop(0)

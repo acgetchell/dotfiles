@@ -171,7 +171,7 @@ def test_rust_iterator_coverage_is_independent_of_style_and_build(tmp_path: Path
 
 
 def _fixture(
-    tmp_path: Path, *, exclude_before: bool = False, citation_only_archives: bool = False
+    tmp_path: Path, *, exclude_before: bool = False, citation_only_archives: bool = False, with_dois: bool = False
 ) -> tuple[dict[str, Any], Namespace, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Prepare a partial inspection request with scope exclusions attributed to repository instructions."""
     git, repository, template, _capture = _baseline_planning_inputs(tmp_path, instructions=True)
@@ -180,6 +180,9 @@ def _fixture(
         target = repository / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("# Historical archive; retained for provenance\n" if path in ARCHIVES else "# Current scientific references\n")
+    if with_dois:
+        for name in ACTIVE:
+            (repository / name).write_text("DOI: https://doi.org/10.1234/test\n", encoding="utf-8")
     capture = _scope_data(git, repository, "baseline", None, ())
     _set_fixture_routing(
         template,
@@ -336,11 +339,12 @@ def test_continuation_preserves_evidence_and_requires_remaining_inspection(tmp_p
     successor = _payload(remaining, dispatch=new["dispatch"])
     successor["validation_requirements"] = payload["validation_requirements"]
     successor["status"] = "completed" if finding else "no-findings"
+    contract = json.loads(Path(new["worker_payload_contract_path"]).read_bytes())
     for invalid in ([ACTIVE[0], *remaining], remaining[1:]):
         with pytest.raises(ValueError, match=r"recheck|every owned path|scope limitation"):
-            _publish(new, {**successor, "files_inspected": invalid})
+            runtime.review_worker_payload_write(contract, json.dumps({**successor, "files_inspected": invalid}).encode())
     with pytest.raises(ValueError, match="validation requirements"):
-        _publish(new, {**successor, "validation_requirements": []})
+        runtime.review_worker_payload_write(contract, json.dumps({**successor, "validation_requirements": []}).encode())
     record = _compile(
         new,
         successor,
@@ -523,3 +527,40 @@ def test_mutation_after_partial_continuation_retains_applicable_exclusions(
     assert advanced["lifecycle_input"]["plan"]["audit_continuations"] == lifecycle["plan"]["audit_continuations"]
     assert json.dumps(template, sort_keys=True) == original_template
     assert json.dumps(lifecycle["plan"], sort_keys=True) == original_plan
+
+
+def test_continuation_retains_doi_snapshot_across_report_allocations(tmp_path: Path) -> None:
+    request, args, old, _, _ = _fixture(tmp_path, with_dois=True)
+    payload = _partial(old)
+    requirement = {
+        "requirement_id": "citation-metadata",
+        "owner": "review-validator",
+        "reason": "Check active reference",
+        "working_directory": old["dispatch"]["repository_root"],
+        "environment": "isolated Python",
+        "expected_evidence": "DOI report",
+        "dependency_policy": "stop-on-failure",
+        "doi_check": {"markdown": ACTIVE[0]},
+    }
+    payload["validation_requirements"].append(requirement)
+    original = _compile(old, payload, request, args)
+    result = runtime.continue_partial_audit(request, args)
+    entries = json.loads(Path(result["dispatches_path"]).read_bytes())
+    new_id = result["audit_continuation"]["replacement_node_ids"][old["node_id"]]
+    new = next(item for item in entries["dispatches"] if item["node_id"] == new_id)
+    successor = _payload([ACTIVE[1]], dispatch=new["dispatch"])
+    successor["validation_requirements"] = payload["validation_requirements"]
+    contract = json.loads(Path(new["worker_payload_contract_path"]).read_bytes())
+    for change in ({"doi_check": {"markdown": ACTIVE[1]}}, {"reason": "Changed purpose"}):
+        altered = {**successor, "validation_requirements": [payload["validation_requirements"][0], {**requirement, **change}]}
+        with pytest.raises(ValueError, match="partial audit must preserve"):
+            runtime.review_worker_payload_write(contract, json.dumps(altered).encode())
+    record = _compile(
+        new,
+        successor,
+        result["lifecycle_input"],
+        Namespace(dispatches=Path(result["dispatches_path"]), journal=Path(result["journal_path"]), current_capture=args.current_capture),
+    )
+    before, after = (runtime.DoiPlan.from_document(row["validation_requirements"][1]["doi_plan"]) for row in (original, record))
+    assert before.snapshot == after.snapshot
+    assert before.request.report != after.request.report

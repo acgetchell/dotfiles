@@ -11,12 +11,14 @@ from typing import Any
 import pytest
 import review_graph_runtime as runtime
 from research_repo_tools.process import ExecutableNotFoundError
+from review_graph_citations import DoiRequest, ParsedBibliography
 from review_graph_metrics import projected_waves, source_demand
 from review_graph_plan import ValidationArtifact, validation_requirements_from_document
 from review_graph_replay import benchmark_fixture, replay_trial
 from test_support_review_graph import (
     SKILL_ROOT,
     _captured_rust_repository,
+    _compile_timed_fixture,
     _json_plan,
     _sparse_plan,
     _sparse_plan_document,
@@ -172,137 +174,128 @@ def test_preflight_detects_executor_blockers_without_running_commands(tmp_path: 
     assert not list(tmp_path.iterdir())
 
 
-_DOI_CHECK = "uv run --locked python -B /audit/validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff"
+def _planned_report(root: Path, report: Path) -> runtime.DoiPlan:
+    markdown = root / "REFERENCES.md"
+    markdown.write_text("DOI: https://doi.org/10.1234/example", encoding="utf-8")
+    request = DoiRequest(str(markdown), None, str(report))
+    return runtime.DoiPlan.build(request, ParsedBibliography.read(request.inputs))
 
 
-@pytest.mark.parametrize(
-    ("command", "blocked"),
-    [
-        (f"{_DOI_CHECK} --json", True),
-        (f'{_DOI_CHECK} --"json"', True),
-        (f"{_DOI_CHECK} --json 2>err", True),
-        (f"{_DOI_CHECK} --json '>' file", True),
-        (f"{_DOI_CHECK} \\\n  --json", True),
-        (f"{_DOI_CHECK} --j\\\nson", True),
-        (f"{_DOI_CHECK} '--j\\\nson'", False),
-        (f"{_DOI_CHECK} \n echo --json", False),
-        (_DOI_CHECK, False),
-        ('python /audit/validate_reference_"dois.py" REFERENCES.md --json', True),
-        (f"< /dev/null {_DOI_CHECK} --json > result.json", True),
-        (f"0<&3 {_DOI_CHECK} --json", True),
-        (f"exec {_DOI_CHECK} --json > result.json", True),
-        (f"MODE=check command -p -- {_DOI_CHECK} --json", True),
-        (f"if true; then {_DOI_CHECK} --json; fi", True),
-        (f"if false; then true; else {_DOI_CHECK} --json > report.json; fi", True),
-        (f"if true; then echo {_DOI_CHECK} --json; fi", False),
-        ("make docs > build/log.txt", False),
-    ],
-)
-def test_graph_doi_check_requires_bound_stdout_before_launch(tmp_path: Path, command: str, blocked: bool) -> None:
-    request = _preflight_request(tmp_path)
-    unit = request["plan"]["coalesced_validation_units"][0]
-    unit.update(commands=[command], canonical_recipe=None, allowed_artifacts=[])
-    request["command_policy"][0]["command"] = command
-    raw = _sparse_plan_document()["validation_requirements"][0]
-    raw.update(commands=[command], working_directories=[str(tmp_path)], canonical_recipe=None, allowed_artifacts=[])
-    (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, tmp_path)
-    late = runtime._late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only")
-    report = runtime.preflight_validation(request)
-    assert report["units"][0]["configuration_errors"] == list(late)
-    assert report["status"] == ("blocked" if blocked else "ready")
-    if blocked:
-        assert "single terminal stdout redirect" in late[0]
-        assert "kind: report" in late[0]
-    assert not list(tmp_path.iterdir())
+def test_doi_report_declaration_cannot_be_a_link_to_a_fresh_destination(tmp_path: Path) -> None:
+    root, proof = tmp_path / "repo", tmp_path / "proof"
+    root.mkdir()
+    proof.mkdir()
+    report = proof / "references.json"
+    alias = proof / "alias.json"
+    alias.symlink_to(report)
+    unit = runtime._graph_plan(_preflight_request(root)["plan"]).coalesced_validation_units[0]
+    check = replace(
+        unit,
+        commands=(),
+        doi_plan=_planned_report(root, report),
+        canonical_recipe=None,
+        allowed_artifacts=(ValidationArtifact(str(alias), "report", "outside-repository", "isolated-output-directory"),),
+        isolation_root=str(proof),
+    )
+    errors = runtime.plan_validation_outputs({"check": check}, root, fresh={"check"}).blockers["check"]
+    assert any("kind: report" in problem for problem in errors)
+    assert not report.exists()
 
 
-def test_doi_reports_cannot_share_a_destination_across_commands(tmp_path: Path, subtests: pytest.Subtests) -> None:
-    request = _preflight_request(tmp_path)
+@pytest.mark.parametrize("destination", ["references.json", "readme.json"])
+def test_doi_report_ownership_follows_declared_outputs(tmp_path: Path, destination: str) -> None:
     root = tmp_path.parent / f"{tmp_path.name}-isolated"
-    paths = [root / "references.json", root / "readme.json"]
-    artifacts = [asdict(ValidationArtifact(str(path), "report", "outside-repository", "isolated-output-directory")) for path in paths]
-    commands = [f"validate_reference_dois.py {name}.md --json > '{path}'" for name, path in zip(("REFERENCES", "README"), paths, strict=True)]
-    unit = request["plan"]["coalesced_validation_units"][0]
-    unit.update(commands=commands, working_directories=[str(tmp_path)] * 2, canonical_recipe=None, allowed_artifacts=artifacts, isolation_root=str(root))
-    request["command_policy"] = [{**request["command_policy"][0], "command": item} for item in commands]
+    report = root / "references.json"
+    unit = runtime._graph_plan(_preflight_request(tmp_path)["plan"]).coalesced_validation_units[0]
+    artifact = ValidationArtifact(str(report), "report", "outside-repository", "isolated-output-directory")
+    check = replace(
+        unit, commands=(), doi_plan=_planned_report(tmp_path, report), canonical_recipe=None, allowed_artifacts=(artifact,), isolation_root=str(root)
+    )
+    sibling = replace(unit, allowed_artifacts=(replace(artifact, path=str(root / destination)),))
+    errors = runtime.plan_validation_outputs({"first": check, "second": sibling}, tmp_path).blockers
+    if destination == report.name:
+        assert errors["first"] == errors["second"]
+        (error,) = errors["first"]
+        assert "distinct path" in error
+    else:
+        assert errors == {"first": [], "second": []}
+
+
+def test_discovered_doi_report_must_stay_fresh_through_expansion_and_preflight(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    request = _preflight_request(repository)
+    plan = runtime._graph_plan(request["plan"])
+    report = tmp_path / "proof" / "report.json"
+    report.parent.mkdir()
+    planned = _planned_report(repository, report).to_document()
+    discovery = {**_late_validation_requirement(), "working_directory": str(repository), "doi_plan": planned}
+    del discovery["commands"]
+    record = {"status": "completed", "evidence_id": "audit", "validation_requirements": [discovery]}
+    late = _late_validation_plan()
+    late.update(commands=[], working_directories=[str(repository)], isolation_root=str(report.parent))
+    late["allowed_artifacts"] = [{"path": str(report), "kind": "report", "repository_status": "outside-repository"}]
+    additions = {"source_state": late["source_state"], "validation_requirements": [late]}
+
+    def expand() -> runtime.GraphPlan:
+        return runtime._expanded_validation_plan(additions, plan, [record], repository, authorization="review-only")
+
+    expanded = expand()
+    request["plan"] = _json_plan(expanded)
+    node = expanded.coalesced_validation_units[-1].node_id
+    request["execution_prerequisites"].append({**request["execution_prerequisites"][0], "node_id": node})
     assert runtime.preflight_validation(request)["status"] == "ready"
-    duplicate = commands[1].replace("readme.json", "references.json")
-    write = f"echo done > '{paths[0]}'"
-
-    def preflight(other: str, *, collision: bool) -> None:
-        commands[1] = request["command_policy"][1]["command"] = other
-        report = runtime.preflight_validation(request)
-        assert report["status"] == ("blocked" if collision else "ready")
-        if collision:
-            assert "distinct path" in report["units"][0]["configuration_errors"][0]
-
-    for marker in ("'DOC'", "DO\\\nC", " \\\n  DOC"):
-        with subtests.test(marker=marker):
-            example = f"cat <<{marker}\nexample > '{paths[0]}'\nDOC\n"
-            preflight(example, collision=False)
-            preflight(example + write, collision=True)
-    continued = f"DO\\\nC\n{write}\nDOC\n"
-    preflight("cat <<DOC\n" + continued, collision=True)
-    preflight("cat <<'DOC'\n" + continued, collision=False)
-    change = f"cd '../{root.name}' && echo done"
-    preflight(f"{change} > summary.txt", collision=False)
-    nested = tmp_path / "elsewhere" / "child"
-    nested.mkdir(parents=True)
-    (tmp_path / "link").symlink_to(nested, target_is_directory=True)
-    preflight(f"cd './link/../../{root.name}' && echo done > references.json", collision=True)
-    preflight(f"cd '{root}' && echo done > summary.txt", collision=False)
-    preflight(f"cd '{root}' && echo done > references.json", collision=True)
-    preflight("cd ./reports && echo done > summary.txt", collision=False)
-    preflight(f"cd reports && echo done > '{paths[1]}'", collision=False)
-    preflight("command -v cd && echo done > summary.txt", collision=False)
-    preflight(f"builtin cd '{root}' && echo done > '{paths[1]}'", collision=False)
-    preflight(f"(cd '../{root.name}' && true) && echo done > references.json", collision=False)
-    for other in (duplicate, write, f"true 2>>'{paths[0]}'", f"({write})", f"{change} > references.json"):
-        with subtests.test(command=other):
-            preflight(other, collision=True)
-
-    for uncertain in (
-        f"command cd '{root}' && echo done > references.json",
-        f"builtin cd '{root}' && echo done > references.json",
-        "command -p -- builtin pushd ./reports && echo done > references.json",
-        "builtin -- popd && echo done > references.json",
-        "CDPATH=/proof; cd reports && echo done > references.json",
-        "CDPATH=/proof cd reports && echo done > references.json",
-        "! cd ./reports || echo done > references.json",
-        "! pushd ./reports || echo done > references.json",
-        "! popd || echo done > references.json",
-        'cd "$REPORTS" && echo done > references.json',
-        f"out='{paths[0]}'; echo done > \"$out\"",
-        f"cd '../{root.name}' && cd missing && true; echo done > references.json",
-    ):
-        with subtests.test(command=uncertain):
-            commands[1] = request["command_policy"][1]["command"] = uncertain
-            report = runtime.preflight_validation(request)
-            assert report["status"] == "blocked"
-            assert "absolute" in report["units"][0]["configuration_errors"][0]
+    report.write_bytes(b"retained evidence")
+    with pytest.raises(ValueError, match="already exists"):
+        expand()
+    blocked = runtime.preflight_validation(request)
+    assert blocked["status"] == "blocked"
+    (error,) = next(unit["configuration_errors"] for unit in blocked["units"] if unit["node_id"] == node)
+    assert str(report) in error
+    assert "already exists" in error
+    assert report.read_bytes() == b"retained evidence"
 
 
-def test_doi_reports_cannot_collide_with_another_validator(tmp_path: Path) -> None:
+@pytest.mark.parametrize("alias", ["report.json", "Report.json"])
+def test_doi_reports_cannot_collide_with_another_validator(tmp_path: Path, alias: str) -> None:
     request = _preflight_request(tmp_path)
     root = tmp_path.parent / f"{tmp_path.name}-isolated"
     path = root / "report.json"
     artifact = ValidationArtifact(str(path), "report", "outside-repository", "isolated-output-directory")
     baseline = request["plan"]["coalesced_validation_units"][0]
-    command = f"validate_reference_dois.py REFERENCES.md --json > '{path}'"
-    baseline.update(commands=[command], canonical_recipe=None, isolation_root=str(root), allowed_artifacts=[asdict(artifact)])
-    request["command_policy"][0]["command"] = command
+    baseline.update(
+        commands=[],
+        doi_plan=_planned_report(tmp_path, path).to_document(),
+        canonical_recipe=None,
+        isolation_root=str(root),
+        allowed_artifacts=[asdict(artifact)],
+    )
     plan = runtime._graph_plan(request["plan"])
     late = _late_validation_plan()
     discovery = {**_late_validation_requirement(), "working_directory": str(tmp_path)}
     record = {"status": "completed", "evidence_id": "audit", "validation_requirements": [discovery]}
 
     def expand(output: Path) -> runtime.GraphPlan:
-        second = f"validate_reference_dois.py README.md --json > '{root}/./{output.name}'"
-        discovery["commands"] = [second]
-        late.update(commands=[second], working_directories=[str(tmp_path)], isolation_root=str(root))
+        planned = _planned_report(tmp_path, output).to_document()
+        discovery.pop("commands", None)
+        discovery["doi_plan"] = planned
+        late.update(commands=[], working_directories=[str(tmp_path)], isolation_root=str(root))
         late["allowed_artifacts"] = [{"path": str(output), "kind": "report", "repository_status": "outside-repository"}]
         additions = {"source_state": late["source_state"], "validation_requirements": [late]}
         return runtime._expanded_validation_plan(additions, plan, [record], tmp_path, authorization="review-only")
+
+    ordinary = {
+        **late,
+        "commands": ["coverage json"],
+        "working_directories": [str(tmp_path)],
+        "isolation_root": str(root),
+        "allowed_artifacts": [{"path": str(root / alias), "kind": "report", "repository_status": "outside-repository"}],
+    }
+    ordinary_record = {**record, "validation_requirements": [{**discovery, "commands": ordinary["commands"]}]}
+    with pytest.raises(ValueError, match="distinct path"):
+        runtime._expanded_validation_plan(
+            {"source_state": late["source_state"], "validation_requirements": [ordinary]}, plan, [ordinary_record], tmp_path, authorization="review-only"
+        )
 
     expanded = expand(root / "readme.json")
     request["plan"] = _json_plan(expanded)
@@ -311,13 +304,12 @@ def test_doi_reports_cannot_collide_with_another_validator(tmp_path: Path) -> No
     added = planned[-1]
     assert isinstance(added, dict)
     request["execution_prerequisites"].append({**request["execution_prerequisites"][0], "node_id": added["node_id"]})
-    request["command_policy"].append({**request["command_policy"][0], "command": added["commands"][0]})
     assert runtime.preflight_validation(request)["status"] == "ready"
     with pytest.raises(ValueError, match="distinct path"):
-        expand(path)
+        expand(root / alias)
     added["commands"] = late["commands"]
-    added["allowed_artifacts"] = baseline["allowed_artifacts"]
-    request["command_policy"][-1]["command"] = added["commands"][0]
+    added["allowed_artifacts"] = [{**asdict(artifact), "path": str(root / alias)}]
+    added["doi_plan"] = discovery["doi_plan"]
     units = runtime.preflight_validation(request)["units"]
     assert len(units) == 2
     for unit in units:
@@ -328,78 +320,58 @@ def test_doi_reports_cannot_collide_with_another_validator(tmp_path: Path) -> No
     assert not root.exists()
 
 
-@pytest.mark.parametrize(("option", "kind", "blocked"), [("--json", "log", True), ("--json", "report", False), ("", "log", False)])
-@pytest.mark.parametrize("redirect", [" 1> ", " 1>", " >", ">", " 2>checker.err >"])
-def test_doi_report_kind_checked_before_execution_and_late_expansion(tmp_path: Path, option: str, kind: str, blocked: bool, redirect: str) -> None:
-    request = _preflight_request(tmp_path)
-    root = tmp_path.parent / f"{tmp_path.name}-isolated"
-    output = root / "citation output.json"
-    command = f"uv run validate_reference_dois.py REFERENCES.md --citation-cff CITATION.cff {option}{redirect}'{output}'"
-    artifact = ValidationArtifact(str(output), kind, "outside-repository", "isolated-output-directory")
-    unit = request["plan"]["coalesced_validation_units"][0]
-    unit.update(commands=[command], canonical_recipe=None, allowed_artifacts=[asdict(artifact)], isolation_root=str(root))
-    request["command_policy"][0]["command"] = command
-    report = runtime.preflight_validation(request)
-    raw = _sparse_plan_document()["validation_requirements"][0]
-    raw.update(commands=[command], working_directories=[str(tmp_path)], canonical_recipe=None, isolation_root=str(root))
-    raw["allowed_artifacts"] = [{"path": str(output), "kind": kind, "repository_status": "outside-repository"}]
-    (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, tmp_path)
-    late = runtime._late_validation_quality_blockers(requirement, repository_root=tmp_path, authorization="review-only")
-    assert not output.exists()
-    if option == "--json" and "2>" in redirect:
-        assert report["status"] == "blocked"
-        assert report["units"][0]["configuration_errors"] == list(late)
-        (message,) = late
-        assert "single terminal stdout redirect" in message
-        assert "kind: report" in message
-        return
-    assert report["status"] == ("blocked" if blocked else "ready")
-    assert report["units"][0]["configuration_errors"] == list(late)
-    if blocked:
-        (message,) = late
-        assert str(output) in message
-        assert "kind: log" in message
-        assert "kind: report" in message
-    else:
-        assert late == ()
-
-
 @pytest.mark.parametrize("kind", ["report", "log"])
-@pytest.mark.parametrize("redirect", ["> ", ">"])
-def test_doi_redirect_compares_ignored_artifacts_from_repository_root(tmp_path: Path, kind: str, redirect: str) -> None:
-    root = Path(_captured_rust_repository(tmp_path)["repository_root"])
+@pytest.mark.parametrize("ignored", [False, True])
+def test_typed_report_identity_uses_the_repository_root(tmp_path: Path, kind: str, *, ignored: bool) -> None:
+    root = Path(_captured_rust_repository(tmp_path)["repository_root"]) if ignored else tmp_path
     request = _preflight_request(root)
-    subdirectory = root / "sub"
-    subdirectory.mkdir()
-    command = f"uv run validate_reference_dois.py ../REFERENCES.md --json {redirect}../target/dois.json"
+    directory = root / "sub"
+    directory.mkdir()
+    store = root / "target" if ignored else tmp_path.parent / f"{tmp_path.name}-isolated"
+    output = store / "citation output.json"
+    planned = _planned_report(root, output)
     raw = _sparse_plan_document()["validation_requirements"][0]
-    raw.update(commands=[command], working_directories=[str(subdirectory)], canonical_recipe=None)
-    raw["allowed_artifacts"] = [{"path": "target/dois.json", "kind": kind, "repository_status": "ignored"}]
+    raw.update(commands=[], doi_plan=planned, working_directories=[str(directory)], canonical_recipe=None, isolation_root=None if ignored else str(store))
+    raw["allowed_artifacts"] = [
+        {"path": str(output.relative_to(root)) if ignored else str(output), "kind": kind, "repository_status": "ignored" if ignored else "outside-repository"}
+    ]
     (requirement,) = validation_requirements_from_document({"validation_requirements": [raw]}, root)
     unit = request["plan"]["coalesced_validation_units"][0]
-    artifact = asdict(requirement.allowed_artifacts[0])
-    unit.update(commands=[command], working_directories=[str(subdirectory)], canonical_recipe=None, allowed_artifacts=[artifact])
-    request["command_policy"][0]["command"] = command
+    unit.update(
+        commands=[],
+        doi_plan=planned.to_document(),
+        working_directories=[str(directory)],
+        canonical_recipe=None,
+        isolation_root=raw["isolation_root"],
+        allowed_artifacts=[asdict(requirement.allowed_artifacts[0])],
+    )
     report = runtime.preflight_validation(request)
     late = runtime._late_validation_quality_blockers(requirement, repository_root=root, authorization="review-only")
     assert report["units"][0]["configuration_errors"] == list(late)
-    if kind == "report":
-        assert report["status"] == "ready"
-        assert not late
-    else:
-        assert report["status"] == "blocked"
-        assert "kind: log" in late[0]
-    assert not (root / "target").exists()
+    assert report["status"] == ("ready" if kind == "report" else "blocked")
+    if kind != "report":
+        assert "kind: report" in late[0]
+    assert not output.exists()
 
 
-def test_preflight_absent_permitted_output_is_ready_and_not_created(tmp_path: Path) -> None:
+def test_preflight_checks_permitted_output_status_without_creating_it(tmp_path: Path) -> None:
     request = _preflight_request(tmp_path)
     isolation_root = tmp_path.parent / f"{tmp_path.name}-isolated"
     artifact = ValidationArtifact(str(isolation_root / "never-created-output"), "build", "outside-repository", "isolated-output-directory")
-    request["plan"]["coalesced_validation_units"][0].update(allowed_artifacts=[asdict(artifact)], isolation_root=str(isolation_root))
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(allowed_artifacts=[asdict(artifact)], isolation_root=str(isolation_root))
     report = runtime.preflight_validation(request)
     assert report["status"] == "ready"
     assert report["units"][0]["output_observations"] == [{"path": artifact.path, "exists": False, "repository_status": "outside-repository", "required": False}]
+    unit["allowed_artifacts"] = [asdict(replace(artifact, repository_status="ignored", status_source="repository-rule", status_rule=".gitignore:1:build/"))]
+    blocked = runtime.preflight_validation(request)
+    assert blocked["status"] == "blocked"
+    assert blocked["units"][0]["configuration_errors"] == [f"permitted output status differs from plan: {artifact.path}"]
+    (isolation_root / "sub").mkdir(parents=True)
+    unit["allowed_artifacts"] = [asdict(replace(artifact, path=str(isolation_root / "sub/../never-created-output")))]
+    blocked = runtime.preflight_validation(request)
+    assert blocked["status"] == "blocked"
+    assert any("write path" in issue for issue in blocked["units"][0]["configuration_errors"])
     assert not Path(artifact.path).exists()
 
 
@@ -504,7 +476,7 @@ def test_successful_validation_may_leave_permitted_outputs_absent(tmp_path: Path
         "workspace_after": snapshot,
     }
     payload = _execution_payload(entry, "passed", 0, "1s")
-    _content, metadata = runtime.compile_validation({"dispatch": dispatch, "payload": payload})
+    _content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": payload})
     assert metadata["evidence"]["status"] == "passed"
     absent = metadata["normalized_record"]["artifacts"][0]
     assert absent["artifact_digest_mode"] == "absent-v1"
@@ -609,3 +581,281 @@ def test_benchmark_verifies_independent_publication_receipt(tmp_path: Path, monk
     monkeypatch.setattr(runtime, "publish_worker_payload_bytes", mismatched_receipt)
     with pytest.raises(ValueError, match="publication receipt does not match"):
         replay_trial(document, tmp_path / "trial")
+
+
+@pytest.mark.parametrize(
+    ("target", "declaration"),
+    [
+        ("submission", "allowed_artifacts"),
+        ("hard-link", "expected_workspace_effects"),
+        ("case", "allowed_artifacts"),
+        ("independent", "expected_workspace_effects"),
+        ("independent", "allowed_artifacts"),
+    ],
+)
+def test_preflight_protects_retained_inputs_across_all_declared_writes(tmp_path: Path, target: str, declaration: str) -> None:
+    repo, proof = tmp_path / "repository", tmp_path / "proof"
+    repo.mkdir()
+    proof.mkdir()
+    source = proof / "submission.json"
+    source.write_bytes(b"immutable input")
+    path = source if target == "submission" else proof / ("SUBMISSION.json" if target == "case" else target + ".json")
+    if target == "hard-link":
+        path.hardlink_to(source)
+    request = _preflight_request(repo)
+    request["plan"]["retained_review_paths"] = [str(source)]
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(isolation_root=str(proof), requires_isolation=True)
+    if declaration == "allowed_artifacts":
+        unit[declaration] = [asdict(ValidationArtifact(str(path), "report", "outside-repository", "isolated-output-directory"))]
+    else:
+        unit[declaration] = [str(path)]
+    result = runtime.preflight_validation(request)
+    assert result["status"] == ("ready" if target == "independent" else "blocked"), result
+    errors = result["units"][0]["configuration_errors"]
+    assert any("retained review evidence" in issue for issue in errors) is (target != "independent")
+    assert source.read_bytes() == b"immutable input"
+
+
+@pytest.mark.parametrize("alias", ["hardlink", "parent"])
+def test_completed_doi_report_is_reserved_during_expansion(tmp_path: Path, alias: str) -> None:
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    request = _preflight_request(repository)
+    root = tmp_path / "store" / "proof"
+    root.mkdir(parents=True)
+    report = root / "report.json"
+    artifact = ValidationArtifact(str(report), "report", "outside-repository", "isolated-output-directory")
+    baseline = request["plan"]["coalesced_validation_units"][0]
+    baseline.update(
+        commands=[],
+        doi_plan=_planned_report(repository, report).to_document(),
+        canonical_recipe=None,
+        isolation_root=str(root),
+        allowed_artifacts=[asdict(artifact)],
+    )
+    plan = runtime._graph_plan(request["plan"])
+    report.write_bytes(b"retained evidence")
+    path = root / "alias.json"
+    path.hardlink_to(report)
+    assert path.samefile(report)
+    output = root if alias == "parent" else path
+    commands = ["coverage json"]
+    late = _late_validation_plan()
+    late.update(commands=commands, working_directories=[str(repository)], isolation_root=str(root.parent))
+    late["allowed_artifacts"] = [{"path": str(output), "kind": "report", "repository_status": "outside-repository"}]
+    discovery = {**_late_validation_requirement(), "working_directory": str(repository), "commands": commands}
+    record = {"status": "completed", "evidence_id": "audit", "validation_requirements": [discovery]}
+    with pytest.raises(ValueError, match="distinct path"):
+        runtime._expanded_validation_plan(
+            {"source_state": late["source_state"], "validation_requirements": [late]}, plan, [record], repository, authorization="review-only"
+        )
+    assert path.samefile(report)
+    assert report.read_bytes() == b"retained evidence"
+
+
+@pytest.mark.parametrize("destination", ["report.json", "REFERENCES.md", "independent.json", '"$OUTPUT"'])
+def test_worker_cannot_claim_an_existing_plan_input_or_report(tmp_path: Path, destination: str) -> None:
+    report = tmp_path / "report.json"
+    plan = _planned_report(tmp_path, report)
+    identity = {**_late_validation_plan(), "commands": [], "working_directories": [str(tmp_path)], "doi_plan": plan.to_document()}
+    planned = {"refs": runtime._PlannedValidation.parse(identity, "digest", (report,))}
+    report.write_bytes(b"retained evidence")
+    output = destination if "$" in destination else tmp_path / destination
+    late = {"working_directory": str(tmp_path), "commands": ["coverage json"], "output_paths": [str(output)]}
+    if destination == "independent.json":
+        runtime._check_review_corrections({}, (("late", late),), planned, [], None)
+    else:
+        with pytest.raises(ValueError, match="retained review evidence"):
+            runtime._check_review_corrections({}, (("late", late),), planned, [], None)
+    assert report.read_bytes() == b"retained evidence"
+
+
+def test_relative_retained_path_protects_the_checkout_from_an_external_coordinator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    monkeypatch.chdir(tmp_path)
+    request = _preflight_request(root)
+    inputs = {"audit": {"dispatch": {"runtime_input_digests": [["build/observations.json", "digest"]]}}}
+    request["plan"]["retained_review_paths"] = sorted(runtime._dispatch_evidence_paths(runtime._graph_plan(request["plan"]), inputs))
+    unit = request["plan"]["coalesced_validation_units"][0]
+    artifact = ValidationArtifact(str(root / "build/observations.json"), "report", "ignored", "repository-rule", status_rule=".gitignore:24:build/")
+    unit["allowed_artifacts"] = [asdict(artifact)]
+    result = runtime.preflight_validation(request)
+    assert result["status"] == "blocked"
+    assert any("retained review evidence" in error for error in result["units"][0]["configuration_errors"])
+
+
+def test_preflight_rejects_an_unresolved_external_output(tmp_path: Path) -> None:
+    repo = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    proof = tmp_path / "proof"
+    proof.mkdir()
+    source = proof / "submission.json"
+    source.write_bytes(b"immutable input")
+    request = _preflight_request(repo)
+    request["plan"]["retained_review_paths"] = [str(source)]
+    artifact = ValidationArtifact('"$OUTPUT"', "report", "outside-repository", "isolated-output-directory")
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(canonical_recipe=None, requires_isolation=True, isolation_root=str(proof), allowed_artifacts=[asdict(artifact)])
+    result = runtime.preflight_validation(request)
+    assert result["status"] == "blocked", result
+    assert f"permitted output status differs from plan: {artifact.path}" in result["units"][0]["configuration_errors"]
+    assert source.read_bytes() == b"immutable input"
+
+
+@pytest.mark.parametrize("destination", ["REFERENCES.md", "independent.json"])
+def test_existing_writer_is_rechecked_when_a_specialist_adds_an_input(tmp_path: Path, destination: str) -> None:
+    report = tmp_path / "report.json"
+    late = {"working_directory": str(tmp_path), "doi_plan": _planned_report(tmp_path, report)}
+    planned = _late_validation_plan()
+    planned.update(
+        commands=["coverage json"],
+        working_directories=[str(tmp_path)],
+        allowed_artifacts=[{"path": destination, "kind": "report"}],
+        expected_workspace_effects=[],
+        requires_isolation=False,
+        isolation_root=None,
+    )
+    dispatch = {"repository_root": str(tmp_path)}
+    jobs = {"prior": runtime._PlannedValidation.parse(planned, "digest", (tmp_path / destination,))}
+    source = tmp_path / "REFERENCES.md"
+    before = source.read_bytes()
+    if destination == "independent.json":
+        runtime._check_review_corrections(dispatch, (("late", late),), jobs, [], None)
+    else:
+        with pytest.raises(ValueError, match="retained review evidence"):
+            runtime._check_review_corrections(dispatch, (("late", late),), jobs, [], None)
+    assert source.read_bytes() == before
+    assert not report.exists()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_aliased_doi_expansion_binds_each_origin_to_its_own_report(tmp_path: Path, *, reverse: bool) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    plan = runtime._graph_plan(_preflight_request(repository)["plan"])
+    reports = tmp_path / "proof"
+    reports.mkdir()
+    records, proposals, bindings = [], [], []
+    for name in ("first", "second"):
+        requirement = {
+            **_late_validation_requirement(),
+            "working_directory": str(repository),
+            "doi_plan": _planned_report(repository, reports / name).to_document(),
+        }
+        del requirement["commands"]
+        records.append({"status": "completed", "evidence_id": name, "validation_requirements": [requirement]})
+        proposal = _late_validation_plan()
+        for key in ("commands", "working_directories", "allowed_artifacts", "isolation_root"):
+            proposal.pop(key)
+        proposals.append({**proposal, "requirement_id": name})
+    for item in runtime._validation_reconciliation(plan, records)["requirements"]:
+        binding = {key: item[key] for key in ("originating_evidence_id", "requirement_id", "requirement_digest")}
+        bindings.append({**binding, "planned_requirement_id": item["originating_evidence_id"]})
+    if reverse:
+        proposals.reverse()
+    document = {"source_state": proposals[0]["source_state"], "validation_requirements": proposals, "validation_requirement_bindings": bindings}
+    expanded = runtime._expanded_validation_plan(document, plan, records, repository, authorization="review-only")
+    assert {unit.requirement_ids[0]: unit.doi_plan.request.report for unit in expanded.coalesced_validation_units if unit.doi_plan} == {
+        name: str(reports / name) for name in ("first", "second")
+    }
+    assert not list(reports.iterdir())
+
+
+def test_fresh_report_cannot_become_an_output_directory(tmp_path: Path) -> None:
+    report = tmp_path / "proof" / "future.json"
+    reserved = runtime.ReviewInputs([report])
+    assert reserved.overlaps(report / "cache") == {report}
+    assert reserved.overlaps(report.with_name("FUTURE.JSON") / "build" / "data") == {report}
+    assert not reserved.overlaps(report.with_name("sibling"))
+    assert not report.parent.exists()
+    report.parent.mkdir()
+    report.write_bytes(b"archived")
+    assert runtime.ReviewInputs([report]).overlaps(report / "cache") == {report}
+
+
+def test_new_publication_inputs_cannot_be_under_existing_grants(tmp_path: Path) -> None:
+    planned = _late_validation_plan()
+    planned["allowed_artifacts"] = [{"path": str(tmp_path / "output"), "kind": "build"}]
+    plans = {"prior": runtime._PlannedValidation.parse(planned, "digest", (tmp_path / "output",))}
+    reads = runtime.AuditInputIdentity((), (), (), (), runtime_inputs=((str(tmp_path / "output" / "submission.json"), "digest"),))
+    with pytest.raises(ValueError, match="retained review evidence"):
+        runtime._check_review_corrections({"repository_root": str(tmp_path)}, (), plans, [], reads)
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_observations_follow_the_isolated_grant_not_the_checkout(tmp_path: Path, *, fresh: bool) -> None:
+    repository, workspace = tmp_path / "repository", tmp_path / "isolated"
+    for root in (repository, workspace):
+        (root / "build").mkdir(parents=True)
+        if root == repository or not fresh:
+            (root / "build/output.txt").write_bytes(b"unchanged")
+    request = _preflight_request(repository)
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(requires_isolation=True, isolation_root=str(workspace), working_directories=[str(workspace)], expected_workspace_effects=["build/output.txt"])
+    dispatch = {"repository_root": str(repository), "validation_unit": unit}
+    before = runtime.capture_workspace_snapshot(dispatch)["records"]
+    grants = runtime.plan_validation_outputs({"validator": runtime._validation_unit(unit)}, repository)
+    assert grants.grants["validator"] == {str(workspace / "build/output.txt"): "file"}
+    assert before[0]["exists"] is not fresh
+    (workspace / "build/output.txt").write_bytes(b"changed")
+    after = runtime.capture_workspace_snapshot(dispatch)["records"]
+    assert before[0].get("digest") != after[0]["digest"]
+    assert (repository / "build/output.txt").read_bytes() == b"unchanged"
+    dispatch.update(workspace_before=before, workspace_after=after)
+    audit = runtime._validation_workspace_audit(dispatch, runtime._validation_unit(unit))
+    assert audit["changed_paths"] == ["build/output.txt"]
+
+
+def test_artifact_below_an_effect_name_stays_anchored_at_checkout(tmp_path: Path) -> None:
+    repository = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    workspace = tmp_path / "isolated"
+    for root in (repository, workspace):
+        (root / "build").mkdir(parents=True)
+    request = _preflight_request(repository)
+    unit = runtime._graph_plan(request["plan"]).coalesced_validation_units[0]
+    artifact = ValidationArtifact("build/result.xml", "test-result", "ignored", "repository-rule", status_rule=".gitignore:1:build/")
+    typed = replace(
+        unit,
+        requires_isolation=True,
+        isolation_root=str(workspace),
+        working_directories=(str(workspace),),
+        expected_workspace_effects=("build",),
+        allowed_artifacts=(artifact,),
+    )
+    outputs = runtime.plan_validation_outputs({"validator": typed}, repository)
+    assert outputs.grants["validator"] == {str(workspace / "build"): "directory", str(repository / artifact.path): "file"}
+    assert runtime._unit_output(typed, repository, artifact.path) == repository / artifact.path
+    dispatch = {"repository_root": str(repository), "validation_unit": json.loads(json.dumps(asdict(typed)))}
+    dispatch["workspace_before"] = runtime.capture_workspace_snapshot(dispatch)["records"]
+    (repository / artifact.path).write_bytes(b"results")
+    dispatch["workspace_after"] = runtime.capture_workspace_snapshot(dispatch)["records"]
+    assert runtime._validation_workspace_audit(dispatch, typed)["changed_paths"] == [artifact.path]
+    (repository / artifact.path).unlink()
+    (repository / artifact.path).symlink_to(tmp_path / "elsewhere.xml")
+    with pytest.raises(ValueError, match="isolated validation artifacts"):
+        runtime._validation_workspace_audit(dispatch, typed)
+
+
+def test_late_output_uses_the_checkout_even_from_a_subdirectory(tmp_path: Path) -> None:
+    repository = Path(_captured_rust_repository(tmp_path)["repository_root"])
+    directory = repository / "sub"
+    directory.mkdir()
+    plan = _sparse_plan(repository=repository)
+    report = "build/result.xml"
+    proposed = {**_late_validation_requirement(), "working_directory": str(directory), "output_paths": [str(repository / report)]}
+    records = [{"status": "completed", "evidence_id": "audit", "validation_requirements": [proposed]}]
+    addition = _late_validation_plan()
+    addition.update(working_directories=[str(directory)], allowed_artifacts=[{"path": report, "kind": "test-result", "repository_status": "ignored"}])
+    document = {"source_state": addition["source_state"], "validation_requirements": [addition]}
+    expanded = runtime._expanded_validation_plan(document, plan, records, repository, authorization="review-only")
+    workers = runtime.materialize_dispatches(_worker_input_document(tmp_path / "proof", expanded, repository=repository))
+    audit = next(item["dispatch"] for item in workers["dispatches"] if item["dispatch"]["mode"] == "audit")
+    for path in (str(repository / report), f"{repository}/./{report}"):
+        proposed["output_paths"] = [path]
+        assert runtime._review_validation_requirement_blockers(audit, runtime._validation_records(records[0]), [], None) == ()
+        assert runtime._validation_reconciliation(expanded, records)["requirements"][0]["resolution"] == "planned"
+    proposed["output_paths"] = [str(directory / report)]
+    assert runtime._review_validation_requirement_blockers(audit, runtime._validation_records(records[0]), [], None) == (
+        f"validation requirement {proposed['requirement_id']} restates a conflicting planned validation identity",
+    )
+    assert runtime._validation_reconciliation(expanded, records)["requirements"][0]["resolution"] == "identity-conflict"

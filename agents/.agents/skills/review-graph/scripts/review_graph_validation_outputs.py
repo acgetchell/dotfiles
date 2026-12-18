@@ -3,13 +3,86 @@
 import re
 import shlex
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 from review_graph_handoffs import literal_command_words
 
 
+def output_path(root: Path, path: str, *, effect: bool, requires_isolation: bool, isolation_root: str | None) -> Path:
+    """Resolve a declaration against its own workspace without following the final link."""
+    target = (Path(isolation_root) if effect and requires_isolation and isolation_root is not None else root) / path
+    if not target.is_absolute() or ".." in target.parts or "\0" in path:
+        msg = f"validator write path must be absolute without parent traversal: {target}"
+        raise ValueError(msg)
+    return target
+
+
+def declared_outputs(
+    root: Path, artifacts: Iterable[tuple[str, str]], effects: Iterable[str], *, requires_isolation: bool, isolation_root: str | None
+) -> dict[Path, str]:
+    """Anchor artifacts at the checkout and effects at the validator's workspace."""
+    effects = tuple(effects)
+    artifacts = tuple(artifacts)
+    logs = {root / path for path, kind in artifacts if kind == "log"}
+    grants = {output_path(root, path, effect=True, requires_isolation=requires_isolation, isolation_root=isolation_root): "existing" for path in effects}
+    for path, kind in artifacts:
+        target = output_path(root, path, effect=False, requires_isolation=requires_isolation, isolation_root=isolation_root)
+        if path in effects and target not in grants:
+            msg = f"ambiguous isolated artifact and effect: {path}"
+            raise ValueError(msg)
+        if kind == "log":
+            # A linked log grants its captured target, never a new destination.
+            resolved = target.resolve()
+            if isolation_root is not None and resolved.is_relative_to(Path(isolation_root).resolve()):
+                if target.is_symlink() and resolved not in logs:
+                    msg = f"validator write paths lack a bound log target for {target}"
+                    raise ValueError(msg)
+                target = resolved
+            shape = "log"
+        else:
+            shape = "directory" if kind in {"cache", "build", "coverage"} else "file" if kind in {"report", "test-result", "coverage-product"} else "existing"
+        if grants.get(target, "existing") not in {"existing", shape}:
+            msg = f"conflicting output kinds for {target}"
+            raise ValueError(msg)
+        grants[target] = shape
+    # An untyped effect designates the exact output file unless an existing
+    # directory or an explicit directory artifact authorizes a tree.
+    return {path: ("directory" if path.is_dir() else "file") if kind == "existing" else kind for path, kind in grants.items()}
+
+
+def dispatch_write_paths(dispatch: dict[str, Any]) -> dict[str, str]:
+    """Compute the exact output grants for a dispatch before launch."""
+    unit = dispatch["validation_unit"]
+    grants = declared_outputs(
+        Path(dispatch.get("repository_root", ".")),
+        ((item["path"], item["kind"]) for item in unit.get("allowed_artifacts", ())),
+        unit.get("expected_workspace_effects", ()),
+        requires_isolation=unit.get("requires_isolation", False),
+        isolation_root=unit.get("isolation_root"),
+    )
+    return {str(path): kind for path, kind in grants.items()}
+
+
+def command_write_paths(dispatch: dict[str, Any], *, fresh: bool) -> dict[str, str]:
+    """Check live roots before launch. Replay the sealed grants after outputs change."""
+    reserved: dict[str, str] = dict(dispatch["timing_prerequisite"].get("write_paths", {}))
+    if not fresh:
+        return reserved
+    resolved = dispatch_write_paths(dispatch)
+    if resolved != reserved:
+        msg = "validator write paths differ from the reserved dispatch outputs"
+        raise ValueError(msg)
+    return resolved
+
+
 def obligation_identity(identity: dict[str, Any], repository: str) -> dict[str, Any]:
-    """Normalize only declared external logs used as terminal stdout redirects."""
+    """Ignore scheduling for all obligations and normalize only declared terminal log redirects."""
+    comparable = {**identity, "execution_strategy": "<scheduling>", "independence_basis": "<scheduling>", "dependency_policy": "<scheduling>"}
+    if identity.get("doi_plan") is not None:
+        return comparable
     commands = list(identity["commands"])
     artifacts = list(identity["allowed_artifacts"])
     prefixes = commands.copy()
@@ -37,13 +110,4 @@ def obligation_identity(identity: dict[str, Any], repository: str) -> dict[str, 
             placeholder = f"<external-log-{index}>"
             commands[position] = f"{prefixes[position]} {match['redirect']} {placeholder}{match['stderr'] or ''}"
             artifacts[index] = {**artifacts[index], "path": placeholder}
-    return {
-        **identity,
-        "commands": commands,
-        "allowed_artifacts": artifacts,
-        # Scheduling governs when checks run, not which successful checks an
-        # unchanged source judgment requires. Validators retain their exact unit.
-        "execution_strategy": "<scheduling>",
-        "independence_basis": "<scheduling>",
-        "dependency_policy": "<scheduling>",
-    }
+    return {**comparable, "commands": commands, "allowed_artifacts": artifacts}

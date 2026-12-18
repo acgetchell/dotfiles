@@ -16,23 +16,71 @@ If the review artifact cannot be saved, its reference is null and publication
 is blocked. The read-only review command still returns full details without
 writing, and Python publication receipts include full details plus the reference.
 
-For redirected publication, start with `publish-worker-payload`. Record the
-generated command and its literal
-`< /external/attempt-1.json` in that submission's command history. Keep the
-file unchanged after rejection. The runtime retains a node-local receipt with
-the failing input digest, contract and diagnostic. For a permitted correction,
-preserve findings, validation requirements, failed checks, reads and the
-exact ledger. Repair missing or invalid fields while keeping every valid
-value in order. Append the new
-publication command and submit the corrected bytes from a new file.
-The first command binds to the rejection receipt. If using the read-only
-`review-worker-payload-write` preflight on the correction, record it too
-and pass the same corrected file to both commands. A standalone read-only
-preflight cannot issue a rejection receipt or authenticate a different
-historical input. The first receipt requires every redirected input in
-that submission to match the submitted bytes, including whitespace.
-Keep both files for compilation and reuse. A second rejection exhausts the
-correction. Approval retries still require identical bytes.
+Pass the submitted bytes directly to the generated publication operation.
+For file-backed submissions, record each file in `publication_inputs` in
+operation order. Use an absolute external path. Leave this array empty or
+omit it for direct stdin. Keep inspection commands in `commands_executed`.
+
+```json
+{
+  "publication_inputs": [
+    {"operation": "publish", "path": "/proof/attempt-1.json"},
+    {"operation": "review", "path": "/proof/attempt-2.json"},
+    {"operation": "publish", "path": "/proof/attempt-2.json"}
+  ]
+}
+```
+
+The example shows a correction. The first attempt contains only the
+first record. Preserve the first file and all inspection history. Append
+the corrected file's optional review and one final `publish` or `persist`
+operation. Use the same file for that review and publication. Every file
+for one attempt must contain its exact bytes, including whitespace.
+
+For audit and independent-review workers, the runtime retains rejected bytes,
+contract, diagnostic and source bindings for direct stdin and file submissions. An invalid file binding
+ends the attempt. A missing instruction declaration, schema error and
+semantic rejection share the same single correction. Keep every valid
+fact in order, including findings, Git declarations, failed checks and
+valid entries in malformed lists. A scalar command can become an array
+without changing its text. Keep repeated invocations. A read-only preflight
+does not consume an attempt. A second distinct rejection blocks publication.
+Approval retries require identical bytes.
+
+When the planned validation identity is unavailable, pause publication.
+The coordinator can restore the original file matching the dispatch digest.
+Resubmit the same judgment and correct only any flagged finding locations.
+The original read history, source bindings and attempt limit still apply.
+
+A rejected attestation still records what the reviewer said. A missing
+value can be supplied and a single wrapped value can be unwrapped.
+An explicit policy violation or a report of source or Git mutation ends
+the attempt, even on direct stdin or with a separate approval identity.
+Neither a type conversion nor a schema correction can reverse it.
+
+When `retry_allowed` is true, correct the reported fields together. For
+finding locations, preserve every unflagged field. Keep the audit status,
+uncertainties, limitations, handoffs and execution facts unchanged. Append
+only the file operations for the corrected submission.
+A rejection binds the ordered DOI source snapshots, including paths, bibliography
+and CFF digests, and occurrences. These survive a malformed requirement list
+or missing ID. Valid submitted fields remain bound. The planner derives each
+destination from the node, requirement ID and inputs. A source that cannot be
+bound rules out a retry. Changed inputs require review of the changed source.
+
+Propose [DOI checks](../../scientific-citation-audit/references/doi-validation.md#review-graph-requests)
+with `doi_check`. The planner reserves a fresh report for each check. Before
+approval, the publisher compares the Markdown and optional CFF with the
+dispatched source capture. For an authorized fix, it uses the verified
+post-edit capture. A mismatch leaves the worker slot available.
+Other commands must leave those reports and every evidence file untouched.
+Only a structured DOI plan can supply DOI evidence. If a request conflicts
+with evidence, retain the rejection and report the blocker. List ordinary artifact
+destinations as absolute `output_paths`. Expansion must include them in
+the planned artifacts. Only the planned artifacts and workspace effects
+grant write access. Audits use the destinations sealed into the worker
+input. Launch preparation checks them again against the live filesystem.
+Command arguments confer no write permissions.
 
 Fresh-context cross-node reads fail `publish-worker-payload` before success. The
 rejection retains the exact attempted bytes and returns a node-local recovery
@@ -101,8 +149,9 @@ pairs in `materialize-dispatches.sources`. Materialization verifies those
 artifacts and binds the needed references in the sidecar; continuations retain
 them. Cross-state audit reuse continues to use planner-bound transitions.
 Native compilation and final proof still recheck
-acceptance and current captures. Preserve every failed diagnostic: schema
-failures allow one schema retry; semantic binding failures separately allow one
+acceptance and current captures. Synthesis uses separate counters. Preserve
+every failed diagnostic. A schema failure allows one retry, and a semantic
+binding failure allows one
 consolidated metadata correction. A second failure of either kind blocks the
 node, and neither counter resets the other. Corrections preserve source,
 commands, timings, snapshots, and review conclusions.

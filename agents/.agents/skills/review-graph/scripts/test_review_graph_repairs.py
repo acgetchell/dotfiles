@@ -27,7 +27,14 @@ from review_graph_runtime import (
     recover_validation_launch,
     review_worker_payload_write,
 )
-from test_support_review_graph import _json_plan, _prepare_all_fixture_timing, _sparse_plan, _worker_input_document, _worker_input_fixture
+from test_support_review_graph import (
+    _compile_timed_fixture,
+    _json_plan,
+    _prepare_all_fixture_timing,
+    _sparse_plan,
+    _worker_input_document,
+    _worker_input_fixture,
+)
 from test_support_review_graph_evidence import _compact_audit_payload
 from test_support_review_graph_integrity import fixture_digest
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _continuation_fixture, _late_validation_plan
@@ -426,7 +433,7 @@ def test_successful_recovery_allows_late_expansion_and_complete_proof(tmp_path: 
 
 
 def test_actual_check_failure_cannot_use_launch_recovery(tmp_path: Path) -> None:
-    request, args, validation = _recovery_fixture(tmp_path)
+    request, args, validation = _recovery_fixture(tmp_path, receipt=False)
     lifecycle = {key: request[key] for key in ("plan", "source_state")}
     unit = validation["dispatch"]["validation_unit"]
     payload = {
@@ -447,7 +454,7 @@ def test_actual_check_failure_cannot_use_launch_recovery(tmp_path: Path) -> None
         ],
     }
     dispatch = {**validation["dispatch"], "before_state": request["source_state"], "after_state": request["source_state"]}
-    content, metadata = compile_validation({"dispatch": dispatch, "payload": payload})
+    content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": payload})
     artifact, metadata_path = tmp_path / "failed.md", tmp_path / "failed.json"
     artifact.write_bytes(content)
     metadata_path.write_text(json.dumps(metadata))

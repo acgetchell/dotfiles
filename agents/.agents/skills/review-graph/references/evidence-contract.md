@@ -98,6 +98,11 @@ raw_result_artifact_id, raw_result_digest
 source_mutated, git_mutated: exact booleans
 ```
 
+Each execution's `executor` and `evidence` fields must fit on one line so their
+contents cannot introduce additional report rows. Preserve older records
+with multiline values as history. They cannot be reused for certification.
+Obtain fresh evidence through an authorized validation run.
+
 Derive `command_identity_digest` canonically from the exact coalesced
 `ValidationUnit` commands, corresponding working directories, and canonical
 recipe. Derive `environment_digest` canonically from that same unit's

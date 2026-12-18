@@ -1,7 +1,6 @@
 """Audit reuse and coverage-proof fixtures for review-graph tests."""
 
 import json
-import shlex
 from pathlib import Path
 from typing import Any, cast
 
@@ -83,7 +82,7 @@ def _audit_request(tmp_path: Path, *, large: bool = False, caveat: str = "facts"
     payload["nearby_contract_owners"].append("cliff.toml")
     if caveat == "facts":
         payload["execution_facts"] = ["validators-not-executed", "source-captures-match", "git-not-mutated"]
-        payload["commands_executed"] = [f"nl -ba {owned[0]}", shlex.join(entry["dispatch"]["worker_payload_persistence"]["publish_command"])]
+        payload["commands_executed"] = [f"nl -ba {owned[0]}"]
     elif caveat == "unclassified":
         payload["limitations"] = ["No validators ran; a free-text caveat is not typed evidence."]
     elif caveat == "scope":

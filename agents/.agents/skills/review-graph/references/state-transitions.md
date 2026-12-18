@@ -155,9 +155,13 @@ paths share one recovery allowance per node/source; another failed attempt
 remains failed evidence and cannot trigger an automatic retry loop.
 
 `failure_evidence` supplies the original `before_capture`, `after_capture`,
-`workspace_before`, and `workspace_after` file paths, the exact declared
-`log_path`, and a `diagnostic` present in both the immutable execution evidence
-and log. Permission-denial diagnostics must match verbatim. The
+`workspace_before`, and `workspace_after` file paths and an exact `diagnostic`
+present in the immutable execution evidence. For a DOI plan, omit `log_path`.
+The compiler binds the failure diagnostic and permission error number to the
+timing receipt. Recovery retains those original bytes as `failure.jsonl`.
+
+For ordinary validators, supply the declared `log_path` and the verbatim
+diagnostic from that log. The
 [macOS Taplo panic](../../review-validator/references/macos-taplo-sandbox.md)
 also requires the failed unit's bound macOS/Darwin platform, Taplo toolchain,
 `workspace-write` environment, and default executor permissions. Its full panic
@@ -540,10 +544,25 @@ Supply the dispatched before capture as `previous_capture` and a fresh stable
 capture as `new_capture`. The latter can differ from the worker's after
 capture if staging continued. The runtime checks the original receipts, timed
 launches, exact elapsed seconds, workspace snapshots and source identities.
-For custom commands that write full capture JSON to stdout, the runtime verifies
-both captures against the digests saved by their workspace commands.
-Missing evidence blocks recovery. Retain the attempt and follow the typed
-rejection before considering a rerun.
+Each validation capture has a dispatched destination and a durable receipt.
+Its sealed workspace snapshot includes the digest of that same capture.
+A completed DOI observation survives staging when its exact source inputs,
+execution policy and report remain applicable. The compiler determines lookup
+completeness from the report. When a recheck needs changed inputs or a fresh
+destination, retain the entire prior run, including its journal and report.
+A continuation cannot change the inputs or destination of a sealed requirement.
+For an authorized replan, use the general `review_graph_bootstrap.py --input`
+workflow with the current capture, the original `doi_check` requirement and
+a fresh external `isolation_root` and artifact store. The planner binds the new
+source bytes and allocates a new report. Respect the existing
+[repair budget and restart rules](bounded-lifecycle.md).
+For staged reviews, both Markdown and CFF must match the retained index.
+An interrupted lookup leaves the report slot empty. Preserve its timing
+receipt and use fresh dispatch paths for any authorized retry.
+If the report was published but its terminal receipt could not be written,
+preserve both files. A diagnostic on stderr cannot complete the receipt.
+Use the authorized bootstrap replan above for a new report and receipt.
+Never replay the occupied launch or edit the original evidence.
 
 If the branch name changed between the two observations, retain the complete
 timed attempt as history and revalidate on the new branch. The HEAD, base,

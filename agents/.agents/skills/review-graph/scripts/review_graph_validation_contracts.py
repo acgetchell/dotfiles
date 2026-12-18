@@ -264,7 +264,6 @@ def parse_contracts(raw: object) -> tuple[CheckContract, ...]:
 
 def load_contract_binding(snapshot: ReviewSourceSnapshot, commands: tuple[str, ...], working_directories: tuple[str, ...]) -> ContractBinding | None:
     """Resolve exact commands from repository-owned, captured registry bytes."""
-    snapshot.verify()
     identities = dict(snapshot.repository_path_fingerprints)
     identity = identities.get(CONTRACT_PATH)
     if identity is None or identity == "absent":

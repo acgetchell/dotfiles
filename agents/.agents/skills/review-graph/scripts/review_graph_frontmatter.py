@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Hashable
-from typing import Any, cast, override
+from typing import cast, override
 
 import yaml
 from yaml.constructor import ConstructorError, SafeConstructor
@@ -49,15 +49,6 @@ if hasattr(yaml, "CSafeLoader"):
         """Load skill YAML with the optional LibYAML parser."""
 
     SAFE_YAML_LOADER = CSkillLoader
-
-
-def load_safe_yaml(text: str) -> Any:
-    """Construct a document with the selected safe loader and release resources."""
-    loader = SAFE_YAML_LOADER(text)
-    try:
-        return loader.get_single_data()
-    finally:
-        loader.dispose()
 
 
 def construct_scalar_mapping_key(node: ScalarNode, loader: SafeConstructor) -> Hashable:
@@ -113,21 +104,26 @@ def frontmatter_text(content: str) -> tuple[str | None, str]:
 
 
 def parse_frontmatter(frontmatter_text: str) -> tuple[dict[str, object] | None, str]:
+    """Read the mapping from a SKILL.md header."""
+    return parse_skill_mapping(frontmatter_text, "frontmatter")
+
+
+def parse_skill_mapping(text: str, label: str) -> tuple[dict[str, object] | None, str]:
     """Reject explicit duplicate keys before resolving merges in the same YAML document."""
     try:
-        loader = SAFE_YAML_LOADER(frontmatter_text)
+        loader = SAFE_YAML_LOADER(text)
         try:
             node = loader.get_single_node()
             duplicate_key = find_duplicate_mapping_key(node, loader)
             if duplicate_key is not None:
-                return None, f"Duplicate key in frontmatter: {duplicate_key}"
-            loaded_frontmatter = loader.construct_document(node) if node is not None else None
+                return None, f"Duplicate key in {label}: {duplicate_key}"
+            document = loader.construct_document(node) if node is not None else None
         finally:
             loader.dispose()
     except (yaml.YAMLError, ValueError) as exc:
-        return None, f"Invalid YAML in frontmatter: {exc}"
+        return None, f"Invalid YAML in {label}: {exc}"
 
-    return string_keyed_mapping(loaded_frontmatter, "Frontmatter")
+    return string_keyed_mapping(document, "Frontmatter" if label == "frontmatter" else label)
 
 
 def string_keyed_mapping(value: object, label: str) -> tuple[dict[str, object] | None, str]:

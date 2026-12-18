@@ -36,8 +36,6 @@ def test_authorized_git_context_rejects_either_staged_capture(tmp_path: Path, be
     before = source_snapshot(_scope_data(git, repository, before_mode, None, ()))
     _run_test_git(git, "-C", str(repository), "commit", "--allow-empty", "-m", "Authorized context change")
     after = source_snapshot(_scope_data(git, repository, after_mode, None, ()))
-    before.verify()
-    after.verify()
     assert before.git_tree_id == after.git_tree_id
     with pytest.raises(ValueError, match="staged capture scopes; replan from the new capture"):
         AuthorizedGitContextTransition(before, after, "Observe the authorized commit.").verify()
@@ -194,7 +192,7 @@ def test_cargo_head_and_unit_wide_index_publish_once_and_both_prevent_reuse(tmp_
     ]
     _lifecycle, entry, _capture, git, repository, _metadata = _handoff(tmp_path, dependencies=dependencies, command=command)
     record = _verified(entry)
-    assert len(record.record.executions) == 1
+    assert len(record.record.payload.executions) == 1
     if changed == "head":
         _run_test_git(git, "-C", str(repository), "commit", "--allow-empty", "-m", "New VCS metadata")
     else:
@@ -238,7 +236,7 @@ def _selection_handoff(
 def test_direct_selection_compilation_requests_the_existing_observations(tmp_path: Path, capsys: pytest.CaptureFixture[str], result: str) -> None:
     entry, capture, *_ = _selection_handoff(tmp_path, result=result)
     record = _verified(entry)
-    assert record.record.status.value == result
+    assert record.record.payload.status.value == result
     assert not _applicability(record, capture)
     dispatch = entry["dispatch"]
     payload = Path(entry["worker_payload_path"]).read_bytes()
@@ -351,7 +349,7 @@ def test_input_selection_rejects_membership_only_changes_with_identical_source(t
 def test_standard_source_only_record_survives_metadata_handoff_without_rerunning(tmp_path: Path, change: str) -> None:
     lifecycle, entry, capture, git, repository, metadata = _handoff(tmp_path, dependencies=[])
     record = ValidationRecord.from_raw(metadata["normalized_record"])
-    assert record.status == ValidationStatus.PASSED
+    assert record.payload.status == ValidationStatus.PASSED
     assert record.source_inputs is not None
     assert record.source_inputs.git_tree_id == capture["repository_git_tree_id"]
     saved = {key: Path(entry[key]).read_bytes() for key in ("artifact_path", "metadata_path", "worker_payload_path")}
@@ -494,11 +492,16 @@ def test_parsed_record_is_immutable_and_replacements_preserve_invariants(compile
     record = ValidationRecord.from_raw(json.loads(before)["normalized_record"])
     field = "status"
     with pytest.raises(FrozenInstanceError):
-        setattr(record, field, ValidationStatus.FAILED)
+        setattr(record.payload, field, ValidationStatus.FAILED)
     with pytest.raises(ValueError, match="failed execution"):
-        replace(record, status=ValidationStatus.FAILED)
+        replace(record.payload, status=ValidationStatus.FAILED)
     with pytest.raises(TypeError, match="immutable tuple"):
-        replace(record, executions=list(record.executions))
+        replace(record.payload, executions=list(record.payload.executions))
+    with pytest.raises(TypeError, match="boolean"):
+        replace(record, doi_lookup_complete="false")
+    artifact = runtime.ArtifactIdentity("run.log", record.artifact_digest, "content-sha256-v1", "log", "ignored")
+    with pytest.raises(ValueError, match="artifact ID"):
+        replace(artifact, artifact_id=42)
 
 
 @pytest.mark.parametrize(
@@ -511,6 +514,9 @@ def test_parsed_record_is_immutable_and_replacements_preserve_invariants(compile
         ("command", "exact dispatched commands and working directories"),
         ("working_directory", "exact dispatched commands and working directories"),
         ("executor", "requires a concrete executor"),
+        ("evidence", "requires concrete evidence"),
+        ("multiline-executor", "single line"),
+        ("multiline-evidence", "single line"),
         ("reported-root", "reported artifacts must match permitted roots"),
         ("reused", "status: unknown value 'reused'"),
     ],
@@ -529,6 +535,8 @@ def test_invalid_validation_is_rejected_before_payload_publication(tmp_path: Pat
         payload.update(status="failed", git_dependencies=[])
     elif invalid == "null-dependencies":
         payload["git_dependencies"] = None
+    elif invalid.startswith("multiline-"):
+        payload["executions"][0][invalid.removeprefix("multiline-")] = "first\n  - Evidence: second"
     elif invalid == "reused":
         payload.update(status="reused", executions=[])
     elif invalid == "reported-root":
@@ -542,7 +550,7 @@ def test_invalid_validation_is_rejected_before_payload_publication(tmp_path: Pat
             }
         ]
     else:
-        payload["executions"][0][invalid] = "none" if invalid == "executor" else "incorrect"
+        payload["executions"][0][invalid] = "none" if invalid in {"executor", "evidence"} else "incorrect"
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
 
     def payload_files() -> dict[Path, bytes]:
@@ -665,7 +673,7 @@ def test_failed_results_retain_negative_status_and_only_source_failures_survive_
     )
     assert (entry["node_id"] in continued["preserved_node_ids"]) == (kind == "source")
     assert Path(entry["metadata_path"]).read_bytes() == original
-    assert record.record.status == ValidationStatus.FAILED
+    assert record.record.payload.status == ValidationStatus.FAILED
     if kind == "source":
         report = runtime.report_delivery(
             {
@@ -770,3 +778,17 @@ def test_loader_rejects_a_valid_registry_contract_for_a_different_execution(tmp_
     path.write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match="does not match its dispatched execution"):
         _verified(entry)
+
+
+def test_structured_execution_has_no_git_command_to_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    operation = "sha256:" + "a" * 64
+
+    def reject_parse(_command: str) -> bool:
+        pytest.fail("structured execution entered the shell classifier")
+
+    monkeypatch.setattr("review_graph_validation._command_requires_git_declaration", reject_parse)
+    payload = _source_only_payload(operation)
+    assert ValidationPayload.from_raw(payload).executions[0].command == operation
+    payload["git_dependencies"] = [{"kind": "head", "command": operation, "reason": "Cannot attribute a Git command to a DOI plan"}]
+    with pytest.raises(ValueError, match="unknown executed command"):
+        ValidationPayload.from_raw(payload)

@@ -341,9 +341,12 @@ def verify_skills(destination: Path) -> None:
 def run_timed(argv: list[str], output: Path) -> int:
     """Execute through #89's helper and retain the exact launch and timing receipt."""
     launch = output / "launch.json"
-    launch.write_text(json.dumps({"schema_version": 1, "argv": argv, "working_directory": str(REPOSITORY)}) + "\n")
+    content = (json.dumps({"schema_version": 1, "argv": argv, "working_directory": str(REPOSITORY)}) + "\n").encode()
+    with launch.open("xb") as stream:
+        stream.write(content)
+    digest = "sha256:" + hashlib.sha256(content).hexdigest()
     return subprocess.run(  # noqa: S603 - fixed commands supplied by this command surface.
-        [sys.executable, str(TIMING), "--input", str(launch), "--receipt", str(output / "timing.jsonl")], check=False
+        [sys.executable, str(TIMING), "--input", str(launch), "--launch-digest", digest, "--receipt", str(output / "timing.jsonl")], check=False
     ).returncode
 
 

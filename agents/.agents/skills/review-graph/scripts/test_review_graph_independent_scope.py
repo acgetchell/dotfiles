@@ -165,21 +165,43 @@ def test_redirected_retry_preserves_distinct_independent_paths_in_order(tmp_path
     entry = next(item for item in result["dispatch_set"]["dispatches"] if item["dispatch"]["mode"] == "independent-review")
     dispatch = entry["dispatch"]
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-    publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
     first, second = tmp_path / "first.json", tmp_path / "second.json"
     payload = _compact_independent_payload(dispatch)
     payload["nearby_contract_owners"].extend(["cliff.toml", "state.rs"])
-    payload["commands_executed"] = [publish + " < " + shlex.quote(str(first))]
+    payload["publication_inputs"] = [{"operation": "publish", "path": str(first)}]
     paths = payload[ledger]
     first.write_bytes(json.dumps({**payload, ledger: [paths[0], *paths]}).encode())
     with pytest.raises(ValueError, match=ledger):
         runtime.publish_worker_payload_bytes(contract, first.read_bytes())
-    payload["commands_executed"].append(publish + " < " + shlex.quote(str(second)))
+    payload.setdefault("publication_inputs", []).append({"operation": "publish", "path": str(second)})
     second.write_bytes(json.dumps({**payload, ledger: paths[::-1]}).encode())
-    with pytest.raises(ValueError, match="redirected correction"):
+    with pytest.raises(ValueError, match="publication correction"):
         runtime.review_worker_payload_write(contract, second.read_bytes())
     second.write_bytes(json.dumps(payload).encode())
     assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
+    assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
+
+
+def test_independent_schema_retry_preserves_the_original_judgment(tmp_path: Path) -> None:
+    result = runtime.advance_after_mutation(_repair(tmp_path))
+    entry = next(item for item in result["dispatch_set"]["dispatches"] if item["dispatch"]["mode"] == "independent-review")
+    dispatch = entry["dispatch"]
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    payload = _compact_independent_payload(dispatch)
+    payload.update(status="blocked", limitations=["Inspection incomplete"], publication_inputs=[{"operation": "publish", "path": str(first)}])
+    rejected = json.dumps({**payload, "unknown_field": True}).encode()
+    first.write_bytes(rejected)
+    with pytest.raises(runtime.SchemaValidationError, match="unknown_field"):
+        runtime.publish_worker_payload_bytes(contract, rejected)
+    payload.setdefault("publication_inputs", []).append({"operation": "publish", "path": str(second)})
+    for change in ({"status": "no-findings", "limitations": []}, {"tests": "All tests passed."}):
+        second.write_bytes(json.dumps({**payload, **change}).encode())
+        with pytest.raises(ValueError, match="publication correction"):
+            runtime.review_worker_payload_write(contract, second.read_bytes())
+    second.write_bytes(json.dumps(payload).encode())
+    assert runtime.publish_worker_payload_bytes(contract, second.read_bytes())["status"] == "published"
+    assert first.read_bytes() == rejected
     assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
 
 
@@ -223,3 +245,25 @@ def test_repair_scope_comes_from_verified_source(tmp_path: Path, damage: str) ->
         return
     with pytest.raises(ValueError, match=r"omits changed or untracked paths|does not match independent recapture"):
         plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=repository)
+
+
+@pytest.mark.parametrize("field", ["source_mutated", "git_mutated", "command_policy_attested"])
+def test_independent_review_cannot_retract_noncompliance(tmp_path: Path, field: str) -> None:
+    result = runtime.advance_after_mutation(_repair(tmp_path))
+    entry = next(item for item in result["dispatch_set"]["dispatches"] if item["dispatch"]["mode"] == "independent-review")
+    dispatch = entry["dispatch"]
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    payload = _compact_independent_payload(dispatch)
+    payload["publication_inputs"] = [{"operation": "publish", "path": str(first)}]
+    rejected = json.dumps({**payload, field: not payload[field]}).encode()
+    first.write_bytes(rejected)
+    with pytest.raises(runtime.SchemaValidationError, match=field) as error:
+        runtime.publish_worker_payload_bytes(contract, rejected)
+    assert getattr(error.value, "retry_allowed", None) is False
+    payload.setdefault("publication_inputs", []).append({"operation": "publish", "path": str(second)})
+    second.write_bytes(json.dumps(payload).encode())
+    with pytest.raises(ValueError, match="publication correction"):
+        runtime.review_worker_payload_write(contract, second.read_bytes())
+    assert first.read_bytes() == rejected
+    assert not Path(contract["worker_payload_path"]).exists()

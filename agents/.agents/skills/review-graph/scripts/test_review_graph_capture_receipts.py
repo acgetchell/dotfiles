@@ -89,6 +89,31 @@ def test_blocked_fix_can_publish_a_missing_observation_without_compiling(tmp_pat
     assert not Path(entry["artifact_path"]).exists()
 
 
+def _observe_edits(entry: dict[str, Any], payload: dict[str, Any], repository: Path, edited: tuple[str, ...]) -> None:
+    """Capture authorized edits and request validation of the reference introduced by a completed fix."""
+    observations = entry["dispatch"]["fix_observations"]
+    subprocess.run(observations["before"]["capture_command"], capture_output=True, check=True)  # noqa: S603 - generated fixture command.
+    if edited == ("state.rs",) and payload["status"] == "completed":
+        payload["validation_requirements"] = [
+            {
+                "requirement_id": "fixed-reference",
+                "owner": "review-validator",
+                "reason": "Check the updated reference",
+                "working_directory": str(repository),
+                "environment": "Python",
+                "expected_evidence": "DOI report",
+                "dependency_policy": "stop-on-failure",
+                "doi_check": {"markdown": "state.rs"},
+            }
+        ]
+    for path in edited:
+        with (repository / path).open("a", encoding="utf-8") as source:
+            source.write("// Returns unit.\n" if path == "state.rs" else "# Sets the default.\n")
+            if payload["validation_requirements"]:
+                source.write("// DOI: https://doi.org/10.1234/test\n")
+    subprocess.run(observations["after"]["capture_command"], capture_output=True, check=True)  # noqa: S603
+
+
 @pytest.mark.parametrize(
     ("edited", "reported", "planned", "status"),
     [
@@ -122,11 +147,7 @@ def test_fix_publication_and_compilation_bind_the_observed_edits(
         ],
     }
     observations = entry["dispatch"]["fix_observations"]
-    subprocess.run(shlex.split(observations["before"]["capture_command"]), capture_output=True, check=True)  # noqa: S603 - generated fixture command.
-    for path in edited:
-        with (repository / path).open("a", encoding="utf-8") as source:
-            source.write("// Returns unit.\n" if path == "state.rs" else "# Sets the default.\n")
-    subprocess.run(shlex.split(observations["after"]["capture_command"]), capture_output=True, check=True)  # noqa: S603
+    _observe_edits(entry, payload, repository, edited)
     payload_path = Path(entry["worker_payload_path"])
     if set(edited) - set(planned):
         with pytest.raises(ValueError, match="outside planner authorization"):
@@ -231,7 +252,7 @@ def test_large_audit_captures_persist_before_compact_receipts(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("option", ["separate", "equals"])
-def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_path: Path, option: str) -> None:
+def test_validator_snapshots_full_json_and_audit_rebinds_legacy_output(tmp_path: Path, option: str) -> None:
 
     git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     old = tmp_path / "old.capture.json"
@@ -254,7 +275,7 @@ def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_
     )
     validator = next(entry for entry in entries["dispatches"] if entry["result_contract"] == "compact-validation")
     for observation in validator["dispatch"]["validation_observations"].values():
-        result = subprocess.run(shlex.split(observation["capture_command"]), check=True, capture_output=True)  # noqa: S603
+        result = subprocess.run(observation["capture_command"], check=True, capture_output=True)  # noqa: S603
         receipt = json.loads(result.stdout)
         full = json.loads(Path(observation["capture_path"]).read_bytes())
         assert "repository_path_fingerprints" in full
@@ -265,7 +286,11 @@ def test_validator_rebinds_existing_capture_outputs_and_snapshots_full_json(tmp_
     assert old.read_bytes() == original
     audit = next(entry["dispatch"] for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "audit")
     observation = audit["audit_observations"]["before"]
-    subprocess.run(shlex.split(observation["capture_command"]), check=True, capture_output=True)  # noqa: S603 - generated audit capture with rebound output.
+    audit_args = shlex.split(observation["capture_command"])
+    assert str(old) not in observation["capture_command"]
+    assert audit_args.count(observation["capture_path"]) == 1
+    subprocess.run(audit_args, check=True, capture_output=True)  # noqa: S603 - generated audit capture with rebound output.
+    assert old.read_bytes() == original
     bound = bind_runtime_reads(audit, {"commands_executed": [observation["capture_command"]]})
     assert bound.commands == (observation["capture_command"],)
     assert dict(bound.inputs)[observation["capture_path"]] == runtime.digest_bytes(Path(observation["capture_path"]).read_bytes())
@@ -322,9 +347,9 @@ def test_capture_rejects_shell_syntax_before_observation_publication(tmp_path: P
 
 @pytest.mark.parametrize("argument", ["'R&D'", '"review;copy"', r"escaped\&path", "'literal$(value)'", "'quoted'\"'\"'path'"])
 def test_custom_capture_retains_literal_arguments(tmp_path: Path, argument: str) -> None:
-    command = "custom-capture " + argument
-    observations = validation_observations({"node_id": "validation-001", "state_verification_command": command}, tmp_path / "contract.json")
-    assert observations["before"]["capture_command"] == command + " > " + shlex.quote(str(tmp_path / "validation-001.before.capture.json"))
+    dispatch = {"node_id": "validation-001", "repository_root": str(tmp_path), "capture_request": {"capture_mode": "baseline", "requested_paths": [argument]}}
+    observations = validation_observations(dispatch, tmp_path / "contract.json")
+    assert observations["before"]["capture_command"][-4:] == ["--path", argument, "--output", str(tmp_path / "validation-001.before.capture.json")]
 
 
 @pytest.mark.parametrize("argument", ["HEAD~1", "topic~2", r'"cash\$name"', r'"tick\`name"', r'"slash\\name"', r'"literal\q"', r'"slash\\\$name"'])

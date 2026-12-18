@@ -6,6 +6,11 @@ Supply `plan`, an existing absolute `repository_root`, `cache_paths`, and
 and `reason`. Inspect nested recipes and fixtures against user restrictions;
 omitted commands are unreviewed.
 
+For a continuation with completed DOI checks, include a `continuation` object
+with its `dispatches_path` and `journal_path`. Preflight verifies the accepted
+evidence against the plan and saved report bytes. Every new DOI check still
+requires a fresh destination.
+
 At planning, `working_directories` such as `.` or `tests` resolve against the
 explicit absolute repository root before coalescing or hashing. They never
 depend on the caller's current directory. Commands and directories remain

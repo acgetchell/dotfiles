@@ -1,9 +1,7 @@
 """Fresh semantic reconciliation preserves unchanged Rust build evidence only."""
 
 import json
-import re
 import shlex
-import shutil
 import subprocess
 from copy import deepcopy
 from pathlib import Path
@@ -186,7 +184,7 @@ def test_changed_guide_accepts_absolute_read_and_requires_the_dispatched_path(tm
     for unrelated in ("other.md", str(tmp_path / guide.name), f"docs/../{guide.name}"):
         wrong = {**payload, "nearby_contract_owners": [*payload["nearby_contract_owners"], unrelated]}
         with pytest.raises(ValueError, match=r"missing.*CONTRIBUTING\.md"):
-            runtime.publish_worker_payload_bytes(contract, json.dumps(wrong).encode())
+            runtime.review_worker_payload_write(contract, json.dumps(wrong).encode())
     payload["nearby_contract_owners"].append(str(guide))
     payload["commands_executed"] = [shlex.join(["cat", "--", str(guide)])]
     runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
@@ -198,18 +196,16 @@ def test_changed_guide_accepts_absolute_read_and_requires_the_dispatched_path(tm
 
 
 @pytest.mark.parametrize("preflight", [False, True])
-@pytest.mark.parametrize("redirect", [" < {quoted}", '<"{path}"'])
-def test_redirected_instruction_correction_keeps_both_submissions_and_their_history(tmp_path: Path, redirect: str, *, preflight: bool) -> None:
+@pytest.mark.parametrize("name", ["attempt ", "reviewer's file "])
+def test_file_instruction_correction_keeps_both_submissions_and_their_history(tmp_path: Path, name: str, *, preflight: bool) -> None:
     result, _original, entry = _fixture(tmp_path)
     dispatch = entry["dispatch"]
-    first, second = tmp_path / "attempt 1.json", tmp_path / "attempt 2.json"
-    publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
-    review = shlex.join(dispatch["worker_payload_persistence"]["review_command"])
-    commands = [publish + redirect.format(quoted=shlex.quote(str(path)), path=re.sub(r'(["\\$`])', r"\\\1", str(path))) for path in (first, second)]
-    if preflight:
-        commands.insert(0, review + " < " + shlex.quote(str(first)))
+    first, second = tmp_path / f"{name}1.json", tmp_path / f"{name}2.json"
+    operations = ["review", "publish"] if preflight else ["publish"]
+    commands = [dispatch["worker_payload_persistence"][f"{operation}_command"] for operation in operations]
     payload = _assessment(entry)
-    payload["commands_executed"] = ["cat CONTRIBUTING.md", *commands[:-1]]
+    payload["commands_executed"] = ["cat CONTRIBUTING.md"]
+    payload["publication_inputs"] = [{"operation": operation, "path": str(first)} for operation in operations]
     extra = {
         "requirement_id": "ci",
         "original_planned_validation_digest": digest_bytes(b"original"),
@@ -221,30 +217,26 @@ def test_redirected_instruction_correction_keeps_both_submissions_and_their_hist
     }
     rejected = json.dumps({**payload, "validation_reassessments": [extra]}, indent=2).encode()
     first.write_bytes(rejected)
-    shell = shutil.which("sh")
-    assert shell is not None
-    for command in commands[:-1]:
-        failure = subprocess.run([shell, "-c", command], check=False, capture_output=True, timeout=60)  # noqa: S603 - generated fixture publication.
+    for command in commands:
+        failure = subprocess.run(command, input=rejected, check=False, capture_output=True, timeout=60)  # noqa: S603 - generated fixture publication.
         assert failure.returncode == 2
         assert "omit validation_reassessments" in json.loads(failure.stderr)["message"]
     assert not Path(entry["worker_payload_path"]).exists()
-    if preflight:
-        commands.insert(-1, review + " < " + shlex.quote(str(second)))
-    payload["commands_executed"] = ["cat CONTRIBUTING.md", *commands]
+    payload["publication_inputs"].extend({"operation": operation, "path": str(second)} for operation in operations)
     corrected = json.dumps(payload, indent=2).encode()
     second.write_bytes(corrected)
     if preflight:
         (rejection,) = runtime.stdin_rejections(dispatch)
-        subprocess.run([shell, "-c", commands[-2]], check=True, capture_output=True, timeout=60)  # noqa: S603 - generated fixture review.
+        subprocess.run(commands[-2], input=corrected, check=True, capture_output=True, timeout=60)  # noqa: S603 - generated fixture review.
         assert runtime.stdin_rejections(dispatch) == [rejection]
         assert not Path(entry["worker_payload_path"]).exists()
-    success = subprocess.run([shell, "-c", commands[-1]], check=True, capture_output=True, timeout=60)  # noqa: S603 - generated fixture publication.
+    success = subprocess.run(commands[-1], input=corrected, check=True, capture_output=True, timeout=60)  # noqa: S603 - generated fixture publication.
     receipt = json.loads(success.stdout)
     assert receipt["reuse_eligibility"]["blockers"] == []
     assert Path(entry["worker_payload_path"]).read_bytes() == corrected
     record = _compile_audit_record(result, entry, tmp_path / "compiled.json")
     assert record["commands_executed"] == payload["commands_executed"]
-    assert record["protocol_commands"] == commands
+    assert not record["protocol_commands"]
     assert record["coverage_reuse"]["instruction_reconciliations"] == payload["instruction_reconciliations"]
     inputs = dict(record["runtime_inputs"])
     assert inputs[str(first)] == digest_bytes(rejected) == digest_bytes(first.read_bytes())
@@ -283,11 +275,11 @@ def test_material_instruction_or_recipe_change_requires_all_owned_source(tmp_pat
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     omitted = {**payload, "files_inspected": []}
     with pytest.raises(ValueError, match="require inspection"):
-        runtime.publish_worker_payload_bytes(contract, json.dumps(omitted).encode())
+        runtime.review_worker_payload_write(contract, json.dumps(omitted).encode())
     false_reuse = deepcopy(payload)
     false_reuse["instruction_reconciliations"][0]["disposition"] = "unchanged"
     with pytest.raises(ValueError, match="require source reinspection"):
-        runtime.publish_worker_payload_bytes(contract, json.dumps(false_reuse).encode())
+        runtime.review_worker_payload_write(contract, json.dumps(false_reuse).encode())
     assert runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())["status"] == "published"
     record = _compile_audit_record(result, entry, tmp_path / "compiled.json")
     assert runtime.reused_paths(record["coverage_reuse"]) == ()
@@ -303,11 +295,11 @@ def test_reconciliation_cannot_be_a_coordinator_waiver_or_omit_changed_documents
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     payload["nearby_contract_owners"] = []
     with pytest.raises(ValueError, match="every changed document"):
-        runtime.publish_worker_payload_bytes(contract, json.dumps(payload).encode())
+        runtime.review_worker_payload_write(contract, json.dumps(payload).encode())
     uncertain = _assessment(entry)
     uncertain["instruction_reconciliations"][0]["disposition"] = "uncertain"
     with pytest.raises(ValueError, match="uncertain"):
-        runtime.publish_worker_payload_bytes(contract, json.dumps(uncertain).encode())
+        runtime.review_worker_payload_write(contract, json.dumps(uncertain).encode())
 
 
 @pytest.mark.parametrize("dimension", ["rules", "commands", "applicability", "obligations"])

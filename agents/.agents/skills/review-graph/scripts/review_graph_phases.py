@@ -19,7 +19,7 @@ def validate_validation_barrier(plan: GraphPlan) -> None:
         raise ValueError(msg)
     if any(
         not units[node_id].required
-        or not units[node_id].commands
+        or not units[node_id].execution_ids
         or units[node_id].dependency_policy != "stop-on-failure"
         or units[node_id].execution_strategy != "sequential"
         for node_id in early

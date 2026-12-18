@@ -4,33 +4,13 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import pytest
 import review_graph_runtime as runtime
-from review_graph_plan import plan_from_document, validation_command_identity_digest
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _fixture_receipts, _json_plan, _prepare_fixture_timing, _publish, _sparse_plan_document
+from review_graph_plan import validation_command_identity_digest
+from test_support_review_graph import _compile_timed_fixture, _fixture_observations, _fixture_receipts, _prepare_fixture_timing, _publish
 from test_support_review_graph_evidence import _compile_cli_paths, _execution_payload
-
-
-def _command_fixture(tmp_path: Path, commands: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Materialize a validation dispatch with the requested command and expose its originating plan."""
-    planning = _sparse_plan_document()
-    requirement = planning["validation_requirements"][0]
-    requirement["commands"] = list(commands)
-    requirement["working_directories"] *= len(commands)
-    plan = plan_from_document(planning, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=SKILL_ROOT.parents[2])
-    document = {
-        "artifact_store": str(tmp_path / "proof"),
-        "authorization": "review-only",
-        "plan": _json_plan(plan),
-        "repository_root": str(SKILL_ROOT.parents[2]),
-        "source_state": list(requirement["source_state"]),
-        "state_verification_command": requirement["capture_command"],
-    }
-    dispatches = runtime.materialize_dispatches(document)
-    entry = next(item for item in dispatches["dispatches"] if item["result_contract"] == "compact-validation")
-    return document, dispatches, entry
+from test_support_review_graph_lifecycle import _command_fixture
 
 
 @pytest.mark.parametrize(
@@ -57,7 +37,7 @@ def test_exact_commands_publish_compile_and_verify(tmp_path: Path, command: str,
     saved = Path(entry["worker_payload_path"]).read_bytes()
     dispatch = {**entry["dispatch"], "before_state": document["source_state"], "after_state": document["source_state"]}
 
-    content, metadata = runtime.compile_validation({"dispatch": dispatch, "payload": json.loads(saved)})
+    content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": json.loads(saved)})
 
     execution_body = content.decode().split("\n## Executions\n\n", 1)[1].split("\n\n## Reused Evidence", 1)[0]
     assert len(execution_body.splitlines()) == 10
@@ -96,7 +76,7 @@ def test_altered_payload_and_native_commands_fail_identity_checks(tmp_path: Path
     document, _dispatches, entry = _command_fixture(tmp_path, (command,))
     payload = _execution_payload(entry, result, exit_code, "0s")
     dispatch = {**entry["dispatch"], "before_state": document["source_state"], "after_state": document["source_state"]}
-    content, metadata = runtime.compile_validation({"dispatch": dispatch, "payload": payload})
+    content, metadata = _compile_timed_fixture({"dispatch": dispatch, "payload": payload})
     changed = deepcopy(payload)
     changed["executions"][0]["command"] = altered
     with pytest.raises(ValueError, match=r"exact dispatched commands|ordered dispatch prefix|Command.*missing"):
@@ -119,10 +99,11 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
     execution = payload["executions"][0]
     payload["executions"] = [{**execution, "command": command} for command in entry["dispatch"]["validation_unit"]["commands"]]
     _publish(entry, payload)
-    lifecycle, dispatch_path, capture = _compile_cli_paths(tmp_path, document, dispatches)
-    workspace = tmp_path / "workspace.json"
-    workspace.write_text(json.dumps(runtime.capture_workspace_snapshot(entry["dispatch"])))
-    saved_paths = (lifecycle, dispatch_path, capture, workspace, Path(entry["worker_payload_path"]), Path(entry["worker_input_path"]))
+    lifecycle, dispatch_path, _capture = _compile_cli_paths(tmp_path, document, dispatches)
+    workspace = runtime.capture_workspace_snapshot(entry["dispatch"])
+    observations = _fixture_observations(entry, document["capture"], {"before": workspace, "after": workspace})
+    observed = [Path(phase[key]) for phase in observations.values() for key in ("capture_path", "workspace_path")]
+    saved_paths = (lifecycle, dispatch_path, *observed, Path(entry["worker_payload_path"]), Path(entry["worker_input_path"]))
     saved = {path: path.read_bytes() for path in saved_paths}
     journal = tmp_path / "execution.jsonl"
     output = tmp_path / "compiled.json"
@@ -135,13 +116,13 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
         "--node-id",
         entry["node_id"],
         "--before-capture",
-        str(capture),
+        observations["before"]["capture_path"],
         "--after-capture",
-        str(capture),
+        observations["after"]["capture_path"],
         "--workspace-before",
-        str(workspace),
+        observations["before"]["workspace_path"],
         "--workspace-after",
-        str(workspace),
+        observations["after"]["workspace_path"],
         "--journal",
         str(journal),
         "--output",
@@ -166,3 +147,23 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
     metadata = json.loads(Path(entry["metadata_path"]).read_bytes())
     assert Path(metadata["worker_payload_path"]).read_bytes() == saved[Path(entry["worker_payload_path"])]
     assert all(path.read_bytes() == data for path, data in saved.items())
+
+
+@pytest.mark.parametrize(("status", "code"), [("passed", 0), ("failed", 3)])
+def test_direct_compilation_and_replay_require_the_planned_receipt(tmp_path: Path, status: str, code: int) -> None:
+    document, _, entry = _command_fixture(tmp_path, ("true",))
+    payload = _execution_payload(entry, status, code, "1s")
+    dispatch = {**entry["dispatch"], "before_state": document["source_state"], "after_state": document["source_state"]}
+    _prepare_fixture_timing(entry)
+    with pytest.raises(ValueError, match="timing manifest and receipt"):
+        runtime.compile_validation({"dispatch": dispatch, "payload": payload})
+    _fixture_receipts(entry, payload)
+    content, metadata = runtime.compile_validation({"dispatch": dispatch, "payload": payload})
+    Path(entry["artifact_path"]).write_bytes(content)
+    target = Path(entry["metadata_path"])
+    target.write_text(json.dumps(metadata))
+    assert runtime._load_evidence_source(entry, require_normalized=True).evidence.status == status
+    metadata["workspace_audit"]["timing"]["receipts"].clear()
+    target.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="workspace audit"):
+        runtime._load_evidence_source(entry, require_normalized=True)

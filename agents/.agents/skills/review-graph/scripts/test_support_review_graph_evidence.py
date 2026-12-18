@@ -13,10 +13,9 @@ from review_graph_runtime import (
     append_journal_event,
     capture_workspace_snapshot,
     compile_review,
-    compile_validation,
     materialize_dispatches,
 )
-from test_support_review_graph import SKILL_ROOT, STATE_FIXTURE, _json_plan, _sparse_plan
+from test_support_review_graph import SKILL_ROOT, STATE_FIXTURE, _compile_timed_fixture, _json_plan, _sparse_plan
 lazy from review_graph_plan import GraphPlan
 
 
@@ -77,7 +76,7 @@ def _execution_payload(entry: dict[str, Any], result: str, exit_code: object, el
         "executions": [
             {
                 "artifact_paths": [],
-                "command": unit["commands"][0],
+                "command": entry["dispatch"]["command_policy"]["operation_id"] if unit.get("doi_plan") else unit["commands"][0],
                 "elapsed": elapsed,
                 "evidence": "fixture command result or reason execution could not start",
                 "executor": entry["node_id"],
@@ -190,7 +189,7 @@ def _compile_passing_validation(dispatch: dict[str, Any]) -> tuple[bytes, dict[s
         "limitations": [],
         "status": "passed",
     }
-    return compile_validation({"dispatch": dispatch, "payload": payload})
+    return _compile_timed_fixture({"dispatch": dispatch, "payload": payload})
 
 
 def _compile_materialized_evidence(  # noqa: PLR0913
@@ -380,7 +379,7 @@ def _save(entry: dict[str, Any], lifecycle: dict[str, Any], journal: Path, paylo
         "audit": runtime.compile_review,
         "synthesis": runtime.compile_review,
         "independent-review": runtime.compile_independent_payload,
-        "validation": runtime.compile_validation,
+        "validation": _compile_timed_fixture,
     }[dispatch["mode"]]
     content, metadata = compiler({"dispatch": dispatch, "payload": payload})
     Path(entry["artifact_path"]).write_bytes(content)

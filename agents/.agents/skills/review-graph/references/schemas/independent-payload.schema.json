@@ -43,6 +43,18 @@
     "source_mutated": {"const": false},
     "git_mutated": {"const": false},
     "command_policy_attested": {"const": true},
+    "publication_inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operation", "path"],
+        "properties": {
+          "operation": {"enum": ["review", "publish", "persist"]},
+          "path": {"type": "string", "minLength": 1}
+        }
+      }
+    },
     "commands_executed": {"type": "array", "items": {"$ref": "#/$defs/command"}, "description": "One exact string per shell invocation, including newlines in grouped reads. Omit delegated commands."},
     "limitations": {"$ref": "#/$defs/strings", "description": "Blocking incomplete owned inspection, unresolved semantic uncertainty, or unclassified caveats. Requires status=blocked when nonempty; completed/no-findings requires an empty array. Never move inspection gaps into tests or branches."},
     "no_finding_evidence": {"$ref": "#/$defs/strings"},

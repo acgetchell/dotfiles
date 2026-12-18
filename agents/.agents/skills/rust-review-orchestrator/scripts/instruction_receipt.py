@@ -426,13 +426,22 @@ def deliver_instructions(  # noqa: PLR0913 - explicit receipt identities and del
     return DeliveryResult(delivery, ledger, offered.receipt.to_document())
 
 
+def _ledger_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous fields before restoring any instruction receipt."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        msg = "Duplicate field in instruction ledger"
+        raise ValueError(msg)
+    return result
+
+
 def read_ledger(path: Path) -> dict[str, Any] | None:
     """Distinguish a new ledger from an existing malformed document."""
     try:
         content = path.read_bytes()
     except FileNotFoundError:
         return None
-    raw = json.loads(content.decode("utf-8"))
+    raw = json.loads(content.decode("utf-8"), object_pairs_hook=_ledger_object)
     if not isinstance(raw, dict):
         raise ValueError("Invalid instruction ledger")  # noqa: EM101, TRY004 - invalid JSON document value
     return raw

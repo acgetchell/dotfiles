@@ -12,10 +12,10 @@ import review_graph_runtime as runtime
 from review_graph_independent import CHECK_LABELS, SCHEMA
 from review_graph_replay import _read_worker_sources, benchmark_fixture
 from review_graph_schema import require_schema
-from test_support_review_graph import _fixture_receipts, _prepare_all_fixture_timing, _publish
+from test_support_review_graph import _fixture_observations, _fixture_receipts, _prepare_all_fixture_timing, _publish
 from test_support_review_graph_evidence import _compact_audit_payload, _compact_independent_payload, _execution_payload
 from test_support_review_graph_integrity import fixture_digest
-from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _continuation_fixture
+from test_support_review_graph_lifecycle import _command_fixture, _compile_repair_fixture_entry
 
 
 @pytest.fixture
@@ -276,7 +276,11 @@ def test_owner_warning_is_advisory_and_allows_shared_validators(materialized: di
 
 @pytest.mark.parametrize(("operation", "compact"), [("next-ready", False), ("next-ready", True), ("schedule-ready", False)])
 def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Path, capsys: pytest.CaptureFixture[str], operation: str, compact: bool) -> None:
-    lifecycle, dispatches, paths = _continuation_fixture(tmp_path)
+    document, dispatches, _ = _command_fixture(tmp_path, ("true",))
+    lifecycle = {key: document[key] for key in ("plan", "source_state")}
+    paths = {key: tmp_path / f"{key}.json" for key in ("input", "dispatches", "current-capture", "journal")}
+    for key, data in (("input", lifecycle), ("dispatches", dispatches), ("current-capture", document["capture"])):
+        paths[key].write_text(json.dumps(data))
     _prepare_all_fixture_timing(dispatches)
     if operation == "schedule-ready":
         for entry in dispatches["dispatches"]:
@@ -301,12 +305,8 @@ def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Pa
     )
     ready = next(item for item in launches if item["mode"] == "validation")
     entry = next(item for item in dispatches["dispatches"] if item["node_id"] == ready["node_id"])
-    for phase in entry["dispatch"]["validation_observations"].values():
-        Path(phase["capture_path"]).write_bytes(paths["current-capture"].read_bytes())
-        snapshot = runtime.capture_workspace_snapshot(entry["dispatch"])
-        if compact:
-            snapshot["capture_digest"] = runtime.digest_json(json.loads(paths["current-capture"].read_bytes()))
-        runtime._publish_workspace_observation(Path(phase["workspace_path"]), json.dumps(snapshot).encode())
+    snapshot = runtime.capture_workspace_snapshot(entry["dispatch"])
+    _fixture_observations(entry, document["capture"], {"before": snapshot, "after": snapshot})
     payload = _execution_payload(entry, "passed", 0, "0s")
     _fixture_receipts(entry, payload)
     _publish(entry, payload)
@@ -314,9 +314,10 @@ def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Pa
     if compact:
         capture = Path(entry["dispatch"]["validation_observations"]["after"]["capture_path"])
         original = capture.read_bytes()
-        capture.write_text(json.dumps({**json.loads(original), "replaced": True}))
+        capture.unlink()
+        capture.write_bytes(original + b" ")
         assert runtime.main(command[command.index("compile-node") :]) == 2
-        assert "custom validation after capture differs" in capsys.readouterr().err
+        assert "validation after capture receipt does not match" in capsys.readouterr().err
         capture.write_bytes(original)
     assert runtime.main(command[command.index("compile-node") :]) == 0
     result = json.loads(capsys.readouterr().out)
@@ -491,8 +492,12 @@ def test_independent_template_is_valid_but_cannot_claim_completed_review(materia
     with pytest.raises(ValueError, match="captured dispatch state"):
         _publish(entry, payload)
     payload.update({"status": "no-findings", "before_state": materialized["source_state"], "after_state": materialized["source_state"]})
-    with pytest.raises(ValueError, match="missing dispatched checks"):
+    with pytest.raises(ValueError, match="publication correction requires"):
         _publish(entry, payload)
+    with pytest.raises(ValueError, match="missing dispatched checks"):
+        runtime.compile_independent_payload(
+            {"dispatch": {**entry["dispatch"], "before_state": materialized["source_state"], "after_state": materialized["source_state"]}, "payload": payload}
+        )
 
 
 def test_blocked_review_never_invents_inspections(materialized: dict[str, Any]) -> None:

@@ -3,9 +3,7 @@
 import contextlib
 import json
 import os
-import shlex
 import signal
-import sys
 from pathlib import Path
 
 import pytest
@@ -20,7 +18,7 @@ def test_smoke_runs_native_validation_and_reloads_published_evidence(tmp_path: P
     assert final["graph_proof_status"] == "complete"
     assert final["repository_validation_status"] == "passed"
     assert json.loads((output / "smoke.json").read_text())["model_review"] is False
-    finished = json.loads((output / "validation-timing.jsonl").read_text().splitlines()[-1])
+    finished = json.loads((output / "evidence/validation-001.timing-0.receipt.jsonl").read_text().splitlines()[-1])
     assert finished["command_started"] is True
     assert finished["exit_code"] == 0
     assert finished["elapsed_seconds"] > 0
@@ -52,7 +50,7 @@ def test_main_rejects_empty_timing_receipts(tmp_path: Path, monkeypatch: pytest.
     output = tmp_path / "smoke"
     assert review_graph_smoke.main(["--output", str(output)]) == 2
     assert "timing receipt is empty" in capsys.readouterr().err
-    assert (output / "validation-timing.jsonl").read_bytes() == b""
+    assert (output / "evidence/validation-001.timing-0.receipt.jsonl").read_bytes() == b""
     assert not (output / "final-proof.json").exists()
     assert not (output / "smoke.json").exists()
 
@@ -61,8 +59,10 @@ def test_validation_timeout_stops_the_child_and_retains_interruption(tmp_path: P
     if os.name != "posix":
         pytest.skip("Linux/macOS smoke uses POSIX process groups")
     monkeypatch.setattr(review_graph_smoke, "VALIDATION_TIMEOUT_SECONDS", 2)
-    pid_file = tmp_path / "child.pid"
-    marker = tmp_path / "child-completed.txt"
+    scratch = tmp_path / "child"
+    scratch.mkdir()
+    pid_file = scratch / "child.pid"
+    marker = scratch / "child-completed.txt"
     command = (
         "import os, signal, time; from pathlib import Path; "
         "signal.signal(signal.SIGINT, signal.SIG_IGN); "
@@ -70,7 +70,22 @@ def test_validation_timeout_stops_the_child_and_retains_interruption(tmp_path: P
     )
     entry = {
         "node_id": "validator",
-        "dispatch": {"validation_unit": {"commands": [shlex.join([sys.executable, "-c", command])], "working_directories": [str(tmp_path)]}},
+        "dispatch": {
+            "repository_root": str(tmp_path),
+            "mode": "validation",
+            "node_id": "validator",
+            "skill_path": str(review_graph_smoke.DEFAULT_SKILL_ROOT / "review-validator/SKILL.md"),
+            "source_state": ["fixture"] * 3,
+            "timing_prerequisite": {"manifest_path": str(tmp_path / "validator.timing.json"), "write_paths": {str(scratch): "directory"}},
+            "validation_unit": {
+                "commands": [command],
+                "working_directories": [str(tmp_path)],
+                "allowed_artifacts": [],
+                "expected_workspace_effects": [scratch.name],
+                "requires_isolation": False,
+                "isolation_root": None,
+            },
+        },
     }
     try:
         with pytest.raises(ValueError, match="exceeded"):
@@ -79,7 +94,7 @@ def test_validation_timeout_stops_the_child_and_retains_interruption(tmp_path: P
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
         assert not marker.exists()
-        finished = json.loads((tmp_path / "validation-timing.jsonl").read_text().splitlines()[-1])
+        finished = json.loads((tmp_path / "validator.timing-0.receipt.jsonl").read_text().splitlines()[-1])
         assert finished["status"] == "interrupted"
         assert finished["command_started"] is True
         assert finished["exit_code"] != 0

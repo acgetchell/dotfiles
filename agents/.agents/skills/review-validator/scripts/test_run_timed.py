@@ -8,12 +8,15 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 import run_timed
+from confine_writes import prepare_outputs
 
 if TYPE_CHECKING:
     from typing import TextIO
@@ -36,11 +39,15 @@ class TimingRun:
         self.source = root / "launch input.json"
         self.receipt = root / "timing receipt.jsonl"
 
+    @property
+    def digest(self) -> str:
+        return "sha256:" + sha256(self.source.read_bytes()).hexdigest()
+
     def launch(self, code: str = "pass", *arguments: str, executable: str = sys.executable) -> list[str]:
         """Write an exact native Python command and return the wrapper invocation."""
         spec = {"schema_version": 1, "argv": [executable, "-c", code, *arguments], "working_directory": str(self.root)}
         self.source.write_text(json.dumps(spec), encoding="utf-8")
-        return [sys.executable, str(RUNNER), "--input", str(self.source), "--receipt", str(self.receipt)]
+        return [sys.executable, str(RUNNER), "--input", str(self.source), "--launch-digest", self.digest, "--receipt", str(self.receipt)]
 
     def events(self) -> list[dict[str, object]]:
         return [json.loads(line) for line in self.receipt.read_bytes().splitlines()]
@@ -134,6 +141,8 @@ def test_preflight_rejects_invalid_specs_before_launch(timing: TimingRun, subtes
         "environment": {"environment": {}},
         "boolean version": {"schema_version": True},
         "string command": {"argv": "just ci"},
+        "unknown grant on existing directory": {"write_paths": {str(timing.root): "other"}},
+        "unnamed grant": {"write_paths": [str(timing.root)]},
         "empty argv": {"argv": []},
         "empty program": {"argv": [""]},
         "nul": {"argv": ["bad\0program"]},
@@ -146,12 +155,25 @@ def test_preflight_rejects_invalid_specs_before_launch(timing: TimingRun, subtes
     for name, content in cases.items():
         with subtests.test(case=name):
             timing.source.write_text(content, encoding="utf-8")
+            argv[argv.index("--launch-digest") + 1] = timing.digest
             assert run_timed.main(argv) == 2
             output = capsys.readouterr()
             assert output.out == ""
             assert output.err == "run_timed: invalid or unreadable launch specification; command not started\n"
             assert not (timing.root / "child-started").exists()
             assert not timing.receipt.exists()
+
+
+def test_stdout_redirect_is_not_a_launch_contract(timing: TimingRun) -> None:
+    argv = timing.launch("raise SystemExit(1)")
+    output = timing.root / "data & notes.json"
+    output.write_bytes(b"original")
+    spec = json.loads(timing.source.read_bytes())
+    timing.source.write_text(json.dumps({**spec, "stdout_path": str(output)}), encoding="utf-8")
+    argv[argv.index("--launch-digest") + 1] = timing.digest
+    assert _run_cli(argv).returncode == 2
+    assert not timing.receipt.exists()
+    assert output.read_bytes() == b"original"
 
 
 def test_receipt_failure_prevents_execution_and_preserves_old_evidence(timing: TimingRun) -> None:
@@ -269,7 +291,8 @@ def test_interruption_is_not_success_or_not_run(timing: TimingRun) -> None:
 
 def test_second_interrupt_reaps_child_and_records_completion(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
     argv = timing.launch("import time; time.sleep(30)")
-    launch = run_timed.read_launch(timing.source)
+    launch = run_timed.read_launch(timing.source, expected_digest=timing.digest)
+    assert isinstance(launch, run_timed.Launch)
     with subprocess.Popen(launch.argv, cwd=launch.working_directory) as process:  # noqa: S603 -- fixture-owned arguments
         wait = process.wait
         interrupts = iter((True, True))
@@ -302,3 +325,144 @@ def test_second_interrupt_reaps_child_and_records_completion(timing: TimingRun, 
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Graph write isolation runs on Linux and macOS")
+def test_confined_validator_cannot_change_retained_metadata(tmp_path: Path) -> None:
+    retained = tmp_path / "retained"
+    retained.write_bytes(b"original")
+    before = retained.stat()
+    program = """import os
+from pathlib import Path
+for update in (lambda: os.chmod('retained', 0o111), lambda: os.utime('retained', (1, 1))):
+    try:
+        update()
+    except PermissionError:
+        continue
+    raise AssertionError('metadata update allowed')
+Path('outputs/result').write_text('done')
+try:
+    Path('exact').mkdir()
+    Path('exact/child').write_text('unexpected')
+except (FileExistsError, PermissionError):
+    pass
+Path('exact').write_text('valid')
+"""
+    grants = ((str(tmp_path / "outputs"), "directory"), (str(tmp_path / "exact"), "file"), (str(tmp_path / "unused"), "log"))
+    launch = run_timed.Launch((sys.executable, "-c", program), str(tmp_path), grants)
+    with (tmp_path / "receipt").open("x", encoding="utf-8") as stream:
+        assert run_timed.execute(launch, stream) == 0
+    assert (tmp_path / "exact").read_text() == "valid"
+    assert not (tmp_path / "unused").exists()
+    assert (tmp_path / "outputs/result").read_text() == "done"
+    assert retained.stat().st_mode == before.st_mode
+    assert retained.stat().st_mtime_ns == before.st_mtime_ns
+
+
+def test_interrupted_startup_does_not_claim_an_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupted(*_args: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_timed, "_spawn", interrupted)
+    launch = run_timed.Launch((sys.executable, "-V"), str(tmp_path))
+    receipt = tmp_path / "receipt"
+    with receipt.open("x", encoding="utf-8") as stream:
+        assert run_timed.execute(launch, stream) == 130
+    started, finished = map(json.loads, receipt.read_bytes().splitlines())
+    assert started["event"] == "attempt-started"
+    assert finished["status"] == "interrupted"
+    assert finished["command_started"] is None
+    assert finished["exit_code"] is None
+
+
+@pytest.mark.parametrize("fault", ["preflight", "later-grant", "exec"])
+def test_failed_confinement_preserves_unstarted_workspace(tmp_path: Path, fault: str) -> None:
+    if sys.platform not in {"linux", "darwin"}:
+        pytest.skip("Graph write isolation runs on Linux and macOS")
+    retained = tmp_path / "kept"
+    retained.write_bytes(b"original")
+    binary = tmp_path / "invalid-executable"
+    binary.write_bytes(b"invalid executable")
+    binary.chmod(0o700)
+    grants = [(str(tmp_path / "new" / "report"), "file"), (str(tmp_path / "build"), "directory")]
+    argv = (str(binary),)
+    if fault != "exec":
+        argv = (sys.executable, "-c", "from pathlib import Path; Path('build/started').touch()")
+        # This child passes preflight, then its parent becomes the first file placeholder.
+        conflict = retained if fault == "preflight" else tmp_path / "new/report/child"
+        grants.append((str(conflict), "directory"))
+    launch = run_timed.Launch(argv, str(tmp_path), tuple(grants))
+    with (tmp_path / "receipt").open("x", encoding="utf-8") as stream:
+        assert run_timed.execute(launch, stream) == 2
+    finished = json.loads((tmp_path / "receipt").read_bytes().splitlines()[-1])
+    assert finished["command_started"] is False
+    assert not (tmp_path / "new").exists()
+    assert not (tmp_path / "build").exists()
+    assert retained.read_bytes() == b"original"
+    if fault != "exec":
+        valid = run_timed.Launch(argv, str(tmp_path), tuple(grants[:-1]))
+        with (tmp_path / "retry").open("x", encoding="utf-8") as stream:
+            assert run_timed.execute(valid, stream) == 0
+        assert (tmp_path / "build/started").is_file()
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Graph write isolation runs on Linux and macOS")
+def test_setup_failure_preserves_new_output_and_original_diagnostic(tmp_path: Path) -> None:
+    directory = tmp_path.resolve() / "new"
+    output = directory / "result"
+
+    def fail_setup() -> None:
+        with ExitStack() as rollback, ExitStack() as placeholders:
+            prepare_outputs({str(directory): "directory"}, rollback, placeholders)
+            output.write_bytes(b"concurrent output")
+            msg = "setup denied"
+            raise PermissionError(msg)
+
+    with pytest.raises(PermissionError, match="setup denied"):
+        fail_setup()
+    assert output.read_bytes() == b"concurrent output"
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Graph write isolation runs on Linux and macOS")
+def test_interruption_during_handoff_reaps_the_confined_child(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
+    launch = run_timed.Launch((sys.executable, "-c", "import time; time.sleep(30)"), str(timing.root), ())
+    children: list[subprocess.Popen[bytes]] = []
+    spawn = run_timed._spawn
+
+    def interrupt(spec: run_timed.Launch, resources: ExitStack) -> None:
+        children.append(spawn(spec, resources))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_timed, "_spawn", interrupt)
+    try:
+        with timing.receipt.open("x", encoding="utf-8") as stream:
+            assert run_timed.execute(launch, stream) == 130
+        assert children[0].returncode is not None
+        assert timing.events()[-1]["status"] == "interrupted"
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def test_cleanup_failure_preserves_completed_status(timing: TimingRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    spawn = run_timed._spawn
+
+    def cleanup() -> None:
+        msg = "scratch cleanup denied"
+        raise PermissionError(msg)
+
+    def registered(spec: run_timed.Launch, resources: ExitStack) -> subprocess.Popen[bytes]:
+        resources.callback(cleanup)
+        return spawn(spec, resources)
+
+    monkeypatch.setattr(run_timed, "_spawn", registered)
+    assert run_timed.main(timing.launch("raise SystemExit(23)")[2:]) == 23
+    started, finished = timing.events()
+    assert started["event"] == "attempt-started"
+    assert finished["status"] == "completed"
+    assert finished["exit_code"] == 23
+    diagnostics = capsys.readouterr().err
+    assert "scratch cleanup denied" in diagnostics
+    assert "receipt unavailable" not in diagnostics

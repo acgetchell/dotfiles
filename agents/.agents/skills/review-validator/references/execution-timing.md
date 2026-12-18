@@ -5,11 +5,49 @@ runtime. It measures monotonic time from subprocess creation through exit,
 independently of the executor shell and polling. Do not construct a shell
 `time -p` wrapper: that syntax does not work consistently across executor shells.
 
-## Prepare The Launch
+## DOI validation
+
+Use the generated timing preparation arguments without a shell policy.
+The launch contains `schema_version`, `working_directory` and `doi_plan`.
+The timing helper runs the Python operation in process. It creates the
+report exclusively and records the digest of the emitted bytes alongside
+the exit code. Existing reports are never overwritten. An input change or
+output collision stops the check before any network request. Use the
+operation ID from the dispatch as the execution ledger key.
+
+## Prepare A Process Launch
+
+The review graph binds a `write_paths` object to each process launch and
+receipt. It maps absolute paths to `file`, `directory` or `log`. An empty
+object permits no filesystem outputs. Build, coverage and cache artifacts
+authorize dedicated directories. An untyped effect names an exact file
+unless it points to an existing directory. Declare a directory artifact for
+a new output tree. Isolated relative effects use the isolation root.
+Relative artifacts use the checkout. Use private trees without hard links.
+For a log symlink inside the isolation root, the planner records both the
+link and its destination. The archive retains the link text and the output
+bytes separately. Changing the link to an undeclared target requires replanning.
+Keep the declared paths and their parents under exclusive control from
+preparation through cleanup. The launcher assumes other processes cannot
+replace those paths between filesystem checks.
+Each attempt also receives a private temporary directory for
+`TMPDIR`, `TEMP` and `TMP`, removed after execution. Internal library links and virtual environment interpreter
+links do not grant access to additional targets.
+
+Graph validators require the macOS sandbox or Linux Landlock (ABI 3 or
+later on x86-64 or arm64) with `libseccomp.so.2`. Linux denies changes to
+permissions, ownership, timestamps and extended attributes across the process,
+including inside output directories. Creating and writing declared outputs
+remains supported. Failure to install either policy blocks launch.
+Both platforms create missing exact files before execution and remove
+untouched placeholders when the child exits. When setup or exec fails, the parent removes its own
+empty placeholders and new empty directories. Standalone receipts without the approved grants cannot
+satisfy graph validation. Both compilation interfaces verify the complete
+launch and receipt sequence before accepting an execution.
 
 Before dispatch, the coordinator supplies a launch JSON file and a new timing
-receipt path as approved ignored/external artifacts. For example, when the
-authorized command is `just ci`:
+receipt path as approved ignored/external artifacts. This example shows a
+standalone process launch.
 
 ```json
 {
@@ -33,16 +71,20 @@ launcher as the other graph helpers. For a repository whose launcher is
 
 ```sh
 uv run --locked python <review-validator-dir>/scripts/run_timed.py \
-  --input <approved-launch.json> --receipt <new-absolute-receipt.jsonl>
+  --input <approved-launch.json> --launch-digest <approved-sha256> \
+  --receipt <new-absolute-receipt.jsonl>
 ```
 
-The helper validates the launch shape and directory and reserves the receipt
+Use the digest in the coordinator's approved argument vector. Never recompute
+it from the worker's launch file. The helper checks the digest of the same
+bytes it parses before selecting either execution mode. It then validates
+the launch shape and directory and reserves the receipt
 before starting a child. Unknown fields, including alternate timing-wrapper
-options, are rejected before execution. It does not modify the argument vector,
-working directory, inherited environment, or stdin/stdout/stderr. Environment
-values are not serialized. Keep secrets out of command arguments. Launch JSON
-uses host-native absolute paths, including on Windows; timing does not depend
-on bash, zsh, PowerShell, Windows PowerShell, or cmd syntax.
+options, are rejected before execution. The helper preserves the argument
+vector, working directory, environment, stdin, stdout and stderr.
+Keep secrets out of command arguments. Environment values stay out of the
+receipt. Launch JSON uses host-native absolute paths, including on Windows.
+Timing works independently of the operator's shell.
 
 ## Interpret The Receipt
 
@@ -56,7 +98,7 @@ directory to the dispatch and retain its source/environment bindings.
 | `completed`, exit `0` | Command passed; use `elapsed_seconds`. |
 | `completed`, nonzero exit | Command ran and failed; retain its exit code and elapsed time. |
 | `launch-failed`, `command_started: false` | No command executed; report the launch blocker and leave `executions` empty if no other command ran. |
-| `interrupted` | Child started but execution was interrupted; retain its exit code and timing, and report blocked evidence. |
+| `interrupted` | Retain the child exit code and timing. During startup, null `command_started` and `exit_code` mean execution is unconfirmed. Keep publication blocked. |
 | Missing, partial, or no `finished` record | Complete timing evidence is unavailable; do not infer success or rerun automatically. |
 
 The helper returns the child process's exit status for completed commands.
@@ -66,6 +108,10 @@ actual command exiting `2`; the receipt distinguishes them. Exit `74` indicates
 a receipt I/O failure and `130` an interrupted helper; inspect the receipt
 rather than classifying execution from the helper's exit code alone. A receipt
 failure after execution must not be treated as an unstarted command.
+If the DOI report was published but recording its terminal event fails,
+retain the `finished` JSON line from stderr with the incomplete receipt.
+It carries the report digest, elapsed time and exit code for diagnosis.
+An incomplete receipt still blocks automatic publication.
 
 An interrupt observed by the helper terminates and waits for its direct child.
 Session cancellation and descendant process cleanup remain the executor's

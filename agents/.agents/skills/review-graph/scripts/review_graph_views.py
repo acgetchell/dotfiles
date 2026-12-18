@@ -130,8 +130,8 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Record exact text for each actual shell execution in commands_executed, including newlines; prose is not command provenance. "
             "Independent bounded cat/sed/rg reads run together may occupy one newline-separated entry; never split or infer past executions. "
             "Exact generated instruction, capture, discovery and publication operations may share newline-separated entries with bounded reads. "
-            "Redirect '<' only from this node's exact external stdin bytes. On permitted correction keep the rejected file, findings and ledger, "
-            "then append the new command using a new file. "
+            "Redirect '<' only from this node's exact external stdin bytes. Keep the rejected file, commands_executed and valid finding content. "
+            "Correct only diagnosed fields. For file input append a publication_inputs entry for the new file. "
             "Inspect publication reuse_eligibility diagnostics before acceptance; unknown commands and unbound external reads prevent reuse. "
             "Record truthful limitations. Command policy is authoritative; delegate validator-owned checks. "
             "Use handoff_destinations to choose an exact catalog_id for handoffs. "
@@ -177,11 +177,13 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "incomplete inspection or semantic uncertainty requires blocked status."
         )
     elif mode == "fix":
+        view["dispatch"].pop("state_verification_command", None)
         view["instructions"] += (
             " Run fix_observations.before.capture_command before editing. Address authorized findings within planned_paths. "
             "Run fix_observations.after.capture_command after editing and report every changed path before publishing."
         )
     elif mode == "validation":
+        view["dispatch"].pop("state_verification_command", None)
         view["instructions"] += (
             " Apply executor permissions; report blocked if unavailable. Omit artifacts (runtime owns snapshots/digests). "
             "Before execution, run validation_observations.before.capture_command then its workspace_command. "

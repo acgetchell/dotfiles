@@ -275,6 +275,26 @@ def test_staged_repair_can_fallback_and_finish(tmp_path: Path) -> None:
     assert all(path.read_bytes() == content for path, content in history.items())
 
 
+@pytest.mark.parametrize("destination", ["repair-epoch-001/external-metadata/capture.json", "result.json"])
+def test_staged_repair_protects_publications_from_validator_writes(tmp_path: Path, destination: str) -> None:
+    _, _, request, _, history = _staged_repair(tmp_path)
+    store = Path(request["artifact_store"])
+    store.mkdir()
+    output = store / destination
+    request["planning_template"]["validation_requirements"][0].update(
+        working_directories=[str(store)],
+        isolation_root=str(store),
+        requires_isolation=True,
+        allowed_artifacts=[{"path": str(output), "kind": "log", "repository_status": "outside-repository"}],
+    )
+    with pytest.raises(ValueError, match="would overwrite retained review evidence") as blocked:
+        runtime.advance_after_mutation(request, operation_output_path=store / "result.json")
+    assert str(output) in str(blocked.value)
+    assert not output.exists()
+    assert not list(store.iterdir())
+    assert all(path.read_bytes() == content for path, content in history.items())
+
+
 @pytest.mark.parametrize("checks_started", [False, True])
 def test_staged_repair_can_recover_validation_and_finish(tmp_path: Path, checks_started: bool) -> None:
     _git, _repository, request, _audit, history = _staged_repair(tmp_path)
@@ -308,7 +328,10 @@ def test_staged_repair_can_recover_validation_and_finish(tmp_path: Path, checks_
                 snapshot = request["new_capture"]
             else:
                 snapshot["observed_source_state"] = result["lifecycle_input"]["source_state"]
-            stale.write_text(json.dumps(snapshot))
+            if field.endswith("capture"):
+                stale.write_text(json.dumps(snapshot))
+            else:
+                runtime._publish_workspace_observation(stale, json.dumps(snapshot).encode())
             rejected = {**recovery, "failure_evidence": {**recovery["failure_evidence"], field: str(stale)}}
             with pytest.raises(ValueError, match=r"unchanged before/after source captures|predates the current external metadata state"):
                 runtime.recover_validation_execution(rejected, args)

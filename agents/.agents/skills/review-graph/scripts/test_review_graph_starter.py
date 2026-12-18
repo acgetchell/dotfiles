@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -123,6 +124,28 @@ def test_whole_repository_bootstrap_reports_and_retains_delivery_scope(tmp_path:
     independent = next(node for node in result["new_plan"]["actual_worker_nodes"] if node["mode"] == "independent-review")
     assert independent["change_target"] == target
     assert independent["coverage"] == ("state.rs", "tool.py")
+
+
+def test_direct_dispatch_uses_planned_branch_selection_without_a_capture_command(tmp_path: Path) -> None:
+    capture, choices = _fixture(tmp_path)
+    repo = Path(capture["repository_root"])
+    document = bootstrap_document(capture, starter_template(capture, choices))
+    document["validation_requirements"][0]["capture_command"] = "display only"
+    plan = plan_from_document(document, repository_root=repo)
+    bindings = materialize_dispatches(
+        {
+            "plan": json.loads(json.dumps(asdict(plan))),
+            "source_state": document["source_state"],
+            "authorization": "review-only",
+            "artifact_store": str(tmp_path / "proof"),
+            "repository_root": str(repo),
+            "state_verification_command": "coordinator",
+        }
+    )
+    validator = next(item["dispatch"] for item in bindings["dispatches"] if item["dispatch"]["mode"] == "validation")
+    observation = validator["validation_observations"]["before"]
+    subprocess.run(observation["capture_command"], check=True, capture_output=True, timeout=30)  # noqa: S603
+    assert json.loads(Path(observation["capture_path"]).read_bytes()) == capture
 
 
 def test_worker_recaptures_literal_dash_prefixed_paths(tmp_path: Path) -> None:

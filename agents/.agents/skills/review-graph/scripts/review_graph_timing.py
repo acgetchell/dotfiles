@@ -1,36 +1,66 @@
 """Bind explicit shell launches and fresh timing receipts before validator dispatch."""
 
+__lazy_modules__ = ("review_graph_citations",)
+
 import json
 import os
 from decimal import Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 from typing import Any
 
+from review_graph_citations import DoiPlan
 from review_graph_files import open_regular_file
-from review_graph_integrity import canonical_json, digest_bytes, digest_json
+from review_graph_integrity import canonical_json, digest_bytes, digest_json, parse_sha256_digest
 from review_graph_results import parse_json_object
 from review_graph_schema import valid_elapsed_duration
 from review_graph_session import runtime_command
+from review_graph_validation_outputs import command_write_paths
 
 
-def timing_prerequisite(contract_path: Path, node_id: str) -> dict[str, Any]:
+def timing_prerequisite(contract_path: Path, node_id: str, *, doi: bool = False) -> dict[str, Any]:
     """Describe the operator's remaining shell-policy choice without choosing one."""
+    manifest = contract_path.parent / f"{node_id}.timing.json"
+    prepare = runtime_command(Path(__file__).with_name("review_graph_runtime.py"), "prepare-validation-timing", "--input", str(contract_path))
+    if doi:
+        return {
+            "manifest_path": str(manifest),
+            "prepare_command": prepare,
+            "instruction": "Use the bound Python DOI plan. The receipt key is its operation ID. No shell policy is needed.",
+        }
     return {
-        "manifest_path": str(contract_path.parent / f"{node_id}.timing.json"),
-        "prepare_command": runtime_command(
-            Path(__file__).with_name("review_graph_runtime.py"),
-            "prepare-validation-timing",
-            "--input",
-            str(contract_path),
-            "--shell-policy",
-            str(contract_path.parent / f"{node_id}.shell-policy.json"),
-        ),
+        "manifest_path": str(manifest),
+        "prepare_command": [*prepare, "--shell-policy", str(contract_path.parent / f"{node_id}.shell-policy.json")],
         "policy_shape": {"shell_argv": ["<absolute-execution-tool-shell>", "<exact-invocation-flags>"]},
         "instruction": (
             "Choose the execution tool's exact shell/argv policy, including login/profile flags. "
             "Preparation approves fresh timing artifact paths; execution permissions still apply."
         ),
     }
+
+
+def _attempt_paths(manifest: Path, node: str, index: int) -> tuple[Path, Path]:
+    """Allocate the launch and receipt together for one timed attempt."""
+    return manifest.with_name(f"{node}.timing-{index}.launch.json"), manifest.with_name(f"{node}.timing-{index}.receipt.jsonl")
+
+
+def timing_evidence_paths(manifest: Path, node: str, attempts: int) -> set[Path]:
+    """Enumerate every file produced by timing preparation or execution."""
+    paths = {manifest, manifest.with_suffix(".approval.json")}
+    for index in range(attempts):
+        paths.update(_attempt_paths(manifest, node, index))
+    return paths
+
+
+def timing_requires_verification(manifest: Path, node: str, attempts: int) -> bool:
+    """The manifest commits preparation. Any receipt requires verification even without it."""
+    receipts = (_attempt_paths(manifest, node, index)[1] for index in range(attempts))
+    for path in (manifest, *receipts):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
 
 
 def timing_documents(dispatch: dict[str, Any], policy: object) -> tuple[dict[Path, bytes], dict[str, Any]]:
@@ -54,38 +84,50 @@ def timing_shell(policy: object, *, fresh: bool) -> list[str]:
     return list(shell)
 
 
+def timing_invocation(script: Path, launch: Path, digest: str, receipt: Path) -> list[str]:
+    """Bind the timing helper to the coordinator's exact launch bytes."""
+    return runtime_command(script, "--input", str(launch), "--launch-digest", digest, "--receipt", str(receipt))
+
+
 def _timing_documents(dispatch: dict[str, Any], policy: object, *, fresh: bool) -> tuple[dict[Path, bytes], dict[str, Any]]:
     """Derive identical paths and bytes for initial preparation and completed attempt verification."""
     if dispatch.get("mode") != "validation":
         msg = "timing preparation requires a validator dispatch"
         raise ValueError(msg)
-    shell = timing_shell(policy, fresh=fresh)
     manifest_path = Path(dispatch["timing_prerequisite"]["manifest_path"])
     unit = dispatch["validation_unit"]
+    if (doi_plan := unit.get("doi_plan")) is not None:
+        if policy is not None or unit["commands"] or unit.get("canonical_recipe") is not None:
+            msg = "DOI execution cannot include commands or a shell policy"
+            raise ValueError(msg)
+        plan = DoiPlan.from_document(doi_plan)
+        operations = [(plan.operation_id, {"doi_plan": plan.to_document()})]
+    else:
+        shell = timing_shell(policy, fresh=fresh)
+        grants = command_write_paths(dispatch, fresh=fresh)
+        operations = [(command, {"argv": [*shell, command], "write_paths": grants}) for command in unit["commands"]]
     writes: dict[Path, bytes] = {}
     launches = []
-    for command, directory in zip(unit["commands"], unit["working_directories"], strict=True):
+    for (command, spec), directory in zip(operations, unit["working_directories"], strict=True):
         if not Path(directory).is_absolute() or (fresh and not Path(directory).is_dir()):
             msg = "timing launch requires an existing absolute dispatched working directory"
             raise ValueError(msg)
         index = len(launches)
-        launch_path = manifest_path.with_name(f"{dispatch['node_id']}.timing-{index}.launch.json")
-        receipt_path = manifest_path.with_name(f"{dispatch['node_id']}.timing-{index}.receipt.jsonl")
+        launch_path, receipt_path = _attempt_paths(manifest_path, dispatch["node_id"], index)
         if fresh and receipt_path.exists(follow_symlinks=False):
             msg = "timing receipt already exists; recover its result without rerunning validation"
             raise ValueError(msg)
-        launch = {"schema_version": 1, "argv": [*shell, command], "working_directory": directory}
+        launch = {"schema_version": 1, "working_directory": directory, **spec}
         content = (canonical_json(launch) + "\n").encode()
         writes[launch_path] = content
+        launch_digest = digest_bytes(content)
         launches.append(
             {
                 "command": command,
                 "working_directory": directory,
-                "launch": {"path": str(launch_path), "digest": digest_bytes(content)},
+                "launch": {"path": str(launch_path), "digest": launch_digest},
                 "receipt_path": str(receipt_path),
-                "execute_command": runtime_command(
-                    Path(dispatch["skill_path"]).parent / "scripts/run_timed.py", "--input", str(launch_path), "--receipt", str(receipt_path)
-                ),
+                "execute_command": timing_invocation(Path(dispatch["skill_path"]).parent / "scripts/run_timed.py", launch_path, launch_digest, receipt_path),
             }
         )
     approval = {
@@ -132,17 +174,34 @@ def _seconds(value: object) -> Decimal:
         raise ValueError(msg) from error
 
 
-def _verify_attempt(raw: bytes, argv: list[str], directory: str, execution: dict[str, Any] | None, *, blocked: bool) -> None:
+def _doi_report_digest(finished: dict[str, Any]) -> str | None:
+    """Only a completed lookup or discrepancy can carry a published report."""
+    match finished:
+        case {"status": "completed", "exit_code": 0 | 1} if "failure" not in finished:
+            return parse_sha256_digest(finished.get("report_digest"), "DOI timing receipt report_digest")
+        case {"status": "completed", "exit_code": 2, "failure": {"diagnostic": str(message), "errno": errno}} if (
+            message and (errno is None or type(errno) is int) and "report_digest" not in finished
+        ):
+            return None
+        case {"status": "interrupted" | "launch-failed"} if "report_digest" not in finished and "failure" not in finished:
+            return None
+    msg = "invalid DOI timing receipt outcome"
+    raise ValueError(msg)
+
+
+def _verify_attempt(raw: bytes, spec: dict[str, Any], execution: dict[str, Any] | None, *, blocked: bool) -> str | None:
     """Check the complete two-event receipt, including attempts where the shell never started."""
-    start_line, finish_line = raw.splitlines()
+    lines = raw.splitlines()
+    if len(lines) != 2:
+        msg = "incomplete or repeated timing receipt. Preserve the attempt and replan with a fresh artifact store."
+        raise ValueError(msg)
+    start_line, finish_line = lines
     started, finished = parse_json_object(start_line), parse_json_object(finish_line)
+    # Compare the entire admitted launch. Python equality aliases true, 1 and 1.0.
+    started.pop("platform", None)
     if (
         not raw.endswith(b"\n")
-        or started.get("event") != "attempt-started"
-        or type(started.get("schema_version")) is not int
-        or started["schema_version"] != 1
-        or started.get("argv") != argv
-        or started.get("working_directory") != directory
+        or canonical_json(started) != canonical_json({"event": "attempt-started", "schema_version": 1, **spec})
         or finished.get("event") != "finished"
         or type(finished.get("elapsed_seconds")) not in {int, float}
     ):
@@ -173,6 +232,16 @@ def _verify_attempt(raw: bytes, argv: list[str], directory: str, execution: dict
     ):
         msg = "validation timing receipt differs from its execution"
         raise ValueError(msg)
+    return _doi_report_digest(finished) if "doi_plan" in spec else None
+
+
+def verify_doi_receipt(plan: DoiPlan, execution: dict[str, Any], receipt: object) -> str | None:
+    """Require the sealed in-process attempt on first acceptance and every subsequent load."""
+    if not isinstance(receipt, str) or execution.get("command") != plan.operation_id:
+        msg = "DOI validation requires a timing receipt for the planned operation"
+        raise ValueError(msg)
+    spec = {"doi_plan": plan.to_document(), "working_directory": execution["working_directory"]}
+    return _verify_attempt(receipt.encode(), spec, execution, blocked=False)
 
 
 def _timing_result(manifest: dict[str, Any], receipts: list[dict[str, str]], denial: dict[str, Any] | None, *, blocked_before_start: bool) -> dict[str, Any]:
@@ -204,6 +273,13 @@ def completed_timing(
     """Reconciliation requires separate proof before authorizing launch recovery."""
     expected, receipts, command_started = verify_timing_receipts(dispatch, executions, blocked=blocked)
     return _timing_result(expected, receipts, prelaunch_denial, blocked_before_start=blocked and not command_started)
+
+
+def _check_timed_report(spec: dict[str, Any], digest: str | None) -> None:
+    """Bind the report file available at completion to the bytes produced by this launch."""
+    if digest is not None and digest != digest_bytes(_timing_bytes(Path(spec["doi_plan"]["request"]["report"]))):
+        msg = "DOI report differs from the timed execution"
+        raise ValueError(msg)
 
 
 def verify_timing_receipts(dispatch: dict[str, Any], executions: list[dict[str, Any]], *, blocked: bool) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
@@ -247,12 +323,43 @@ def verify_timing_receipts(dispatch: dict[str, Any], executions: list[dict[str, 
             msg = "timing receipts cannot continue after a gap, an earlier launch failure or an unsuccessful command"
             raise ValueError(msg)
         raw = _timing_bytes(path)
-        _verify_attempt(raw, [*expected["policy"]["shell_argv"], launch["command"]], launch["working_directory"], execution, blocked=blocked)
+        spec = parse_json_object(files[Path(launch["launch"]["path"])])
+        _check_timed_report(spec, _verify_attempt(raw, spec, execution, blocked=blocked))
         receipts.append({"path": launch["receipt_path"], "digest": digest_bytes(raw), "jsonl": raw.decode("utf-8")})
         # Only independent work can follow a failed spawn or an unsuccessful command.
         stopped = not independent and (execution is None or execution["result"] != "passed")
         command_started |= execution is not None
     return expected, receipts, command_started
+
+
+def verify_saved_execution(timing: object, unit: dict[str, Any], executions: list[dict[str, Any]]) -> None:
+    """Verify sealed ordinary receipts without reading a later workspace or launch directory."""
+    if not isinstance(timing, dict) or timing["manifest"]["validation_identity"] != digest_json(unit):
+        msg = "validation evidence requires the original timing manifest and receipts"
+        raise ValueError(msg)
+    manifest = timing["manifest"]
+    prefix = timing_shell(manifest["policy"], fresh=False)
+    receipts = iter(timing["receipts"])
+    for command, directory, launch, row in zip(unit["commands"], unit["working_directories"], manifest["launches"], executions, strict=True):
+        if (row["command"], row["working_directory"]) != (command, directory) or (launch["command"], launch["working_directory"]) != (command, directory):
+            msg = "retained timing differs from planned execution"
+            raise ValueError(msg)
+        if row["result"] == "not-run":
+            continue
+        receipt = next(receipts, None)
+        if not receipt or receipt["path"] != launch["receipt_path"]:
+            msg = "missing validation receipt for planned launch"
+            raise ValueError(msg)
+        raw = receipt["jsonl"].encode()
+        start = parse_json_object(raw.splitlines()[0])
+        spec = {"schema_version": 1, "working_directory": directory, "argv": [*prefix, command], "write_paths": start["write_paths"]}
+        if receipt["digest"] != digest_bytes(raw) or digest_bytes((canonical_json(spec) + "\n").encode()) != launch["launch"]["digest"]:
+            msg = "retained validation receipt or launch grants changed"
+            raise ValueError(msg)
+        _verify_attempt(raw, spec, None if row["exit_code"] is None else row, blocked=False)
+    if next(receipts, None) is not None:
+        msg = "unexpected extra validation receipt"
+        raise ValueError(msg)
 
 
 def timing_blocker(dispatch: dict[str, Any]) -> dict[str, Any] | None:

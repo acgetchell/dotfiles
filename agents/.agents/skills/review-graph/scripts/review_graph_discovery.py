@@ -35,11 +35,9 @@ class SourceDiscovery:
         if any(not isinstance(value, (tuple, list)) or any(not isinstance(item, str) or not item for item in value) for value in raw.values()):
             msg = "source discovery fields must be arrays of nonempty strings"
             raise ValueError(msg)
-        result = cls(*(tuple(raw[key]) for key in ("paths", "globs", "selected_paths")))
-        result.verify()
-        return result
+        return cls(*(tuple(raw[key]) for key in ("paths", "globs", "selected_paths")))
 
-    def verify(self) -> None:
+    def __post_init__(self) -> None:
         """Keep roots literal, relative and canonical; globs use fnmatchcase semantics."""
         if not self.paths or any(
             (path != "." and (PurePosixPath(path).is_absolute() or PurePosixPath(path).as_posix() != path or ".." in path.split("/")))
@@ -61,12 +59,7 @@ class SourceDiscovery:
         Globs match the whole case-sensitive path, so * can cross a slash.
         Return an empty tuple for no matches. A capture missing the inventory raises ValueError.
         """
-        self.verify()
-        snapshot.verify()
         universe = snapshot.repository_selection_paths
-        if universe is None:
-            msg = "source discovery requires a capture with tracked/nonignored selection; recapture before starting a new run"
-            raise ValueError(msg)
         return tuple(
             path
             for path in universe
@@ -109,7 +102,6 @@ def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...]
         msg = "source discovery capture changed while reading"
         raise ValueError(msg)
     snapshot = source_snapshot(parse_json_object(content))
-    snapshot.verify()
     if snapshot.source_state != state:
         msg = "source discovery capture differs from the dispatched source state"
         raise ValueError(msg)
@@ -149,7 +141,6 @@ def _selectors(args: list[str]) -> SourceDiscovery | None:
     try:
         parsed = parser.parse_args(args)
         query = SourceDiscovery(tuple(parsed.path) or (".",), tuple(parsed.glob), ())
-        query.verify()
     except ValueError, argparse.ArgumentError:
         # Failed selector attempts remain in the ledger without being bound.
         # Capture and integrity failures below must still reject compilation.

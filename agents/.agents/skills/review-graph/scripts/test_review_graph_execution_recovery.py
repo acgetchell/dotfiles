@@ -12,6 +12,7 @@ import pytest
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_executor import executor_permissions
+from review_graph_integrity import digest_bytes
 from review_graph_plan import plan_from_document
 from review_graph_runtime import (
     JournalEventRequest,
@@ -63,7 +64,9 @@ def _fixture(
     tmp_path: Path, *, extra_command: bool = False, non_utf8_output: bool = False, diagnostic: str = DENIAL, unit_overrides: dict[str, Any] | None = None
 ) -> tuple[dict[str, Any], Namespace, dict[str, Any], dict[str, Any]]:
     """Run an aggregate failure and prepare a permission recovery request by default."""
-    script = tmp_path / "aggregate.py"
+    workspace = tmp_path / "aggregate"
+    workspace.mkdir(exist_ok=True)
+    script = workspace / "aggregate.py"
     message = PROBE_PYTEST_FAILURE if diagnostic == PROBE_TIMEOUT else diagnostic
     fault = 'raise PermissionError(1, "Operation not permitted")' if diagnostic == DENIAL else f"print({message!r}, flush=True); raise SystemExit(101)"
     script.write_text(
@@ -72,13 +75,8 @@ def _fixture(
         'if os.environ["FIXTURE_SOCKET_ACCESS"] != "permitted":\n'
         f'    {fault}\nprint("build completed")\n'
     )
-    if diagnostic == PROBE_TIMEOUT:
-        _, repository, template, capture = _baseline_planning_inputs(tmp_path)
-        planning = bootstrap_document(capture, template)
-    else:
-        repository = SKILL_ROOT.parents[2]
-        planning = _sparse_plan_document()
-        capture = {"scope_fingerprint": "scope", "captured_worktree_fingerprint": "worktree", "repository_state_fingerprint": "repository"}
+    _, repository, template, capture = _baseline_planning_inputs(tmp_path)
+    planning = bootstrap_document(capture, template)
     original = planning["validation_requirements"][0]
     planning["validation_requirements"].append(
         {
@@ -86,9 +84,9 @@ def _fixture(
             "requirement_id": "aggregate",
             "commands": [*(["true"] if extra_command else []), shlex.join([sys.executable, script.name if extra_command else str(script)])],
             "canonical_recipe": "just ci",
-            "isolation_root": str(tmp_path),
-            "working_directories": [str(tmp_path)] * (2 if extra_command else 1),
-            "allowed_artifacts": [{"path": str(tmp_path / "ci.log"), "kind": "log", "repository_status": "outside-repository"}],
+            "isolation_root": str(workspace),
+            "working_directories": [str(workspace)] * (2 if extra_command else 1),
+            "allowed_artifacts": [{"path": str(workspace / "ci.log"), "kind": "log", "repository_status": "outside-repository"}],
             **(unit_overrides or {}),
         }
     )
@@ -557,6 +555,10 @@ def test_execution_recovery_rejects_unproven_or_ineligible_attempt_without_write
         # A different initial log still yields the same changed paths and final modes.
         snapshot["records"][0].update(digest="sha256:" + "0" * 64, exists=True, snapshot_mode="content-sha256-v1")
         path.write_text(json.dumps(snapshot))
+        # A self-consistent replacement seal must still fail the original compiler binding.
+        seal = path.with_name(path.name + ".sha256")
+        seal.unlink()
+        seal.write_text(digest_bytes(path.read_bytes()) + "\n", encoding="utf-8")
     elif defect == "source-change":
         capture = json.loads(args.current_capture.read_bytes())
         capture["captured_worktree_fingerprint"] = "changed"
@@ -604,9 +606,9 @@ def test_recovered_history_tampering_blocks_scheduling(tmp_path: Path) -> None:
 
 
 def test_recovery_rejects_unit_with_a_separately_passed_command(tmp_path: Path) -> None:
-    first = tmp_path / "first-command"
-    first.mkdir()
-    request, args, _failed, _successful = _fixture(tmp_path, extra_command=True, unit_overrides={"working_directories": [str(first), str(tmp_path)]})
+    first = tmp_path / "aggregate" / "first-command"
+    first.mkdir(parents=True)
+    request, args, _failed, _successful = _fixture(tmp_path, extra_command=True, unit_overrides={"working_directories": [str(first), str(first.parent)]})
     with pytest.raises(ValueError, match="never replay separately passed commands"):
         recover_validation_execution(request, args)
     assert not Path(request["artifact_store"]).exists()
