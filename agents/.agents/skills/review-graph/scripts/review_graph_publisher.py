@@ -231,12 +231,13 @@ class PrintBook:
         imprint = self.imprint
         brand = imprint.publisher.removesuffix("-Verlag")
         copyright_line = fields.get("Copyright information", "")
+        isbns = {value.partition(" ")[0].replace("-", "").upper() for key, value in fields.items() if key.endswith("ISBN")}
         if (
             not fields.get("Publisher", "").startswith(brand + " ")
             or not copyright_line.startswith(imprint.publisher + " ")
             or not copyright_line.endswith(" " + imprint.year)
             or (imprint.city is not None and imprint.city not in copyright_line.split(imprint.publisher, 1)[-1])
-            or (imprint.isbn is not None and not any(value.replace("-", "").startswith(imprint.isbn) for key, value in fields.items() if key.endswith("ISBN")))
+            or (imprint.isbn is not None and imprint.isbn not in isbns)
         ):
             msg = "Publisher, print year or ISBN differs from the catalog."
             raise PublicationError(msg)

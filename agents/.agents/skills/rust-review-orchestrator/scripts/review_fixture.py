@@ -58,8 +58,8 @@ REFERENCES = {
 
 
 def run(command: list[str], cwd: Path) -> str:
-    """Capture a checked local command without shell interpretation."""
-    return subprocess.run(command, cwd=cwd, text=True, capture_output=True, check=True, timeout=120).stdout  # noqa: S603
+    """Capture machine-readable stdout and leave diagnostics on stderr."""
+    return subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, check=True, timeout=120).stdout  # noqa: S603
 
 
 def instruction_paths(skill: str) -> list[str]:

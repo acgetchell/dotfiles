@@ -433,6 +433,8 @@ def _check_conflicting_evidence(kind: str, evidence: str, original: dict[str, An
     """Hold the underlying DOI report fixed while changing one source claim at a time."""
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
     if kind == "catalog":
+        _store_primary(primary, evidence.replace("1-79309-4", "1-79309-40"))
+        assert not delivery_doi_review(original, resolution, {})["reconciled"]
         for fault in ("</ul><ul>", "<li>Edition: 3</li>", "<li>Publication date: 2004</li>"):
             split = evidence.replace("<li>Publisher:", fault + "<li>Publisher:")
             _store_primary(primary, split)
@@ -506,7 +508,8 @@ def _structured_record(tmp_path: Path, kind: str, occurrence: dict[str, Any]) ->
     elif kind == "catalog":
         evidence = (
             f"<h2>Bibliographic information</h2><ul><li>Book title: {title}</li><li>Authors: Avery Lee</li><li>DOI: {doi}</li>"
-            "<li>Publisher: Example Press London</li><li>Copyright information: Example Press London 2005</li></ul>"
+            "<li>Publisher: Example Press London</li><li>Copyright information: Example Press London 2005</li>"
+            "<li>Hardcover ISBN: 978-0-521-79309-4 (hardcover)</li></ul>"
         )
     elif kind in {"edition", "subtitle"}:
         if kind == "edition":
@@ -533,8 +536,8 @@ def _structured_record(tmp_path: Path, kind: str, occurrence: dict[str, Any]) ->
     primary["title"] = title
     occurrence.update(field=field, resolver_value=value, disposition="retain-local-" + ("publication-year" if field == "year" else field))
     content = f'Lee, A. "{title}." {details} DOI: {doi}'.encode()
-    if kind == "year":
-        content += b" ISBN: 0-8044-2957-X"
+    if (isbn := {"year": "0-8044-2957-X", "catalog": "9780521793094"}.get(kind)) is not None:
+        content += f" ISBN: {isbn}".encode()
     return raw, content, evidence
 
 
