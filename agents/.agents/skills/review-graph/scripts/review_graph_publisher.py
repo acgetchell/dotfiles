@@ -154,16 +154,13 @@ class PrintBook:
             msg = "Retain exactly the title page and the adjacent copyright page."
             raise PublicationError(msg)
         front, copyright_page = pages
-        title = record.identity.title
-        byline = " ".join(f"{given} {family}" for family, given in zip(record.identity.authors, record.identity.given_names, strict=True))
         if self.edition is not None:
             front, count = re.subn(r"(?im)^[\w]+ edition\s*$", lambda m: "" if bib.edition_number(m[0]) == self.edition else m[0], front)
             if count != 1:
                 msg = "The title page must state exactly one matching edition."
                 raise PublicationError(msg)
         front = re.sub(r"(?i)\s+(?:With \d+ illustrations\s+)?(?:Springer|123)\s*$", "", front)
-        words = bib.title_identity(front.replace("·", " "))
-        if words not in {bib.title_identity(f"{byline} {title}"), bib.title_identity(f"{title} {byline}")}:
+        if not _title_page_matches(front, record.identity):
             msg = "Title page must match the full title and ordered author list."
             raise PublicationError(msg)
         identifiers = [doi.identity for _, doi in bib.displayed_dois(content, trim=True)]
@@ -204,12 +201,18 @@ class PrintBook:
             msg = "One book catalog listing is required."
             raise PublicationError(msg)
         fields: dict[str, str] = {}
-        for part in parts[starts[0] + 1 :]:
-            if part.scope != "li":
+        items = parts[starts[0] + 1 :]
+        for part in items:
+            if part.scope != "li" or part.list_group != items[0].list_group:
                 break
             label, sep, value = part.text.partition(": ")
             if not sep or label in fields or part.links - {record.doi.identity}:
                 msg = "Competing catalog fields or identifiers."
+                raise PublicationError(msg)
+            if label.casefold() in {"publication date", "print date", "publication year", "published"} and not _imprint_dates_match(
+                value, printed=self.imprint.year, online=None
+            ):
+                msg = "The catalog lists a conflicting publication date."
                 raise PublicationError(msg)
             fields[label] = value
         title = fields.get("Book title", "") + (": " + fields["Book subtitle"] if "Book subtitle" in fields else "")
@@ -218,6 +221,7 @@ class PrintBook:
             or not record.identity.primary_byline_matches(fields.get("Authors", ""))
             or bib.Doi.parse(fields.get("DOI", "")).identity != record.doi.identity
             or fields.get("Edition number") != self.edition
+            or any(bib.edition_number(value) != self.edition for key, value in fields.items() if key.casefold() in {"edition", "edition number"})
         ):
             msg = "The catalog does not establish this book, byline, edition and DOI."
             raise PublicationError(msg)
@@ -246,8 +250,37 @@ class PrintBook:
                 raise PublicationError(msg)
 
 
+def _title_page_matches(front: str, identity: bib.PublicationIdentity) -> bool:
+    """Require the complete title and ordered byline, in either order."""
+    title = bib.title_identity(identity.title)
+    if identity.given_names:
+        if len(identity.given_names) != len(identity.authors):
+            return False
+        names = [f"{given} {family}" for family, given in zip(identity.authors, identity.given_names, strict=True)]
+        words = bib.title_identity(front)
+        for separator in (" ", " · "):
+            byline = bib.title_identity(separator.join(names))
+            if words in {f"{byline} {title}", f"{title} {byline}"}:
+                return True
+        return False
+    front = front.strip()
+    for gap in re.finditer(r"\s+", front):
+        left, right = front[: gap.start()], front[gap.end() :]
+        if (bib.title_identity(left) == title and identity.primary_byline_matches(right)) or (
+            bib.title_identity(right) == title and identity.primary_byline_matches(left)
+        ):
+            return True
+    return False
+
+
 def _imprint_dates_match(text: str, *, printed: str, online: str | None) -> bool:
     """Respect explicit format labels before falling back to online-first unlabeled dates."""
+    try:
+        text = re.sub(r"\b[12]\d{3}(?:[/-]\d{1,2}){1,2}\b", lambda match: bib.publisher_year(match[0]), text)
+    except ValueError:
+        return False
+    if re.search(rf"\b[12]\d{{3}}\b{bib.DATE_INTERVAL}", text, re.IGNORECASE):
+        return False
     tokens = re.findall(r"\b(?:[12]\d{3}|online|print)\b", re.sub(r"\bprinted\b", "print", text.casefold()))
     if "print" not in tokens and "online" not in tokens:
         return tokens == ([online, printed] if online is not None and online != printed else [printed])
@@ -330,6 +363,7 @@ def registered_issue(record: PrintRecord, registration: str, deposited: str) -> 
         or data.get("title") != [deposited]
         or not isinstance(doi := data.get("DOI"), str)
         or bib.Doi.parse(doi).identity != record.doi.identity
+        or len(identity.authors) != len(identity.given_names)
         or names != tuple(zip(identity.authors, identity.given_names, strict=True))
         or journal is None
         or data.get("container-title") != [journal]
@@ -487,7 +521,7 @@ def book_claim(row: ResolvedDoi, citation: bib.ParsedCitation, imprint: bib.Book
         len(editions) > 1
         or any(kind != "edition" or not value.isdecimal() for kind, value in editions)
         or (row.metadata.editions and editions != set(row.metadata.editions))
-        or (deposit and imprint.isbn is not None and imprint.isbn not in deposit.isbns)
+        or (deposit and deposit.isbns and imprint.isbn is not None and imprint.isbn not in deposit.isbns)
         or (deposit and deposit.publisher != imprint.publisher and not deposit.publisher.startswith(imprint.publisher.removesuffix("-Verlag") + " "))
     ):
         msg = "Conflicting book edition, imprint or ISBN."
@@ -529,7 +563,7 @@ class Dispute(StrEnum):
         raise PublicationError(msg)
 
 
-def check_publication(row: ResolvedDoi, record: PrintRecord, source: PublisherSource) -> None:
+def check_publication(row: ResolvedDoi, record: PrintRecord, kind: RecordKind, source: PublisherSource) -> None:
     """Match a typed local publication with the corresponding source evidence."""
     identity = record.identity
     citation = bib.parse_citation(row.entry.bibliographic_claims, title_hint=identity.title)
@@ -548,12 +582,18 @@ def check_publication(row: ResolvedDoi, record: PrintRecord, source: PublisherSo
         raise PublicationError(msg)
     match publication:
         case bib.BookImprint():
-            if record.venue != publication.publisher or row.metadata.container is not None:
+            if kind not in (RecordKind.HEAD, RecordKind.BOOK) or record.venue != publication.publisher or row.metadata.container is not None:
                 msg = "The book imprint must agree with the printed publisher."
                 raise PublicationError(msg)
             _check_book(book_claim(row, citation, publication), row, record, source)
         case bib.Chapter():
-            if not isinstance(source, bib.PublisherListing) or record.venue != publication.proceedings or citation.edition_claims or identity.editions:
+            if (
+                kind is not RecordKind.CHAPTER
+                or not isinstance(source, bib.PublisherListing)
+                or record.venue != publication.proceedings
+                or citation.edition_claims
+                or identity.editions
+            ):
                 msg = "A chapter needs the matching named proceedings."
                 raise PublicationError(msg)
             check_chapter(record, publication, source)

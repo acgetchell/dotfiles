@@ -384,8 +384,7 @@ def test_structured_publication_in_delivery_and_proof(tmp_path: Path, kind: str)
     source = {"path": str(tmp_path / "README.md"), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode()}
     _save_captured_report(original, capture, [_observed_row(source, 1, raw)], content)
     for text in (evidence.replace("2005", "2006", 1), evidence):
-        Path(primary["path"]).write_bytes(text.encode())
-        primary["digest"] = fixture_digest(text.encode())
+        _store_primary(primary, text)
         review = delivery_doi_review(original, resolution, {})
         assert review["reconciled"] == (text == evidence), review
         if text == evidence:
@@ -395,6 +394,7 @@ def test_structured_publication_in_delivery_and_proof(tmp_path: Path, kind: str)
                 validate_scholarly_doi_resolution(resolution, original, {})
 
     # Isolate each fault against the valid record, retaining all other evidence.
+    _check_conflicting_evidence(kind, evidence, original, resolution)
     if kind == "edition":
         evidence += "\nSecond edition"
         expected = "The copyright page lists a conflicting edition."
@@ -402,10 +402,12 @@ def test_structured_publication_in_delivery_and_proof(tmp_path: Path, kind: str)
         evidence = evidence.replace("2010 2005", "print 2010, online 2005")
         expected = "The visible dates disagree with the print and online years."
     elif kind == "year":
+        _save_captured_report(original, capture, [_observed_row(source, 1, {**raw, "ISBN": None})], content)
+        assert delivery_doi_review(original, resolution, {})["reconciled"]
         evidence = evidence.replace("ISBN: 0-8044-2957-X", "ISBN: 0-8044-2957-1")
         expected = "The visible ISBN differs."
     elif kind == "catalog":
-        evidence += "<li>Edition number: 2</li>"
+        evidence = evidence.replace("</ul>", "<li>Edition number: 2</li></ul>")
         expected = "The catalog does not establish this book, byline, edition and DOI."
     elif kind == "xml":
         evidence = evidence.replace("2005-04-01", "sensitive-publisher-text")
@@ -418,14 +420,47 @@ def test_structured_publication_in_delivery_and_proof(tmp_path: Path, kind: str)
         expected = "Structured publisher evidence requires a venue."
     else:
         return
-    Path(primary["path"]).write_bytes(evidence.encode())
-    primary["digest"] = fixture_digest(evidence.encode())
+    _store_primary(primary, evidence)
     review = delivery_doi_review(original, resolution, {})
     assert not review["reconciled"]
     assert review["checks"][0]["unresolved_occurrences"][0]["diagnostic"] == expected
     with pytest.raises(ValueError, match=re.escape(expected)) as failure:
         validate_scholarly_doi_resolution(resolution, original, {})
     assert str(failure.value) == expected
+
+
+def _check_conflicting_evidence(kind: str, evidence: str, original: dict[str, Any], resolution: dict[str, Any]) -> None:
+    """Hold the underlying DOI report fixed while changing one source claim at a time."""
+    primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
+    if kind == "catalog":
+        for fault in ("</ul><ul>", "<li>Edition: 3</li>", "<li>Publication date: 2004</li>"):
+            split = evidence.replace("<li>Publisher:", fault + "<li>Publisher:")
+            _store_primary(primary, split)
+            assert not delivery_doi_review(original, resolution, {})["reconciled"], fault
+    elif kind == "page":
+        registration = primary["registration"]
+        url = registration["url"]
+        for other in (url.replace("api.crossref.org", "example.org"), url + "-other"):
+            registration["url"] = other
+            assert not delivery_doi_review(original, resolution, {})["reconciled"], other
+        registration["url"] = url
+    elif kind == "imprint":
+        primary["kind"] = "publisher-chapter"
+        chapter = evidence.replace("</head>", '<meta name="citation_inbook_title" content="Other"></head>')
+        _store_primary(primary, chapter)
+        assert not delivery_doi_review(original, resolution, {})["reconciled"]
+        primary["kind"] = "publisher-metadata"
+    elif kind == "year":
+        ranged = evidence.replace("print 2005", "print 2005\u201306")
+        _store_primary(primary, ranged)
+        assert not delivery_doi_review(original, resolution, {})["reconciled"]
+        _store_primary(primary, evidence)
+
+
+def _store_primary(primary: dict[str, Any], text: str) -> None:
+    content = text.encode()
+    Path(primary["path"]).write_bytes(content)
+    primary["digest"] = fixture_digest(content)
 
 
 def _publisher_listing(kind: str, title: str, doi: str) -> str:
@@ -470,8 +505,8 @@ def _structured_record(tmp_path: Path, kind: str, occurrence: dict[str, Any]) ->
             )
     elif kind == "catalog":
         evidence = (
-            f"<h2>Bibliographic information</h2><li>Book title: {title}</li><li>Authors: Avery Lee</li><li>DOI: {doi}</li>"
-            "<li>Publisher: Example Press London</li><li>Copyright information: Example Press London 2005</li>"
+            f"<h2>Bibliographic information</h2><ul><li>Book title: {title}</li><li>Authors: Avery Lee</li><li>DOI: {doi}</li>"
+            "<li>Publisher: Example Press London</li><li>Copyright information: Example Press London 2005</li></ul>"
         )
     elif kind in {"edition", "subtitle"}:
         if kind == "edition":

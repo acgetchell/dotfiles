@@ -282,7 +282,9 @@ class ParsedCitation:
             return None
         suffix = re.fullmatch(r"(.+?)\.?\s+DOI:\s*(\S+?)(?:\s+ISBN:\s*([\dX-]+))?\.?", self.work_details.strip(), re.IGNORECASE)
         # Resolver URLs may point to ordinary pages. Only a complete printed DOI can confirm the imprint.
-        if not suffix or not any(token[0] == suffix[2] and label.identity == doi.identity for token, label in displayed_dois(suffix[2])):
+        if not suffix or not any(
+            label.identity == doi.identity and suffix[2] in (token[0], f"⟨{prose_doi_text(token)}⟩") for token, label in displayed_dois(suffix[2])
+        ):
             return None
         details = _publication_text(suffix[1].removeprefix(". ")).strip()
         if not suffix[3] and (chapter := _chapter(details)):
@@ -638,6 +640,7 @@ _DATE_LABEL = (
     r"(?:print|online) publication(?: date| year)?|(?:publication|print|online) (?:date|year)|"
     r"(?:date|year) of (?:print |online )?publication|date published|datepublished|issued)"
 )
+DATE_INTERVAL = r"\s*(?:[-\u2013\u2014/]|to|through|until|and|or)\s*(?:[12]\d{3}|\d{2})\b(?![-/]\d{1,2}\b)"
 
 
 def parse_publication_dates(excerpt: str, *, title: str, authors: Sequence[str], venue: str | None, archive: bool) -> PublicationDates | None:
@@ -645,8 +648,7 @@ def parse_publication_dates(excerpt: str, *, title: str, authors: Sequence[str],
     text, print_years = _citation_dates(_without_identifiers(excerpt), title, authors, venue, archive=archive)
     # Reject incomplete issue and date ranges before removing their punctuation.
     volume = r"(?:volume|vol\.?|tome)\s+\d+\s*,\s*"
-    interval = r"\s*(?:[-\u2013\u2014/]|to|through|until|and|or)\s*(?:[12]\d{3}|\d{2})\b(?!-\d{1,2}\b)"
-    if re.search(rf"\b(?:{volume}|{_DATE_LABEL}(?: on| in)?[\s:]+){_DATE_VALUE}{interval}", text, re.IGNORECASE):
+    if re.search(rf"\b(?:{volume}|{_DATE_LABEL}(?: on| in)?[\s:]+){_DATE_VALUE}{DATE_INTERVAL}", text, re.IGNORECASE):
         return None
     if re.search(r"\b[12]\d{3}\s+(?:to|through|until|and|or)\s+[12]\d{3}\b", text, re.IGNORECASE):
         return None
@@ -2048,6 +2050,7 @@ class _Passage:
     """Keep the scope of a publisher assertion with its visible text and links."""
 
     scope: str = "page"
+    list_group: int = 0
     chunks: list[str] = field(default_factory=list)
     links: set[str] = field(default_factory=set)
 
@@ -2085,11 +2088,13 @@ class _PrimaryListings(HTMLParser):
             "th",
         }
     )
-    _containers = frozenset({"ul", "ol", "menu", "table", "thead", "tbody", "tfoot"})
+    _lists = frozenset({"ul", "ol", "menu"})
+    _containers = _lists | {"table", "thead", "tbody", "tfoot"}
 
     def __init__(self) -> None:
         super().__init__()
         self.passages = [_Passage()]
+        self.list_group = 0
         self.open_elements: list[str] = []
         self.inert: list[str] = []
         self.site_names: dict[str, set[str]] = {}
@@ -2120,6 +2125,7 @@ class _PrimaryListings(HTMLParser):
                         frozenset(passage.links),
                         frozenset(doi.identity for _, doi in displayed_dois(text, trim=True)),
                         tuple((match[1], match[2].strip()) for match in _IDENTITY_FIELD.finditer(paragraph)),
+                        passage.list_group,
                     )
 
     def _record_links(self, attrs: list[tuple[str, str | None]]) -> None:
@@ -2163,10 +2169,12 @@ class _PrimaryListings(HTMLParser):
             if tag in {"li", "tr"} and self.open_elements and self.open_elements[-1] == tag:
                 self.open_elements.pop()
             self.open_elements.append(tag)
-            self.passages.append(_Passage(scope=tag))
+            self.passages.append(_Passage(scope=tag, list_group=self.list_group))
         elif tag in {"div", "p", "section", "h1", "h2", "h3", "h4", "h5", "h6"} and not self._in_entry:
             self.passages.append(_Passage(scope="masthead" if tag == "h1" and "header" in self.open_elements else tag))
         else:
+            if tag in self._lists:
+                self.list_group += 1
             if tag in self._containers or (tag == "header" and not self._in_entry):
                 self.open_elements.append(tag)
             if tag in self._blocks or tag in self._containers:
@@ -2178,7 +2186,7 @@ class _PrimaryListings(HTMLParser):
         if tag in self._void:
             return
         if tag in self._containers:
-            self._close_hidden_entry("li" if tag in {"ul", "ol", "menu"} else "tr")
+            self._close_hidden_entry("li" if tag in self._lists else "tr")
         elif tag in {"li", "tr"}:
             hidden_entry = tag in self.inert
             self._close_hidden_entry(tag)
@@ -2188,9 +2196,11 @@ class _PrimaryListings(HTMLParser):
             if tag == self.inert[-1]:
                 self.inert.pop()
             return
+        if tag in self._lists:
+            self.list_group += 1
         entry_ended = (tag in self._entries or tag in self._containers or (tag == "header" and not self._in_entry)) and self._close_element(tag)
         if entry_ended or (tag in {"div", "p", "section", "h1"} and not self._in_entry):
-            self.passages.append(_Passage(scope=self.open_elements[-1] if self._in_entry else "page"))
+            self.passages.append(_Passage(scope=self.open_elements[-1] if self._in_entry else "page", list_group=self.list_group))
         elif tag in self._blocks or tag in self._containers:
             self.passages[-1].chunks.append("\n" if self._in_entry else " ")
 
@@ -2283,13 +2293,17 @@ class _PrimaryParser(_PrimaryListings):
 
     def year(self, field: str) -> str:
         """Accept a calendar year with optional month and day in a single date field."""
-        value = self.single(field)
-        if not re.fullmatch(r"[1-9][0-9]{3}(?:[/-][0-9]{1,2}){0,2}", value):
-            msg = "publisher metadata has an ambiguous publication date"
-            raise ValueError(msg)
-        parts = list(map(int, re.split("[/-]", value)))
-        date(parts[0], parts[1] if len(parts) > 1 else 1, parts[2] if len(parts) > 2 else 1)
-        return value[:4]
+        return publisher_year(self.single(field))
+
+
+def publisher_year(value: str) -> str:
+    """Read a single calendar date at the publisher's stated precision."""
+    if not re.fullmatch(r"[1-9][0-9]{3}(?:[/-][0-9]{1,2}){0,2}", value):
+        msg = "publisher metadata has an ambiguous publication date"
+        raise ValueError(msg)
+    parts = list(map(int, re.split("[/-]", value)))
+    date(parts[0], parts[1] if len(parts) > 1 else 1, parts[2] if len(parts) > 2 else 1)
+    return value[:4]
 
 
 class PublisherListing(_PrimaryParser):
@@ -2349,6 +2363,7 @@ class PublicationPassage:
     links: frozenset[str]
     printed: frozenset[str]
     assertions: tuple[tuple[str, str], ...]
+    list_group: int
 
     def contains(self, excerpt: str) -> bool:
         """Do not let an excerpt truncate either boundary of a printed DOI."""

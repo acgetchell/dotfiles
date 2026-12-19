@@ -556,15 +556,16 @@ type _JudgmentChange = Literal[
 ]
 
 
-def _repair_blocked_audit(entry: dict[str, Any], payload: dict[str, Any], tmp_path: Path, repair: _Repair) -> None:
+def _repair_blocked_audit(entry: dict[str, Any], payload: dict[str, Any], tmp_path: Path | None, repair: _Repair) -> None:
     """Correct only the rejected field and preserve the structured validation request."""
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     if repair == "location":
         payload["findings"] = [{"location": "unread.py:1", "severity": "P2", "summary": "Issue", "evidence": "Fixture", "remediation": "Fix"}]
     else:
         payload["unknown_field"] = True
+    submission = json.dumps(payload).encode() if tmp_path is None else _submission(entry, payload, tmp_path / "first.json")
     with pytest.raises(ValueError, match="inspected primary path" if repair == "location" else "unknown_field"):
-        runtime.publish_worker_payload_bytes(contract, _submission(entry, payload, tmp_path / "first.json"))
+        runtime.publish_worker_payload_bytes(contract, submission)
     if repair == "location":
         payload["findings"][0]["location"] = f"{payload['files_inspected'][0]}:1"
     else:
@@ -641,19 +642,19 @@ def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: _Judgm
     assert record["handoffs"][0]["catalog_id"] == destination
 
 
-@pytest.mark.parametrize("repair", get_args(_Repair))
-def test_correction_binds_preflight_before_publish(tmp_path: Path, repair: _Repair) -> None:
+@pytest.mark.parametrize(("repair", "transport"), [("location", "file"), ("schema", "file"), ("schema", "stdin")])
+def test_correction_binds_preflight_before_publish(tmp_path: Path, repair: _Repair, transport: str) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     dispatch = entry["dispatch"]
     commands = dispatch["worker_payload_persistence"]
-    publish = shlex.join(commands["publish_command"]) + " < "
-    first = publish + shlex.quote(str(tmp_path / "first.json"))
+    publish = shlex.join(commands["publish_command"])
+    first = publish if transport == "stdin" else publish + " < " + shlex.quote(str(tmp_path / "first.json"))
     payload["commands_executed"].append(first)
-    _repair_blocked_audit(entry, payload, tmp_path, repair)
+    _repair_blocked_audit(entry, payload, tmp_path if transport == "file" else None, repair)
     path = tmp_path / "corrected file.json"
     payload["publication_inputs"].extend({"operation": operation, "path": str(path)} for operation in ("review", "publish"))
     review = shlex.join(commands["review_command"]) + " < " + shlex.quote(str(path))
-    second = publish + shlex.quote(str(path))
+    second = publish + " < " + shlex.quote(str(path))
     for tail in ([second, review], [review + " && true", second], [review.replace("corrected file.json", "first.json"), second], [review, review, second]):
         path.write_bytes(json.dumps({**payload, "commands_executed": [first, *tail]}).encode())
         with pytest.raises(ValueError, match="publication correction requires"):

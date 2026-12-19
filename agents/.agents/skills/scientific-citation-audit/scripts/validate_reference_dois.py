@@ -321,6 +321,7 @@ class CslMetadata:
         contributors = _contributors(raw_authors)
         authors_complete = isinstance(raw_authors, list) and bool(contributors) and len(contributors) == len(raw_authors)
         given = tuple(name for _, name in contributors)
+        isbns = raw.get("ISBN")
         return cls(
             title=title,
             container=container,
@@ -330,7 +331,9 @@ class CslMetadata:
             reported_doi=_reported_doi(raw),
             subtitle=plain_text(raw.get("subtitle")),
             edition_fields=_edition_fields(raw),
-            book=BookDeposit.parse(raw["publisher"], raw.get("ISBN", [])) if raw.get("type") in ("book", "monograph") and raw.get("publisher") else None,
+            book=BookDeposit.parse(raw["publisher"], [] if isbns is None else isbns)
+            if raw.get("type") in ("book", "monograph") and raw.get("publisher")
+            else None,
             display_names=authors_complete and all(not author.get("family") and not author.get("given") for author in raw["author"]),
             raw_dates_json=json.dumps({key: raw[key] for key in DATE_FIELDS if key in raw}, sort_keys=True, allow_nan=False),
         )
@@ -791,7 +794,8 @@ def _retained_observation(row: dict[str, Any]) -> CslMetadata | str:
     editions = row.get("resolved_editions", {})
     subtitle = row.get("resolved_subtitle", "")
     if (
-        not isinstance(row["authors_complete"], bool)
+        ("resolved_publisher" in row) != ("resolved_isbns" in row)
+        or not isinstance(row["authors_complete"], bool)
         or not isinstance(authors, list)
         or (row["authors_complete"] and not authors)
         or not all(isinstance(name, str) and identity_text(name) for name in authors)

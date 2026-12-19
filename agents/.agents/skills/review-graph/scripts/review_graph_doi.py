@@ -14,6 +14,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Never, NotRequired, TypedDict
 from unicodedata import normalize
+from urllib.parse import urlsplit
 
 from review_graph_artifact_read import staged_path_identity
 from review_graph_citations import (
@@ -592,7 +593,7 @@ def _verify_structured_record(row: ResolvedDoi, occurrence: dict[str, Any]) -> N
             or (len(record.identity.authors) == 1 and _deposited_typo(row.metadata.full_title, primary["title"]))
         ):
             _reject("partial article evidence requires one typo or one missing final word")
-        issue = publisher.registered_issue(record, _registration(primary), row.metadata.full_title)
+        issue = publisher.registered_issue(record, _registration(primary, record.doi), row.metadata.full_title)
         source = publisher.OriginalPage(content, issue) if kind is publisher.RecordKind.PAGE else publisher.parse_article_xml(content, issue)
     elif "registration" in primary:
         _reject("only partial articles require separate registration evidence")
@@ -602,16 +603,26 @@ def _verify_structured_record(row: ResolvedDoi, occurrence: dict[str, Any]) -> N
         source = bibliography.PublisherListing.parse(content)
         if (kind is publisher.RecordKind.CHAPTER) != ("citation_inbook_title" in source.values):
             _reject("publisher record kind differs from the retained listing")
-    publisher.check_publication(row, record, source)
+    publisher.check_publication(row, record, kind, source)
 
 
-def _registration(primary: dict[str, Any]) -> str:
+def _registration(primary: dict[str, Any], doi: bibliography.Doi) -> str:
     from review_graph_publisher import PublicationError  # noqa: PLC0415 - optional primary evidence readers
 
     if (registration := primary.get("registration")) is None:
         msg = "A partial article needs a separate digest-bound DOI registration."
         raise PublicationError(msg)
     require_schema_definition(registration["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
+    url = urlsplit(registration["url"])
+    if (
+        url.scheme != "https"
+        or url.netloc.lower() != "api.crossref.org"
+        or not url.path.startswith("/works/10.")
+        or bibliography.Doi(url.path.removeprefix("/works/")).identity != doi.identity
+        or url.fragment
+    ):
+        msg = "Registration must identify this DOI's Crossref work."
+        raise PublicationError(msg)
     if registration["url"] == primary["url"] or registration["digest"] == primary["digest"]:
         _reject("registration must be independent of the primary article")
     return _retained_record(registration, _RecordRole.REGISTRATION)

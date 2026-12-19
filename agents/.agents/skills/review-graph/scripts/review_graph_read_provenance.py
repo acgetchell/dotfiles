@@ -427,11 +427,20 @@ def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payloa
     return _preserves_judgments(dispatch, receipt, payload)
 
 
-def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], submitted_digest: str | None) -> tuple[int, dict[str, str]]:
+@dataclass(frozen=True, slots=True)
+class PublicationBindings:
+    """Verified input files and the ledger prefix backed by an original direct-stdin receipt."""
+
+    files: tuple[PublicationFile, ...]
+    inputs: dict[str, str]
+    direct_prefix: int = 0
+
+
+def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], submitted_digest: str | None) -> PublicationBindings:
     """Bind the first submission and enforce one correction for every transport."""
     attempts = stdin_rejections(dispatch)
     if not attempts:
-        return 0, {}
+        return PublicationBindings((), {})
     if len(attempts) > 1:
         msg = "publication correction exhausted. Retain both rejected submissions."
         raise ValueError(msg)
@@ -465,19 +474,20 @@ def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], subm
         # Compilation has the parsed payload. The loop above already verified each original file's bytes.
         unchanged = canonical_json(payload) == canonical_json(previous) if submitted_digest is None else submitted_digest == receipt["payload_digest"]
         if unchanged:
-            return 0, history
+            return PublicationBindings((), history)
     if submitted_digest == receipt["payload_digest"]:
         raise ValueError(receipt["error"])
-    return len(original), history
+    direct_prefix = 0 if original else len(_recorded_text(previous.get("commands_executed")))
+    return PublicationBindings(original, history, direct_prefix)
 
 
-def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], content: bytes | None = None) -> dict[str, str]:
+def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], content: bytes | None = None) -> PublicationBindings:
     """Bind structured publication records to exact stdin bytes and immutable history."""
     digest = digest_bytes(content) if content is not None else None
     rows = publication_files(payload)
-    prefix, bindings = _original_submission(dispatch, payload, digest)
-    correction = bool(bindings)
-    current = rows[prefix:]
+    original = _original_submission(dispatch, payload, digest)
+    bindings = original.inputs.copy()
+    current = rows[len(original.files) :]
     for row in current:
         path = row.path
         if digest is not None:
@@ -488,7 +498,7 @@ def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], c
         else:
             bindings.update(_payload_input(path, dispatch, payload))
     if (
-        correction
+        original.inputs
         and rows
         and (
             not 1 <= len(current) <= 2
@@ -498,7 +508,7 @@ def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], c
     ):
         msg = "publication correction requires optional review and one terminal publication of the same corrected file"
         raise ValueError(msg)
-    return bindings
+    return PublicationBindings(rows, bindings, original.direct_prefix)
 
 
 class ProtocolQuery(StrEnum):
@@ -667,12 +677,12 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
     discoveries: list[SourceDiscovery] = []
     artifacts: list[ArtifactRead] = []
     publication = bind_publication_inputs(dispatch, payload)
-    allowed.update(publication)
-    reads.update(publication)
-    published = bool(publication)
+    allowed.update(publication.inputs)
+    reads.update(publication.inputs)
+    published = bool(publication.inputs)
     protocol_used = False
-    publications = _publication_commands(dispatch, publication_files(payload))
-    for command in payload.get("commands_executed", []):
+    publications = _publication_commands(dispatch, publication.files)
+    for index, command in enumerate(payload.get("commands_executed", [])):
         lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
         for line in lines:
@@ -691,7 +701,8 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
                 operands = None if unsupported else source_read_operands(line)
                 reads.update(operands or unsupported)
                 classified &= operands is not None
-        if any(_matches_publication(command, dispatch, op) for op in publications):
+        operations = _publication_commands(dispatch, ()) if index < publication.direct_prefix else publications
+        if any(_matches_publication(command, dispatch, op) for op in operations):
             published = True
         elif not (classified and has_protocol):
             continue

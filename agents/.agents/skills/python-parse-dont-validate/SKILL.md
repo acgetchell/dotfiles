@@ -5,7 +5,7 @@ description: "Design or audit Python domain models and input boundaries using al
 
 # Python Parse Don't Validate
 
-Start type-driven design from legal states and operations, then parse weak boundary values into those representations. Combine runtime rejection with static evidence; do not imitate Rust with wrappers that carry no invariant.
+Model legal states and operations. Parse inputs into types that preserve runtime checks as static evidence. Avoid wrappers without invariants.
 
 ## Scope
 
@@ -73,11 +73,13 @@ Bind expiring facts to their owner or recheck at use. Route updates spanning cac
 
 ## Error Contract
 
-Make rejection informative and consistent with local conventions. Use domain-specific exceptions when callers distinguish categories; use `ValueError` or `TypeError` when simple local callers do not need structured fields.
+Follow local conventions. Use domain exceptions when callers distinguish failures. Otherwise prefer `ValueError` or `TypeError`.
 
 Include the observed value and expected constraint when safe. Avoid leaking `KeyError`, `AttributeError`, or incidental library exceptions from raw parsing unless documented. Never return `None` for both absence and invalid input when callers need the distinction.
 
-Ensure rejection occurs before partial mutation, file replacement, subprocess publication, or other effects.
+Flag `assert` for input validation or required runtime checks. Python removes assertions under `-O`. Raise explicitly.
+
+Reject before mutation, file replacement, subprocess publication, or other effects.
 
 ## Evidence
 

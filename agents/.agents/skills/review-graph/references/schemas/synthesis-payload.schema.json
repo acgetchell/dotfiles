@@ -586,6 +586,13 @@
                               "properties": {"kind": {"enum": ["publisher-book", "publisher-chapter", "article-page", "article-xml"]}}
                             },
                             "then": {"required": ["venue"]},
+                            "allOf": [
+                              {
+                                "if": {"required": ["kind"], "properties": {"kind": {"enum": ["article-page", "article-xml"]}}},
+                                "then": {"required": ["registration"]},
+                                "else": {"not": {"required": ["registration"]}}
+                              }
+                            ],
                             "properties": {
                               "kind": {"enum": ["publisher-metadata", "publisher-book", "publisher-chapter", "article-page", "article-xml"]},
                               "registration": {
