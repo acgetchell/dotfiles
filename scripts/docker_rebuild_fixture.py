@@ -1,4 +1,4 @@
-"""Use a real editable package to test the disposable container's cached restoration."""
+"""Pytest phases selected explicitly inside the disposable rebuild image."""
 
 import json
 import os
@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 from linux_review import source_identity
 
@@ -75,28 +77,24 @@ def installed_version() -> str:
         [
             str(FIXTURE / ".venv/bin/python"),
             "-c",
-            (
-                "import importlib.metadata as m; from cloud_editable_fixture import VALUE; "
-                "assert VALUE == 'preserved source'; print(m.version('cloud-editable-fixture'))"
-            ),
+            ("import importlib.metadata as m; from cloud_editable_fixture import VALUE; print(VALUE); print(m.version('cloud-editable-fixture'))"),
         ]
     )
-    return result.stdout.strip()
+    value, version = result.stdout.splitlines()
+    assert value == "preserved source"
+    return version
 
 
 def verify() -> None:
     """Restore metadata, accept changed locked source, reject stale locks and absent caches."""
     before = source_identity(FIXTURE)
     metadata = list((FIXTURE / ".venv/lib").glob("python*/site-packages/cloud_editable_fixture-*.dist-info"))
-    if len(metadata) != 1:
-        msg = "Expected one installed editable fixture distribution"
-        raise ValueError(msg)
+    assert len(metadata) == 1
     shutil.rmtree(metadata[0])
     startup = ["bash", "bin/cloud-profile.sh", "startup", "--inventory", "target/fixture-inventory.toml"]
     run(startup)
-    if installed_version() != "1.0.0" or before != source_identity(FIXTURE):
-        msg = "Editable metadata recovery changed source or failed to restore the declared version"
-        raise ValueError(msg)
+    assert installed_version() == "1.0.0"
+    assert source_identity(FIXTURE) == before
     project = FIXTURE / "pyproject.toml"
     project.write_text(project.read_text().replace('version="1.0.0"', 'version="1.0.1"'))
     uv = shutil.which("uv")
@@ -106,16 +104,13 @@ def verify() -> None:
     run([uv, "lock", "--offline"], cwd=FIXTURE)
     changed = source_identity(FIXTURE)
     run(startup)
-    if installed_version() != "1.0.1" or changed != source_identity(FIXTURE):
-        msg = "Changed-checkout restoration did not preserve the new locked source"
-        raise ValueError(msg)
+    assert installed_version() == "1.0.1"
+    assert source_identity(FIXTURE) == changed
     supported = project.read_bytes()
     project.write_bytes(supported.replace(b"1.0.1", b"1.0.2"))
     stale = source_identity(FIXTURE)
     run(startup, expected=2)
-    if source_identity(FIXTURE) != stale:
-        msg = "Startup rewrote an invalid source/lock combination"
-        raise ValueError(msg)
+    assert source_identity(FIXTURE) == stale
     project.write_bytes(supported)
     shutil.rmtree(FIXTURE / ".venv")
     # Keep the interpreter but deny all package/build cache; the container has no network.
@@ -123,18 +118,13 @@ def verify() -> None:
     empty.mkdir()
     run(startup, environment={**os.environ, "UV_CACHE_DIR": str(empty)}, expected=2)
     run(startup)
-    if installed_version() != "1.0.1" or source_identity(FIXTURE) != changed:
-        msg = "Retry after missing-cache failure did not preserve source and restore the package"
-        raise ValueError(msg)
-    verify_skills_only()
-    print("Offline rebuild: editable recovery, changed source, stale lock, absent cache, retry, and skills-only checks passed")
+    assert installed_version() == "1.0.1"
+    assert source_identity(FIXTURE) == changed
 
 
 def verify_skills_only() -> None:
     """Install twice into an isolated discovery root and preserve conflicts."""
-    if legacy_helper_origin() != LEGACY_HELPER_RECEIPT.read_text():
-        msg = "Profile upgrade changed the frozen helper's origin"
-        raise ValueError(msg)
+    assert legacy_helper_origin() == LEGACY_HELPER_RECEIPT.read_text()
     destination = ROOT / "target/skills-only"
     skills = [sys.executable, "scripts/skills_install.py", "install", "--destination", str(destination)]
     run(skills)
@@ -144,29 +134,39 @@ def verify_skills_only() -> None:
     collision.mkdir()
     (collision / "keep").write_text("preserve")
     run(skills, expected=2)
-    if (collision / "keep").read_text() != "preserve":
-        msg = "Skills-only conflict changed existing content"
-        raise ValueError(msg)
+    assert (collision / "keep").read_text() == "preserve"
 
 
-def main() -> int:
+@pytest.fixture
+def rebuild_home() -> Path:
     """Refuse accidental use outside the deliberately named disposable container home."""
     if Path.home() != Path("/home/rebuild") or ROOT.parent != Path("/workspace"):
         msg = "This integration fixture runs only inside the disposable rebuild image"
         raise ValueError(msg)
-    if sys.argv[1:] == ["prepare"]:
-        uv, git = shutil.which("uv"), shutil.which("git")
-        if uv is None or git is None:
-            msg = "Missing fixture tools"
-            raise ValueError(msg)
-        prepare(uv, git)
-    elif sys.argv[1:] == ["verify"]:
-        verify()
-    else:
-        msg = "Use prepare or verify"
-        raise ValueError(msg)
-    return 0
+    return Path.home()
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+@pytest.mark.usefixtures("rebuild_home")
+def test_provision() -> None:
+    """Prepare the editable checkout and repeat the connected profile update."""
+    uv, git = shutil.which("uv"), shutil.which("git")
+    assert uv is not None
+    assert git is not None
+    prepare(uv, git)
+    run(["just", "update", "linux-cloud"])
+    run(["just", "update", "linux-cloud"])
+    run(["just", "cloud-provision", "target/rebuild-inventory.toml"])
+
+
+def test_offline(rebuild_home: Path) -> None:
+    """Restore twice without network and preserve unrelated files and the login environment."""
+    inventory = "target/rebuild-inventory.toml"
+    run(["bash", "bin/setup-profile.sh", "linux-cloud", "doctor"])
+    run(["just", "cloud-startup", inventory])
+    run(["just", "cloud-startup", inventory])
+    run(["just", "cloud-doctor", inventory])
+    verify()
+    verify_skills_only()
+    assert (rebuild_home / "unrelated-file").read_bytes() == b"preserve\n"
+    assert (rebuild_home / ".agents/skills/unrelated-skill/SKILL.md").read_bytes() == b"local skill\n"
+    assert run(["zsh", "-lic", "printenv DOTFILES_LOCAL_MARKER"]).stdout == "preserve\n"

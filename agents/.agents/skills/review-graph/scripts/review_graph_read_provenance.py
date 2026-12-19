@@ -1,11 +1,13 @@
 """Bind external instruction and own-protocol reads independently of source paths."""
 
 import base64
+import re
 import shlex
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from review_graph_artifact_read import ArtifactRead, bind_artifact_read
 from review_graph_discovery import SourceDiscovery, bind_discovery
@@ -17,6 +19,9 @@ from review_graph_results import parse_json_object, read_json_object
 from review_graph_schema import load_schema, resolve_schema_ref, schema_diagnostics
 from review_graph_selection import CaptureSelection
 from review_graph_user_instruction import user_read_identity
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 
 class MissingReadProvenanceError(ValueError):
@@ -204,20 +209,45 @@ def rejected_read_ledgers(payload: dict[str, Any]) -> dict[str, list[str]]:
     return {key: _recorded_text(payload.get(key)) for key in ("files_inspected", "nearby_contract_owners", "commands_executed")}
 
 
-def publication_files(payload: dict[str, Any]) -> list[dict[str, str]]:
-    """Require explicit file inputs, including on a schema-rejected submission."""
+class PublicationOperation(StrEnum):
+    """Operations issued by a worker's persistence contract."""
+
+    REVIEW = "review"
+    PUBLISH = "publish"
+    PERSIST = "persist"
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationFile:
+    """An explicit redirect attached to exactly one operation."""
+
+    operation: PublicationOperation
+    path: str
+
+    def __post_init__(self) -> None:
+        """Reject malformed file operations before binding or retrying."""
+        if not isinstance(self.operation, PublicationOperation) or not isinstance(self.path, str) or not Path(self.path).is_absolute():
+            msg = f"publication inputs require an operation and an absolute path, received {self.path!r}"
+            raise ValueError(msg)
+
+    @classmethod
+    def parse(cls, raw: object) -> PublicationFile:
+        """Keep the exact pathname spelling, including on rejected submissions."""
+        match raw:
+            case {"operation": str(op), "path": str(path)} if len(raw) == 2 and op in PublicationOperation:
+                return cls(PublicationOperation(op), path)
+            case _:
+                msg = "publication inputs require an operation and an absolute path"
+                raise ValueError(msg)
+
+
+def publication_files(payload: dict[str, Any]) -> tuple[PublicationFile, ...]:
+    """Parse before consulting files or attempting a correction."""
     rows = payload.get("publication_inputs", [])
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict)
-        or row.keys() != {"operation", "path"}
-        or row["operation"] not in ("review", "publish", "persist")
-        or not isinstance(row["path"], str)
-        or not Path(row["path"]).is_absolute()
-        for row in rows
-    ):
-        msg = f"publication inputs require an operation and an absolute path: {rows}"
-        raise ValueError(msg)
-    return [{"operation": row["operation"], "path": row["path"]} for row in rows]
+    if not isinstance(rows, list):
+        msg = "publication inputs require an operation and an absolute path"
+        raise ValueError(msg)  # noqa: TRY004 - malformed submission errors are recoverable by the publication protocol.
+    return tuple(map(PublicationFile.parse, rows))
 
 
 def isolation_attempts(document: dict[str, Any]) -> list[str]:
@@ -343,10 +373,37 @@ def _preserves_judgments(dispatch: dict[str, Any], receipt: dict[str, Any], payl
     )
 
 
-def _publication_redirects(dispatch: dict[str, Any], rows: list[dict[str, str]]) -> list[str]:
-    """Reproduce the dispatched review and publish commands in file order."""
+type Publication = PublicationOperation | PublicationFile
+
+
+def _publication_commands(dispatch: dict[str, Any], rows: tuple[PublicationFile, ...]) -> tuple[Publication, ...]:
+    """A bare operation represents direct stdin. A registered file requires a redirect."""
+    operations = rows or (PublicationOperation.REVIEW, PublicationOperation.PUBLISH)
     persistence = dispatch.get("worker_payload_persistence", {})
-    return [shlex.join(command) + " < " + shlex.quote(row["path"]) for row in rows if (command := persistence.get(row["operation"] + "_command"))]
+    return tuple(op for op in operations if persistence.get(f"{op.operation if isinstance(op, PublicationFile) else op}_command"))
+
+
+def _matches_publication(command: str, dispatch: dict[str, Any], publication: Publication) -> bool:
+    """Check exact argv and parse only the single literal operand following the redirect."""
+    op = publication.operation if isinstance(publication, PublicationFile) else publication
+    argv = shlex.join(dispatch["worker_payload_persistence"][f"{op}_command"])
+    if isinstance(publication, PublicationOperation):
+        return command == argv
+    prefix = argv + " < "
+    if not command.startswith(prefix):
+        return False
+    try:
+        return literal_command_words(command[len(prefix) :]) == [publication.path]
+    except ValueError:
+        return False
+
+
+def _matches_correction(commands: list[str], dispatch: dict[str, Any], rows: tuple[PublicationFile, ...]) -> bool:
+    operations = _publication_commands(dispatch, rows)
+    if len(commands) not in (1, len(operations)) or len(commands) > len(operations):
+        return False
+    # A Python preflight registers the file without executing a shell command.
+    return all(_matches_publication(cmd, dispatch, op) for cmd, op in zip(commands, operations[-len(commands) :], strict=True))
 
 
 def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
@@ -361,9 +418,7 @@ def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payloa
             return False
         if key == "commands_executed" and payload.get(key, []) != entries:
             current = publication_files(payload)[len(publication_files(receipt["payload"])) :]
-            redirects = _publication_redirects(dispatch, current)
-            # A Python preflight records a file input without a shell invocation.
-            if payload[key][len(entries) :] not in (redirects, redirects[-1:]):
+            if not _matches_correction(payload[key][len(entries) :], dispatch, current):
                 return False
             # Compare judgments without the correction commands. File bytes are bound separately.
             payload = {**payload, key: entries}
@@ -372,11 +427,20 @@ def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payloa
     return _preserves_judgments(dispatch, receipt, payload)
 
 
-def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], submitted_digest: str | None) -> tuple[int, dict[str, str]]:
+@dataclass(frozen=True, slots=True)
+class PublicationBindings:
+    """Verified input files and the ledger prefix backed by an original direct-stdin receipt."""
+
+    files: tuple[PublicationFile, ...]
+    inputs: dict[str, str]
+    direct_prefix: int = 0
+
+
+def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], submitted_digest: str | None) -> PublicationBindings:
     """Bind the first submission and enforce one correction for every transport."""
     attempts = stdin_rejections(dispatch)
     if not attempts:
-        return 0, {}
+        return PublicationBindings((), {})
     if len(attempts) > 1:
         msg = "publication correction exhausted. Retain both rejected submissions."
         raise ValueError(msg)
@@ -396,12 +460,12 @@ def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], subm
         msg = "publication correction requires this node's original rejection, findings, validation requirements, failed checks and read history"
         raise ValueError(msg)
     original = publication_files(previous)
-    if payload.get("publication_inputs", [])[: len(original)] != original or receipt["input_path"] != (original[-1]["path"] if original else None):
+    if publication_files(payload)[: len(original)] != original or receipt["input_path"] != (original[-1].path if original else None):
         msg = "publication correction requires this node's original input and read history"
         raise ValueError(msg)
     history: dict[str, str] = {str(receipt_path): digest}
     for row in original:
-        path = row["path"]
+        path = row.path
         if file_identity(path) != receipt["payload_digest"]:
             msg = "rejected publication input bytes changed"
             raise ValueError(msg)
@@ -410,21 +474,22 @@ def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], subm
         # Compilation has the parsed payload. The loop above already verified each original file's bytes.
         unchanged = canonical_json(payload) == canonical_json(previous) if submitted_digest is None else submitted_digest == receipt["payload_digest"]
         if unchanged:
-            return 0, history
+            return PublicationBindings((), history)
     if submitted_digest == receipt["payload_digest"]:
         raise ValueError(receipt["error"])
-    return len(original), history
+    direct_prefix = 0 if original else len(_recorded_text(previous.get("commands_executed")))
+    return PublicationBindings(original, history, direct_prefix)
 
 
-def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], content: bytes | None = None) -> dict[str, str]:
+def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], content: bytes | None = None) -> PublicationBindings:
     """Bind structured publication records to exact stdin bytes and immutable history."""
     digest = digest_bytes(content) if content is not None else None
     rows = publication_files(payload)
-    prefix, bindings = _original_submission(dispatch, payload, digest)
-    correction = bool(bindings)
-    current = rows[prefix:]
+    original = _original_submission(dispatch, payload, digest)
+    bindings = original.inputs.copy()
+    current = rows[len(original.files) :]
     for row in current:
-        path = row["path"]
+        path = row.path
         if digest is not None:
             if Path(path).is_relative_to(dispatch["repository_root"]) or file_identity(path) != digest:
                 msg = "protocol payload input differs from the submitted worker payload bytes or is not external"
@@ -433,34 +498,80 @@ def bind_publication_inputs(dispatch: dict[str, Any], payload: dict[str, Any], c
         else:
             bindings.update(_payload_input(path, dispatch, payload))
     if (
-        correction
+        original.inputs
         and rows
         and (
             not 1 <= len(current) <= 2
-            or current[-1]["operation"] not in {"publish", "persist"}
-            or any(row["operation"] != "review" or row["path"] != current[-1]["path"] for row in current[:-1])
+            or current[-1].operation not in {PublicationOperation.PUBLISH, PublicationOperation.PERSIST}
+            or any(row.operation is not PublicationOperation.REVIEW or row.path != current[-1].path for row in current[:-1])
         )
     ):
         msg = "publication correction requires optional review and one terminal publication of the same corrected file"
         raise ValueError(msg)
-    return bindings
+    return PublicationBindings(rows, bindings, original.direct_prefix)
+
+
+class ProtocolQuery(StrEnum):
+    """The bounded JSON operations allowed on a worker's own sidecars."""
+
+    KEYS = "keys"
+    DISPATCH_KEYS = ".dispatch | keys"
+    FIELDS = "field-list"
+
+
+@dataclass(frozen=True, slots=True)
+class JsonRead:
+    """A literal, single-input jq invocation. Its owner still has to bind the input."""
+
+    query: str
+    path: str
+
+    @classmethod
+    def parse(cls, command: str) -> JsonRead | None:
+        """Reject options, multiple inputs and shell expressions before decoding a query."""
+        if command.lstrip().startswith("jq"):
+            try:
+                words = literal_command_words(command)
+            except ValueError:
+                return None
+            match words:
+                case ["jq", query, path] if not query.startswith("-") and Path(path).is_absolute():
+                    return cls(query, path)
+                case _:
+                    return None
+        return None
+
+    @property
+    def protocol_query(self) -> ProtocolQuery | None:
+        """Allow literal identifiers only, bounding the list, path depth and total size."""
+        if self.query in (ProtocolQuery.KEYS, ProtocolQuery.DISPATCH_KEYS):
+            return ProtocolQuery(self.query)
+        if len(self.query) > 1024:
+            return None
+        paths = self.query.split(",")
+        if len(paths) <= 16 and all(re.fullmatch(r"(?:\.[A-Za-z_][A-Za-z_0-9]*){1,8}", path.strip(" \t")) for path in paths):
+            return ProtocolQuery.FIELDS
+        return None
+
+
+def bound_jq_inputs(line: str, paths: Collection[str]) -> tuple[str, ...]:
+    """Keep jq on a runtime input under the protocol grammar, even with unsupported options."""
+    if not paths or "jq" not in line:
+        return ()
+    match shell_words(line):
+        case ["jq", _, *args]:
+            return tuple(path for path in args if path in paths)
+        case _:
+            return ()
 
 
 def _json_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | None:
     """Match literal queries on this node's sidecars or a verified inspection packet."""
-    try:
-        words = literal_command_words(command) if command.lstrip().startswith("jq") else ()
-    except ValueError:
+    if (read := JsonRead.parse(command)) is None:
         return None
-    if len(words) != 3 or words[0] != "jq":
-        return None
-    _, query, path = words
-    if path in dispatch.get("protocol_input_paths", ()) and query in {
-        "keys",
-        ".dispatch | keys",
-        ".dispatch.requirement_ids,.dispatch.worker_payload_persistence",
-    }:
-        return {path: file_identity(path)}  # _protocol_input_bindings verifies the complete sidecar set.
+    query, path = read.query, read.path
+    if path in dispatch.get("protocol_input_paths", ()):
+        return {path: file_identity(path)} if read.protocol_query is not None else None
     packet = dispatch.get("shared_inspection_evidence") or {}
     if path != packet.get("source_packet_path") or file_identity(path) != packet["source_packet_digest"]:
         return None
@@ -540,10 +651,8 @@ def _protocol_input_bindings(dispatch: dict[str, Any]) -> dict[str, str]:
     return bindings
 
 
-def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> BoundRuntimeReads:  # noqa: C901 - classify every line in its original ledger.
-    """Only dispatch-owned resources and verified capture outputs can be bound."""
-    require_instruction_reads(dispatch, payload)
-    root = Path(dispatch.get("repository_root", "."))
+def _runtime_input_digests(dispatch: dict[str, Any]) -> dict[str, str]:
+    """Collect available dispatch inputs independently of which ones the worker read."""
     allowed: dict[str, str] = dict(dispatch.get("runtime_input_digests", []))
     # Compilation verifies the full proof and its projection before binding reads.
     # Reading the proof does not imply inheriting any of its source judgments.
@@ -555,17 +664,25 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
         manifest = verify_snapshot(reference)
         allowed[reference["path"]] = reference["digest"]
         allowed.update((str(Path(reference["path"]).parent / path), digest) for path, digest in manifest.files)
+    return allowed
+
+
+def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> BoundRuntimeReads:  # noqa: C901 - classify every line in its original ledger.
+    """Only dispatch-owned resources and verified capture outputs can be bound."""
+    require_instruction_reads(dispatch, payload)
+    root = Path(dispatch.get("repository_root", "."))
+    allowed = _runtime_input_digests(dispatch)
     reads: set[str] = set(payload.get("nearby_contract_owners", []))
     protocol: list[str] = []
     discoveries: list[SourceDiscovery] = []
     artifacts: list[ArtifactRead] = []
     publication = bind_publication_inputs(dispatch, payload)
-    allowed.update(publication)
-    reads.update(publication)
-    protocol_used = bool(publication)
-    reads.update(dispatch.get("protocol_input_paths", []) if publication else ())
-    redirects = set(_publication_redirects(dispatch, publication_files(payload)))
-    for command in payload.get("commands_executed", []):
+    allowed.update(publication.inputs)
+    reads.update(publication.inputs)
+    published = bool(publication.inputs)
+    protocol_used = False
+    publications = _publication_commands(dispatch, publication.files)
+    for index, command in enumerate(payload.get("commands_executed", [])):
         lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
         for line in lines:
@@ -579,14 +696,23 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
                     artifacts.append(query)
                 elif query is not None:
                     discoveries.append(query)
-            elif (operands := source_read_operands(line)) is not None:
-                reads.update(operands)
             else:
-                classified = False
-        if (classified and has_protocol) or command in redirects:
-            protocol.append(command)  # Preserve the whole original execution, including newlines.
-    if protocol_used or reads.intersection(dispatch.get("protocol_input_paths", [])):
-        allowed.update(_protocol_input_bindings(dispatch))
+                unsupported = bound_jq_inputs(line, dispatch.get("protocol_input_paths", ()))
+                operands = None if unsupported else source_read_operands(line)
+                reads.update(operands or unsupported)
+                classified &= operands is not None
+        operations = _publication_commands(dispatch, ()) if index < publication.direct_prefix else publications
+        if any(_matches_publication(command, dispatch, op) for op in operations):
+            published = True
+        elif not (classified and has_protocol):
+            continue
+        protocol.append(command)  # Preserve the whole original execution, including newlines.
+    if published or protocol_used or reads.intersection(dispatch.get("protocol_input_paths", [])):
+        sidecars = _protocol_input_bindings(dispatch)
+        allowed.update(sidecars)
+        if published:
+            # Direct stdin and file-backed publication consume the same contract.
+            reads.update(sidecars)
     own_payload = dispatch.get("worker_payload_path")
     if own_payload in reads:
         allowed.update(_payload_input(own_payload, dispatch, payload))

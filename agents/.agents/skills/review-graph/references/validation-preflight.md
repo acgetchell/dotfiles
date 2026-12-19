@@ -102,6 +102,12 @@ digest additionally requires that identity. With a trusted repository root,
 planning rejects non-ignored workspace effects outside isolated execution before
 materialization. Effect paths may contain spaces; prose must not replace paths.
 
+For local commands, preflight checks the planned output paths with the same
+read-only inspection used at launch. A hard-linked file in an existing build
+tree blocks that grant. Choose a fresh output directory, such as a dedicated
+`CARGO_TARGET_DIR` for Cargo, and declare the matching directory in the plan.
+Keep the original cache intact. The launcher checks again before execution.
+
 Configuration errors and execution blockers remain separate from repository
 findings. Resolve blockers or preserve blocked evidence and continue independent
 authorized audits. The preflight report is not validation evidence and cannot

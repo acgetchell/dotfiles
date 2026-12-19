@@ -105,6 +105,9 @@ jobs:
       - name: Audit dependencies and secrets
         run: just security
 
+      - name: Use the verified Rust toolchain for fixture builds
+        run: uv run --locked --no-sync research-repo-tools toolchain export --tool cargo
+
       - name: Run CI checks
         run: just ci
 

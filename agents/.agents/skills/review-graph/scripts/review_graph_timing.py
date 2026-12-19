@@ -174,7 +174,7 @@ def _seconds(value: object) -> Decimal:
         raise ValueError(msg) from error
 
 
-def _doi_report_digest(finished: dict[str, Any]) -> str | None:
+def _doi_report_digest(finished: object) -> str | None:
     """Only a completed lookup or discrepancy can carry a published report."""
     match finished:
         case {"status": "completed", "exit_code": 0 | 1} if "failure" not in finished:
@@ -185,8 +185,9 @@ def _doi_report_digest(finished: dict[str, Any]) -> str | None:
             return None
         case {"status": "interrupted" | "launch-failed"} if "report_digest" not in finished and "failure" not in finished:
             return None
-    msg = "invalid DOI timing receipt outcome"
-    raise ValueError(msg)
+        case _:
+            msg = "invalid DOI timing receipt outcome"
+            raise ValueError(msg)
 
 
 def _verify_attempt(raw: bytes, spec: dict[str, Any], execution: dict[str, Any] | None, *, blocked: bool) -> str | None:

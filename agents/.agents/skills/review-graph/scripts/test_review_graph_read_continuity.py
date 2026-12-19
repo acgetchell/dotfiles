@@ -85,9 +85,24 @@ def test_arbitrary_external_declaration_cannot_be_relabelled_for_repair_reuse(tm
     assert coverage["units"][0]["rejected_inputs"] == decision["rejected_inputs"]
 
 
-@pytest.mark.parametrize("flags", ["-n -A2 -B1", "-C3", "--after-context=2 --before-context=1", "--context 3", "--color never -n"])
+@pytest.mark.parametrize("flags", ["-n -A2 -B1", "-C3", "--after-context=2 --before-context=1", "--context 3", "--color never -n", "-no", "--only-matching"])
 def test_rg_context_options_resolve_only_actual_file_operands(flags: str) -> None:
     assert source_read_operands(f"rg {flags} 'two words' AGENTS.md pyproject.toml") == ("AGENTS.md", "pyproject.toml")
+
+
+@pytest.mark.parametrize(
+    ("command", "paths"),
+    [
+        ("rg -o -- '[a-zA-Z0-9+/=]+' docs/run.json", ("docs/run.json",)),
+        (
+            """rg -n '^name = "delaunay"$' -A 2 Cargo.lock tests/fixtures/checkpoint_no_float_roundtrip/Cargo.lock""",
+            ("Cargo.lock", "tests/fixtures/checkpoint_no_float_roundtrip/Cargo.lock"),
+        ),
+        ("rg first.rs -e 'needle' --only-matching second.rs", ("first.rs", "second.rs")),
+    ],
+)
+def test_rg_positional_operands(command: str, paths: tuple[str, ...]) -> None:
+    assert source_read_operands(command) == paths
 
 
 @pytest.mark.parametrize("program", ["1p", "1,600p", "-e '12,35p'", "'260,277p;501,513p;542,617p'", "'1441,$p'", "'1,$p'", "'$p'", "'1,4p;100,103p;$p'"])
@@ -115,6 +130,9 @@ def test_independent_multiline_read_execution_preserves_all_operands() -> None:
         "cat tool.py\ncat other.py > output",
         "cat tool.py\nif true; then cat other.py; fi",
         "rg --pre processor pattern tool.py",
+        "rg pattern --pre processor tool.py",
+        "rg pattern -A tool.py",
+        "rg -o pattern -- -A 2 tool.py",
         "rg -Ainvalid pattern tool.py",
         "rg --unknown pattern tool.py",
         "rg -f patterns tool.py",

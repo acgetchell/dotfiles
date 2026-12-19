@@ -280,8 +280,9 @@ def _completed_review(terminal: object) -> CompletedReview:
             and terminal.get("unreviewed_file_count", 0) == 0
         ):
             return CompletedReview(findings, tuple(files), reused=False)
-    msg = "terminal branch review lacks complete coverage of the staged inventory"
-    raise ValueError(msg)
+        case _:
+            msg = "terminal branch review lacks complete coverage of the staged inventory"
+            raise ValueError(msg)
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

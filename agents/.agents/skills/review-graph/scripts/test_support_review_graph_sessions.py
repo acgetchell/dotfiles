@@ -35,7 +35,7 @@ def _fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     host = tmp_path / "host"
     host.mkdir()
     just = host / "just"
-    just.write_text('#!/bin/sh\nprintf "%s\\n" "$UV_CACHE_DIR"\nexit 7\n')
+    just.write_text(f'#!{sys.executable} -IS\nimport os, sys\nprint(os.environ.get("UV_CACHE_DIR", ""))\nsys.exit(7)\n')
     just.chmod(0o755)
     choices["execution_prerequisites"] = {
         "executables": [str(just)],

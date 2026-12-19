@@ -3078,9 +3078,18 @@ def test_validation_execution_fields_survive_publication_and_compilation(tmp_pat
         assert b"  - Elapsed: 0\n" in content
 
 
-@pytest.mark.parametrize(
-    ("result", "exit_code", "elapsed", "field"),
-    [
+def test_invalid_execution_fields_get_no_approval_and_preserve_persisted_evidence(tmp_path: Path, subtests: pytest.Subtests) -> None:
+    """Each rejected write must leave the same approved bytes and the whole artifact directory intact."""
+    document, dispatches = _worker_input_fixture(tmp_path)
+    entry = next(item for item in dispatches["dispatches"] if item["result_contract"] == "compact-validation")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    valid_bytes = json.dumps(_execution_payload(entry, "passed", 0, "1s")).encode()
+    approval = review_worker_payload_write(contract, valid_bytes)
+    persist_worker_payload_bytes(contract, valid_bytes, approval_identity=approval["approval_identity"])
+    target = Path(entry["worker_payload_path"])
+    before = {path: path.read_bytes() for path in target.parent.iterdir() if path.is_file()}
+    dispatch = {**entry["dispatch"], "before_state": document["source_state"], "after_state": document["source_state"]}
+    cases: list[tuple[str, object, object, str]] = [
         ("passed", 0, None, "elapsed"),
         ("passed", 0, "none", "elapsed"),
         ("passed", 0, "", "elapsed"),
@@ -3117,33 +3126,21 @@ def test_validation_execution_fields_survive_publication_and_compilation(tmp_pat
         ("blocked", 0, None, "exit_code"),
         ("not-run", 1, None, "exit_code"),
         ("not-run", None, "1s", "elapsed"),
-    ],
-)
-def test_invalid_execution_fields_get_no_approval_and_preserve_persisted_evidence(
-    tmp_path: Path, result: str, exit_code: object, elapsed: object, field: str
-) -> None:
-    document, dispatches = _worker_input_fixture(tmp_path)
-    entry = next(item for item in dispatches["dispatches"] if item["result_contract"] == "compact-validation")
-    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
-    valid_bytes = json.dumps(_execution_payload(entry, "passed", 0, "1s")).encode()
-    approval = review_worker_payload_write(contract, valid_bytes)
-    persist_worker_payload_bytes(contract, valid_bytes, approval_identity=approval["approval_identity"])
-    payload = _execution_payload(entry, result, exit_code, elapsed)
-    if elapsed is _MISSING_ELAPSED:
-        del payload["executions"][0]["elapsed"]
-    payload_bytes = json.dumps(payload).encode()
-    target = Path(entry["worker_payload_path"])
-    before = {path: path.read_bytes() for path in target.parent.iterdir() if path.is_file()}
+    ]
+    for result, exit_code, elapsed, field in cases:
+        with subtests.test(result=result, exit_code=exit_code, elapsed=elapsed, field=field):
+            payload = _execution_payload(entry, result, exit_code, elapsed)
+            if elapsed is _MISSING_ELAPSED:
+                del payload["executions"][0]["elapsed"]
+            payload_bytes = json.dumps(payload).encode()
+            with pytest.raises(ValueError, match=rf"\$\.executions\[0\].{field}"):
+                review_worker_payload_write(contract, payload_bytes)
+            with pytest.raises(ValueError, match=rf"\$\.executions\[0\].{field}"):
+                persist_worker_payload_bytes(contract, payload_bytes, approval_identity=approval["approval_identity"])
+            assert {path: path.read_bytes() for path in target.parent.iterdir() if path.is_file()} == before
 
-    with pytest.raises(ValueError, match=rf"\$\.executions\[0\].{field}"):
-        review_worker_payload_write(contract, payload_bytes)
-    with pytest.raises(ValueError, match=rf"\$\.executions\[0\].{field}"):
-        persist_worker_payload_bytes(contract, payload_bytes, approval_identity=approval["approval_identity"])
-    assert {path: path.read_bytes() for path in target.parent.iterdir() if path.is_file()} == before
-
-    dispatch = {**entry["dispatch"], "before_state": document["source_state"], "after_state": document["source_state"]}
-    with pytest.raises(ValueError, match="compiled validation artifact failed verification"):
-        compile_validation({"dispatch": dispatch, "payload": payload})
+            with pytest.raises(ValueError, match="compiled validation artifact failed verification"):
+                compile_validation({"dispatch": dispatch, "payload": payload})
 
 
 @pytest.mark.parametrize("validation_status", ["passed", "failed"])

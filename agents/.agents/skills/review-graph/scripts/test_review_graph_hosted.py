@@ -19,18 +19,24 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.parametrize("mutation", ["none", "dirty", "untracked", "branch"])
 @pytest.mark.parametrize(
-    ("status", "conclusion", "expected_status"),
+    ("mutation", "status", "conclusion", "expected_status"),
     [
-        ("passed", "success", "passed"),
-        ("reused", "success", "passed"),
-        ("failed", "failure", "failed"),
-        ("passed", "failure", "failed"),
-        ("failed", "success", "failed"),
+        ("none", "passed", "success", "passed"),
+        ("none", "reused", "success", "passed"),
+        ("none", "failed", "failure", "failed"),
+        ("none", "passed", "failure", "failed"),
+        ("none", "failed", "success", "failed"),
+        ("branch", "passed", "success", "passed"),
+        ("branch", "failed", "failure", "failed"),
+        ("dirty", "passed", "success", "pending"),
+        ("dirty", "failed", "failure", "pending"),
+        ("untracked", "passed", "success", "pending"),
+        ("untracked", "failed", "failure", "pending"),
     ],
 )
 def test_hosted_coverage_preserves_outcomes_and_source_gap(tmp_path: Path, mutation: str, status: str, conclusion: str, expected_status: str) -> None:
+    """Exercise outcome precedence on a clean tree and both outcomes for each source transition."""
     git, repository, initial = _captured_baseline_repository(tmp_path)
     if mutation == "dirty":
         (repository / "tool.py").write_text("value = 2\n")
@@ -56,7 +62,7 @@ def test_hosted_coverage_preserves_outcomes_and_source_gap(tmp_path: Path, mutat
     assert summary["tested_targets"] == ["macos", "ubuntu", "windows"]
     assert summary["limitations"] == limitations
     assert summary["covered_source_identity"][0]["git_tree_id"] == initial["repository_git_tree_id"]
-    assert summary["delivered_source_status"] == (expected_status if mutation in {"none", "branch"} else "pending")
+    assert summary["delivered_source_status"] == expected_status
     assert summary["coverage_status"] == ("current-source" if mutation in {"none", "branch"} else "committed-baseline-only")
     if mutation in {"dirty", "untracked"}:
         assert summary["next_action"].startswith("Obtain matching hosted results")

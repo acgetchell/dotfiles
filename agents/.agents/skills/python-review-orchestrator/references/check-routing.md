@@ -39,13 +39,19 @@ Run selected rows in contract-dependency order. Establish build and platform con
 | `jupyter-notebook-review` | Notebook cells, metadata, outputs, execution, plotting, environments, or notebook artifacts. Select a CLI that runs fixture-built notebooks and writes execution reports even with no tracked `.ipynb`. | A generic CSV reader imported by a notebook has no notebook-specific behavior. |
 | `python-cli-review` | User-visible command arguments, output, privacy, application files, dates/times, or exit behavior | Only parser/model or support-transform internals are in scope |
 | `python-parse-dont-validate` | Raw external values carry structural or semantic invariants into trusted code | Passive reports or already-validated values |
+| `python-error-handling` | Exception or typed failure contracts, translation, suppression, retries, cancellation, cleanup failures or diagnostics affect caller decisions | Routine input rejection with unchanged propagation, reporting and recovery |
 | `python-scientific-review` | Mathematical, numerical, statistical, geometric, stochastic, dataframe-computation, or scientific-oracle behavior | Plot formatting or generic file plumbing only |
 | `python-support-scripts` | Release, changelog, benchmark, CI, fixture, diagnostic, generated-artifact, or development subprocess behavior | User application or scientific algorithm code |
-| `python-test-quality` | Tests, fixtures, test helpers, or pytest configuration are in scope, coverage/test review was requested, a bug needs regression evidence, or assertions, isolation, install or platform coverage are at risk | No selection trigger applies and focused specialist validation supplies sufficient evidence |
+| `python-test-quality` | Tests, fixtures, test helpers or pytest configuration are in scope, test or coverage review was requested or a specific gap affects assertions, isolation, install or platform coverage | No selection trigger applies and a specialist can rerun existing pytest coverage |
 | `python-simplification-review` | Pruning or suite reduction is requested; redundant code, tests, fixtures, wrappers, compatibility paths, or accidental complexity are material | No concrete deletion or consolidation opportunity and no simplification request |
 | `python-production-review` | Always select for final synthesis, including when the Python orchestrator is invoked directly. Run after any selected specialists and reconcile findings, ordinary modules, integration risks and readiness | Required even when no narrower specialist applies |
 
 Select `project-tooling-review` outside this skill when recipes, workflows, validation configuration, installers, or tool versions are in scope. Select documentation review for suite-wide docs consistency. Shared ownership does not justify loading unrelated Python specialists.
+
+Require pytest for Python test evidence. A recipe can launch pytest. Reject
+shell scripts, inline shell checks and `unittest` as regression tests. Reuse
+the original pytest selection across specialists. A repeat failure calls for
+diagnosis by the implementation owner.
 
 Include executable Python examples embedded in shell fences, such as a replay
 guide that passes Python source through a here-document. Capture looks for
@@ -68,6 +74,23 @@ files contain no `sys.platform` branch. Consult the portability owner and the
 applicable support/test platform references; record actual reads, not only
 selected skill names.
 
+## Regression Repair Guard
+
+1. Match findings across passes by the operation, failing input and expected
+   observable result. Record the actual result and pytest selection in the
+   shared ledger. Reuse a reproducing case. If none exists and edits are
+   authorized, extend the closest test or add one minimal reproduction.
+2. Once reproduced, stop expanding coverage for that failure. Identify the
+   first incorrect production decision, fix it and rerun the same case with
+   its input and assertions intact. Record the change and result.
+3. If it still fails, revisit the diagnosis before another implementation
+   attempt. Report a concrete blocker if progress requires missing evidence.
+   Keep the defect open until the original behavior is verified. Test edits
+   alone cannot resolve an implementation defect.
+4. Before adding another case, name the distinct behavior existing coverage
+   misses. Preserve legitimate test-only work. Changing the expected outcome
+   requires independent evidence that the original expectation was wrong.
+
 ## Focused Validators
 
 Prefer repository commands. Otherwise choose the smallest applicable evidence:
@@ -78,6 +101,7 @@ Prefer repository commands. Otherwise choose the smallest applicable evidence:
 | Public API/stubs | Representative public imports and caller expressions, configured type checks, affected runtime tests; installed consumers through portability when needed |
 | CLI | Targeted tests plus safe `--help` or entry-point smoke check |
 | Parser/model | Rejection and acceptance tests plus `uv run --locked ty check` |
+| Error handling | Use pytest to trace expected and unexpected failures through the caller. Check cause or variant, recovery, state and diagnostic output. |
 | Scientific | Targeted numerical/property/fixture tests; benchmark only for performance claims |
 | Support script | Fixture/golden tests and safe `--help` smoke check |
 | Notebook | Structured lint for notebook files. For generated inputs, run the provider's relevant fixture tests. Execute cells only when runtime behavior or artifacts are in scope. |

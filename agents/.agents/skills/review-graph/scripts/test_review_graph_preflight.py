@@ -17,9 +17,9 @@ from test_support_review_graph_scheduling import _preflight_request
 
 
 def _executable(path: Path) -> None:
-    """Install an executable shell stub whose exit code exposes an accidental launch."""
+    """Install an executable Python stub whose exit code exposes an accidental launch."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    path.write_text(f"#!{sys.executable} -IS\nraise SystemExit(99)\n", encoding="utf-8")
     path.chmod(0o755)
 
 

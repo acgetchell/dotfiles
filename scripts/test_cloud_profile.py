@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import shlex
 import shutil
 import signal
 import subprocess
@@ -17,6 +16,7 @@ import pytest
 
 import cloud_profile
 from test_support_git import commit_fixture
+from test_support_tools import executable
 
 PROFILE_UV_PIN = tomllib.loads((cloud_profile.ROOT / "pyproject.toml").read_text())["tool"]["uv"]["required-version"].removeprefix("==")
 
@@ -84,9 +84,7 @@ def mixed_inventory(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
         f'[[repository]]\nname="second"\npath={json.dumps(str(second))}\ngroups=["tools", "build"]\n'
         'tools=[["setup-tools", "check-tools"]]\n'
     )
-    just = tmp_path / "bin/just"
-    just.write_text('#!/bin/sh\nexec uv "$@"\n')
-    just.chmod(0o700)
+    executable(tmp_path / "bin/just", 'os.execvp("uv", ["uv", *args])')
     prefix = tmp_path / "persistent tools"
     monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", str(prefix))
     return inventory, second, prefix / "uv/0.13.7/uv"
@@ -153,7 +151,7 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
     assert before == (tmp_path / "observations.jsonl").read_bytes()
     assert not retained.exists()
 
-    (tmp_path / "bin" / "rustc").write_text('#!/bin/sh\necho "rustc 1.60.0 (shadowed)"\n')
+    executable(tmp_path / "bin/rustc", 'print("rustc 1.60.0 (shadowed)")')
     with pytest.raises(ValueError, match="correct PATH or unload the conflicting site module"):
         cloud_profile.run_repository(profile, "provision", {})
     assert retained.read_text() == pin
@@ -177,17 +175,15 @@ def test_cloud_checkout_reuses_pinned_site_module_without_rustup(checkout: Path,
     (checkout / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n', encoding="utf-8")
     sysroot = tmp_path / "site rust"
     (sysroot / "bin").mkdir(parents=True)
-    (binaries / "rustc").write_text(f'#!/bin/sh\nif [ "$1" = "--print" ]; then echo {shlex.quote(str(sysroot))}; else echo "rustc 1.99.1 (site)"; fi\n')
-    (binaries / "cargo").write_text('#!/bin/sh\necho "cargo 1.99.0 (site)"\n')
-    for tool in ("rustc", "cargo"):
-        (binaries / tool).chmod(0o700)
+    executable(binaries / "rustc", f'print({str(sysroot)!r} if args[0] == "--print" else "rustc 1.99.1 (site)")')
+    executable(binaries / "cargo", 'print("cargo 1.99.0 (site)")')
     shutil.copy2(binaries / "cargo", sysroot / "bin/cargo")
     profile = cloud_profile.RepositoryProfile("fixture", checkout)
     for mode in ("provision", "startup", "doctor"):
         report = {}
         cloud_profile.run_repository(profile, mode, report)
         assert report["rust_required_version"] == "1.99.1"
-    (binaries / "cargo").write_text('#!/bin/sh\necho "cargo 1.50.0 (unrelated)"\n')
+    executable(binaries / "cargo", 'print("cargo 1.50.0 (unrelated)")')
     before = (tmp_path / "observations.jsonl").read_bytes()
     with pytest.raises(ValueError, match=r"expected rustc 1\.99\.1 and its bundled Cargo"):
         cloud_profile.run_repository(profile, "provision", {})
@@ -372,12 +368,8 @@ def test_cloud_launcher_ignores_ambient_python_home(tmp_path: Path) -> None:
     binaries = tmp_path / "bin"
     binaries.mkdir()
     # Isolate platform selection so every review host exercises Python isolation.
-    uname = binaries / "uname"
-    uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo x86_64 ;; *) exit 2 ;; esac\n')
-    uname.chmod(0o700)
-    uv = binaries / "uv"
-    uv.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(sys.executable)}\n")
-    uv.chmod(0o700)
+    executable(binaries / "uname", 'print({"-s": "Darwin", "-m": "x86_64"}[args[0]])')
+    executable(binaries / "uv", f"print({sys.executable!r})")
     bash = shutil.which("bash")
     assert bash is not None
     result = subprocess.run(  # noqa: S603 - real repository launcher with an isolated tool-discovery fixture.

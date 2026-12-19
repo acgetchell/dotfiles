@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 from argparse import Namespace
+from enum import StrEnum
 from pathlib import Path
 from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 from typing import Any
@@ -124,7 +125,19 @@ def _clone_preparation(tree: Path, base: str) -> Path:
     return checkout
 
 
-def _change_projection(request: Namespace, sibling: str, change: str, monkeypatch: pytest.MonkeyPatch) -> None:
+class _ProjectionChange(StrEnum):
+    """Changes applied after preparing both checkouts and before invoking review."""
+
+    LINE_ENDINGS = "checkout-line-endings"
+    CHECKOUT_BASE = "checkout-base-before"
+    HIDDEN_SIBLING = "hidden-sibling"
+    BASE = "changed-base"
+    SIBLING = "changed-sibling"
+    PAYLOAD = "changed-payload"
+    CALLER_INDEX = "caller-index"
+
+
+def _change_projection(request: Namespace, sibling: str, change: _ProjectionChange, monkeypatch: pytest.MonkeyPatch) -> None:
     """Apply the requested change after preparing both checkouts."""
     tree = request.review_tree
 
@@ -132,22 +145,22 @@ def _change_projection(request: Namespace, sibling: str, change: str, monkeypatc
         run_command_bytes("git", ("-C", str(tree), *args))
 
     match change:
-        case "checkout-line-endings":
+        case _ProjectionChange.LINE_ENDINGS:
             git("config", "core.autocrlf", "true")
             (tree / sibling).write_bytes(b"Findings\r\n")
-        case "checkout-base-before":
+        case _ProjectionChange.CHECKOUT_BASE:
             run_command_bytes("git", ("-C", str(request.checkout), "update-ref", "refs/heads/base", request.preparation))
-        case "hidden-sibling":
+        case _ProjectionChange.HIDDEN_SIBLING:
             git("update-index", "--assume-unchanged", sibling)
             (tree / sibling).write_text("hidden")
-        case "changed-base":
+        case _ProjectionChange.BASE:
             git("update-ref", "refs/heads/base", request.preparation)
-        case "changed-sibling":
+        case _ProjectionChange.SIBLING:
             (tree / sibling).write_text("changed after review")
             git("add", sibling)
-        case "changed-payload":
+        case _ProjectionChange.PAYLOAD:
             (request.owner / "run.json").write_bytes(b"changed acquisition")
-        case "caller-index":
+        case _ProjectionChange.CALLER_INDEX:
             monkeypatch.setenv("GIT_INDEX_FILE", str(request.checkout / ".git/index"))
             monkeypatch.setenv("GIT_DIR", str(request.checkout / ".git"))
 
@@ -169,21 +182,21 @@ def _comparison_ref(tree: Path, checkout: Path, base: str, prep: str, change: st
         ("none", None, 1),
         ("index-refresh", None, 1),
         ("case-rename", None, 1),
-        ("caller-index", None, 1),
-        ("checkout-line-endings", "worktree bytes or mode differ", 0),
+        (_ProjectionChange.CALLER_INDEX, None, 1),
+        (_ProjectionChange.LINE_ENDINGS, "worktree bytes or mode differ", 0),
         ("skipped-sibling", "terminal branch review lacks complete coverage", 1),
         ("cached-result", "terminal branch review lacks complete coverage", 1),
-        ("changed-base", "comparison base tip changed", 0),
+        (_ProjectionChange.BASE, "comparison base tip changed", 0),
         ("stale-origin-main", "differs from the remote main branch", 0),
         ("stale-full-origin-main", "differs from the remote main branch", 0),
-        ("checkout-base-before", "comparison base tip changed", 0),
+        (_ProjectionChange.CHECKOUT_BASE, "comparison base tip changed", 0),
         ("checkout-base-during", "comparison base tip changed", 1),
         ("restored-base-during", "selection changed during", 1),
         ("sha-base", "named comparison branch", 0),
-        ("changed-payload", "preflight mismatch", 0),
-        ("changed-sibling", "staged review must contain every sibling", 0),
+        (_ProjectionChange.PAYLOAD, "preflight mismatch", 0),
+        (_ProjectionChange.SIBLING, "staged review must contain every sibling", 0),
         ("omitted-gitlink", "staged review must contain every sibling", 0),
-        ("hidden-sibling", "index flags", 0),
+        (_ProjectionChange.HIDDEN_SIBLING, "index flags", 0),
         ("changed-during", "unstaged or untracked changes", 1),
         ("switched-head-during", "selection changed during", 1),
         ("restored-during", "selection changed during", 1),
@@ -253,7 +266,8 @@ def test_projection_requires_verified_payload_and_every_reviewed_sibling(
         acquisition_sha256=sha256(b"assertion"),
         publication_sha256=sha256((owner / "publication.json").read_bytes()),
     )
-    _change_projection(request, sibling, change, monkeypatch)
+    if isinstance(change, _ProjectionChange):
+        _change_projection(request, sibling, change, monkeypatch)
     if error is not None:
         with pytest.raises(ValueError, match=error):
             reconcile_review(request)

@@ -16,7 +16,7 @@ Use the handoff from the invoking coordinator.
 - Do not load the standalone checklist in orchestrated mode.
 - Treat specialist findings and validation as established evidence.
 - Inspect cross-cutting integration and concerns that remain genuinely unowned.
-- Do not repeat API design, parsing, CLI, scientific, notebook, support-tooling, packaging, or test checklists.
+- Do not repeat API design, parsing, error handling, CLI, scientific, notebook, support-tooling, packaging, or test checklists.
 
 #### Direct Python coordinator
 
@@ -49,6 +49,7 @@ Route primary ownership as follows:
 - public and materially shared API concepts, signatures, typing, and compatible evolution: `python-api-design`
 - user-facing CLI and application behavior: `python-cli-review`
 - invariant-bearing input parsing and domain models: `python-parse-dont-validate`
+- `python-error-handling` for failure propagation, translation, recovery and diagnostic boundaries
 - mathematical and numerical validity: `python-scientific-review`
 - development, release, benchmark, fixture, and CI scripts: `python-support-scripts`
 - notebook structure and reproducibility: `jupyter-notebook-review`
@@ -82,9 +83,9 @@ Use the parsing specialist for construction-time domain invariants; retain multi
 
 ### Exceptions And Diagnostics
 
-Check that callers can distinguish actionable failure categories, exceptions preserve useful context and causal chains, cleanup does not hide the original failure, and normal user or data errors do not leak irrelevant implementation tracebacks.
-
-Avoid broad exception swallowing, exception-driven control flow across large regions, and `assert` for runtime validation.
+Reconcile error-handling evidence with resource ownership and observable
+post-failure state. Where no specialist was needed, check for lost causes,
+suppressed errors and ambiguous recovery across components.
 
 Check library log propagation and application ownership of handlers.
 
@@ -112,6 +113,10 @@ Use `python-simplification-review` for material deletion or consolidation work.
 Reuse its evidence when selected; do not repeat the pruning pass during synthesis.
 
 ## Final Validation
+
+Keep implementation defects open until the original failing behavior is
+verified. Extra cases, shell scripts and passing unrelated tests cannot
+establish a Python repair. Require focused pytest evidence.
 
 Apply one validation ledger in all execution modes, keyed by source/environment state,
 built artifact and installation-target identity, Python/platform/dependency

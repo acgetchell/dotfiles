@@ -425,6 +425,9 @@ class ReviewRequirement:
     reference_digests: tuple[tuple[str, str], ...] = ()
 
 
+type ArtifactStatusSource = tuple[Literal["isolated-output-directory"], None] | tuple[Literal["repository-rule"], str]
+
+
 @dataclass(frozen=True)
 class ValidationArtifact:
     """One path approved for validator output and its optional expected identity."""
@@ -445,8 +448,9 @@ class ValidationArtifact:
                 return
             case "ignored", "repository-rule", str(rule) if re.fullmatch(r"(?:[^\0]*/)?\.gitignore:[1-9][0-9]*:[^!\0][^\0]*", rule):
                 return
-        msg = f"artifact {self.path} has inconsistent repository-status provenance"
-        raise ValueError(msg)
+            case _:
+                msg = f"artifact {self.path} has inconsistent repository-status provenance"
+                raise ValueError(msg)
 
 
 def _validate_coverage_product_pins(artifacts: object) -> None:
@@ -5700,7 +5704,7 @@ def _git_ignore_provenance(output: bytes, *, probe: str, path: str) -> tuple[str
 
 def _verified_artifact_status(  # noqa: C901, PLR0912, PLR0915
     path: str, repository_status: str, repository_root: Path | None, isolation_root: str | None = None
-) -> tuple[str, str | None]:
+) -> ArtifactStatusSource:
     """Verify artifact isolation against repository-owned Git policy."""
     if not path.strip() or "\n" in path:
         msg = "allowed artifact path must be one non-empty line"

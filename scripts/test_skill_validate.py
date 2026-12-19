@@ -15,13 +15,12 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture(
-    autouse=True,
     params=[skill_validate.frontmatter_yaml.PythonSkillLoader, skill_validate.frontmatter_yaml.CSkillLoader]
     if hasattr(skill_validate.frontmatter_yaml, "CSkillLoader")
-    else [skill_validate.frontmatter_yaml.PythonSkillLoader],
+    else [skill_validate.frontmatter_yaml.PythonSkillLoader]
 )
 def safe_loader(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replay validation contracts against every available safe implementation."""
+    """Exercise parsing and merge semantics against every available safe implementation."""
     monkeypatch.setattr(skill_validate.frontmatter_yaml, "SAFE_YAML_LOADER", request.param)
 
 
@@ -46,6 +45,7 @@ def test_import_falls_back_without_libyaml() -> None:
 
 @pytest.mark.parametrize("filename", ["SKILL.md", "agents/openai.yaml"])
 @pytest.mark.parametrize("content", ["!!python/object:builtins.object {}", "updated: 2026-02-30"])
+@pytest.mark.usefixtures("safe_loader")
 def test_invalid_yaml_returns_a_diagnostic(tmp_path: Path, filename: str, content: str) -> None:
     """Both input paths diagnose unsafe tags and impossible dates with either loader."""
     skill_dir = tmp_path / "example-skill"
@@ -74,6 +74,7 @@ def write_skill(skill_dir: Path, frontmatter: str, *, include_openai_metadata: b
         )
 
 
+@pytest.mark.usefixtures("safe_loader")
 def test_duplicate_interface_prompt_cannot_hide_invalid_metadata(tmp_path: Path) -> None:
     skill_dir = tmp_path / "example-skill"
     write_skill(skill_dir, "name: example-skill\ndescription: Use for tests.")
@@ -108,7 +109,7 @@ def test_validate_skill_rejects_missing_skill_file(tmp_path: Path) -> None:
 def test_batch_matches_single_and_reports_every_failure(tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str) -> None:
     """Batch validation retains single-skill semantics and continues after errors."""
     skills = [tmp_path / name for name in ("first-skill", "second-skill")]
-    singles = []
+    expected = []
     for skill in skills:
         write_skill(skill, f"name: {skill.name}\ndescription: Use for tests.", include_openai_metadata=case != "missing-metadata")
         if case == "malformed":
@@ -117,12 +118,21 @@ def test_batch_matches_single_and_reports_every_failure(tmp_path: Path, capsys: 
             (skill / "SKILL.md").unlink()
         elif case == "invalid-encoding":
             (skill / "SKILL.md").write_bytes(b"\xff")
-        singles.append((skill_validate.main([str(skill)]), capsys.readouterr()))
+        assert skill_validate.main([str(skill)]) == (0 if case == "valid" else 1)
+        out, err = capsys.readouterr()
+        if case == "valid":
+            assert (out, err) == ("Skill is valid!\n", "")
+        else:
+            assert not out
+            assert err.strip()
+            if case == "invalid-encoding":
+                assert "failed to validate skill" in err
+                assert "Traceback" not in err
+        expected.append(f"{skill}: {out or err}")
 
-    assert skill_validate.main([str(skill) for skill in skills]) == max(code for code, _output in singles)
-    batch = capsys.readouterr()
-    for skill, (_code, output) in zip(skills, singles, strict=True):
-        assert f"{skill}: {output.out or output.err}" in (batch.out or batch.err)
+    assert skill_validate.main([str(skill) for skill in skills]) == (0 if case == "valid" else 1)
+    messages = "".join(expected)
+    assert capsys.readouterr() == ((messages, "") if case == "valid" else ("", messages))
 
 
 def test_repository_batch_preserves_inventory_and_git_state(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -131,7 +141,7 @@ def test_repository_batch_preserves_inventory_and_git_state(tmp_path: Path, caps
     assert git is not None
 
     def run_git(*args: str) -> bytes:
-        return subprocess.run([git, "-C", str(tmp_path), *args], check=True, capture_output=True).stdout  # noqa: S603 - isolated fixture Git.
+        return subprocess.run([git, "-C", str(tmp_path), *args], check=True, capture_output=True, timeout=10).stdout  # noqa: S603 - isolated fixture Git.
 
     run_git("init", "-q")
     root = tmp_path / "agents/.agents/skills"
@@ -209,6 +219,7 @@ def test_validate_skill_rejects_malformed_closing_delimiter(tmp_path: Path) -> N
         pytest.param("bad-skill", 'name: bad-skill\ndescription: ""', "Description cannot be empty", True, id="empty_description"),
     ],
 )
+@pytest.mark.usefixtures("safe_loader")
 def test_validate_skill_rejects_invalid_frontmatter(tmp_path: Path, directory_name: str, frontmatter: str, expected_message: str, exact_message: bool) -> None:
     """Each malformed frontmatter case retains its original diagnostic contract."""
     skill_dir = tmp_path / directory_name
@@ -236,6 +247,7 @@ def test_validate_skill_rejects_invalid_frontmatter(tmp_path: Path, directory_na
         ("{=: literal}", {"=": "literal"}),
     ],
 )
+@pytest.mark.usefixtures("safe_loader")
 def test_parse_frontmatter_preserves_mapping_key_semantics(metadata: str, expected: dict[object, object]) -> None:
     """Merges, explicit overrides, and mapping-context tags retain YAML semantics."""
     frontmatter, message = skill_validate.parse_frontmatter(f"name: example-skill\ndescription: Use for tests.\nmetadata: {metadata}")
@@ -246,6 +258,7 @@ def test_parse_frontmatter_preserves_mapping_key_semantics(metadata: str, expect
 
 
 @pytest.mark.parametrize("merge", ["value", "[{owner: first}, value]"])
+@pytest.mark.usefixtures("safe_loader")
 def test_parse_frontmatter_rejects_non_mapping_merge_sources(merge: str) -> None:
     frontmatter, message = skill_validate.parse_frontmatter(f"metadata: {{<<: {merge}}}")
     assert frontmatter is None
@@ -265,6 +278,7 @@ def test_parse_frontmatter_rejects_non_mapping_merge_sources(merge: str) -> None
         ("!!omap [{? {owner: first, owner: second}: value}]", "owner"),
     ],
 )
+@pytest.mark.usefixtures("safe_loader")
 def test_parse_frontmatter_rejects_explicit_duplicates(metadata: str, duplicate: str) -> None:
     """Merge handling must not hide explicit duplicates in source mappings."""
     frontmatter, message = skill_validate.parse_frontmatter(f"name: example-skill\ndescription: Use for tests.\nmetadata: {metadata}")
@@ -273,6 +287,7 @@ def test_parse_frontmatter_rejects_explicit_duplicates(metadata: str, duplicate:
     assert message == f"Duplicate key in frontmatter: {duplicate}"
 
 
+@pytest.mark.usefixtures("safe_loader")
 def test_parse_frontmatter_accepts_recursive_aliases() -> None:
     """The duplicate scan terminates while preserving recursive YAML values."""
     frontmatter, message = skill_validate.parse_frontmatter("name: example-skill\ndescription: Use for tests.\nmetadata: &metadata {self: *metadata}")
@@ -285,6 +300,7 @@ def test_parse_frontmatter_accepts_recursive_aliases() -> None:
 
 
 @pytest.mark.parametrize("key", ["!!map invalid", "!!seq invalid", "!!set invalid", "[unhashable]"])
+@pytest.mark.usefixtures("safe_loader")
 def test_parse_frontmatter_rejects_malformed_keys(key: str) -> None:
     """Invalid constructed keys return a validation error rather than an exception."""
     frontmatter, message = skill_validate.parse_frontmatter(f"name: example-skill\ndescription: Use for tests.\nmetadata: {{{key}: value}}")
@@ -293,6 +309,7 @@ def test_parse_frontmatter_rejects_malformed_keys(key: str) -> None:
     assert message.startswith("Invalid YAML in frontmatter:")
 
 
+@pytest.mark.usefixtures("safe_loader")
 def test_main_accepts_merged_frontmatter(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Valid merged metadata retains successful CLI output and exit status."""
     skill_dir = tmp_path / "example-skill"
@@ -306,6 +323,7 @@ def test_main_accepts_merged_frontmatter(tmp_path: Path, capsys: pytest.CaptureF
     assert captured.err == ""
 
 
+@pytest.mark.usefixtures("safe_loader")
 def test_main_reports_malformed_tagged_key(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Malformed tagged keys produce a concise CLI failure without a traceback."""
     skill_dir = tmp_path / "example-skill"
@@ -340,6 +358,7 @@ def test_metadata_loader_reports_invalid_utf8(tmp_path: Path) -> None:
     assert message.startswith("Invalid YAML in agents/openai.yaml:")
 
 
+@pytest.mark.usefixtures("safe_loader")
 def test_metadata_loader_rejects_non_string_top_level_keys(tmp_path: Path) -> None:
     skill_dir = tmp_path / "example-skill"
     write_skill(skill_dir, "name: example-skill\ndescription: Validate this skill.")
@@ -351,6 +370,7 @@ def test_metadata_loader_rejects_non_string_top_level_keys(tmp_path: Path) -> No
     assert skill_validate.validate_skill(skill_dir) == (False, message)
 
 
+@pytest.mark.usefixtures("safe_loader")
 def test_validate_skill_uses_first_merged_interface_prompt(tmp_path: Path) -> None:
     """Use the same merge order in agents/openai.yaml and SKILL.md."""
     skill_dir = tmp_path / "example-skill"
@@ -402,29 +422,3 @@ def test_main_reports_invalid_skill_on_stderr(tmp_path: Path, capsys: pytest.Cap
     assert code == 1
     assert captured.out == ""
     assert "angle brackets" in captured.err
-
-
-def test_main_reports_decode_errors_without_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Unreadable text files fail with concise stderr diagnostics."""
-    skill_dir = tmp_path / "bad-skill"
-    skill_dir.mkdir()
-    (skill_dir / "SKILL.md").write_bytes(b"\xff")
-
-    code = skill_validate.main([str(skill_dir)])
-
-    captured = capsys.readouterr()
-    assert code == 1
-    assert captured.out == ""
-    assert "failed to validate skill" in captured.err
-
-
-def test_main_prints_validation_result(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """The CLI prints the validator message and exits zero for valid skills."""
-    skill_dir = tmp_path / "example-skill"
-    write_skill(skill_dir, 'name: example-skill\ndescription: "Use for tests."')
-
-    code = skill_validate.main([str(skill_dir)])
-
-    captured = capsys.readouterr()
-    assert code == 0
-    assert captured.out == "Skill is valid!\n"

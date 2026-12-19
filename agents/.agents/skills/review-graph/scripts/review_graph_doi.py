@@ -8,11 +8,13 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from difflib import SequenceMatcher
+from enum import StrEnum
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Never, NotRequired, TypedDict
 from unicodedata import normalize
+from urllib.parse import urlsplit
 
 from review_graph_artifact_read import staged_path_identity
 from review_graph_citations import (
@@ -47,8 +49,26 @@ class _EvidenceError(ValueError):
     """A verification diagnostic intended for the review summary."""
 
 
-class _PrimaryDigestError(ValueError):
-    """The retained primary record no longer matches the submission."""
+class _RecordRole(StrEnum):
+    """The submitted file whose identity the reviewer must restore."""
+
+    PRIMARY = "Primary"
+    REGISTRATION = "Registration"
+    EDITION = "Edition"
+
+
+class _RecordDigestError(_EvidenceError):
+    """A fixed diagnostic identifying the changed record without disclosing its path."""
+
+    def __init__(self, role: _RecordRole) -> None:
+        """Preserve the primary reconciliation error while identifying each supplemental source."""
+        self.role = role
+        super().__init__(_SOFTWARE_PREFIX + "primary evidence bytes changed" if role is _RecordRole.PRIMARY else self.diagnostic)
+
+    @property
+    def diagnostic(self) -> str:
+        """Give the reviewer a source-specific action without the validator prefix."""
+        return f"{self.role} record digest mismatch."
 
 
 def _reject(detail: str, cause: Exception | None = None) -> Never:
@@ -503,6 +523,7 @@ def _verify_primary(row: DoiResult, occurrence: dict[str, Any]) -> None:
     primary = occurrence["primary_record"]
     authorities = {
         "year": {"publisher", "journal-archive"},
+        "edition": {"publisher"},
         "family-name": {"publisher", "author"},
         "issuer-year": {"standards-body"},
         "title": {"publisher"},
@@ -521,6 +542,11 @@ def _verify_primary(row: DoiResult, occurrence: dict[str, Any]) -> None:
         _reject("primary evidence identifies a different DOI or title")
     if not occurrence["reviewer"].strip() or not occurrence["reason"].strip():
         _reject("scholarly disagreement requires an explicit reviewer disposition")
+    if primary.get("kind") and ("venue" in primary or primary["kind"] != "publisher-metadata"):
+        _verify_structured_record(row, occurrence)
+        return
+    if "registration" in primary or occurrence["field"] == "edition":
+        _reject("supplemental evidence requires a structured publication record")
     if "venue" in primary or occurrence["field"] == "venue":
         _verify_publisher_variant(row, occurrence)
         return
@@ -528,6 +554,11 @@ def _verify_primary(row: DoiResult, occurrence: dict[str, Any]) -> None:
         _primary_excerpt(primary, row=row, field=occurrence["field"])
         _verify_primary_author(row, occurrence)
         return
+    _verify_year(row, occurrence)
+
+
+def _verify_year(row: ResolvedDoi, occurrence: dict[str, Any]) -> None:
+    primary = occurrence["primary_record"]
     disagreement = row.year_disagreement
     if disagreement is None:
         _reject("year-only disposition requires verified publication dates and complete identity")
@@ -541,6 +572,65 @@ def _verify_primary(row: DoiResult, occurrence: dict[str, Any]) -> None:
         field=occurrence.get("resolver_field", "resolved_year"), value=occurrence["resolver_value"], printed=primary["publication_year"]
     ):
         _reject("publication-year disposition differs from the exact local/resolver disagreement")
+
+
+def _verify_structured_record(row: ResolvedDoi, occurrence: dict[str, Any]) -> None:
+    """Decode reviewer transport and bind external sources before comparing the publication."""
+    import review_graph_publisher as publisher  # noqa: PLC0415 - optional primary evidence readers
+
+    primary = occurrence["primary_record"]
+    kind = publisher.RecordKind(primary["kind"])
+    if primary["authority"] != "publisher" or "excerpt" in primary or "edition_record" in primary:
+        _reject("structured evidence requires one publisher source")
+    record = publisher.PrintRecord.parse(row, primary["title"], tuple(primary["authors"]), primary["publication_year"], primary.get("venue", ""))
+    dispute = publisher.Dispute(occurrence["field"])
+    dispute.check(row, record, value=occurrence["resolver_value"], resolver=occurrence.get("resolver_field"), decision=occurrence["disposition"])
+    content = _retained_record(primary, _RecordRole.PRIMARY)
+    source: publisher.PublisherSource
+    if kind in (publisher.RecordKind.PAGE, publisher.RecordKind.XML):
+        if dispute is not publisher.Dispute.TITLE or not (
+            _missing_final_word(row.metadata.full_title, primary["title"])
+            or (len(record.identity.authors) == 1 and _deposited_typo(row.metadata.full_title, primary["title"]))
+        ):
+            _reject("partial article evidence requires one typo or one missing final word")
+        issue = publisher.registered_issue(record, _registration(primary, record.doi), row.metadata.full_title)
+        source = publisher.OriginalPage(content, issue) if kind is publisher.RecordKind.PAGE else publisher.parse_article_xml(content, issue)
+    elif "registration" in primary:
+        _reject("only partial articles require separate registration evidence")
+    elif kind is publisher.RecordKind.BOOK and "\f" in content:
+        source = publisher.FrontMatter(content)
+    else:
+        source = bibliography.PublisherListing.parse(content)
+        if (kind is publisher.RecordKind.CHAPTER) != ("citation_inbook_title" in source.values):
+            _reject("publisher record kind differs from the retained listing")
+    publisher.check_publication(row, record, kind, source)
+
+
+def _registration(primary: dict[str, Any], doi: bibliography.Doi) -> str:
+    from review_graph_publisher import PublicationError  # noqa: PLC0415 - optional primary evidence readers
+
+    if (registration := primary.get("registration")) is None:
+        msg = "A partial article needs a separate digest-bound DOI registration."
+        raise PublicationError(msg)
+    require_schema_definition(registration["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
+    url = urlsplit(registration["url"])
+    if (
+        url.scheme != "https"
+        or url.netloc.lower() != "api.crossref.org"
+        or not url.path.startswith("/works/10.")
+        or bibliography.Doi(url.path.removeprefix("/works/")).identity != doi.identity
+        or url.fragment
+    ):
+        msg = "Registration must identify this DOI's Crossref work."
+        raise PublicationError(msg)
+    if registration["url"] == primary["url"] or registration["digest"] == primary["digest"]:
+        _reject("registration must be independent of the primary article")
+    return _retained_record(registration, _RecordRole.REGISTRATION)
+
+
+def _missing_final_word(deposited: str, title: str) -> bool:
+    before, after = (bibliography.title_identity(value).split() for value in (deposited, title))
+    return len(before) >= 5 and after[:-1] == before and after[-1].isalpha()
 
 
 def _verify_publisher_variant(row: ResolvedDoi, occurrence: dict[str, Any]) -> None:
@@ -562,16 +652,13 @@ def _verify_publisher_variant(row: ResolvedDoi, occurrence: dict[str, Any]) -> N
     elif field == "venue":
         supported = occurrence["disposition"] == "retain-local-venue" and selected == metadata.container and row.mismatched_fields == ("venue",)
     elif field == "title":
-        before, after = (bibliography.title_identity(value).split() for value in (metadata.full_title, primary["title"]))
         supported = (
             occurrence["disposition"] == "retain-local-title"
             and selected == metadata.full_title
             and primary["venue"] == metadata.container
             and row.status is AuditStatus.INSUFFICIENT_CONTEXT
             and not row.mismatched_fields
-            and len(before) >= 5
-            and after[:-1] == before
-            and after[-1].isalpha()
+            and _missing_final_word(metadata.full_title, primary["title"])
         )
     else:
         _reject("unexpected publisher variant")
@@ -704,15 +791,14 @@ def _verify_primary_author(row: ResolvedDoi, occurrence: dict[str, Any]) -> None
         _reject("primary author disposition differs from the captured citation or resolver defect")
 
 
-def _retained_primary(record: dict[str, Any]) -> str:
-    """Bind either form of primary evidence to the original file bytes."""
+def _retained_record(record: dict[str, Any], role: _RecordRole) -> str:
+    """Bind each source to its own file bytes and preserve its role on failure."""
     path = Path(record["path"])
     if not path.is_absolute() or path.is_symlink() or not path.is_file():
-        _reject("primary evidence must be an absolute regular file")
+        _reject(f"{role.lower()} evidence must be an absolute regular file")
     content = path.read_bytes()
     if digest_bytes(content) != record["digest"]:
-        msg = "primary evidence bytes changed"
-        raise _PrimaryDigestError(_SOFTWARE_PREFIX + msg)
+        raise _RecordDigestError(role)
     return content.decode("utf-8")
 
 
@@ -750,7 +836,7 @@ def _issuer_anchor(claims: str, primary: dict[str, Any], excerpt: str, printed: 
     if not crossref or crossref.get("authority") not in {"standards-body", "publisher"}:
         return False
     require_schema_definition(crossref["url"], SYNTHESIS_SCHEMA, "primarySourceUrl")
-    document = bibliography.PrimaryDocument.parse(_retained_primary(crossref))
+    document = bibliography.PrimaryDocument.parse(_retained_record(crossref, _RecordRole.EDITION))
     citation = document.select(crossref["excerpt"])
     if document.head and document.head.doi != expected:
         return False
@@ -790,7 +876,7 @@ def _primary_publication_year(excerpt: str, primary: dict[str, Any], venue: str 
 def _primary_excerpt(primary: dict[str, Any], *, row: ResolvedDoi, field: str, online: str | None = None) -> None:
     """Bind every disposition to the complete printed identity in the retained source."""
     identity = _primary_identity(primary, row, field)
-    content = _retained_primary(primary)
+    content = _retained_record(primary, _RecordRole.PRIMARY)
     expected = row.entry.doi.identity
     metadata = primary.get("kind") == "publisher-metadata"
     if metadata and (field != "year" or primary["authority"] != "publisher" or "excerpt" in primary or "edition_record" in primary or identity.editions):
@@ -882,12 +968,16 @@ def _verify_dispositions(resolution: dict[str, Any], original: dict[str, Any], r
 
 def _disposition_error(row: DoiResult, occurrence: dict[str, Any] | None) -> str | None:
     """Expose the failing verification step without echoing file paths or evidence."""
+    from review_graph_publisher import PublicationError  # noqa: PLC0415 - optional primary evidence readers
+
     if occurrence is None:
         return "No disposition submitted."
     try:
         _verify_primary(row, occurrence)
-    except _PrimaryDigestError:
-        return "Primary record digest mismatch."
+    except _RecordDigestError as error:
+        return error.diagnostic
+    except PublicationError as error:
+        return str(error)
     except OSError:
         return "The retained primary record could not be read."
     except KeyError, TypeError, ValueError:
@@ -928,7 +1018,7 @@ def _delivery_error(error: Exception) -> str:
     """Do not propagate paths or source text from I/O, decoder or schema errors."""
     if isinstance(error, OSError) or isinstance(error.__cause__, OSError):
         return "The retained DOI evidence could not be read."
-    if isinstance(error, (_EvidenceError, _PrimaryDigestError)) and error.__cause__ is None:
+    if isinstance(error, _EvidenceError) and error.__cause__ is None:
         return str(error).removeprefix(_SOFTWARE_PREFIX)
     return "The retained DOI evidence could not be verified."
 

@@ -279,7 +279,7 @@ from review_graph_validation import (
     bind_validation_payload,
 )
 from review_graph_validation_contracts import ContractBinding, load_contract_binding, object_fields, validation_reuse_prerequisite
-from review_graph_validation_outputs import obligation_identity, output_path
+from review_graph_validation_outputs import obligation_identity, output_path, private_output_blockers
 from review_graph_views import TIMING_LEDGER_INSTRUCTIONS, audit_coverage_guidance, bind_execution_instructions, execution_view_bytes, materialization_renderer
 
 if TYPE_CHECKING:
@@ -11034,7 +11034,9 @@ def _verify_probe_replacement(plan: GraphPlan, recovery: ValidationRecovery, ori
             raise ValueError(msg)
 
 
-def _preflight_executor(unit: ValidationUnit, prerequisite: dict[str, Any] | None, repository_root: Path) -> tuple[dict[str, Any], list[str]]:
+def _preflight_executor(
+    unit: ValidationUnit, prerequisite: dict[str, Any] | None, repository_root: Path, grants: dict[str, str]
+) -> tuple[dict[str, Any], list[str]]:
     """Inspect the unit's executor prerequisites and working directories and return observations and blockers."""
     observations: dict[str, Any] = {"host_executables": [], "uv_projects": []}
     if not unit.execution_ids:
@@ -11053,6 +11055,8 @@ def _preflight_executor(unit: ValidationUnit, prerequisite: dict[str, Any] | Non
         # Explicit contexts avoid pretending that shell parsing finds nested tools.
         observations, executable_blockers = inspect_executor_executables(prerequisite, repository_root)
         blockers.extend(executable_blockers)
+    if unit.commands and grants:
+        blockers.extend(private_output_blockers(grants))
     blockers.extend(
         f"executor working directory must be absolute before dispatch: {directory!r}; replan with {_workspace_path(directory, repository_root)}"
         for directory in unit.working_directories
@@ -11165,7 +11169,7 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C
     }
     if "continuation" in document:
         originals.update(_retained_doi_nodes(plan, document["continuation"], repository_root))
-    doi_errors = plan_validation_outputs(planned, repository_root, fresh=planned.keys() - originals, retained=plan.retained_review_paths)
+    ownership = plan_validation_outputs(planned, repository_root, fresh=planned.keys() - originals, retained=plan.retained_review_paths)
     for unit in plan.coalesced_validation_units:
         blockers = [unit.planning_blocker] if unit.planning_blocker is not None else []
         if not unit.execution_ids:
@@ -11176,10 +11180,11 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C
                 blockers.append(
                     f"command policy: {command}: {decision['reason'] if decision is not None else 'not reviewed, including nested recipes and fixtures'}"
                 )
-        executor_observations, executor_blockers = _preflight_executor(unit, prerequisites.get(unit.node_id), repository_root)
-        blockers.extend(executor_blockers)
         outputs, output_blockers = _preflight_outputs(unit, repository_root)
-        output_blockers.extend(doi_errors.blockers[unit.node_id])
+        output_blockers.extend(ownership.blockers[unit.node_id])
+        grants = {} if output_blockers else ownership.grants[unit.node_id]
+        executor_observations, executor_blockers = _preflight_executor(unit, prerequisites.get(unit.node_id), repository_root, grants)
+        blockers.extend(executor_blockers)
         if any(not item["accessible"] for item in cache_checks):
             blockers.append("declared executor cache is inaccessible; remedy it before dispatch")
         units.append(
@@ -13181,7 +13186,7 @@ def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueErro
     if attestations:
         try:
             files = publication_files(payload)
-            path = files[-1]["path"] if files else None
+            path = files[-1].path if files else None
             if not stdin_rejections(dispatch):
                 bind_publication_inputs(dispatch, payload, content)
         except (ValueError, OSError) as invalid:

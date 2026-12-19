@@ -70,9 +70,12 @@ For notebooks use `notebook-inspect -- notebooks/example.ipynb`. These reads
 verify the captured Git blob, including the index for staged reviews.
 For packet excerpts use the exact single-path query in the worker view,
 substituting another owned path as a JSON string if needed. On this node's
-protocol files use `jq keys` or the two dispatch queries
-`jq '.dispatch | keys'` and `jq '.dispatch.requirement_ids,.dispatch.worker_payload_persistence'`
-with the literal absolute input path.
+protocol files use `jq keys`, `jq '.dispatch | keys'` or a comma-separated
+list of up to 16 literal field paths, each at most eight identifiers deep.
+Use one literal absolute input path. For example,
+`jq '.worker_prompt, .result_contract, .dispatch.worker_payload_persistence' /proof/a.worker-input.json`
+reads the worker's own instructions. Spaces and tabs around commas are allowed.
+The query limit is 1,024 characters. Expressions and indirect inputs stay unclassified.
 
 The compiler binds the capture identity, complete query and selected membership.
 Reuse requires the same query to select the same paths in both captures, so a

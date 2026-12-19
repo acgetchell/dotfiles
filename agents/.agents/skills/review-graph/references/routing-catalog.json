@@ -640,6 +640,20 @@
       "semantic_triggers": ["Raw external values, dictionaries, config, environment, structured files, paths, optionals, or invariant models are material."]
     },
     {
+      "catalog_id": "python.errors",
+      "router_id": "python-review-orchestrator",
+      "rule_id": "python-error-handling",
+      "layer": "surface",
+      "surface": "python",
+      "skill_id": "python-error-handling",
+      "skill_path": "$SKILLS_ROOT/python-error-handling/SKILL.md",
+      "target_kind": "leaf",
+      "default_priority": "correctness-invariants",
+      "synthesis_dependency": "python-synthesis",
+      "path_patterns": ["**/*.py", "**/*.pyi"],
+      "semantic_triggers": ["Exception or typed failure contracts, translation, suppression, retries, cancellation, cleanup failures or diagnostics affect caller decisions. Routine input rejection alone stays with parsing."]
+    },
+    {
       "catalog_id": "python.scientific",
       "router_id": "python-review-orchestrator",
       "rule_id": "python-scientific-correctness",

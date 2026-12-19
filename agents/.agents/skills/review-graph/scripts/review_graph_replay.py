@@ -112,6 +112,7 @@ def prepare_benchmark_fixture(root: Path, *, scale: int = 1) -> tuple[dict[str, 
         {"catalog_id": catalog_id, "disposition": "not-applicable", "reason": reason, "applicability_evidence": [reason]}
         for catalog_id, reason in (
             ("python.api-design", "Synthetic fixture helpers have no material public or cross-module caller contract"),
+            ("python.errors", "The fixture delegates conversion to int without changing its errors or adding recovery"),
             ("python.simplification", "Repeated modules are intentional benchmark scaling payload; no pruning or suite reduction is requested"),
             ("docs.citations", "Fixture contains no citations or bibliography"),
             ("docs.rust-api", "Fixture contains no Rust APIs"),

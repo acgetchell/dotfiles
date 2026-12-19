@@ -65,7 +65,9 @@ For each selected specialist:
 3. Inspect the files and contracts assigned to the specialist. In a baseline,
    include unchanged files within that assignment.
 4. Record findings or an explicit no-finding result.
-5. Implement minimal fixes when authorized.
+5. Implement minimal fixes when authorized. Apply the
+   [regression repair guard](check-routing.md#regression-repair-guard)
+   across passes, including handoffs to a different specialist.
 6. Run the smallest risk-covering validator only when equivalent evidence is
    not already valid in the shared ledger. Check a regression promptly before
    and after its fix even when a required final gate includes it.

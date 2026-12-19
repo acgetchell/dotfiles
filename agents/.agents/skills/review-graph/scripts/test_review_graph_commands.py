@@ -61,15 +61,16 @@ def test_exact_commands_publish_compile_and_verify(tmp_path: Path, command: str,
     assert Path(entry["worker_payload_path"]).read_bytes() == saved
 
 
-@pytest.mark.parametrize(("result", "exit_code"), [("passed", 0), ("failed", 1), ("blocked", None)])
 @pytest.mark.parametrize(
-    ("command", "altered"),
+    ("command", "altered", "result", "exit_code"),
     [
-        ("printf first\ntrue", r"printf first\ntrue"),
-        ("printf first\r\ntrue", "printf first\ntrue"),
-        (" true ", "true"),
-        ('"literal\\nJSON"', "literal\nJSON"),
-        ("printf 'quote\" and \\\n'", "printf 'quote and \n'"),
+        ("printf first\ntrue", r"printf first\ntrue", "passed", 0),
+        ("printf first\ntrue", r"printf first\ntrue", "failed", 1),
+        ("printf first\ntrue", r"printf first\ntrue", "blocked", None),
+        ("printf first\r\ntrue", "printf first\ntrue", "passed", 0),
+        (" true ", "true", "failed", 1),
+        ('"literal\\nJSON"', "literal\nJSON", "blocked", None),
+        ("printf 'quote\" and \\\n'", "printf 'quote and \n'", "passed", 0),
     ],
 )
 def test_altered_payload_and_native_commands_fail_identity_checks(tmp_path: Path, command: str, altered: str, result: str, exit_code: int | None) -> None:

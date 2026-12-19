@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -12,12 +11,14 @@ import tarfile
 import tomllib
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from research_repo_tools.tool_pins import pin_assignment
 
 import linux_review
 from skills_install import uv_pin
+from test_support_tools import executable, rustup_installer, tool_bytes
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RUST_PIN = tomllib.loads((REPOSITORY / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
@@ -37,15 +38,9 @@ def test_timing_launcher_binds_exact_bytes_and_preserves_exit(tmp_path: Path) ->
     assert launch.read_bytes() == before
 
 
-def executable(path: Path, body: str) -> None:
-    """Create an isolated shell tool stand-in."""
-    path.write_text(f"#!/bin/bash\nset -euo pipefail\n{body}\n")
-    path.chmod(0o700)
-
-
 def release_fixture(directory: Path, asset: str, member: str, body: str, sums: str) -> None:
     """Create real tar/zip bytes and their published checksum stand-ins."""
-    content = f"#!/bin/bash\nset -euo pipefail\n{body}\n".encode()
+    content = tool_bytes(body)
     path = directory / asset
     if asset.endswith(".zip"):
         with zipfile.ZipFile(path, "w") as archive:
@@ -63,6 +58,15 @@ def linux_boundary(tmp_path: Path) -> dict[str, str]:
     return _linux_boundary(tmp_path)
 
 
+def _observe_tool(name: str) -> str:
+    """Capture real probe arguments and directory choices before the process exits."""
+    return f"""import json
+temp = os.environ.get("JUST_TEMPDIR", "")
+with open(os.environ["TOOL_LOG"], "a") as log:
+    print(json.dumps([{name!r}, args, os.getenv("UV_PROJECT_ENVIRONMENT"), temp, bool(temp) and Path(temp).is_dir(), os.getenv("UV_PYTHON")]), file=log)
+"""
+
+
 def _linux_boundary(tmp_path: Path) -> dict[str, str]:
     """Provide fake host identity and transport with real archive bytes and computed checksums."""
     binaries = tmp_path / "base"
@@ -75,72 +79,63 @@ def _linux_boundary(tmp_path: Path) -> dict[str, str]:
         assert tool is not None
         (binaries / name).symlink_to(tool)
     # macOS need not install GNU coreutils to exercise the Linux boundary fixture.
-    checksum = binaries / "sha256sum"
-    checksum.write_text(
-        f"#!{sys.executable}\nimport hashlib, sys\nfrom pathlib import Path\nprint(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest(), sys.argv[1])\n"
-    )
-    checksum.chmod(0o700)
-    executable(binaries / "uname", 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac')
-    executable(binaries / "getconf", 'echo "${FAKE_LIBC:-glibc 2.39}"')
+    executable(binaries / "sha256sum", "import hashlib\nprint(hashlib.sha256(Path(args[0]).read_bytes()).hexdigest(), args[0])")
+    executable(binaries / "uname", 'print({"-s": "Linux", "-m": "x86_64"}[args[0]])')
+    executable(binaries / "getconf", 'print(os.environ.get("FAKE_LIBC", "glibc 2.39"))')
     (binaries / "python3").symlink_to(sys.executable)
     for name in ("zsh", "stow", "jq"):
-        executable(binaries / name, f"echo {name} fixture")
-    executable(binaries / "rustup", f'test "$*" = "run {RUST_PIN} cargo --version" || exit 2\necho "cargo 1.85.0 (fixture)"')
-    executable(binaries / "cargo", 'echo "cargo 1.85.0 (fixture)"')
-    executable(binaries / "rustc", f'echo "rustc {RUST_PIN} (fixture)"')
+        executable(binaries / name, f"print('{name} fixture')")
+    executable(binaries / "rustup", _observe_tool("rustup") + 'print("cargo 1.85.0 (fixture)")')
+    executable(binaries / "cargo", 'print("cargo 1.85.0 (fixture)")')
+    executable(binaries / "rustc", f'print("rustc {RUST_PIN} (fixture)")')
     installer = releases / "rustup-init"
-    executable(
-        installer,
-        """mkdir -p "$CARGO_HOME/bin"
-for tool in rustc cargo rustup; do
-    name="$tool"
-    if [ "$tool" = rustup ]; then name=cargo; fi
-    printf '#!/bin/bash\\necho "%s %s (fixture)"\\n' "$name" "$6" > "$CARGO_HOME/bin/$tool"
-    chmod +x "$CARGO_HOME/bin/$tool"
-done""",
-    )
+    installer.write_bytes(rustup_installer())
     (releases / "rustup-init.sha256").write_text(hashlib.sha256(installer.read_bytes()).hexdigest(), encoding="ascii")
     scanner_bin = tmp_path / "install/venv/bin"
     scanner_bin.mkdir(parents=True)
     packages = tomllib.loads((REPOSITORY / "uv.lock").read_text())["package"]
     scanner_version = next(package["version"] for package in packages if package["name"] == "semgrep")
     scanner_observation = {"python_executable": str(scanner_bin / "python"), "python_version": "3.15.9", "semgrep_version": scanner_version}
-    executable(scanner_bin / "python", f"printf '%s\\n' {shlex.quote(json.dumps(scanner_observation))}")
-    executable(scanner_bin / "semgrep", f"echo semgrep {scanner_version}")
+    executable(scanner_bin / "python", f"print({json.dumps(scanner_observation)!r})")
+    executable(scanner_bin / "semgrep", f"print('semgrep {scanner_version}')")
     executable(
         binaries / "curl",
-        '[[ "${BLOCK_NETWORK:-0}" != 1 ]] || exit 7\n'
-        'url="${@: -3:1}"\noutput="${@: -1}"\nasset="${url##*/}"\n'
-        'printf "%s\\n" "$asset" >> "$DOWNLOAD_LOG"\ncp "$RELEASES/$asset" "$output"',
+        """import shutil
+if os.environ.get("BLOCK_NETWORK") == "1":
+    sys.exit(7)
+asset = Path(args[-3]).name
+with open(os.environ["DOWNLOAD_LOG"], "a") as log:
+    print(asset, file=log)
+shutil.copyfile(Path(os.environ["RELEASES"], asset), args[-1])""",
     )
     justfile = (REPOSITORY / "justfile").read_text(encoding="utf-8")
     pins = {name: pin_assignment(justfile, f"{name}_version")["version"] for name in ("just", "dprint", "rumdl")}
     pins["uv"] = uv_pin(REPOSITORY, "Linux fixture")
     uv_asset = "uv-x86_64-unknown-linux-gnu.tar.gz"
-    release_fixture(
-        releases,
-        uv_asset,
-        "uv-x86_64-unknown-linux-gnu/uv",
-        f'if [[ "$1" == --version ]]; then echo uv {pins["uv"]}; else\n'
-        'printf "%s\\n" "$*" >> "$CALL_LOG"\n'
-        'printf "%s|%s\\n" "${UV_PYTHON-UNSET}" "$*" >> "$PYTHON_LOG"\n'
-        '[[ "$UV_PROJECT_ENVIRONMENT" == "$DOTFILES_REVIEW_PREFIX/venv" ]] || exit 29\n'
-        'if [[ "$1" == run ]]; then\nshift\nwhile [[ "$1" == --* ]]; do shift; done\n'
-        'export PATH="$UV_PROJECT_ENVIRONMENT/bin:$PATH"\n'
-        '[[ "$1" == python && "$2" == scripts/linux_review.py ]]\nshift\n'
-        f'exec {shlex.quote(sys.executable)} "$@"\nfi\nfi',
-        uv_asset + ".sha256",
-    )
-    just_body = f'if [[ "$1" == --version ]]; then echo just {pins["just"]}; elif [[ "$1" == --evaluate ]]; then\ncase "$2" in\n'
-    just_body += "\n".join(f"{name}_version) echo {value} ;;" for name, value in pins.items())
-    just_body += (
-        '\nesac\nelse\n[[ "$JUST_TEMPDIR" == "$DOTFILES_REVIEW_PREFIX/"* && -d "$JUST_TEMPDIR" ]]\n'
-        'printf "%s\\n" "$*" >> "$CALL_LOG"; if [[ "$1" == yaml-fmt-check ]]; then exit "${PLUGIN_CHECK_EXIT_CODE:-0}"; fi; fi'
-    )
+    uv_body = f"""if args == ["--version"]:
+    print("uv {pins["uv"]}")
+    sys.exit()
+{_observe_tool("uv")}
+if args[0] == "run":
+    os.environ["PATH"] = os.environ["UV_PROJECT_ENVIRONMENT"] + "/bin:" + os.environ["PATH"]
+    python = {sys.executable!r}
+    script = "scripts/linux_review.py"
+    os.execv(python, [python, script, *args[args.index(script) + 1:]])"""
+    release_fixture(releases, uv_asset, "uv-x86_64-unknown-linux-gnu/uv", uv_body, uv_asset + ".sha256")
+    just_body = f"""pins = {pins!r}
+if args == ["--version"]:
+    print("just", pins["just"])
+    sys.exit()
+if args[0] == "--evaluate":
+    print(pins[args[1].removesuffix("_version")])
+    sys.exit()
+{_observe_tool("just")}
+if args == ["yaml-fmt-check"]:
+    sys.exit(int(os.environ.get("PLUGIN_CHECK_EXIT_CODE", 0)))"""
     release_fixture(releases, f"just-{pins['just']}-x86_64-unknown-linux-musl.tar.gz", "just", just_body, "SHA256SUMS")
-    release_fixture(releases, "dprint-x86_64-unknown-linux-gnu.zip", "dprint", f"echo dprint {pins['dprint']}", "SHASUMS256.txt")
+    release_fixture(releases, "dprint-x86_64-unknown-linux-gnu.zip", "dprint", f'print("dprint {pins["dprint"]}")', "SHASUMS256.txt")
     rumdl_asset = f"rumdl-v{pins['rumdl']}-x86_64-unknown-linux-gnu.tar.gz"
-    release_fixture(releases, rumdl_asset, "rumdl", f"echo rumdl {pins['rumdl']}", rumdl_asset + ".sha256")
+    release_fixture(releases, rumdl_asset, "rumdl", f'print("rumdl {pins["rumdl"]}")', rumdl_asset + ".sha256")
     return {
         **os.environ,
         "PATH": str(binaries),
@@ -151,16 +146,50 @@ done""",
         "DOTFILES_REVIEW_SKILLS_DIR": str(tmp_path / "skills"),
         "RELEASES": str(releases),
         "DOWNLOAD_LOG": str(tmp_path / "downloads"),
-        "CALL_LOG": str(tmp_path / "calls"),
-        "PYTHON_LOG": str(tmp_path / "python-selectors"),
+        "TOOL_LOG": str(tmp_path / "observations"),
     }
 
 
 def run_installer(environment: dict[str, str], mode: str = "setup") -> subprocess.CompletedProcess[str]:
     """Run the real installer against the isolated host boundary."""
-    return subprocess.run(  # noqa: S603
+    result = subprocess.run(  # noqa: S603
         ["/bin/bash", str(REPOSITORY / "bin/linux-review.sh"), mode], env=environment, capture_output=True, text=True, check=False, timeout=30
     )
+
+    _check_tool_calls(environment)
+    return result
+
+
+class ToolCall(NamedTuple):
+    name: str
+    args: list[str]
+    venv: str | None
+    temp: str
+    temp_exists: bool
+    selector: str | None
+
+
+def _tool_calls(environment: dict[str, str]) -> list[ToolCall]:
+    log = Path(environment["TOOL_LOG"])
+    return [ToolCall(*json.loads(line)) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def _check_tool_calls(environment: dict[str, str]) -> None:
+    """Check child observations even on expected failure paths."""
+    prefix = Path(environment["DOTFILES_REVIEW_PREFIX"])
+    for call in _tool_calls(environment):
+        if call.name == "rustup":
+            assert call.args == ["run", RUST_PIN, "cargo", "--version"]
+        elif call.name == "just":
+            assert Path(call.temp).is_relative_to(prefix)
+            assert call.temp_exists
+        else:
+            assert call.name == "uv"
+            assert call.venv == str(prefix / "venv")
+            if call.args[0] == "run":
+                start = call.args.index("python")
+                assert all(arg.startswith("--") for arg in call.args[1:start])
+                assert call.args[start + 1] == "scripts/linux_review.py"
 
 
 def test_fresh_setup_and_rerun_use_pins_custom_storage_and_no_shell_changes(linux_boundary: dict[str, str]) -> None:
@@ -169,9 +198,9 @@ def test_fresh_setup_and_rerun_use_pins_custom_storage_and_no_shell_changes(linu
         assert result.returncode == 0, result.stderr
     assert len(Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()) == 8
     assert {path.name for path in (Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "bin").iterdir()} == {"uv", "just", "dprint", "rumdl"}
-    calls = Path(linux_boundary["CALL_LOG"]).read_text()
-    assert calls.splitlines().count("python-sync") == 2
-    assert "--project tooling/semgrep" not in calls
+    calls = [" ".join(call.args) for call in _tool_calls(linux_boundary)]
+    assert calls.count("python-sync") == 2
+    assert all("--project tooling/semgrep" not in command for command in calls)
     assert "run --locked --no-sync python scripts/linux_review.py setup" in calls
     assert "yaml-fmt-check" in calls
     reports = list(Path(linux_boundary["DOTFILES_REVIEW_ARTIFACTS"]).glob("setup-*/environment.json"))
@@ -183,7 +212,7 @@ def test_uv_environment_does_not_shadow_provisioned_tools(linux_boundary: dict[s
     prefix = Path(linux_boundary["DOTFILES_REVIEW_PREFIX"])
     venv_bin = prefix / "venv/bin"
     venv_bin.mkdir(parents=True, exist_ok=True)
-    executable(venv_bin / "just", "echo just 0.0.0")
+    executable(venv_bin / "just", "print('just 0.0.0')")
     for mode in ("setup", "check"):
         result = run_installer(linux_boundary, mode)
         assert result.returncode == 0, result.stderr
@@ -191,7 +220,7 @@ def test_uv_environment_does_not_shadow_provisioned_tools(linux_boundary: dict[s
         report = json.loads(report_path.read_text())
         assert report["status"] == "passed"
         assert report["tools"]["just"]["executable"] == str(prefix / "bin/just")
-    assert "ci" in Path(linux_boundary["CALL_LOG"]).read_text().splitlines()
+    assert any(call.name == "just" and call.args == ["ci"] for call in _tool_calls(linux_boundary))
 
 
 def test_root_python_selector_is_shared_by_tooling_and_scanner(linux_boundary: dict[str, str]) -> None:
@@ -201,11 +230,10 @@ def test_root_python_selector_is_shared_by_tooling_and_scanner(linux_boundary: d
     for mode in ("setup", "check"):
         result = run_installer(linux_boundary, mode)
         assert result.returncode == 0, result.stderr
-    observations = [line.split("|", 1) for line in Path(linux_boundary["PYTHON_LOG"]).read_text().splitlines()]
-    assert observations
-    assert any("--check" in command for _, command in observations)
-    assert all("--project tooling/semgrep" not in command for _, command in observations)
-    assert all(selector == root_python for selector, _ in observations)
+    observations = [call for call in _tool_calls(linux_boundary) if call.name == "uv"]
+    assert any("--check" in call.args for call in observations)
+    assert all("--project tooling/semgrep" not in " ".join(call.args) for call in observations)
+    assert all(call.selector == root_python for call in observations)
 
 
 def test_pinned_site_module_without_rustup(linux_boundary: dict[str, str], tmp_path: Path) -> None:
@@ -215,7 +243,7 @@ def test_pinned_site_module_without_rustup(linux_boundary: dict[str, str], tmp_p
     sysroot = tmp_path / "site module"
     (sysroot / "bin").mkdir(parents=True)
     shutil.copy2(tools / "cargo", sysroot / "bin/cargo")
-    executable(tools / "rustc", f'if [[ "$*" == "--print sysroot" ]]; then echo {shlex.quote(str(sysroot))}; else echo "rustc {RUST_PIN} (site)"; fi')
+    executable(tools / "rustc", f'print({str(sysroot)!r} if args == ["--print", "sysroot"] else "rustc {RUST_PIN} (site)")')
     setup = run_installer(linux_boundary)
     assert setup.returncode == 0, setup.stderr
     assert "rustup-init" not in Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
@@ -224,7 +252,7 @@ def test_pinned_site_module_without_rustup(linux_boundary: dict[str, str], tmp_p
     assert check.returncode == 0, check.stderr
     report = next(Path(linux_boundary["DOTFILES_REVIEW_ARTIFACTS"]).glob("check-*/environment.json"))
     assert json.loads(report.read_text())["tools"]["cargo"]["pin_matches"]
-    executable(tools / "cargo", 'echo "cargo 1.60.0 (unrelated)"')
+    executable(tools / "cargo", 'print("cargo 1.60.0 (unrelated)")')
     assert run_installer(linux_boundary, "check").returncode == 2
 
 
@@ -274,7 +302,7 @@ RUST_PROBES = [
 
 @pytest.mark.parametrize(("identity", "compiler_exit", "supported"), RUST_PROBES)
 def test_setup_repairs_unsupported_compiler(linux_boundary: dict[str, str], identity: str, compiler_exit: int, *, supported: bool) -> None:
-    executable(Path(linux_boundary["PATH"]) / "rustc", f"echo {shlex.quote(identity)}\nexit {compiler_exit}")
+    executable(Path(linux_boundary["PATH"]) / "rustc", f"print({identity!r})\nsys.exit({compiler_exit})")
     result = run_installer(linux_boundary)
     assert result.returncode == 0, result.stderr
     downloads = Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
@@ -291,7 +319,7 @@ def test_rust_pin_is_checked_before_work(offline_boundary: dict[str, str], mode:
     if compiler_exit is None:
         (tools / identity).unlink()
     else:
-        executable(tools / "rustc", f"echo {shlex.quote(identity)}\nexit {compiler_exit}")
+        executable(tools / "rustc", f"print({identity!r})\nsys.exit({compiler_exit})")
     if mode == "check":
         result = run_installer(offline_boundary, "check")
     else:
@@ -303,13 +331,14 @@ def test_rust_pin_is_checked_before_work(offline_boundary: dict[str, str], mode:
             check=False,
             timeout=30,
         )
+        _check_tool_calls(offline_boundary)
     assert not Path(offline_boundary["DOWNLOAD_LOG"]).exists()
     if supported:
         assert result.returncode == 0, result.stderr
-        assert "ci" in Path(offline_boundary["CALL_LOG"]).read_text().splitlines()
+        assert any(call.name == "just" and call.args == ["ci"] for call in _tool_calls(offline_boundary))
         return
     assert result.returncode == 2, result.stderr
-    assert not Path(offline_boundary["CALL_LOG"]).exists()
+    assert all(call.name == "rustup" for call in _tool_calls(offline_boundary))
     if mode == "check":
         assert f"Expected rustc {RUST_PIN} and cargo 1.85.0 (fixture)" in result.stderr
         assert "setup complete" not in result.stdout
@@ -373,7 +402,7 @@ def test_report_write_failure_does_not_announce_a_receipt(
 @pytest.mark.parametrize("existing_path", [None, ""])
 def test_missing_path_does_not_add_current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_path: str | None) -> None:
     monkeypatch.chdir(tmp_path)
-    executable(tmp_path / "untrusted-tool", "exit 0")
+    executable(tmp_path / "untrusted-tool", "sys.exit(0)")
     prefix = tmp_path / "install"
     monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", str(prefix))
     monkeypatch.setenv("DOTFILES_REVIEW_ARTIFACTS", str(tmp_path / "artifacts"))
@@ -466,9 +495,10 @@ def test_setup_does_not_execute_from_temporary_storage(linux_boundary: dict[str,
     chmod.unlink()
     executable(
         chmod,
-        f'{shlex.quote(str(real_chmod))} "$@"\n'
-        'if [[ "$1" == 700 && "$2" == "$DOTFILES_REVIEW_TMP"/install.*/executable ]]; then\n'
-        f'  {shlex.quote(str(real_chmod))} 600 "$2"\nfi',
+        f"""import subprocess
+subprocess.run([{str(real_chmod)!r}, *args], check=True, timeout=10)
+if args[0] == "700" and Path(args[1]).match(os.environ["DOTFILES_REVIEW_TMP"] + "/install.*/executable"):
+    Path(args[1]).chmod(0o600)""",
     )
     result = run_installer(linux_boundary)
     assert result.returncode == 0, result.stderr
@@ -659,7 +689,7 @@ def test_direct_check_distinguishes_scanner_pin_mismatch_from_unavailability(
 
 def test_empty_version_output_is_an_unavailable_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tool = tmp_path / "stow"
-    executable(tool, "exit 0")
+    executable(tool, "sys.exit(0)")
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     original = linux_review.command_output
 
@@ -677,7 +707,7 @@ def test_empty_version_output_is_an_unavailable_tool(tmp_path: Path, monkeypatch
 def test_version_probe_preserves_cargo_suffixes(tmp_path: Path, identity: str) -> None:
     """Exercise the installer's actual probe without provisioning host tools."""
     tool = tmp_path / "tool"
-    executable(tool, f"echo tool {identity}")
+    executable(tool, f"print('tool', {identity!r})")
     source = (REPOSITORY / "bin/linux-review.sh").read_text()
     probe = "tool_version() {" + source.split("tool_version() {", 1)[1].split("\ninstall_release()", 1)[0]
     result = subprocess.run(  # noqa: S603 - isolated binary and the repository's read-only version probe.
@@ -724,8 +754,7 @@ def test_source_digest_preserves_raw_git_filenames(tmp_path: Path, monkeypatch: 
     source = checkout / os.fsdecode(name)
     source.write_bytes(b"before")
     git = tmp_path / "git"
-    listing = shlex.quote(f"import sys; sys.stdout.buffer.write({name + b'\0'!r})")
-    executable(git, f'case "$1" in ls-files) exec {shlex.quote(sys.executable)} -c {listing} ;; rev-parse) echo {"a" * 40} ;; esac')
+    executable(git, f"if args[0] == 'ls-files': sys.stdout.buffer.write({name + b'\0'!r})\nelif args[0] == 'rev-parse': print('a' * 40)")
     monkeypatch.setattr(linux_review, "REPOSITORY", checkout)
     monkeypatch.setattr(linux_review.shutil, "which", lambda _: str(git))
     before = linux_review.source_identity()
@@ -743,7 +772,7 @@ def test_git_source_paths_require_canonical_relative_names(name: bytes) -> None:
 @pytest.mark.parametrize("commit", ["0" * 64, "short-id", " " + "a" * 40])
 def test_source_identity_requires_a_full_git_object_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit: str) -> None:
     git = tmp_path / "git"
-    executable(git, f'case "$1" in rev-parse) echo {shlex.quote(commit)} ;; esac')
+    executable(git, f"if args[0] == 'rev-parse': print({commit!r})")
     monkeypatch.setattr(linux_review.shutil, "which", lambda _: str(git))
     if commit == "0" * 64:
         assert linux_review.source_identity(tmp_path)["commit"] == commit
@@ -771,7 +800,7 @@ def test_source_identity_distinguishes_file_kinds_and_execution_mode(tmp_path: P
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     git = tmp_path / "git"
-    executable(git, 'case "$1" in ls-files) printf "source\\0" ;; rev-parse) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;; esac')
+    executable(git, "if args[0] == 'ls-files': sys.stdout.buffer.write(b'source\\0')\nelif args[0] == 'rev-parse': print('a' * 40)")
     monkeypatch.setattr(linux_review, "REPOSITORY", checkout)
     monkeypatch.setattr(linux_review.shutil, "which", lambda _: str(git))
     source = checkout / "source"

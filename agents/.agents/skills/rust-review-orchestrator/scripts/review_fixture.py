@@ -58,8 +58,8 @@ REFERENCES = {
 
 
 def run(command: list[str], cwd: Path) -> str:
-    """Capture a checked local command without shell interpretation."""
-    return subprocess.run(command, cwd=cwd, text=True, capture_output=True, check=True, timeout=120).stdout  # noqa: S603
+    """Capture machine-readable stdout and leave diagnostics on stderr."""
+    return subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, check=True, timeout=120).stdout  # noqa: S603
 
 
 def instruction_paths(skill: str) -> list[str]:
@@ -163,24 +163,33 @@ def prepare_repaired_source(source: Path) -> None:
     )
 
 
+def _fixture_libraries(message: object) -> tuple[Path, ...] | None:
+    """Return the fixture libraries in one Cargo message, or None at the end of the build."""
+    match message:
+        case {"reason": "build-finished"}:
+            return None
+        case {"reason": "compiler-artifact", "target": {"name": str(name)}} if name != "warmup_fixture":
+            return ()
+        case {"reason": "compiler-artifact", "target": {"name": "warmup_fixture"}, "filenames": list(names)} if all(isinstance(path, str) for path in names):
+            return tuple(Path(path) for path in names if path.endswith(".rlib"))
+        case {"reason": "compiler-artifact"}:
+            msg = "Malformed Cargo compiler-artifact target or filenames"
+            raise ValueError(msg)
+        case _:
+            # Cargo also emits diagnostics and build script messages.
+            return ()
+
+
 def library_artifact(cargo_output: str) -> Path:
     """Find the fixture library from Cargo messages, independent of target layout."""
     libraries = []
     for line in cargo_output.splitlines():
         if not line.startswith("{"):
             continue
-        match json.loads(line):
-            case {"reason": "build-finished"}:
-                break
-            case {"reason": "compiler-artifact", "target": {"name": str(name)}} if name != "warmup_fixture":
-                continue
-            case {"reason": "compiler-artifact", "target": {"name": "warmup_fixture"}, "filenames": list(names)} if all(
-                isinstance(path, str) for path in names
-            ):
-                libraries.extend(Path(path) for path in names if path.endswith(".rlib"))
-            case {"reason": "compiler-artifact"}:
-                msg = "Malformed Cargo compiler-artifact target or filenames"
-                raise ValueError(msg)
+        artifacts = _fixture_libraries(json.loads(line))
+        if artifacts is None:
+            break
+        libraries.extend(artifacts)
     if len(libraries) != 1:
         raise ValueError("Expected one warmup_fixture rlib artifact from Cargo")  # noqa: EM101
     return libraries[0]

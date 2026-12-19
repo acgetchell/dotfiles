@@ -354,6 +354,29 @@ def test_typed_report_identity_uses_the_repository_root(tmp_path: Path, kind: st
     assert not output.exists()
 
 
+def test_preflight_rejects_shared_build_outputs_before_launch(tmp_path: Path) -> None:
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    request = _preflight_request(repository)
+    output = tmp_path / "proof" / "target"
+    artifact = ValidationArtifact(str(output), "build", "outside-repository", "isolated-output-directory")
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(allowed_artifacts=[asdict(artifact)], isolation_root=str(output.parent))
+    member = output / "incremental" / "unit.o"
+    member.parent.mkdir(parents=True)
+    member.write_bytes(b"original")
+    assert runtime.preflight_validation(request)["status"] == "ready"
+    alias = tmp_path / "shared.o"
+    alias.hardlink_to(member)
+    result = runtime.preflight_validation(request)
+    assert result["status"] == "blocked"
+    [reason] = result["units"][0]["execution_blockers"]
+    assert "hard link" in reason
+    assert str(member) in reason
+    assert alias.samefile(member)
+    assert member.read_bytes() == b"original"
+
+
 def test_preflight_checks_permitted_output_status_without_creating_it(tmp_path: Path) -> None:
     request = _preflight_request(tmp_path)
     isolation_root = tmp_path.parent / f"{tmp_path.name}-isolated"

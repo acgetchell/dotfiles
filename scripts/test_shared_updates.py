@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from research_repo_tools.process import run_command
 
+from test_support_tools import tool_bytes
+
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
@@ -159,8 +161,10 @@ def test_cargo_update_repairs_its_updater_before_upgrading_tools(tmp_path: Path,
     site_pkgconfig = tmp_path / "site-pkgconfig"
     log = tmp_path / "cargo-calls.jsonl"
     updater = binaries / "cargo-install-update"
+    broken = tool_bytes("sys.exit(134)")
+    repaired = tool_bytes('print("cargo-install-update repaired")')
     if state != "missing":
-        updater.write_text("#!/bin/sh\nexit 134\n")
+        updater.write_bytes(broken)
         updater.chmod(0o700)
     body = f"""#!{sys.executable}
 import json, os, sys
@@ -175,7 +179,7 @@ elif name == "cargo":
         if {state!r} == "repair-fails":
             sys.exit(23)
         updater = Path({str(updater)!r})
-        updater.write_text("#!/bin/sh\\necho cargo-install-update repaired\\n")
+        updater.write_bytes({repaired!r})
         updater.chmod(0o700)
 """
     for name in ("brew", "uv", "cargo"):
@@ -205,9 +209,9 @@ elif name == "cargo":
     if state == "repair-fails":
         assert result.returncode != 0
         assert len(calls) == 1
-        assert updater.read_text() == "#!/bin/sh\nexit 134\n"
+        assert updater.read_bytes() == broken
     else:
         assert result.returncode == 0, result.stderr
         assert calls == [calls[0], ["install-update", "-a", "--locked"]]
         assert events[1]["pkg_config_path"] == f"{site_pkgconfig}{os.pathsep}{tmp_path / 'lib/pkgconfig'}"
-        assert "repaired" in updater.read_text()
+        assert updater.read_bytes() == repaired

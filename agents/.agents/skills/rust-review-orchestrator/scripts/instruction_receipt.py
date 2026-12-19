@@ -275,7 +275,7 @@ def restore_pass(
     match raw:
         case {
             "receipt": {"skill_id": owner, "signature": str(saved_signature), "invalidated": bool() as invalidated, "files": list(rows)} as saved_receipt,
-            "state": str(state),
+            "state": str(),
         } if owner == skill_id and len(saved_receipt) == 4 and rows:
             pass
         case _:
@@ -285,14 +285,18 @@ def restore_pass(
     current_sizes = {(item.path, item.sha256): item.size for item in files}
     if saved_signature != receipt.signature or any(current_sizes.get((item.path, item.sha256), item.size) != item.size for item in receipt.files):
         raise ValueError("Invalid instruction ledger file inventory")  # noqa: EM101
-    if state == "complete" and set(raw) == {"state", "receipt"}:
-        return CompletePass(receipt)
     match raw:
+        case {"state": "complete", "receipt": _} if len(raw) == 2:
+            return CompletePass(receipt)
         case {"state": "offered", "offset": int(offset), "offered_end": int(end), "token": str(token)} if len(raw) == 5:
             offered = AwaitingAcknowledgement(receipt, offset, end, token)
-            if saved_signature != signature or (utf8_boundary(contents[offered.file.path], offset) and utf8_boundary(contents[offered.file.path], end)):
-                return offered
-    raise ValueError("Invalid instruction ledger chunk progress")  # noqa: EM101
+            if saved_signature == signature:
+                content = contents[offered.file.path]
+                if not utf8_boundary(content, offered.offset) or not utf8_boundary(content, offered.offered_end):
+                    raise ValueError("Invalid instruction ledger chunk progress")  # noqa: EM101
+            return offered
+        case _:
+            raise ValueError("Invalid instruction ledger chunk progress")  # noqa: EM101
 
 
 def acknowledge(state: AwaitingAcknowledgement, token: str, signature: str, loaded: dict[str, str]) -> ReadyToOffer | CompletePass:

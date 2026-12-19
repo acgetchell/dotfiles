@@ -75,6 +75,15 @@ substituting a generic review or claiming that portability was checked.
 
 ## Development Validation
 
+- Shell scripts are not acceptable tests. Keep test logic and assertions in
+  the project's test framework. Use pytest exclusively for Python. A command
+  or recipe may launch pytest. Even when testing Linux or macOS setup scripts,
+  keep the assertions in pytest.
+- For Python defects, reuse the original failing input and focused pytest
+  case across passes. Add a case only for a distinct gap in coverage. Once
+  reproduced, fix the implementation and rerun that case unchanged. If it
+  still fails, stop expanding tests and trace the first incorrect decision
+  before trying another fix. Report any unresolved failure explicitly.
 - Use focused regression tests during active development.
 - Use `just check` for broader development validation once a batch
   of changes is ready for review.

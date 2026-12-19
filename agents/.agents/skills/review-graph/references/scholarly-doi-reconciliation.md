@@ -167,7 +167,7 @@ the recorded online year as `resolver_value`, and
 verified print year. An online date alone cannot support the print year.
 See the [automatic date checks](../../scientific-citation-audit/references/doi-validation.md#comparing-citations).
 
-Only `field: year` accepts `kind: publisher-metadata`. For a book or
+For a year alone, use `field: year` and `kind: publisher-metadata`. For a book or
 proceedings with one complete publisher record, use this kind with
 `authority: publisher` in `primary_record`. For title corrections, retain a
 complete excerpt instead.
@@ -253,6 +253,28 @@ software pointers may become `OK` through captured canonical CFF metadata.
 The follow-up may retain exit 1 for the same scholarly date disagreements.
 Attach a scholarly resolution to that failed validator as well, without a
 software verification when its software rows are already `OK`.
+
+## Structured Publication Records
+
+Use one retained publisher record with `authority: publisher`, a `kind` below
+and a `venue` instead of an excerpt. Supply the complete printed title, ordered
+authors, DOI and print year. Keep the digest of the exact retained bytes.
+The same verification runs during routine delivery and final proof.
+
+| Kind | Evidence and disposition |
+| --- | --- |
+| `publisher-metadata` | Use the printed imprint as venue. Retain the book's citation head and its visible publisher, format dates, ISBNs and DOI. Use the year disposition for a later online date or the venue disposition for an imprint alone. |
+| `publisher-book` | Retain one bibliographic information list or UTF-8 text of the adjacent title and copyright pages separated by a form feed. Use the imprint as venue. For an omitted edition use `field: edition`, a null resolver value and `retain-local-edition`. For an omitted subtitle use the title disposition with the exact registered main title. |
+| `publisher-chapter` | Use the proceedings name as venue. Retain the publisher's citation head and its complete “Cite this paper” entry, including editors, series and volume. For a date split, retain the visible `First Online:` or `Published:` passage with the registered online year and use the year disposition. Otherwise use the venue disposition with the registered series. |
+| `article-page` | Retain the original first page as UTF-8 text with its complete title, ordered byline and journal footer. The year, volume, issue and pages must match the registration. |
+| `article-xml` | Retain one publisher XML article core with the exact DOI, title, journal and date when the byline is absent. |
+
+Both partial article forms require the title disposition, the exact journal
+as venue and a separate `primary_record.registration` containing an absolute
+`path`, SHA-256 `digest` and HTTPS `url` for the Crossref work response at `https://api.crossref.org/works/{doi}`.
+The complete registration must match the byline and journal coordinates.
+Only the existing single-word typo and missing final word cases qualify.
+Inspect the originals before attesting to any extracted pages.
 
 ## Explicit Certification
 

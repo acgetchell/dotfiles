@@ -10,8 +10,8 @@ from review_graph_discovery import changed_discovery
 from review_graph_handoffs import literal_command_words
 from review_graph_instruction_delta import effective_units
 from review_graph_integrity import GIT_OBJECT_ID_RE, MAX_NATIVE_IDENTIFIER_LENGTH
-from review_graph_read_provenance import verify_runtime_inputs
-from review_graph_reads import bound_read_operands, source_read_operands
+from review_graph_read_provenance import JsonRead, bound_jq_inputs, verify_runtime_inputs
+from review_graph_reads import bound_read_operands, ledger_commands, source_read_operands
 from review_graph_selection import CaptureSelection, branch_sides_command
 
 if TYPE_CHECKING:
@@ -97,6 +97,16 @@ def validate_git_dependencies(payload: dict[str, Any]) -> None:
             raise ValueError(msg)
 
 
+def _unknown_command(command: str, runtime_inputs: dict[str, str]) -> str | None:
+    if any(bound_jq_inputs(line, runtime_inputs) for line in ledger_commands(command)):
+        return "Unsupported jq query on a bound input."
+    if source_read_operands(command) is not None:
+        return None
+    if JsonRead.parse(command):
+        return "The jq input path is not bound to this node."
+    return "The command has no verified source-only dependency classification."
+
+
 def git_dependency_blockers(record: dict[str, Any]) -> list[dict[str, str]]:
     """Explain every metadata-sensitive judgment or unclassified executed command."""
     blockers: list[dict[str, str]] = []
@@ -106,10 +116,12 @@ def git_dependency_blockers(record: dict[str, Any]) -> list[dict[str, str]]:
         for dependency in record.get("git_dependencies", [])
         if dependency["kind"] != "source-discovery"
     )
+    runtime_inputs = dict(record.get("runtime_inputs", ()))
+    declared.update(record.get("protocol_commands", ()))
     blockers.extend(
-        {"reason_code": "unclassified-command", "command": command, "reason": "The command has no verified source-only dependency classification."}
+        {"reason_code": "unclassified-command", "command": command, "reason": reason}
         for command in record.get("commands_executed", [])
-        if command not in declared and command not in record.get("protocol_commands", []) and source_read_operands(command) is None
+        if command not in declared and (reason := _unknown_command(command, runtime_inputs)) is not None
     )
     return blockers
 

@@ -3,9 +3,14 @@
 import json
 import re
 import shlex
+from enum import Enum, auto
 from pathlib import Path
+from typing import TYPE_CHECKING, assert_never
 
 from review_graph_handoffs import literal_command_words
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 PACKET_COMPLETENESS_QUERY = ".excerpts[] | {path, complete}"
 PACKET_EXCERPTS_QUERY = ".excerpts[]"
@@ -32,6 +37,8 @@ _RG_FLAGS = frozenset(
         "--word-regexp",
         "-x",
         "--line-regexp",
+        "-o",
+        "--only-matching",
         "-l",
         "--files-with-matches",
         "-c",
@@ -142,37 +149,50 @@ def _rg_count(value: str) -> bool:
     return value.isascii() and value.isdecimal() and (len(digits), digits) <= (len(limit), limit)
 
 
+class _RgOption(Enum):
+    MODIFIER = auto()
+    PATTERN = auto()
+    UNSUPPORTED = auto()
+
+
+def _rg_option(word: str, remaining: Iterator[str]) -> _RgOption:
+    """Consume one supported option and only the value it owns."""
+    if word in _RG_FLAGS or _flag_cluster(word, _RG_FLAGS):
+        return _RgOption.MODIFIER
+    if word in {"-e", "--regexp"}:
+        return _RgOption.PATTERN if next(remaining, None) is not None else _RgOption.UNSUPPORTED
+    if word in _RG_COUNTS:
+        return _RgOption.MODIFIER if _rg_count(next(remaining, "")) else _RgOption.UNSUPPORTED
+    if word == "--color":
+        return _RgOption.MODIFIER if next(remaining, None) in {"never", "always", "auto", "ansi"} else _RgOption.UNSUPPORTED
+    count = re.fullmatch(r"(?:-[ABCmM]|--(?:after-context|before-context|context|max-count|max-columns)=)([0-9]+)", word)
+    if (count and _rg_count(count[1])) or re.fullmatch(r"--color=(?:never|always|auto|ansi)", word):
+        return _RgOption.MODIFIER
+    return _RgOption.UNSUPPORTED
+
+
 def _rg_arguments(args: list[str]) -> list[str] | None:
-    """Return explicit search paths after a supported ripgrep pattern and options, or None for an unrecognized invocation."""
-    pattern = False
-    index = 0
-    while index < len(args):
-        word = args[index]
+    """Separate options before deciding whether the first positional is a pattern or a path."""
+    remaining = iter(args)
+    positional: list[str] = []
+    explicit_pattern = False
+    for word in remaining:
         if word == "--":
-            index += 1
+            positional.extend(remaining)
             break
         if not word.startswith("-"):
-            break
-        if word in _RG_FLAGS or _flag_cluster(word, _RG_FLAGS):
-            index += 1
+            positional.append(word)
             continue
-        if word in _RG_COUNTS or word in {"-e", "--regexp", "--color"}:
-            if index + 1 >= len(args):
+        match _rg_option(word, remaining):
+            case _RgOption.MODIFIER:
+                continue
+            case _RgOption.PATTERN:
+                explicit_pattern = True
+            case _RgOption.UNSUPPORTED:
                 return None
-            value = args[index + 1]
-            if (word in _RG_COUNTS and not _rg_count(value)) or (word == "--color" and value not in {"never", "always", "auto", "ansi"}):
-                return None
-            pattern |= word in {"-e", "--regexp"}
-            index += 2
-            continue
-        count = re.fullmatch(r"(?:-[ABCmM]|--(?:after-context|before-context|context|max-count|max-columns)=)([0-9]+)", word)
-        if (count and _rg_count(count[1])) or re.fullmatch(r"--color=(?:never|always|auto|ansi)", word):
-            index += 1
-            continue
-        return None
-    if not pattern:
-        index += 1
-    return args[index:] if index < len(args) else None
+            case unexpected:
+                assert_never(unexpected)
+    return positional if explicit_pattern else positional[1:]
 
 
 def source_read_operands(command: str) -> tuple[str, ...] | None:
@@ -238,7 +258,7 @@ def _single_source_read_operands(command: str) -> tuple[str, ...] | None:  # noq
         return None
     if operands is None:
         return None
-    if operands and operands[0] == "--":
+    if name != "rg" and operands and operands[0] == "--":
         operands = operands[1:]
     if not operands or any(not path or path.startswith("-") or any(char in path for char in "*?[") for path in operands):
         return None
