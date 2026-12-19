@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
 
 import pytest
 
@@ -150,8 +150,11 @@ def test_invalid_measurements_cannot_publish_a_report(tmp_path: Path, monkeypatc
     assert not (output / "report.json").exists()
 
 
-@pytest.mark.parametrize("fault", ["null-record", "partial", "wrong-seed", "duplicate-id", "missing-evidence", "absent-count", "wrong-count", "numeric-count"])
-def test_worker_report_rejects_invalid_seed_evidence(fault: str) -> None:
+_SeedFault = Literal["null-record", "partial", "wrong-seed", "duplicate-id", "missing-evidence", "absent-count", "wrong-count", "numeric-count"]
+
+
+@pytest.mark.parametrize("fault", get_args(_SeedFault))
+def test_worker_report_rejects_invalid_seed_evidence(fault: _SeedFault) -> None:
     evidence = _worker_evidence()
     findings = evidence["findings"]
     match fault:

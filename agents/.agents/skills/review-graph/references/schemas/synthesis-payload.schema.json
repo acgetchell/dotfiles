@@ -525,7 +525,7 @@
                         "oneOf": [
                           {
                             "properties": {
-                              "field": {"enum": ["issuer-year", "venue"]},
+                              "field": {"enum": ["issuer-year", "venue", "edition"]},
                               "resolver_value": {"type": "null"}
                             }
                           },
@@ -546,14 +546,17 @@
                             "minimum": 1
                           },
                           "field": {
-                            "enum": ["year", "family-name", "issuer-year", "title", "venue"]
+                            "enum": ["year", "family-name", "issuer-year", "title", "venue", "edition"]
                           },
                           "resolver_value": {
                             "type": ["string", "null"],
                             "minLength": 1
                           },
                           "disposition": {
-                            "enum": ["retain-local-publication-year", "retain-local-family-name", "retain-local-issuer-year", "retain-local-title", "retain-local-venue"]
+                            "enum": [
+                              "retain-local-publication-year", "retain-local-family-name", "retain-local-issuer-year",
+                              "retain-local-title", "retain-local-venue", "retain-local-edition"
+                            ]
                           },
                           "reviewer": {
                             "type": "string",
@@ -578,8 +581,23 @@
                               "publication_year"
                             ],
                             "oneOf": [{"required": ["excerpt"]}, {"required": ["kind"]}],
+                            "if": {
+                              "required": ["kind"],
+                              "properties": {"kind": {"enum": ["publisher-book", "publisher-chapter", "article-page", "article-xml"]}}
+                            },
+                            "then": {"required": ["venue"]},
                             "properties": {
-                              "kind": {"const": "publisher-metadata"},
+                              "kind": {"enum": ["publisher-metadata", "publisher-book", "publisher-chapter", "article-page", "article-xml"]},
+                              "registration": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["path", "digest", "url"],
+                                "properties": {
+                                  "path": {"type": "string", "minLength": 1},
+                                  "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                                  "url": {"$ref": "#/$defs/primarySourceUrl"}
+                                }
+                              },
                               "venue": {"type": "string", "minLength": 1},
                               "path": {
                                 "type": "string",

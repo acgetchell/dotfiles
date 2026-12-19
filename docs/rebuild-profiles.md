@@ -172,7 +172,9 @@ spaces. It seeds the old helper directory with
 [research-repo-tools 0.2.9](https://pypi.org/project/research-repo-tools/0.2.9/),
 runs profile update twice, then starts a separate container with networking
 disabled. The container uses a disposable checkout and home directory. Git
-fixture metadata inside the image lets it check source preservation.
+fixture metadata inside the image lets it check source preservation. The
+Dockerfile selects the connected and offline pytest cases in
+`scripts/docker_rebuild_fixture.py` separately. Both require the disposable home.
 
 The disconnected phase checks shells, skills, both helper origins, repeated startup,
 deleted editable metadata, changed locked source, stale locks, missing build

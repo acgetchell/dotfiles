@@ -18,6 +18,7 @@ Load this reference only when `python-production-review` is invoked directly for
 
 ## State And Failure Behavior
 
+- Route material exception translation, typed outcomes, failure reporting and recovery to `python-error-handling`.
 - Trace construction, mutation, retries, cache updates, and multi-step operations.
 - Verify failures do not publish partial state or destroy a prior valid result.
 - Check idempotence where operations may be retried.

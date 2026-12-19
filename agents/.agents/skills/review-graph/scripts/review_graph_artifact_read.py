@@ -17,7 +17,7 @@ import zlib
 from contextlib import redirect_stdout, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeIs, cast, get_args
 
 from research_repo_tools import notebook_inspect, notebooks
 from research_repo_tools.archives import ArchiveLimits
@@ -36,11 +36,12 @@ if TYPE_CHECKING:
     from bz2 import BZ2Decompressor
     from collections.abc import Callable, Iterator, Mapping
     from lzma import LZMADecompressor
-    from typing import IO, ClassVar, Literal
+    from typing import IO, ClassVar
 
     from review_graph_reuse import ReviewSourceSnapshot, StagedIndexSnapshot
 
-OPERATIONS = ("archive-list", "removed-blob", "cargo-manifest", "inventory", "notebook-inspect")
+ArtifactOperation = Literal["archive-list", "removed-blob", "cargo-manifest", "inventory", "notebook-inspect"]
+OPERATIONS = get_args(ArtifactOperation)
 INVENTORY_BYTES = 32 * 1024 * 1024
 ARCHIVE_LIMITS = ArchiveLimits()
 REMOVED_DISPLAY_BYTES = 64 * 1024
@@ -224,11 +225,16 @@ def _archive_members(archive: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
             raise tarfile.ReadError(msg)
 
 
+def _is_operation(value: str) -> TypeIs[ArtifactOperation]:
+    """Narrow saved and command-line operation names to the same set."""
+    return value in OPERATIONS
+
+
 @dataclass(frozen=True)
 class ArtifactRead:
     """Compiler-derived identity of one inspection and its captured source dependency."""
 
-    operation: str
+    operation: ArtifactOperation
     path: str
     identity: str
     comparison: str | None = None
@@ -236,24 +242,31 @@ class ArtifactRead:
     @classmethod
     def parse(cls, value: object) -> ArtifactRead:
         """Decode a saved proof and verify that its fields match its operation."""
+        msg = "invalid artifact read proof"
         match value:
             case {"operation": str() as operation, "path": str() as path, "identity": str() as identity} if (
                 set(value) <= {"operation", "path", "identity", "comparison"}
-                and operation in OPERATIONS
+                and _is_operation(operation)
                 and all(part not in {"", ".", ".."} for part in path.split("/"))
                 and "\x00" not in path
             ):
                 entry = GitPathIdentity.parse(identity)
                 comparison = value.get("comparison")
-                if entry.mode in {"100644", "100755"} and (
-                    (operation == "removed-blob" and isinstance(comparison, str) and re.fullmatch(rf"[0-9a-f]{{{len(entry.object_id)}}}", comparison))
-                    or (operation in {"archive-list", "inventory"} and comparison is None)
-                    or (operation == "notebook-inspect" and path.endswith(".ipynb") and isinstance(comparison, str) and SHA256_DIGEST_RE.fullmatch(comparison))
-                    or (operation == "cargo-manifest" and path == "Cargo.lock" and comparison is None)
-                ):
-                    return cls(operation, path, identity, comparison)
-        msg = "invalid artifact read proof"
-        raise ValueError(msg)
+            case _:
+                raise ValueError(msg)
+        if entry.mode not in {"100644", "100755"}:
+            raise ValueError(msg)
+        match operation, comparison:
+            case "removed-blob", str(blob) if re.fullmatch(rf"[0-9a-f]{{{len(entry.object_id)}}}", blob):
+                return cls(operation, path, identity, blob)
+            case "notebook-inspect", str(digest) if path.endswith(".ipynb") and SHA256_DIGEST_RE.fullmatch(digest):
+                return cls(operation, path, identity, digest)
+            case (("archive-list" | "inventory"), None):
+                return cls(operation, path, identity)
+            case "cargo-manifest", None if path == "Cargo.lock":
+                return cls(operation, path, identity)
+            case _:
+                raise ValueError(msg)
 
     def verify_source(self, snapshot: ReviewSourceSnapshot) -> None:
         """Check the captured path and comparison again before transferring evidence."""
@@ -336,7 +349,9 @@ def _check_archive_size(size: int) -> None:
         raise ValueError(msg)
 
 
-def _regular_artifact(snapshot: ReviewSourceSnapshot, operation: str, path: str, *, live_index: bool = True) -> tuple[ArtifactRead, GitPathIdentity]:
+def _regular_artifact(
+    snapshot: ReviewSourceSnapshot, operation: ArtifactOperation, path: str, *, live_index: bool = True
+) -> tuple[ArtifactRead, GitPathIdentity]:
     """Require a captured regular Git blob before choosing how to read it."""
     proof = ArtifactRead(operation, path, _source_identity(snapshot, operation, path, live_index=live_index))
     entry = GitPathIdentity.parse(proof.identity)
@@ -346,7 +361,7 @@ def _regular_artifact(snapshot: ReviewSourceSnapshot, operation: str, path: str,
     return proof, entry
 
 
-def _captured_bytes(snapshot: ReviewSourceSnapshot, operation: str, path: str, *, live_index: bool = True) -> tuple[ArtifactRead, bytes]:
+def _captured_bytes(snapshot: ReviewSourceSnapshot, operation: ArtifactOperation, path: str, *, live_index: bool = True) -> tuple[ArtifactRead, bytes]:
     """Check the same bytes used by the reader against the captured Git object."""
     proof, entry = _regular_artifact(snapshot, operation, path, live_index=live_index)
     root = Path(snapshot.repository_root)
@@ -561,24 +576,26 @@ def inspect_artifact(
         msg = "artifact reader capture differs from dispatch"
         raise ValueError(msg)
     bindings = {capture: digest_bytes(data)}
-    if operation == "removed-blob":
-        proof, display = _removed(snapshot, path, replay=replay)
-        return proof, bindings, display
-    if operation in {"inventory", "notebook-inspect"}:
-        proof, data = _captured_bytes(snapshot, operation, path, live_index=not replay)
-        if operation == "inventory":
-            return proof, bindings, _inventory(path, data)
-        return ArtifactRead(operation, path, proof.identity, _notebook_tool()), bindings, _notebook_inventory(path, data)
-    if operation == "cargo-manifest":
-        proof, lock = _captured_bytes(snapshot, operation, "Cargo.lock")
-        content, external = _cargo_manifest(lock, Path(path))
-        bindings.update(external)
-        return proof, bindings, content.decode("utf-8")
-    if operation == "archive-list":
-        proof, listing = _archive_listing(snapshot, path, live_index=not replay)
-        return proof, bindings, listing
-    msg = "unsupported artifact operation"
-    raise ValueError(msg)
+    if not _is_operation(operation):
+        msg = "unsupported artifact operation"
+        raise ValueError(msg)
+    match operation:
+        case "removed-blob":
+            proof, display = _removed(snapshot, path, replay=replay)
+            return proof, bindings, display
+        case "inventory" | "notebook-inspect":
+            proof, data = _captured_bytes(snapshot, operation, path, live_index=not replay)
+            if operation == "inventory":
+                return proof, bindings, _inventory(path, data)
+            return ArtifactRead(operation, path, proof.identity, _notebook_tool()), bindings, _notebook_inventory(path, data)
+        case "cargo-manifest":
+            proof, lock = _captured_bytes(snapshot, operation, "Cargo.lock")
+            content, external = _cargo_manifest(lock, Path(path))
+            bindings.update(external)
+            return proof, bindings, content.decode("utf-8")
+        case "archive-list":
+            proof, listing = _archive_listing(snapshot, path, live_index=not replay)
+            return proof, bindings, listing
 
 
 def artifact_command(dispatch: dict[str, Any]) -> list[str]:

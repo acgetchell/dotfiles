@@ -202,24 +202,26 @@ def _operation_request(tmp_path: Path, operation: str, result: dict[str, Any]) -
 @pytest.mark.parametrize(
     "operation", ["reconcile-validation-requirements", "fallback-to-coordinator", "recover-validation-launch", "recover-validation-execution"]
 )
-@pytest.mark.parametrize("defect", ["stale-capture", "tampered-chain", "disconnected-chain"])
-def test_metadata_continuations_reject_stale_captures_and_unverified_chains(tmp_path: Path, operation: str, defect: str) -> None:
+def test_metadata_continuations_reject_stale_captures_and_unverified_chains(tmp_path: Path, operation: str, subtests: pytest.Subtests) -> None:
     _git, _repository, repair, _audit, _history = _staged_repair(tmp_path)
     result = runtime.advance_after_mutation(repair)
-    request = _operation_request(tmp_path, operation, result)
-    args = _continuation_args(result)
-    if defect == "stale-capture":
-        args.current_capture = tmp_path / "stale-capture.json"
-        args.current_capture.write_text(json.dumps(repair["new_capture"]))
-    elif defect == "tampered-chain":
-        request["external_metadata_transitions"][0]["after"]["index_fingerprint"] = "0" * 64
-    else:
-        request["external_metadata_transitions"] *= 2
-    original = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    with pytest.raises(ValueError, match=r"capture differs|unchanged source state|repository fingerprint|do not form a chain"):
-        getattr(runtime, operation.replace("-", "_"))(request, args)
-    assert not Path(request["artifact_store"]).exists()
-    assert all(path.read_bytes() == content for path, content in original.items())
+    base = _operation_request(tmp_path, operation, result)
+    for defect in ("stale-capture", "tampered-chain", "disconnected-chain"):
+        with subtests.test(defect=defect):
+            request = deepcopy(base)
+            args = _continuation_args(result)
+            if defect == "stale-capture":
+                args.current_capture = tmp_path / "stale-capture.json"
+                args.current_capture.write_text(json.dumps(repair["new_capture"]))
+            elif defect == "tampered-chain":
+                request["external_metadata_transitions"][0]["after"]["index_fingerprint"] = "0" * 64
+            else:
+                request["external_metadata_transitions"] *= 2
+            original = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+            with pytest.raises(ValueError, match=r"capture differs|unchanged source state|repository fingerprint|do not form a chain"):
+                getattr(runtime, operation.replace("-", "_"))(request, args)
+            assert not Path(request["artifact_store"]).exists()
+            assert all(path.read_bytes() == content for path, content in original.items())
 
 
 @pytest.mark.parametrize(

@@ -178,6 +178,44 @@ def edition_number(value: str) -> str:
     return re.sub(r"(?<=\d)(st|nd|rd|th)$", "", value)
 
 
+@dataclass(frozen=True, slots=True)
+class BookImprint:
+    """A complete printed imprint, with any series, city and ISBN kept separate."""
+
+    publisher: str
+    year: str
+    city: str | None
+    series: str | None
+    isbn: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Chapter:
+    """A named volume in a numbered series, following a closed chapter title."""
+
+    proceedings: str
+    conference: str | None
+    series: str
+    volume: str
+    publisher: str
+    year: str
+    pages: tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class JournalIssue:
+    """Print coordinates which can link an older article to a later registration."""
+
+    journal: str
+    volume: str
+    issue: str
+    year: str
+    pages: tuple[str, str]
+
+
+type Publication = BookImprint | Chapter | JournalIssue
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ParsedCitation:
     """Printed fields from one source. Parsing establishes boundaries, never agreement with another record."""
@@ -218,7 +256,10 @@ class ParsedCitation:
         if self.quoted:
             details = re.sub(rf"\s+Also:\s+Technical Report,\s+{_MONTH}\s+[12]\d{{3}}\.?\s*$", "", details, flags=re.IGNORECASE)
         if DISPLAYED_DOI.search(details):
-            report = r"(?:\(?Technical Report\b(?:\s+(?:No\.?\s+)?[\w-]*\d[\w-]*)?\)?|https?://\S+)"
+            url = r"(?:https?://[^\s<>]+|<https?://[^\s<>]+>)"
+            number = r"(?:No\.?\s+)?[A-Z0-9-]{0,24}\d[A-Z0-9-]{0,12}"
+            named = rf"(?-i:[A-Z][A-Z0-9-]{{1,15}})\s+(?:Research|Technical) Report\s+{number}"
+            report = rf"(?:\(?Technical Report\b(?:\s+{number})?\)?|{url}|{named}(?:,\s*|\s+){url})"
             details = re.sub(rf"\s+Full version(?:\s*:?\s*{report})?\.?\s*$", "", details, flags=re.IGNORECASE)
         return details
 
@@ -233,8 +274,39 @@ class ParsedCitation:
     @property
     def publication_details(self) -> str:
         """Separate editions and electronic locators from date and title comparisons."""
-        details = re.sub(r"\(\s*\)", "", _EDITION.sub(" ", self.work_details))
-        return re.sub(r"(?<=:)\s*e(?=\d+\b)", " ", details, flags=re.IGNORECASE)
+        return _publication_text(self.work_details)
+
+    def publication(self, doi: Doi) -> Publication | None:
+        """Consume a complete quoted citation suffix, including the exact DOI and optional ISBN."""
+        if not self.quoted:
+            return None
+        suffix = re.fullmatch(r"(.+?)\.?\s+DOI:\s*(\S+?)(?:\s+ISBN:\s*([\dX-]+))?\.?", self.work_details.strip(), re.IGNORECASE)
+        # Resolver URLs may point to ordinary pages. Only a complete printed DOI can confirm the imprint.
+        if not suffix or not any(token[0] == suffix[2] and label.identity == doi.identity for token, label in displayed_dois(suffix[2])):
+            return None
+        details = _publication_text(suffix[1].removeprefix(". ")).strip()
+        if not suffix[3] and (chapter := _chapter(details)):
+            return chapter
+        article = re.fullmatch(r"(.+?) (\d+), no\. (\d+) \((\d{4})\): (\d+)[\u2013-](\d+)", details)
+        if not suffix[3] and article:
+            return JournalIssue(article[1], article[2], article[3], article[4], (article[5], article[6]))
+        book = re.fullmatch(r"(?:(.+)\. )?(?:([^\d.:,]+): )?([^\d.:,]+), ([12]\d{3})", details)
+        if book:
+            return BookImprint(book[3], book[4], book[2], book[1], suffix[3].replace("-", "").upper() if suffix[3] else None)
+        return None
+
+
+def _publication_text(text: str) -> str:
+    """Normalize publication prose only after separating any identifiers needed for comparison."""
+    details = re.sub(r"\(\s*\)", "", _EDITION.sub(" ", text))
+    return re.sub(r"(?<=:)\s*e(?=\d+\b)", " ", details, flags=re.IGNORECASE)
+
+
+def _chapter(details: str) -> Chapter | None:
+    chapter = re.fullmatch(r"In:? ([^,]+?)(?: \(([^()]+)\))?, ([^,]+), vol\.? (\d+), ([^,\d]+), ([12]\d{3}), pp\. (\d+)[\u2013-](\d+)", details, re.IGNORECASE)
+    if not chapter:
+        return None
+    return Chapter(chapter[1], chapter[2], chapter[3], chapter[4], chapter[5], chapter[6], (chapter[7], chapter[8]))
 
 
 def _citation(byline: str, title: str, details: str, *, quoted: bool, primary: bool) -> ParsedCitation | None:
@@ -746,6 +818,7 @@ class PublicationIdentity:
                 self.container is None
                 or after_citation_venue(details, self.container) != details
                 or re.match(r"[\s.,]*(?:In:|Proceedings\b|Journal:|Publisher:|Imprint:)", details, re.IGNORECASE) is not None
+                or _chapter(re.split(r"\s+DOI:", details, maxsplit=1, flags=re.IGNORECASE)[0].strip(" .")) is not None
             )
             if not venue and not edition_conflict:
                 problem = TITLE_CONTINUATION
@@ -2217,6 +2290,31 @@ class _PrimaryParser(_PrimaryListings):
         parts = list(map(int, re.split("[/-]", value)))
         date(parts[0], parts[1] if len(parts) > 1 else 1, parts[2] if len(parts) > 2 else 1)
         return value[:4]
+
+
+class PublisherListing(_PrimaryParser):
+    """Read a structured single-work page whose navigation can also contain other publications."""
+
+    fields = _PrimaryParser.fields | {
+        "citation_inbook_title",
+        "citation_publisher",
+        "citation_isbn",
+        "citation_edition",
+        "citation_firstpage",
+        "citation_lastpage",
+        "citation_conference_abbrev",
+    }
+
+    @classmethod
+    def parse(cls, content: str) -> PublisherListing:
+        """Keep citation metadata from the head separate from visible bibliographic entries."""
+        parser = cls()
+        parser.feed(content)
+        parser.close()
+        if parser.in_head or (parser.values and not parser.closed_head):
+            msg = "incomplete publisher metadata"
+            raise ValueError(msg)
+        return parser
 
 
 @dataclass(frozen=True, slots=True)

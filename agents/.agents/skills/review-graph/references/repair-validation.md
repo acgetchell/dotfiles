@@ -47,6 +47,14 @@ to proven failures before checks started.
 
 ## Diagnostics Inside An Open Repair Batch
 
+For Python defects, apply the
+[regression repair guard](../../python-review-orchestrator/references/check-routing.md#regression-repair-guard)
+across workers and batches. Carry the original input, expected result and
+pytest selection in the coordinator's diagnostic records. Reject shell scripts
+and inline shell assertions as tests. If the same case still fails, revisit
+the implementation before adding any coverage. Leave unresolved defects open
+through synthesis. Existing authorization and repair limits still apply.
+
 After `review-control begin-repair` authorizes a batch, the coordinator may run
 focused canonical diagnostics outside the graph against evolving source. The
 coordinator owns each execution; do not dispatch an additional graph validator

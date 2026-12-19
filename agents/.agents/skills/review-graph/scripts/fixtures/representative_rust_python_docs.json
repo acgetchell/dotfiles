@@ -308,6 +308,16 @@
       ]
     },
     {
+      "catalog_id": "python.errors",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The bindings parse dimensions without translating failures or changing how callers recover."
+      ],
+      "reason": "The existing parser review covers the dimension constraints.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
       "catalog_id": "python.scientific",
       "disposition": "not-applicable",
       "applicability_evidence": [

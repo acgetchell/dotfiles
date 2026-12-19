@@ -160,8 +160,16 @@ def test_unknown_or_compound_operations_remain_in_original_ledger(discovered_aud
     assert diagnostic["blockers"][0]["command"] == command
 
 
-@pytest.mark.parametrize("selector", [("--path", "../outside"), ("--path", "tests//src"), ("--path", "*.py"), ("--glob", r"bad\pattern"), ("--glob", "")])
-@pytest.mark.parametrize("status", ["blocked", "no-findings"])
+@pytest.mark.parametrize(
+    ("selector", "status"),
+    [
+        (("--path", "../outside"), "blocked"),
+        (("--path", "tests//src"), "no-findings"),
+        (("--path", "*.py"), "blocked"),
+        (("--glob", r"bad\pattern"), "no-findings"),
+        (("--glob", ""), "blocked"),
+    ],
+)
 def test_failed_discovery_preserves_compilable_ledger(discovered_audit: DiscoveryAudit, selector: tuple[str, str], status: str) -> None:
     repository, dispatch, payload, successful = discovered_audit
     arguments = [*dispatch["source_discovery"]["command"], *selector]
@@ -190,6 +198,33 @@ def test_mixed_protocol_reads_preserve_hidden_external_dependencies(discovered_a
     diagnostic = reuse_eligibility({**payload, "runtime_inputs": bound.inputs, "protocol_commands": bound.commands}, str(repository))
     assert diagnostic["reason_counts"] == {"unbound-external-read": 1}
     assert diagnostic["blockers"][0]["path"] == str(outside)
+
+
+def test_literal_field_lists_and_publication_are_node_bound(discovered_audit: DiscoveryAudit, tmp_path: Path) -> None:
+    repository, dispatch, payload, _ = discovered_audit
+    path = dispatch["protocol_input_paths"][0]
+    publish = shlex.join(dispatch["worker_payload_persistence"]["publish_command"])
+    payload["commands_executed"] = [publish]
+    direct = bind_runtime_reads(dispatch, payload)
+    assert direct.commands == (publish,)
+    assert set(dispatch["protocol_input_paths"]) <= dict(direct.inputs).keys()
+    queries = [".worker_payload_persistence, .provenance, .instructions", ".worker_prompt,.result_contract , .dispatch.worker_payload_persistence"]
+    valid = [shlex.join(["jq", query, path]) for query in queries]
+    bad = [shlex.join(["jq", ".a, .[$key]", path]), shlex.join(["jq", queries[0], str(tmp_path / "peer")]), publish + " && true"]
+    bad.extend([f"jq .a.b.c.d.e.f.g.h.i {path}", f"jq -r .dispatch {path}", f"{valid[0]}\njq -r .dispatch {path}"])
+    payload["commands_executed"] = [*valid, publish, *bad, "jq -r .dispatch data.json"]
+    bound = bind_runtime_reads(dispatch, payload)
+    assert bound.commands == (*valid, publish)
+    diagnostic = reuse_eligibility({**payload, "protocol_commands": bound.commands, "runtime_inputs": bound.inputs}, str(repository))
+    assert "Unsupported jq query" in diagnostic["blockers"][0]["reason"]
+    assert "not bound" in diagnostic["blockers"][1]["reason"]
+    assert [item["command"] for item in diagnostic["blockers"] if item["reason_code"] == "unclassified-command"] == bad
+    submission = tmp_path / "submission.json"
+    payload["publication_inputs"] = [{"operation": "publish", "path": str(submission)}]
+    quoted = f"{publish} < '{submission}'"
+    payload["commands_executed"] = [quoted, publish, quoted + " && true", publish + " < $FILE"]
+    submission.write_bytes(json.dumps(payload).encode())
+    assert bind_runtime_reads(dispatch, payload).commands == (quoted,)
 
 
 def test_changed_bound_arguments_remain_unclassified(discovered_audit: DiscoveryAudit, tmp_path: Path) -> None:

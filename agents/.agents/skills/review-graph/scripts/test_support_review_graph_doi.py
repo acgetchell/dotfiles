@@ -164,59 +164,70 @@ def _accept_report(record: dict[str, Any], capture: dict[str, Any], index: int =
     return accepted_doi_inputs(single, source_snapshot(capture), plan, record["artifacts"][index]["artifact_digest"])
 
 
+def _validation_record(path: Path, rows: list[dict[str, Any]], capture: dict[str, Any], *, status: str = "failed", cff: bytes | None = None) -> dict[str, Any]:
+    """Write the requested report once and bind its execution to the actual captured source."""
+    name = path.stem
+    source = rows[0]["source"]
+    artifact = _save_report(path, rows)
+    record: dict[str, Any] = {
+        "record_type": "validation",
+        "evidence_id": f"validation:{name}",
+        "node_id": name,
+        "status": status,
+        "requirement_ids": [name],
+        "observed_source_state": list(source_snapshot(capture).source_state),
+        "captured_doi_inputs": {source["path"]: source["digest"]},
+        "artifacts": [artifact],
+        "executions": [
+            {
+                "working_directory": str(path.parent),
+                "result": status,
+                "exit_code": 0 if status == "passed" else 1,
+                "elapsed": "0.1s",
+                "executor": "fixture",
+                "evidence": "DOI metadata report",
+                "artifact_paths": [artifact["path"]],
+            }
+        ],
+    }
+    _bind_plan(record, source, path, cff=cff)
+    return record
+
+
+def _software_row(root: Path, source: dict[str, Any], *, verified: bool) -> dict[str, Any]:
+    """Resolve the software entry with the optional CFF file only when the case calls for it."""
+    (entry,) = extract_entries(README_CONTENT.decode())
+    metadata = {"DOI": "10.5281/zenodo.123", "title": "Project: Scientific software", "author": [{"family": "Getchell"}], "issued": {"date-parts": [[2026]]}}
+    citation = SoftwareCitation.from_bytes(root / "CITATION.cff", CFF_CONTENT) if verified else None
+    result = validate_entry(entry, 1, lambda *_: metadata, citation=citation)
+    row: dict[str, Any] = {**result.to_json_object(), "source": source}
+    if citation is not None:
+        row["canonical_software"]["content_base64"] = base64.b64encode(citation.content).decode("ascii")
+    return row
+
+
 def _fixture(tmp_path: Path, *, store: Path | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Create the original and verification records plus the resolution that links their reports."""
     store = store or tmp_path
     content = README_CONTENT
     source = {"path": str(tmp_path / "README.md"), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode("ascii")}
-    (entry,) = extract_entries(content.decode())
-    metadata = {"DOI": "10.5281/zenodo.123", "title": "Project: Scientific software", "author": [{"family": "Getchell"}], "issued": {"date-parts": [[2026]]}}
-    citation = SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", CFF_CONTENT)
-    records: list[dict[str, Any]] = []
-    for name, status, cff in (("original", "failed", None), ("verified", "passed", citation)):
-        result = validate_entry(entry, 1, lambda *_: metadata, citation=cff)
-        report_row: dict[str, Any] = {**result.to_json_object(), "source": source}
-        if cff:
-            report_row["canonical_software"]["content_base64"] = base64.b64encode(cff.content).decode("ascii")
-        artifact = _save_report(store / f"{name}.json", [report_row])
-        records.append(
-            {
-                "record_type": "validation",
-                "evidence_id": f"validation:{name}",
-                "node_id": name,
-                "status": status,
-                "requirement_ids": [name],
-                "observed_source_state": list(source_snapshot(_source_capture(tmp_path)).source_state),
-                "captured_doi_inputs": {source["path"]: source["digest"]},
-                "artifacts": [artifact],
-                "executions": [
-                    {
-                        "working_directory": str(store),
-                        "result": status,
-                        "exit_code": 1 if name == "original" else 0,
-                        "elapsed": "0.1s",
-                        "executor": "fixture",
-                        "evidence": "DOI metadata report",
-                        "artifact_paths": [artifact["path"]],
-                    }
-                ],
-            }
-        )
-        _bind_plan(records[-1], source, Path(artifact["path"]), cff=CFF_CONTENT if name == "verified" else None)
-    records[1].update(_accept_report(records[1], _source_capture(tmp_path)))
+    capture = _source_capture(tmp_path)
+    original = _validation_record(store / "original.json", [_software_row(tmp_path, source, verified=False)], capture)
+    verified = _validation_record(store / "verified.json", [_software_row(tmp_path, source, verified=True)], capture, status="passed", cff=CFF_CONTENT)
+    verified.update(_accept_report(verified, capture))
     resolution = {
         "reason": "Canonical software identity independently checked on the same source.",
         "checks": [
             {
                 "execution_index": 0,
                 "original_report": str(store / "original.json"),
-                "verification_evidence_id": records[1]["evidence_id"],
+                "verification_evidence_id": verified["evidence_id"],
                 "verification_execution_index": 0,
                 "verification_report": str(store / "verified.json"),
             }
         ],
     }
-    return records[0], records[1], resolution
+    return original, verified, resolution
 
 
 def _requirement(record: dict[str, Any], *, baseline: bool) -> dict[str, Any]:

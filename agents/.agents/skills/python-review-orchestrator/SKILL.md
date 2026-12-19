@@ -6,6 +6,9 @@ description: "Coordinate Python reviews spanning multiple contracts; use a focus
 # Python Review Orchestrator
 
 Coordinate focused Python skills. Select each specialist independently from the contracts in the supplied scope.
+Use [python-error-handling](../python-error-handling/SKILL.md) when failure
+propagation, reporting or recovery affects callers. Carry its evidence into
+production synthesis.
 
 ## Ground Rules
 

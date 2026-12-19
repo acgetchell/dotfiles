@@ -9,7 +9,7 @@ from argparse import Namespace
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
 
 import pytest
 import review_graph_runtime as runtime
@@ -485,8 +485,11 @@ def test_schema_retry_repairs_only_the_rejected_shape(tmp_path: Path, defect: st
     assert Path(entry["worker_payload_path"]).read_bytes() == corrected
 
 
-@pytest.mark.parametrize("change", ["input", "sibling", "unflagged", "drop", "reorder", "environment", "finding", "failed-check", "ledger"])
-def test_doi_retry_cannot_rewrite_evidence(tmp_path: Path, change: str) -> None:
+_EvidenceChange = Literal["input", "sibling", "unflagged", "drop", "reorder", "environment", "finding", "failed-check", "ledger"]
+
+
+@pytest.mark.parametrize("change", get_args(_EvidenceChange))
+def test_doi_retry_cannot_rewrite_evidence(tmp_path: Path, change: _EvidenceChange) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     commands = ["uv build", "echo done", "true"]
     payload["commands_executed"].append("cat README.md")
@@ -547,7 +550,13 @@ def test_unrelated_rejection_does_not_authorize_a_doi_audit_change(tmp_path: Pat
     assert not Path(entry["worker_payload_path"]).exists()
 
 
-def _repair_blocked_audit(entry: dict[str, Any], payload: dict[str, Any], tmp_path: Path, repair: str) -> None:
+_Repair = Literal["location", "schema"]
+type _JudgmentChange = Literal[
+    "none", "status", "uncertainty", "limitation", "handoff", "attestation", "new-requirement", "unrelated-command", "wrong-redirect"
+]
+
+
+def _repair_blocked_audit(entry: dict[str, Any], payload: dict[str, Any], tmp_path: Path, repair: _Repair) -> None:
     """Correct only the rejected field and preserve the structured validation request."""
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
     if repair == "location":
@@ -578,7 +587,7 @@ def _repair_blocked_audit(entry: dict[str, Any], payload: dict[str, Any], tmp_pa
         ("location", "wrong-redirect"),
     ],
 )
-def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, repair: str) -> None:
+def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: _JudgmentChange, repair: _Repair) -> None:
     lifecycle, entries = _worker_input_fixture(tmp_path, repository=_doi_repository(tmp_path))
     entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
@@ -632,8 +641,8 @@ def test_doi_retry_preserves_the_blocked_judgment(tmp_path: Path, change: str, r
     assert record["handoffs"][0]["catalog_id"] == destination
 
 
-@pytest.mark.parametrize("repair", ["location", "schema"])
-def test_correction_binds_preflight_before_publish(tmp_path: Path, repair: str) -> None:
+@pytest.mark.parametrize("repair", get_args(_Repair))
+def test_correction_binds_preflight_before_publish(tmp_path: Path, repair: _Repair) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     dispatch = entry["dispatch"]
     commands = dispatch["worker_payload_persistence"]
@@ -1657,8 +1666,11 @@ def test_publication_never_collapses_parent_across_symlink(tmp_path: Path) -> No
     assert (tmp_path / "first.json").read_bytes() == original
 
 
-@pytest.mark.parametrize("field", ["findings", "severity", "validation_limits", "commands", "commands_executed"])
-def test_repairing_nested_arrays_cannot_rewrite_evidence(tmp_path: Path, field: str) -> None:
+_NestedField = Literal["findings", "severity", "validation_limits", "commands", "commands_executed"]
+
+
+@pytest.mark.parametrize("field", get_args(_NestedField))
+def test_repairing_nested_arrays_cannot_rewrite_evidence(tmp_path: Path, field: _NestedField) -> None:
     entry, contract, payload = _doi_submission(tmp_path)
     owner = payload
     if field == "commands":

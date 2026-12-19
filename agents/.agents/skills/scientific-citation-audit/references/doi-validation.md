@@ -150,7 +150,15 @@ omits a resolver edition or version, both `year` and `edition` block
 reconciliation. Verify the edition against the publisher listing, add
 it to the citation and rerun the check. Retain the listing to resolve
 any remaining year disagreement. A separate “Full version” report link
-after the DOI does not qualify the cited work.
+after the DOI does not qualify the cited work. This includes an autolink and
+a named research report such as `Full version: INRIA Research Report RR-6823, <https://example.org/report>`.
+
+Book reports retain the publisher and format identifiers in `resolved_publisher`
+and `resolved_isbns`. The journal container stays separate. A simple imprint
+with a registered ISBN can confirm the publisher or its uppercase initials.
+Named proceedings introduced by `In` or `In:` after a quoted chapter title
+are venue claims. Keep complete titles, series and print dates when requesting
+[publisher review](../../review-graph/references/scholarly-doi-reconciliation.md#structured-publication-records).
 
 The checker keeps the original Markdown and line for each occurrence,
 including fenced examples. In `Avery Example. 2024. Suite. Zenodo.`, the

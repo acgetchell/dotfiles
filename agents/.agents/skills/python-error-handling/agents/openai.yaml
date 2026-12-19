@@ -1,0 +1,4 @@
+interface:
+  display_name: "Python Error Handling"
+  short_description: "Trace Python failures through recovery and reporting"
+  default_prompt: "Use $python-error-handling to review how Python failures reach callers, affect state, and appear in diagnostics."

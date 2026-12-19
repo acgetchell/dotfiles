@@ -459,7 +459,7 @@ def test_timing_requires_shell_execute_permission_at_preparation_and_dispatch(tm
     _, entries = _worker_input_fixture(tmp_path)
     dispatch = next(entry["dispatch"] for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "validation")
     shell = tmp_path / "validator-shell"
-    shell.write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
+    shell.write_text(f'#!{sys.executable} -IS\nimport os, sys\nos.execv("/bin/sh", ["sh", *sys.argv[1:]])\n')
     shell.chmod(0o600)
     policy = {"shell_argv": [str(shell), "-c"]}
     with pytest.raises(ValueError, match="executable"):

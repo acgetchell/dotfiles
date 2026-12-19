@@ -1000,7 +1000,7 @@ def test_real_routing_catalog_resolves_every_skill_path_and_frontmatter() -> Non
     """Load the checked-in catalog and compare the skills assigned to each router with the expected routing inventory."""
     catalog = load_routing_catalog(ROUTING_CATALOG)
 
-    assert len(catalog) == 57
+    assert len(catalog) == 58
     assert all(Path(entry.skill_path).is_absolute() for entry in catalog)
     assert {entry.router_id for entry in catalog} == {
         "review-graph",
@@ -1060,6 +1060,7 @@ def test_real_routing_catalog_resolves_every_skill_path_and_frontmatter() -> Non
         "python-build-portability",
         "jupyter-notebook-review",
         "python-cli-review",
+        "python-error-handling",
         "python-parse-dont-validate",
         "python-scientific-review",
         "python-style-hygiene",

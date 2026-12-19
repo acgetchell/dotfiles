@@ -52,8 +52,10 @@ path.
 Cargo and crate-root lints establish effective compiler policy. Require a
 per-file declaration such as `#![forbid(unsafe_code)]` only where the repository
 specifies it. Repeated headers in nearby files can guide discovery of a local
-rule. Use [the file-conventions fixture](scripts/file-conventions-fixture.sh)
-when validating this skill's behavior.
+rule. To replay the [file-conventions fixture](scripts/file_conventions_fixture.py)
+with Git and Clippy installed, run
+`uv run --locked pytest agents/.agents/skills/rust-style-hygiene/scripts/file_conventions_fixture.py`
+from the dotfiles root.
 
 ---
 

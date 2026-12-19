@@ -24,6 +24,7 @@ from bibliography_context import (
     CSL_TAG,
     DOI_CASE,
     DOI_URL,
+    BookImprint,
     BylineMatch,
     CitationYears,
     Doi,
@@ -207,6 +208,53 @@ def _edition_fields(raw: dict[str, Any]) -> tuple[tuple[str, str | int], ...]:
 
 
 @dataclass(frozen=True, slots=True)
+class BookDeposit:
+    """Resolver imprint and registered formats, independent of the journal container."""
+
+    publisher: str
+    isbns: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        """Require a named publisher and unambiguous format identifiers."""
+        if (
+            not isinstance(self.publisher, str)
+            or not self.publisher.strip()
+            or not isinstance(self.isbns, tuple)
+            or not all(isinstance(code, str) and re.fullmatch(r"(?:\d{9}[\dX]|\d{13})", code) for code in self.isbns)
+        ):
+            msg = "invalid resolver book imprint"
+            raise ValueError(msg)
+
+    @classmethod
+    def parse(cls, publisher: object, identifiers: object) -> BookDeposit:
+        """Accept CSL's single ISBN or list and retain every format."""
+        values = [identifiers] if isinstance(identifiers, str) else identifiers
+        if not isinstance(publisher, str) or not isinstance(values, list) or not all(isinstance(code, str) for code in values):
+            msg = "invalid resolver book metadata"
+            raise ValueError(msg)
+        return cls(publisher, tuple(code.replace("-", "").replace(" ", "").upper() for code in values))
+
+    def identifies(self, imprint: BookImprint) -> bool:
+        """An abbreviated imprint needs an exact ISBN and no unexplained location or series."""
+        if imprint.city is not None or imprint.series is not None or imprint.isbn is None or imprint.isbn not in self.isbns:
+            return False
+        initials = "".join(word[0] for word in self.publisher.split() if word[0].isupper())
+        return imprint.publisher == self.publisher or (len(initials) >= 4 and imprint.publisher == initials)
+
+
+def _assess_identity(entry: DoiEntry, metadata: CslMetadata, citation: ParsedCitation | None, years: CitationYears) -> PublicationMatch | None:
+    if citation is None:
+        return None
+    identity = _publication_identity(metadata, years.eligible[0] if len(years.eligible) == 1 else metadata.year or "")
+    match = identity.assess(citation, years)
+    if metadata.book and metadata.container is None and metadata.reported_doi is not None:
+        imprint = citation.publication(entry.doi)
+        if isinstance(imprint, BookImprint) and imprint.year == metadata.year and metadata.book.identifies(imprint):
+            return replace(match, unconfirmed_venue=False, publication_matches=years.eligible == (imprint.year,))
+    return match
+
+
+@dataclass(frozen=True, slots=True)
 class CslMetadata:
     """Parsed DOI metadata needed for citation relevance checks."""
 
@@ -224,6 +272,7 @@ class CslMetadata:
     given_names: tuple[str, ...] = ()
     subtitle: str = ""
     edition_fields: tuple[tuple[str, str | int], ...] = ()
+    book: BookDeposit | None = None
 
     @property
     def full_title(self) -> str:
@@ -281,6 +330,7 @@ class CslMetadata:
             reported_doi=_reported_doi(raw),
             subtitle=plain_text(raw.get("subtitle")),
             edition_fields=_edition_fields(raw),
+            book=BookDeposit.parse(raw["publisher"], raw.get("ISBN", [])) if raw.get("type") in ("book", "monograph") and raw.get("publisher") else None,
             display_names=authors_complete and all(not author.get("family") and not author.get("given") for author in raw["author"]),
             raw_dates_json=json.dumps({key: raw[key] for key in DATE_FIELDS if key in raw}, sort_keys=True, allow_nan=False),
         )
@@ -370,6 +420,9 @@ class _DoiReport:
             result["resolved_editions"] = dict(self.metadata.edition_fields)
         if self.metadata is not None and self.metadata.subtitle:
             result["resolved_subtitle"] = self.metadata.subtitle
+        if self.metadata is not None and self.metadata.book:
+            result["resolved_publisher"] = self.metadata.book.publisher
+            result["resolved_isbns"] = list(self.metadata.book.isbns)
         if self.metadata is not None and any(self.metadata.given_names):
             result["resolved_given_names"] = list(self.metadata.given_names)
         if self.metadata is not None and (self.metadata.display_names or len(self.metadata.author_families) > 1):
@@ -769,6 +822,7 @@ def _retained_observation(row: dict[str, Any]) -> CslMetadata | str:
         raw_dates_json=json.dumps(raw, sort_keys=True, allow_nan=False),
         edition_fields=_edition_fields(editions),
         subtitle=subtitle,
+        book=BookDeposit.parse(row["resolved_publisher"], row["resolved_isbns"]) if "resolved_publisher" in row else None,
     )
 
 
@@ -862,8 +916,7 @@ def _compare_citation(entry: DoiEntry, metadata: CslMetadata, conflicts: dict[st
     eligible_years = years.eligible
     match_message = "metadata matches local entry"
     year_mismatch = metadata.year is not None and bool(eligible_years) and eligible_years != (metadata.year,)
-    identity = _publication_identity(metadata, eligible_years[0] if len(eligible_years) == 1 else metadata.year or "")
-    match = identity.assess(citation, years) if citation else None
+    match = _assess_identity(entry, metadata, citation, years)
     display_match = match.byline is BylineMatch.COMPLETE if match and metadata.display_names and len(metadata.author_families) > 1 else None
     resolved_author_score, author_problem = _author_assessment(metadata.author_families, citation, display_match=display_match)
     authors_covered = metadata.authors_complete and resolved_author_score == 1.0

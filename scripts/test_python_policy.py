@@ -13,6 +13,8 @@ from xml.etree import ElementTree as ET
 import pytest
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
 
+from test_support_tools import executable
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_TESTS = "agents/.agents/skills/review-graph/scripts/test_review_graph_contracts.py"
 
@@ -58,8 +60,7 @@ def test_scanner_guard_rejects_executable_in_stale_environment(tmp_path: Path) -
         [uv, "venv", "--python", str(scanner_environment / "bin/python"), str(stale)], check=True, capture_output=True, timeout=30
     )
     scanner = stale / "bin/semgrep"
-    scanner.write_text("#!/bin/sh\nexit 0\n")
-    scanner.chmod(0o700)
+    executable(scanner, "sys.exit(0)")
 
     def snapshot() -> dict[str, tuple[str, bytes | str]]:
         """Preserve object types, file bytes, and literal symlink targets."""
@@ -85,7 +86,6 @@ def test_scanner_guard_rejects_executable_in_stale_environment(tmp_path: Path) -
     )
     assert result.returncode != 0
     assert "Run just python-sync" in result.stderr
-    assert scanner.read_text() == "#!/bin/sh\nexit 0\n"
     # uv may create its synchronization lock even when --check installs nothing.
     assert snapshot() == before
 

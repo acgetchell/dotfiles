@@ -2,9 +2,11 @@
 
 import base64
 import json
+import re
 import shutil
 from copy import deepcopy
 from dataclasses import replace
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -34,12 +36,13 @@ from test_support_review_graph_doi import (
     _accept_report,
     _bind_plan,
     _compile_validator,
-    _fixture,
     _observed_row,
     _report_fixture_rows,
     _requirement,
     _save_report,
+    _software_row,
     _source_capture,
+    _validation_record,
 )
 from test_support_review_graph_evidence import _synthesis_payload
 from test_support_review_graph_integrity import fixture_digest
@@ -59,7 +62,6 @@ def _scholarly_fixture(
     tmp_path: Path, *, mixed: bool = False, first_doi: str = "10.24033/rhm.30", first_resolver_url: str | None = None, adjacent: bool = False
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Bind original and verified DOI records to a scholarly citation and its captured source."""
-    original, verified, _software = _fixture(tmp_path)
     prefix, separator = ("- ", "\n") if adjacent else ("", "\n\n")
     first_link = first_resolver_url or f"https://doi.org/{first_doi}"
     references = (
@@ -119,17 +121,17 @@ def _scholarly_fixture(
                 },
             }
         )
-    for record in (original, verified):
-        new_rows = deepcopy(rows)
+
+    def report(name: str, *, verified: bool) -> dict[str, Any]:
+        entries = list(rows)
         if mixed:
-            old_rows = _report_fixture_rows(Path(record["artifacts"][0]["path"]))
-            new_rows.append({**old_rows[0], "line": 5, "source": source})
-        record["status"] = "failed"
-        record["executions"][0].update(result="failed", exit_code=1)
-        record["observed_source_state"] = list(source_snapshot(capture).source_state)
-        record["artifacts"] = [_save_report(Path(record["artifacts"][0]["path"]), new_rows)]
-        _bind_plan(record, source, Path(record["artifacts"][0]["path"]), cff=CFF_CONTENT if mixed and record is verified else None)
+            entries.append({**_software_row(tmp_path, source, verified=verified), "line": 5})
+        record = _validation_record(tmp_path / f"{name}.json", entries, capture, cff=CFF_CONTENT if mixed and verified else None)
         record.update(_accept_report(record, capture))
+        return record
+
+    original = report("original", verified=False)
+    verified = report("verified", verified=True)
     resolution = {
         "reason": "Retain primary-supported publication dates.",
         "checks": [{"execution_index": 0, "original_report": original["artifacts"][0]["path"], "occurrences": occurrences}],
@@ -367,6 +369,138 @@ def test_publisher_confirmed_variants_reach_delivery(tmp_path: Path, variant: st
         if listing == excerpt:
             validate_scholarly_doi_resolution(resolution, original, {})
         assert delivery_doi_review(original, resolution, {})["reconciled"] == (listing == excerpt), row
+
+
+@pytest.mark.parametrize("kind", ["edition", "subtitle", "imprint", "year", "catalog", "chapter", "page", "xml"])
+def test_structured_publication_in_delivery_and_proof(tmp_path: Path, kind: str) -> None:
+    """A complete publication can settle a dispute, but a different record cannot."""
+    original, _, resolution, capture = _scholarly_fixture(tmp_path)
+    original["artifact_digest"] = fixture_digest(b"compiled validator")
+    check = resolution["checks"][0]
+    occurrence = check["occurrences"][0]
+    check["occurrences"] = [occurrence]
+    raw, content, evidence = _structured_record(tmp_path, kind, occurrence)
+    primary = occurrence["primary_record"]
+    source = {"path": str(tmp_path / "README.md"), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode()}
+    _save_captured_report(original, capture, [_observed_row(source, 1, raw)], content)
+    for text in (evidence.replace("2005", "2006", 1), evidence):
+        Path(primary["path"]).write_bytes(text.encode())
+        primary["digest"] = fixture_digest(text.encode())
+        review = delivery_doi_review(original, resolution, {})
+        assert review["reconciled"] == (text == evidence), review
+        if text == evidence:
+            validate_scholarly_doi_resolution(resolution, original, {})
+        else:
+            with pytest.raises(ValueError, match=r"publisher|year|date|page|XML|metadata"):
+                validate_scholarly_doi_resolution(resolution, original, {})
+
+    # Isolate each fault against the valid record, retaining all other evidence.
+    if kind == "edition":
+        evidence += "\nSecond edition"
+        expected = "The copyright page lists a conflicting edition."
+    elif kind == "imprint":
+        evidence = evidence.replace("2010 2005", "print 2010, online 2005")
+        expected = "The visible dates disagree with the print and online years."
+    elif kind == "year":
+        evidence = evidence.replace("ISBN: 0-8044-2957-X", "ISBN: 0-8044-2957-1")
+        expected = "The visible ISBN differs."
+    elif kind == "catalog":
+        evidence += "<li>Edition number: 2</li>"
+        expected = "The catalog does not establish this book, byline, edition and DOI."
+    elif kind == "xml":
+        evidence = evidence.replace("2005-04-01", "sensitive-publisher-text")
+        expected = "Invalid article XML cover date."
+    elif kind == "page":
+        Path(primary["registration"]["path"]).write_bytes(b"changed")
+        expected = "Registration record digest mismatch."
+    elif kind == "chapter":
+        del primary["venue"]
+        expected = "Structured publisher evidence requires a venue."
+    else:
+        return
+    Path(primary["path"]).write_bytes(evidence.encode())
+    primary["digest"] = fixture_digest(evidence.encode())
+    review = delivery_doi_review(original, resolution, {})
+    assert not review["reconciled"]
+    assert review["checks"][0]["unresolved_occurrences"][0]["diagnostic"] == expected
+    with pytest.raises(ValueError, match=re.escape(expected)) as failure:
+        validate_scholarly_doi_resolution(resolution, original, {})
+    assert str(failure.value) == expected
+
+
+def _publisher_listing(kind: str, title: str, doi: str) -> str:
+    head = {"title": title, "doi": doi, "author": "Avery Lee", "publication_date": "2005", "publisher": "Example Press"}
+    if kind == "chapter":
+        head.update(inbook_title="Proceedings", conference_abbrev="XYZ", firstpage="1", lastpage="8")
+        body = f"<h2>Cite this paper</h2><p>Lee, A. (2005). {title}. In: Jones, B. (ed) Proceedings. XYZ 2005. Series, vol 17. Example Press. {doi}</p>"
+    else:
+        head.update(online_date="2010")
+        dates, isbn = "2010 2005", "9780521793094"
+        if kind == "year":
+            dates, isbn = "print 2005, online 2010", "0-8044-2957-X"
+            head.update(isbn=isbn)
+        body = f"<li>Publisher: Example Press Publication date: {dates} ISBN: {isbn} DOI: {doi}</li>"
+    return "<head>" + "".join(f'<meta name="citation_{key}" content="{val}">' for key, val in head.items()) + "</head>" + body
+
+
+def _structured_record(tmp_path: Path, kind: str, occurrence: dict[str, Any]) -> tuple[dict[str, Any], bytes, str]:
+    doi = occurrence["doi"]
+    primary = occurrence["primary_record"]
+    primary.pop("excerpt")
+    title = "Computational Geometry"
+    raw: dict[str, Any] = {"title": title, "DOI": doi, "author": [{"given": "Avery", "family": "Lee"}], "issued": {"date-parts": [[2005]]}}
+    primary.update(venue="Example Press", authors=["Avery Lee"], authority="publisher", kind="publisher-book")
+    details = "Example Press, 2005."
+    field, value = "venue", None
+    if kind in {"page", "xml"}:
+        title = "A method for constructing Voronoi Diagrams"
+        field, value = "title", title.removesuffix(" Diagrams") if kind == "page" else title.replace("Diagrams", "D1agrams")
+        primary.update(venue="Journal", kind="article-" + kind)
+        details = "Journal 4, no. 2 (2005): 74-123."
+        raw.update(title=value, volume="4", issue="2", page="74-123", type="journal-article")
+        raw["container-title"] = "Journal"
+        path = tmp_path / "registration.json"
+        path.write_bytes(json.dumps({"message": {**raw, "title": [value], "container-title": ["Journal"]}}).encode())
+        primary["registration"] = {"path": str(path), "digest": fixture_digest(path.read_bytes()), "url": f"https://api.crossref.org/works/{doi}"}
+        evidence = f"{title}\nAvery Lee\nJournal, Vol. 4, No. 2, April 2005, Pages 74-123."
+        if kind == "xml":
+            evidence = (
+                f"<article><coredata><doi>{doi}</doi><title>{title}</title><publicationName>Journal</publicationName>"
+                "<coverDisplayDate>April 2005</coverDisplayDate><coverDate>2005-04-01</coverDate></coredata></article>"
+            )
+    elif kind == "catalog":
+        evidence = (
+            f"<h2>Bibliographic information</h2><li>Book title: {title}</li><li>Authors: Avery Lee</li><li>DOI: {doi}</li>"
+            "<li>Publisher: Example Press London</li><li>Copyright information: Example Press London 2005</li>"
+        )
+    elif kind in {"edition", "subtitle"}:
+        if kind == "edition":
+            field = "edition"
+            details = "3rd ed. " + details
+        else:
+            field, value = "title", title
+            title += ": An Introduction"
+        edition = "\nThird edition" if kind == "edition" else ""
+        evidence = f"Avery Lee\n{title}{edition}\fDOI {doi}\n© 2005 Example Press"
+    else:
+        evidence = _publisher_listing(kind, title, doi)
+        primary["kind"] = "publisher-metadata"
+        if kind == "chapter":
+            primary.update(kind="publisher-chapter", venue="Proceedings")
+            value = raw["container-title"] = "Series"
+            details = "In Proceedings, Series, vol. 17, Example Press, 2005, pp. 1-8."
+        else:
+            raw["published-online"] = {"date-parts": [[2010]]}
+            field, value = "year", "2010"
+            occurrence["resolver_field"] = "published-online"
+            if kind == "year":
+                raw.update(type="book", publisher="Example Press", ISBN="0-8044-2957-X")
+    primary["title"] = title
+    occurrence.update(field=field, resolver_value=value, disposition="retain-local-" + ("publication-year" if field == "year" else field))
+    content = f'Lee, A. "{title}." {details} DOI: {doi}'.encode()
+    if kind == "year":
+        content += b" ISBN: 0-8044-2957-X"
+    return raw, content, evidence
 
 
 def test_publisher_title_disposition_binds_only_the_failed_bibliography(tmp_path: Path) -> None:
@@ -1674,44 +1808,18 @@ def _publisher_body(defect: str, primary: dict[str, Any]) -> str:
     return body
 
 
-@pytest.mark.parametrize(
-    "defect",
-    [
-        "none",
-        "navigation",
-        "foreign-navigation",
-        "navigation-date",
-        "unexplained-online",
-        "reversed",
-        "template",
-        "noscript",
-        "digest",
-        "different-author",
-        "given-only",
-        "combined",
-        "missing-author",
-        "partial-doi",
-        "title",
-        "dates",
-        "year-range",
-        "body-print",
-        "body-online",
-        "duplicate",
-        "mixed",
-        "outside",
-        "duplicate-head",
-        "overlap",
-        "extra-end",
-        "separate-articles",
-    ],
-)
-def test_publisher_metadata_is_one_complete_digest_bound_record(tmp_path: Path, defect: str) -> None:
-    reports = tmp_path / "reports"
-    reports.mkdir()
-    original, _, resolution, _ = _scholarly_fixture(reports)
-    primary = resolution["checks"][0]["occurrences"][1]["primary_record"]
-    del primary["excerpt"]
-    primary["kind"] = "publisher-metadata"
+class _TagDefect(StrEnum):
+    """Structural changes to the publisher's citation tags."""
+
+    REVERSED = "reversed"
+    TEMPLATE = "template"
+    NOSCRIPT = "noscript"
+    MISSING_AUTHOR = "missing-author"
+    DUPLICATE = "duplicate"
+    MIXED = "mixed"
+
+
+def _publisher_document(defect: str, primary: dict[str, Any]) -> bytes:
     fields = [
         ("title", "Matrix Computations"),
         ("author", "Gene H. Golub"),
@@ -1734,29 +1842,69 @@ def test_publisher_metadata_is_one_complete_digest_bound_record(tmp_path: Path, 
     if defect in replacements:
         index, old, new = replacements[defect]
         tags[index] = tags[index].replace(old, new)
-    match defect:
-        case "reversed":
-            tags[1], tags[2] = tags[2], tags[1]
-            primary["authors"].reverse()
-        case "template" | "noscript":
-            tags[1] = f"<{defect}>{tags[1]}</{defect}>"
-        case "missing-author":
-            tags.pop(1)
-        case "duplicate":
-            tags.append(tags[3].replace(primary["doi"], "10.1234/other"))
-        case "mixed":
-            tags.insert(0, "</head><body><article>")
-            tags.insert(3, "</article><article>")
+    elif isinstance(defect, _TagDefect):
+        match defect:
+            case _TagDefect.REVERSED:
+                tags[1], tags[2] = tags[2], tags[1]
+                primary["authors"].reverse()
+            case _TagDefect.TEMPLATE | _TagDefect.NOSCRIPT:
+                tags[1] = f"<{defect}>{tags[1]}</{defect}>"
+            case _TagDefect.MISSING_AUTHOR:
+                tags.pop(1)
+            case _TagDefect.DUPLICATE:
+                tags.append(tags[3].replace(primary["doi"], "10.1234/other"))
+            case _TagDefect.MIXED:
+                tags.insert(0, "</head><body><article>")
+                tags.insert(3, "</article><article>")
     boundaries = {"outside": "</head><body>", "duplicate-head": "</head><head>", "overlap": "<body>", "extra-end": "</head>"}
     tags.insert(4, boundaries.get(defect, ""))
     body = _publisher_body(defect, primary)
-    content = ("<html><head>" + "".join(tags) + "</head><body>" + body + "</body></html>").encode()
-    Path(primary["path"]).write_bytes(content)
-    if defect != "digest":
-        primary["digest"] = fixture_digest(content)
-    command, submission = _routine_submission(_routine_command(tmp_path, original), tmp_path, resolution)
-    report = _routine_report(command, submission, tmp_path / "delivery.json")
-    assert report["repository_readiness"] == ("verification-complete" if defect in {"none", "navigation"} else "blocked")
+    return ("<html><head>" + "".join(tags) + "</head><body>" + body + "</body></html>").encode()
+
+
+def test_publisher_metadata_is_one_complete_digest_bound_record(
+    tmp_path: Path, routine_review: tuple[list[str], dict[str, Any]], subtests: pytest.Subtests
+) -> None:
+    """Reuse the unchanged journal while keeping every publisher source and submission independent."""
+    base_command, original = routine_review
+    defects = [
+        "none",
+        "navigation",
+        "foreign-navigation",
+        "navigation-date",
+        "unexplained-online",
+        *_TagDefect,
+        "digest",
+        "different-author",
+        "given-only",
+        "combined",
+        "partial-doi",
+        "title",
+        "dates",
+        "year-range",
+        "body-print",
+        "body-online",
+        "outside",
+        "duplicate-head",
+        "overlap",
+        "extra-end",
+        "separate-articles",
+    ]
+    for defect in defects:
+        with subtests.test(defect=defect):
+            directory = tmp_path / defect
+            directory.mkdir()
+            submission = deepcopy(original)
+            primary = submission["scholarly_doi_resolution"]["checks"][0]["occurrences"][1]["primary_record"]
+            del primary["excerpt"]
+            primary.update(kind="publisher-metadata", path=str(directory / "primary.html"))
+            content = _publisher_document(defect, primary)
+            Path(primary["path"]).write_bytes(content)
+            if defect != "digest":
+                primary["digest"] = fixture_digest(content)
+            command = [*base_command[:-1], str(directory / "resolutions.json")]
+            report = _routine_report(command, submission, directory / "delivery.json")
+            assert report["repository_readiness"] == ("verification-complete" if defect in {"none", "navigation"} else "blocked")
 
 
 @pytest.mark.parametrize("suffix", ["⟩", "⟩-other", "-other⟩", "⟩⟩", ";⟩", ".⟩", ",⟩", ")⟩"])

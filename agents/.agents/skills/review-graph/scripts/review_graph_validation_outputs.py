@@ -2,6 +2,7 @@
 
 import re
 import shlex
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -9,6 +10,23 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 from review_graph_handoffs import literal_command_words
+
+
+def private_output_blockers(grants: dict[str, str]) -> list[str]:
+    """Apply the launcher's read-only filesystem policy to the exact planned grants."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "review-validator" / "scripts"))
+    try:
+        from confine_writes import OutputKind, require_private_output  # noqa: PLC0415
+    finally:
+        sys.path.pop(0)
+    blockers = []
+    for path, kind in grants.items():
+        try:
+            require_private_output(Path(path), OutputKind(kind))
+        except OSError as error:
+            location = error.filename or path
+            blockers.append(f"Cannot use validator output {path}: {error.strerror} at {location}. Plan a fresh private output path before dispatch.")
+    return blockers
 
 
 def output_path(root: Path, path: str, *, effect: bool, requires_isolation: bool, isolation_root: str | None) -> Path:

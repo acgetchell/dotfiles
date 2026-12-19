@@ -9,6 +9,7 @@ import platform
 import stat
 import struct
 import sys
+from enum import StrEnum
 from pathlib import Path
 
 
@@ -96,19 +97,35 @@ def _linux(paths: tuple[Path, ...]) -> None:
         os.close(rules)
 
 
-def _require_private(path: Path, kind: str) -> None:
+class OutputKind(StrEnum):
+    """Filesystem shapes authorized by a process validation grant."""
+
+    FILE = "file"
+    DIRECTORY = "directory"
+    LOG = "log"
+
+
+def _require_private_file(path: str, info: os.stat_result) -> None:
+    if not stat.S_ISREG(info.st_mode):
+        raise PermissionError(errno.EPERM, "non-regular validator output", path)
+    if info.st_nlink != 1:
+        raise PermissionError(errno.EPERM, "validator output has multiple hard links", path)
+
+
+def require_private_output(path: Path, kind: OutputKind) -> None:
     """Reject aliases at the granted root and scan existing trees without following links."""
     if path.resolve() != path or path.parent == path:
-        raise PermissionError(errno.EPERM, "aliased validator output")
+        raise PermissionError(errno.EPERM, "aliased validator output", str(path))
     try:
         root = path.lstat()
     except FileNotFoundError:
         return
-    if kind != "directory" and stat.S_ISREG(root.st_mode) and root.st_nlink == 1:
+    if kind is OutputKind.FILE or (kind is OutputKind.LOG and not stat.S_ISDIR(root.st_mode)):
+        _require_private_file(str(path), root)
         return
-    if kind == "file" or not stat.S_ISDIR(root.st_mode):
-        raise PermissionError(errno.EPERM, "shared validator output")
-    _check_tree(path, archive=kind == "log")
+    if not stat.S_ISDIR(root.st_mode):
+        raise PermissionError(errno.EPERM, "expected validator output directory", str(path))
+    _check_tree(path, archive=kind is OutputKind.LOG)
 
 
 def _undo_creation(path: Path, created: os.stat_result) -> None:
@@ -132,7 +149,7 @@ def prepare_outputs(grants: dict[str, str], rollback: contextlib.ExitStack, plac
     if sys.platform not in {"linux", "darwin"}:
         raise OSError(errno.ENOTSUP, "no validator write isolation on this host")
     for name, kind in grants.items():
-        _require_private(Path(name), kind)
+        require_private_output(Path(name), OutputKind(kind))
     for name, kind in grants.items():
         path = Path(name)
         if path.exists(follow_symlinks=False):
@@ -167,9 +184,9 @@ def _check_tree(path: Path, *, archive: bool) -> None:
                     # do not convey write access to the linked object.
                     target = Path(entry.path).resolve(strict=True)
                     if not target.is_relative_to(path) and not (target.is_file() and os.access(target, os.X_OK)):
-                        raise PermissionError(errno.EPERM, "shared validator output")
-                elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise PermissionError(errno.EPERM, "shared validator output")
+                        raise PermissionError(errno.EPERM, "shared validator output", entry.path)
+                else:
+                    _require_private_file(entry.path, info)
 
 
 def main() -> None:
@@ -183,7 +200,7 @@ def main() -> None:
         grants = json.loads(sys.argv[2])
         paths = tuple(map(Path, grants))
         for path, kind in zip(paths, grants.values(), strict=True):
-            _require_private(path, kind)
+            require_private_output(path, OutputKind(kind))
         if sys.platform == "darwin":
             _macos(paths)
         elif sys.platform == "linux":

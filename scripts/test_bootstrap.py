@@ -1,5 +1,6 @@
 """Exercise bootstrap installation with isolated host-tool stand-ins."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -8,12 +9,7 @@ from pathlib import Path
 import pytest
 from research_repo_tools.tool_pins import update_text
 
-
-def write_executable(binaries: Path, name: str, body: str) -> None:
-    """Install an executable Bash stub in the fixture's command directory."""
-    target = binaries / name
-    target.write_text(f"#!/bin/bash\nset -euo pipefail\n{body}\n", encoding="utf-8")
-    target.chmod(0o755)
+from test_support_tools import executable, tool_bytes
 
 
 def prepare_legacy_skill(tmp_path: Path, skill: Path) -> None:
@@ -39,7 +35,7 @@ def prepare_omz(tmp_path: Path, omz_state: str) -> Path:
 
 def write_bootstrap_justfile(repository: Path, checkout: Path, just: str) -> None:
     """Copy the repository recipes with tool versions pinned to the fixture environment."""
-    version = subprocess.run([just, "--version"], check=True, capture_output=True, text=True).stdout  # noqa: S603 - resolved fixture executable.
+    version = subprocess.run([just, "--version"], check=True, capture_output=True, text=True, timeout=10).stdout  # noqa: S603 - resolved fixture executable.
     tools = {"cargo-update": "22.1.1", "just": version.strip().removeprefix("just ")}
     source = (repository / "justfile").read_text(encoding="utf-8")
     pinned, _changes = update_text(source, tools, {"cargo_update_version": "cargo-update", "just_version": "just"})
@@ -50,7 +46,7 @@ def write_bootstrap_justfile(repository: Path, checkout: Path, just: str) -> Non
 def test_bootstrap_rejects_other_hosts_before_setup(tmp_path: Path, system: str) -> None:
     binaries = tmp_path / "bin"
     binaries.mkdir()
-    write_executable(binaries, "uname", f'[[ "$1" == -s ]]\nprintf "%s\\n" "{system}"')
+    executable(binaries / "uname", f"print({{'-s': {system!r}}}[args[0]])")
     repository = Path(__file__).resolve().parents[1]
     environment = {"PATH": f"{binaries}:/usr/bin:/bin", "HOME": str(tmp_path), "DOTFILES_DIR": str(tmp_path / "absent checkout")}
     # Rosetta can create its own HOME/.cache before Bash executes any script.
@@ -63,6 +59,38 @@ def test_bootstrap_rejects_other_hosts_before_setup(tmp_path: Path, system: str)
     assert result.stdout == ""
     assert "macOS bootstrap requires Darwin" in result.stderr
     assert set(tmp_path.rglob("*")) == before
+
+
+def _macos_tools(binaries: Path, checkout: Path, just: str, installed_version: str | None) -> None:
+    """Model macOS host tools and capture their calls for the parent test."""
+    executable(binaries / "uname", 'print({"-s": "Darwin"}[args[0]])')
+    executable(
+        binaries / "git",
+        """import json
+Path(os.environ["HOME"], "clone.json").write_text(json.dumps(args))
+destination = Path(args[3])
+destination.mkdir()
+(destination / "oh-my-zsh.sh").write_text("installed")""",
+    )
+    executable(binaries / "brew", 'if args[0] == "--prefix": print(os.environ["FAKE_PREFIX"])')
+    updated = tool_bytes('print("cargo-install-update 22.1.1")')
+    executable(
+        binaries / "cargo",
+        f"""import json
+with Path(os.environ["INSTALL_LOG"]).open("a") as log:
+    print(json.dumps([args, os.environ.get("RUSTUP_TOOLCHAIN"), os.getcwd()]), file=log)
+if args[0] == "install":
+    target = Path(os.environ["FAKE_PREFIX"], "bin/cargo-install-update")
+    target.write_bytes({updated!r})
+    target.chmod(0o700)""",
+    )
+    for tool in ("dprint", "rumdl"):
+        version = subprocess.run(  # noqa: S603 - resolved Just executable and fixed pin queries.
+            [just, "--justfile", str(checkout / "justfile"), "--evaluate", f"{tool}_version"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        executable(binaries / tool, f"print({f'{tool} {version}'!r})")
+    if installed_version is not None:
+        executable(binaries / "cargo-install-update", f"print('cargo-install-update {installed_version}')")
 
 
 @pytest.mark.parametrize(
@@ -100,31 +128,7 @@ def test_bootstrap_installs_updater_by_package_and_checks_its_executable(tmp_pat
     install_log = tmp_path / "installs"
     omz = prepare_omz(tmp_path, omz_state)
 
-    # This fixture models macOS host tools, including the bootstrap precondition.
-    write_executable(binaries, "uname", '[[ "$1" == -s ]]\nprintf "Darwin\\n"')
-    write_executable(
-        binaries,
-        "git",
-        '[[ "$1" == clone && "$2" == --depth=1 && "$3" == https://github.com/ohmyzsh/ohmyzsh.git ]]\nmkdir "$4"\nprintf "installed" > "$4/oh-my-zsh.sh"',
-    )
-    write_executable(binaries, "brew", 'if [[ "${1:-}" == --prefix ]]; then printf "%s\\n" "$FAKE_PREFIX"; fi')
-    write_executable(
-        binaries,
-        "cargo",
-        '[[ -z "${RUSTUP_TOOLCHAIN+x}" && "$PWD/rust-toolchain.toml" -ef "$DOTFILES_DIR/rust-toolchain.toml" ]]\n'
-        'if [[ "$*" == --version ]]; then touch "$HOME/cargo-probed"; exit 0; fi\n'
-        'printf "%s\\n" "$*" >> "$INSTALL_LOG"\n'
-        '[[ "$*" == "install --locked --force cargo-update --version 22.1.1 --features vendored-openssl" ]]\n'
-        "printf '#!/bin/bash\\necho cargo-install-update 22.1.1\\n' > \"$FAKE_PREFIX/bin/cargo-install-update\"\n"
-        'chmod +x "$FAKE_PREFIX/bin/cargo-install-update"',
-    )
-    for tool in ("dprint", "rumdl"):
-        version = subprocess.run(  # noqa: S603 - resolved Just executable and fixed pin queries.
-            [just, "--justfile", str(checkout / "justfile"), "--evaluate", f"{tool}_version"], check=True, capture_output=True, text=True
-        ).stdout.strip()
-        write_executable(binaries, tool, f"echo {tool} {version}")
-    if installed_version is not None:
-        write_executable(binaries, "cargo-install-update", f"echo cargo-install-update {installed_version}")
+    _macos_tools(binaries, checkout, just, installed_version)
     environment = {
         **os.environ,
         "PATH": f"{binaries}:/usr/bin:/bin",
@@ -137,7 +141,7 @@ def test_bootstrap_installs_updater_by_package_and_checks_its_executable(tmp_pat
 
     if omz_state == "incomplete":
         result = subprocess.run(  # noqa: S603 - isolated bootstrap fixture.
-            ["/bin/bash", str(repository / "bin" / "bootstrap.sh")], check=False, capture_output=True, text=True, env=environment
+            ["/bin/bash", str(repository / "bin" / "bootstrap.sh")], check=False, capture_output=True, text=True, env=environment, timeout=30
         )
         assert result.returncode != 0
         assert "Incomplete Oh My Zsh" in result.stderr
@@ -147,14 +151,19 @@ def test_bootstrap_installs_updater_by_package_and_checks_its_executable(tmp_pat
 
     for _ in range(2):
         subprocess.run(  # noqa: S603 - repository bootstrap with isolated fake host tools.
-            ["/bin/bash", str(repository / "bin" / "bootstrap.sh")], check=True, capture_output=True, text=True, env=environment
+            ["/bin/bash", str(repository / "bin" / "bootstrap.sh")], check=True, capture_output=True, text=True, env=environment, timeout=30
         )
 
-    assert (tmp_path / "cargo-probed").is_file()
-    if installed_version == "22.1.1":
-        assert not install_log.exists()
+    expected = [["--version"]]
+    if installed_version != "22.1.1":
+        expected.append(["install", "--locked", "--force", "cargo-update", "--version", "22.1.1", "--features", "vendored-openssl"])
+    expected.append(["--version"])
+    assert [json.loads(line) for line in install_log.read_text().splitlines()] == [[args, None, str(checkout.resolve())] for args in expected]
+    clone = tmp_path / "clone.json"
+    if omz_state == "missing":
+        assert json.loads(clone.read_text()) == ["clone", "--depth=1", "https://github.com/ohmyzsh/ohmyzsh.git", str(omz)]
     else:
-        assert install_log.read_text(encoding="utf-8").splitlines() == ["install --locked --force cargo-update --version 22.1.1 --features vendored-openssl"]
+        assert not clone.exists()
     manifest = tmp_path / ".agents" / "skills" / "bootstrap-test" / "SKILL.md"
     assert manifest.is_file()
     assert not manifest.is_symlink()

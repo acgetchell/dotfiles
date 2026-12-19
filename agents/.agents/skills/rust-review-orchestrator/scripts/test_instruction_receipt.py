@@ -7,7 +7,7 @@ import sys
 from dataclasses import FrozenInstanceError, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import pytest
 from instruction_receipt import (
@@ -329,8 +329,11 @@ def test_missing_or_outside_reference_fails_before_recording(tmp_path: Path) -> 
     assert json.dumps(ledger) == original
 
 
-@pytest.mark.parametrize("damage", ["unknown-status", "missing-file", "completed-with-offer", "out-of-range", "split-start", "split-end", "invalid-token"])
-def test_invalid_saved_progress_is_rejected_on_retry_and_ack(tmp_path: Path, damage: str) -> None:
+_LedgerDamage = Literal["unknown-status", "missing-file", "completed-with-offer", "out-of-range", "split-start", "split-end", "invalid-token"]
+
+
+@pytest.mark.parametrize("damage", get_args(_LedgerDamage))
+def test_invalid_saved_progress_is_rejected_on_retry_and_ack(tmp_path: Path, damage: _LedgerDamage) -> None:
     (tmp_path / "body.md").write_bytes("one🦀two".encode())
     step = partial(deliver_instructions, tmp_path, ["body.md"], context="live", scope=SCOPE, skill_id="api", chunk_bytes=4)
     offered, ledger, _ = step(None)

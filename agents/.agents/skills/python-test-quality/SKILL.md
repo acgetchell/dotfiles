@@ -19,9 +19,10 @@ Review-graph and Python-orchestrator dispatches already own that information.
 
 ## Behavior-Driven Structure
 
-Use pytest exclusively. Replace `unittest` and `unittest.mock` with plain
-assertions, `pytest.raises`, fixtures, and `monkeypatch`. Update test recipes
-and preserve native platform coverage.
+Use pytest exclusively. Flag `unittest`, `unittest.mock` and shell tests.
+When authorized, migrate to pytest assertions, `pytest.raises`, fixtures and `monkeypatch`.
+Recipes may launch pytest. Reject shell scripts and inline shell assertions
+even inside pytest wrappers. Preserve native platform coverage.
 
 Frame each test as a behavior scenario:
 
@@ -69,9 +70,10 @@ Use `tmp_path` for writes. Patch dependencies [where the caller looks them up](r
 
 ## Evidence Cost
 
-Reuse existing behavioral coverage before adding tests. Choose the smallest
-stable owning boundary, preserving real integration evidence. Route pruning to
-`python-simplification-review`; for expensive setup or selection changes, read
+Require a distinct coverage gap before adding a case. For repairs, fix the
+implementation and rerun the original case unchanged. A repeat failure
+requires a revised diagnosis. Preserve integration coverage. Route pruning to
+`python-simplification-review`. For expensive setup or selection changes, read
 [runtime and selection](references/runtime-and-selection.md).
 
 ## Async, Concurrency, And Subprocess Evidence

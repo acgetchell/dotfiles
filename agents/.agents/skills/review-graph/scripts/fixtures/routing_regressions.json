@@ -6,6 +6,7 @@
       "paths": ["api.py", "src/library/__init__.py", "src/library/__init__.pyi", "api.pyi", "notes.txt"],
       "expected_matches": {
         "python.api-design": ["api.py", "src/library/__init__.py", "src/library/__init__.pyi", "api.pyi"],
+        "python.errors": ["api.py", "src/library/__init__.py", "src/library/__init__.pyi", "api.pyi"],
         "python.build": ["src/library/__init__.py", "src/library/__init__.pyi"]
       }
     },

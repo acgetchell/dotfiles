@@ -2747,6 +2747,41 @@ def test_full_dates_electronic_locators_and_related_reports(date: str) -> None:
     assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
 
 
+@pytest.mark.parametrize("tail", ["<https://example.org/report>", "INRIA Research Report RR-6823, <https://example.org/report>", "2.0", "Report by Lee"])
+def test_separate_report_annotation_survives_replay(tail: str) -> None:
+    raw = {**metadata("Robust predicates"), **_publication_dates(), "DOI": "10.1234/work"}
+    (entry,) = MODULE.extract_entries(f'Shewchuk. "Robust predicates." Fixture Journal 12 (2002): 1-5. DOI: 10.1234/work. Full version: {tail}')
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert result.status == ("OK" if tail.endswith(">") else "MISMATCH")
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
+
+
+@pytest.mark.parametrize(("title", "doi"), [('"Book".', "10.1234/book"), ('"Book."', "10.1234/v2")])
+def test_quoted_book_imprint_preserves_doi(title: str, doi: str) -> None:
+    citation = MODULE.parse_citation(f"Avery Example. {title} Example University Press, 2000. DOI: {doi} ISBN: 9780306406157", title_hint="Book")
+    assert citation is not None
+    assert citation.publication(MODULE.Doi.parse(doi)) == MODULE.BookImprint("Example University Press", "2000", None, None, "9780306406157")
+    assert citation.publication(MODULE.Doi.parse("10.1234/other")) is None
+
+
+def test_malformed_book_label_preserves_the_completed_audit(tmp_path: Path) -> None:
+    paper = tmp_path / "references.md"
+    citation = 'Lee, A. "Book name." Example Press, 2005. DOI: [https://doi.org/{}](https://doi.org/10.1234/good) ISBN: 9780521793094'
+    paper.write_text(citation.format("not-a-doi") + "\n\n" + citation.format("10.1234/good"))
+    raw = {
+        "type": "book",
+        "title": "Book name",
+        "DOI": "10.1234/good",
+        "publisher": "Example Press",
+        "ISBN": "9780521793094",
+        "issued": {"date-parts": [[2005]]},
+        "author": [{"family": "Lee", "given": "Avery"}],
+    }
+    rows = json.loads(_audit_report(paper, lambda *_: raw, exit_code=1))["results"]
+    results = [MODULE.verify_report_result(entry, row, None) for entry, row in zip(MODULE.extract_entries(paper.read_text()), rows, strict=True)]
+    assert [r.status for r in results] == ["MISMATCH", "OK"]
+
+
 def test_failed_lookup_replays_label_evidence_from_the_source() -> None:
     (entry,) = MODULE.extract_entries("[10.1234/other](https://doi.org/10.1234/paper)")
 
