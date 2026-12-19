@@ -91,6 +91,24 @@ class PrintRecord:
             raise PublicationError(msg)
 
 
+class CatalogIsbn(StrEnum):
+    """Only the selected book and its formats can corroborate its identifier."""
+
+    BOOK = "isbn"
+    PRINT = "print isbn"
+    PRINT_SHORT = "pisbn"
+    HARDCOVER = "hardcover isbn"
+    HARDBACK = "hardback isbn"
+    SOFTCOVER = "softcover isbn"
+    PAPERBACK = "paperback isbn"
+    ELECTRONIC = "electronic isbn"
+    ELECTRONIC_SHORT = "eisbn"
+    E_BOOK = "e-book isbn"
+    EBOOK = "ebook isbn"
+    DIGITAL = "digital isbn"
+    ONLINE = "online isbn"
+
+
 @dataclass(frozen=True, slots=True)
 class PrintBook:
     """A book with one imprint and at most one claimed edition."""
@@ -231,7 +249,7 @@ class PrintBook:
         imprint = self.imprint
         brand = imprint.publisher.removesuffix("-Verlag")
         copyright_line = fields.get("Copyright information", "")
-        isbns = {value.partition(" ")[0].replace("-", "").upper() for key, value in fields.items() if key.endswith("ISBN")}
+        isbns = {value.partition(" ")[0].replace("-", "").upper() for key, value in fields.items() if key.casefold() in CatalogIsbn}
         if (
             not fields.get("Publisher", "").startswith(brand + " ")
             or not copyright_line.startswith(imprint.publisher + " ")

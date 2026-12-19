@@ -433,8 +433,9 @@ def _check_conflicting_evidence(kind: str, evidence: str, original: dict[str, An
     """Hold the underlying DOI report fixed while changing one source claim at a time."""
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
     if kind == "catalog":
-        _store_primary(primary, evidence.replace("1-79309-4", "1-79309-40"))
-        assert not delivery_doi_review(original, resolution, {})["reconciled"]
+        for other in (evidence.replace("1-79309-4", "1-79309-40"), evidence.replace("Hardcover ISBN", "Previous edition ISBN")):
+            _store_primary(primary, other)
+            assert not delivery_doi_review(original, resolution, {})["reconciled"]
         for fault in ("</ul><ul>", "<li>Edition: 3</li>", "<li>Publication date: 2004</li>"):
             split = evidence.replace("<li>Publisher:", fault + "<li>Publisher:")
             _store_primary(primary, split)
