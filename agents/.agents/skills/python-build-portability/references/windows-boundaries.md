@@ -32,6 +32,55 @@ privileges, open-file replacement/deletion, and encoding/newline behavior where
 the changed boundary depends on them. Route durable fixture evidence to
 `python-test-quality` and support-process transport to `python-support-scripts`.
 
+## Working Directory And Pytest Teardown
+
+Trace each process working directory change to the point that restores it.
+Check that the process leaves the temporary project **before cleanup starts**,
+on success and on exceptions. [Windows locks the current directory](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcurrentdirectory#remarks),
+so removing the tree can fail even when the test body passes. A nested
+directory such as `project.root / "src"` is enough to block cleanup.
+
+Follow fixture dependencies and context manager exits. In this failing
+example, `project` depends on `monkeypatch`. Pytest [tears down yield fixtures
+in reverse order](https://docs.pytest.org/en/stable/how-to/fixtures.html#teardown-cleanup-aka-fixture-finalization),
+so the temporary project context tries to delete the tree before the shared
+`monkeypatch` restores the working directory.
+
+```python
+@pytest.fixture
+def project(monkeypatch):
+    with temporary_project() as project:
+        monkeypatch.setenv("PROJECT_ROOT", str(project.root))
+        yield project
+
+
+def test_build(project, monkeypatch):
+    original = Path.cwd()
+    monkeypatch.chdir(project.root)
+    build()
+    assert Path.cwd() == original  # Fails even on POSIX.
+```
+
+Accept `monkeypatch.chdir` when restoration precedes deletion. Here a nested
+`monkeypatch.context()` restores the directory on either exit path and leaves
+the fixture's environment patch intact.
+
+```python
+def test_build(project, monkeypatch):
+    original = Path.cwd()
+    with monkeypatch.context() as local:
+        local.chdir(project.root)
+        build()
+    assert Path.cwd() == original
+```
+
+For a directory change alone, prefer `with contextlib.chdir(project.root):`
+on Python 3.11+. In a portable regression, compare `Path.cwd()` with the
+original directory immediately after the operation and before fixture
+teardown. Catch an expected exception **outside** the directory scope so the
+check also exercises unwinding. Run the [pytest examples](../scripts/test_windows_boundaries.py)
+on native Windows as well to verify cleanup.
+
 ## Paths In Generated Command Files
 
 For runtime code, fixture generators, and installed-consumer tests, trace the
