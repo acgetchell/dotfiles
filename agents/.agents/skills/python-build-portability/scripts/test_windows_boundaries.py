@@ -1,11 +1,50 @@
-"""Exercise the portability guide's Windows-targeted checker and generated Justfile."""
+"""Exercise the Windows portability guide's examples on POSIX and Windows."""
 
 import json
 import os
 import shutil
 import subprocess
 import sys
+from contextlib import chdir
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+@pytest.fixture
+def project_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        monkeypatch.setenv("PROJECT_ROOT", directory)
+        yield Path(directory)
+
+
+def test_project_cwd_restored_before_teardown(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = Path.cwd()
+    with monkeypatch.context() as local:
+        local.chdir(project_root)
+        assert Path.cwd().samefile(project_root)
+    assert Path.cwd() == original
+    assert Path(os.environ["PROJECT_ROOT"]).samefile(project_root)
+
+
+def test_nested_cwd_restored_after_error(project_root: Path) -> None:
+    nested = project_root / "src"
+    nested.mkdir()
+
+    def read_missing_file() -> None:
+        with chdir(nested):
+            assert Path.cwd().samefile(nested)
+            Path("missing").read_bytes()
+
+    original = Path.cwd()
+    with pytest.raises(FileNotFoundError, match="missing"):
+        read_missing_file()
+    assert Path.cwd() == original
 
 
 def test_windows_check_after_editing_nested_helper(tmp_path: Path) -> None:
