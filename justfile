@@ -193,7 +193,7 @@ python-fixture-lint: _ensure-uv
 python-sync: _ensure-uv
     uv sync --locked --group dev
     # A satisfied project environment can coexist with an empty UV_CACHE_DIR.
-    UV_NO_SYNC=false uv run --locked --isolated --only-group tooling python -I -c "import research_repo_tools"
+    UV_NO_SYNC=false uv run --locked --isolated --only-group tooling python -I scripts/import_probe.py tooling
 
 python-typecheck: _ensure-uv
     uv run --locked --group dev research-repo-tools python typecheck
@@ -550,7 +550,7 @@ test-validation-timing: _ensure-uv
     uv run --locked --only-group test --inexact --no-python-downloads pytest -v agents/.agents/skills/review-validator/scripts/test_run_timed.py
 
 toml-check: _ensure-uv
-    uv run --locked --group dev research-repo-tools files run --include '*.toml' -- python -c 'import sys, tomllib; from pathlib import Path; [tomllib.loads(Path(path).read_text()) for path in sys.argv[1:]]'
+    uv run --locked --group dev research-repo-tools files run --include '*.toml' -- python -I scripts/check_toml.py
 
 yaml-check: yaml-fmt-check yaml-lint
 

@@ -9,7 +9,7 @@ architecture="$(uname -m)"
 case "$architecture" in x86_64|aarch64) ;; *) echo "Unsupported Linux Rust architecture: $architecture" >&2; exit 2 ;; esac
 mode="${1:-setup}"
 case "$mode" in setup|check) ;; *) echo "Usage: linux-rust.sh [setup|check]" >&2; exit 2 ;; esac
-if command -v python3 >/dev/null && python3 -I -c 'import tomllib' 2>/dev/null; then
+if command -v python3 >/dev/null && python3 -I "$repository/scripts/profile_rust.py" --probe-tomllib 2>/dev/null; then
   rust_version="$(python3 -I "$repository/scripts/profile_rust.py")"
 else
   offline=()

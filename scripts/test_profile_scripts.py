@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 import profile_doctor
-from test_support_tools import executable, rustup_installer
+from test_support_tools import executable, rustup_release
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,14 +26,7 @@ def test_shell_selects_only_a_usable_private_rust_toolchain(tmp_path: Path, shel
     if state != "missing":
         identity = {"old": "rustc 1.84.1", "malformed": "unrecognized compiler", "minimum": "rustc 1.85.0"}.get(state, "rustc 1.100.0")
         for name, output in (("rustc", identity), ("cargo", "cargo 1.100.0")):
-            executable(
-                private_bin / name,
-                f"""import json
-with Path({str(tmp_path / "probes")!r}).open("a") as out:
-    print(json.dumps([{name!r}, args, *(os.environ.get(k) for k in ("RUSTUP_AUTO_INSTALL", "CARGO_HOME", "RUSTUP_HOME"))]), file=out)
-print({output!r})
-sys.exit({3 if state == "broken-" + name else 0})""",
-            )
+            executable(private_bin / name, probes=tmp_path / "probes", output=output, status=3 if state == "broken-" + name else 0)
     interpreter = shutil.which(shell)
     assert interpreter is not None
     original_path = f"{site_cargo / 'bin'}{os.pathsep}/usr/bin{os.pathsep}/bin"
@@ -69,6 +62,25 @@ sys.exit({3 if state == "broken-" + name else 0})""",
         assert result.stdout.splitlines() == [inherited_path, str(site_cargo), str(site_rust), "1"]
 
 
+@pytest.fixture
+def rustup_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site_versions: tuple[str, str], failed_probe: str | None) -> None:
+    """Use the same local downloads and host commands as the Linux installer tests."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    executable(tools / "uname", system="Linux")
+    for name in ("rustup", "curl", "sha256sum"):
+        executable(tools / name, "linux_tool")
+    for name, version in zip(("rustc", "cargo"), site_versions, strict=True):
+        executable(tools / name, probes=tmp_path / "probes", output=f"{name} {version} (fixture)", status=3 if failed_probe == name else 0)
+    rustup_release(tools)
+    monkeypatch.setenv("RELEASES", str(tools))
+    monkeypatch.setenv("DOWNLOAD_LOG", str(tmp_path / "downloads"))
+    monkeypatch.setenv("TOOL_LOG", str(tmp_path / "commands"))
+    monkeypatch.delenv("BLOCK_NETWORK", raising=False)
+    monkeypatch.setenv("PATH", str(tools), prepend=os.pathsep)
+
+
+@pytest.mark.usefixtures("rustup_tools")
 @pytest.mark.parametrize(
     ("pin", "site_versions", "failed_probe", "needs_install"),
     [
@@ -84,56 +96,30 @@ sys.exit({3 if state == "broken-" + name else 0})""",
 def test_managed_rust_reuses_or_installs_checkout_pin(
     tmp_path: Path, pin: str, site_versions: tuple[str, str], failed_probe: str | None, *, needs_install: bool
 ) -> None:
-    compiler, cargo_version = site_versions
     checkout = tmp_path / "checkout with spaces"
-    scripts, profiles, binaries = checkout / "bin", checkout / "profiles", tmp_path / "tools"
-    for directory in (scripts, profiles, binaries, checkout / "scripts"):
+    scripts, profiles = checkout / "bin", checkout / "profiles"
+    for directory in (scripts, profiles, checkout / "scripts"):
         directory.mkdir(parents=True)
     shutil.copy2(ROOT / "bin/linux-rust.sh", scripts)
     shutil.copy2(ROOT / "profiles/linux-cloud.env", profiles)
     shutil.copy2(ROOT / "scripts/profile_rust.py", checkout / "scripts")
     (checkout / "rust-toolchain.toml").write_text(f"[toolchain]\nchannel = '{pin}' # test checkout\n", encoding="utf-8")
-    executable(binaries / "uname", 'print({"-s": "Linux", "-m": "x86_64"}[args[0]])')
-    body = rf"""import hashlib
-name = Path(sys.argv[0]).name
-if name in ("rustc", "cargo") and os.environ.get("RUSTUP_AUTO_INSTALL") != "0":
-    sys.exit(99)
-if name == "rustc":
-    print("rustc {compiler} (fixture)")
-    sys.exit({3 if failed_probe == "rustc" else 0})
-if name == "cargo":
-    print("cargo {cargo_version} (fixture)")
-    sys.exit({3 if failed_probe == "cargo" else 0})
-if name == "rustup" and sys.argv[1:] == ["run", "{pin}", "cargo", "--version"]:
-    print("cargo 1.85.0 (fixture)")
-if name == "curl":
-    output = Path(sys.argv[sys.argv.index("-o") + 1])
-    if sys.argv[-3].endswith(".sha256"):
-        output.write_text(hashlib.sha256((output.parent / "rustup-init").read_bytes()).hexdigest())
-    else:
-        output.write_bytes({rustup_installer()!r})
-elif name == "sha256sum":
-    print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() + "  " + sys.argv[1])
-"""
-    for name in ("rustc", "cargo", "rustup", "curl", "sha256sum"):
-        executable(binaries / name, body)
     marker = tmp_path / "repair"
     bash = shutil.which("bash")
     assert bash is not None
     result = subprocess.run(  # noqa: S603 - real installer with all external tool effects isolated.
         [bash, str(scripts / "linux-rust.sh")],
-        env={
-            **os.environ,
-            "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
-            "DOTFILES_REVIEW_PREFIX": str(tmp_path / "prefix"),
-            "REPAIR_MARKER": str(marker),
-        },
+        env={**os.environ, "DOTFILES_REVIEW_PREFIX": str(tmp_path / "prefix"), "REPAIR_MARKER": str(marker)},
         capture_output=True,
         text=True,
         check=False,
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
+    calls = [json.loads(line)[:2] for line in (tmp_path / "commands").read_text().splitlines()]
+    assert calls == [["rustup", ["run", pin, "cargo", "--version"]]]
+    expected = ["rustc"] if failed_probe == "rustc" or site_versions[0] != pin else ["rustc", "cargo"]
+    assert [json.loads(line)[:3] for line in (tmp_path / "probes").read_text().splitlines()] == [[name, ["--version"], "0"] for name in expected]
     assert marker.exists() is needs_install
     if needs_install:
         assert json.loads(marker.read_text()) == [
@@ -155,7 +141,7 @@ def test_doctor_requires_shell_startup_to_expose_managed_tools(tmp_path: Path, m
     binaries = prefix / "bin"
     binaries.mkdir(parents=True)
     tool = binaries / "dotfiles-fixture-tool"
-    executable(tool, 'print("fixture-version")')
+    executable(tool, output="fixture-version")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", str(prefix))
     monkeypatch.setenv("PATH", str(binaries), prepend=os.pathsep)

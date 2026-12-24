@@ -10,6 +10,11 @@ Use [python-error-handling](../python-error-handling/SKILL.md) when failure
 propagation, reporting or recovery affects callers. Carry its evidence into
 production synthesis.
 
+Route every Python code scope, including fixture-only changes, through
+`python-style-hygiene` for the [embedded Python check](../python-production-review/references/embedded-python.md).
+Require source evidence before production synthesis. For changed subprocess
+arguments, include unchanged test doubles in the caller trace.
+
 ## Ground Rules
 
 Existing user authorization remains valid for the same operation and scope

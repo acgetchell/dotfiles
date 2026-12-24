@@ -15,8 +15,8 @@ from review_graph_files import open_regular_file
 from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
 from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, excerpt_query, ledger_commands, shell_words, source_read_operands
-from review_graph_results import parse_json_object, read_json_object
-from review_graph_schema import load_schema, resolve_schema_ref, schema_diagnostics
+from review_graph_results import EvaluationBoundaryError, parse_json_object, read_json_object
+from review_graph_schema import SchemaDiagnostic, SchemaValidationError, load_schema, resolve_schema_ref, schema_diagnostics
 from review_graph_selection import CaptureSelection
 from review_graph_user_instruction import user_read_identity
 
@@ -308,10 +308,10 @@ def _preserves_items(root: dict[str, Any], field: dict[str, Any], original: Any,
         return all(value in remaining for value in entries if isinstance(value, str) and value.strip())
     if len(replacements) < len(entries) and ("properties" in field["items"] or "oneOf" in field["items"]):
         return False  # A malformed finding or validation record retains its slot.
-    return all(_preserves_field(root, field["items"], value, replacements[index] if index < len(replacements) else None) for index, value in enumerate(entries))
+    return all(preserves_field(root, field["items"], value, replacements[index] if index < len(replacements) else None) for index, value in enumerate(entries))
 
 
-def _preserves_field(root: dict[str, Any], field: dict[str, Any], original: Any, corrected: Any) -> bool:
+def preserves_field(root: dict[str, Any], field: dict[str, Any], original: Any, corrected: Any) -> bool:
     """Keep every valid value in place when repairing a malformed container."""
     if canonical_json(original) == canonical_json(corrected):
         return True
@@ -324,12 +324,12 @@ def _preserves_field(root: dict[str, Any], field: dict[str, Any], original: Any,
     if isinstance(original, list):
         # A wrapped scalar can be unwrapped only when it identifies one value.
         entries = rejected_entries(original)
-        return len(entries) == 1 and _preserves_field(root, field, entries[0], corrected)
+        return len(entries) == 1 and preserves_field(root, field, entries[0], corrected)
     if isinstance(original, dict):
         # Validation requirements and Git dependencies have multiple allowed shapes.
         fields = {key: spec for shape in field.get("oneOf", [field]) for key, spec in shape.get("properties", {}).items()}
         values = corrected if isinstance(corrected, dict) else {}
-        return bool(fields) and all(_preserves_field(root, fields[key], value, values.get(key)) for key, value in original.items() if key in fields)
+        return bool(fields) and all(preserves_field(root, fields[key], value, values.get(key)) for key, value in original.items() if key in fields)
     # A non-text placeholder in a record slot carries no record fields.
     # Retain free text and scalar attestations even when the schema rejects them.
     placeholder = bool(field.get("type") == "object" and isinstance(corrected, dict) and not isinstance(original, str))
@@ -347,6 +347,31 @@ def permits_attestation_repair(dispatch: dict[str, Any], payload: dict[str, Any]
 def _judgment_schema(dispatch: dict[str, Any]) -> dict[str, Any]:
     name = "independent-payload" if dispatch["mode"] == "independent-review" else "review-payload"
     return load_schema(Path(__file__).resolve().parents[1] / "references/schemas" / f"{name}.schema.json")
+
+
+def _bound_finding_diagnostics(schema: dict[str, Any], original: dict[str, Any], payload: dict[str, Any]) -> list[SchemaDiagnostic]:
+    """Report changes to supplied fields even when another finding is incomplete."""
+    shape = schema["properties"]["findings"]["items"]
+    diagnostics = []
+    proposed = payload.get("findings")
+    if not isinstance(proposed, list):
+        return []
+    for index, (before, after) in enumerate(zip(rejected_entries(original.get("findings")), proposed, strict=False)):
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            continue
+        missing = [key for key in shape["required"] if key not in before]
+        guidance = f" Supply the missing {', '.join(missing)} from evidence." if missing else ""
+        for key, field in shape["properties"].items():
+            if key in before and key in after and not preserves_field(schema, field, before[key], after[key]):
+                diagnostics.append(
+                    SchemaDiagnostic(
+                        f"$.findings[{index}].{key}",
+                        "boundField",
+                        "publication correction requires preserving this bound value." + guidance,
+                        "original finding value",
+                    )
+                )
+    return diagnostics
 
 
 def _preserves_judgments(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
@@ -368,7 +393,7 @@ def _preserves_judgments(dispatch: dict[str, Any], receipt: dict[str, Any], payl
     if not (dispatch.get("coverage_reuse") or {}).get("validation_reassessment"):
         checked_separately.add("validation_reassessments")
     return all(
-        _preserves_field(schema, schema["properties"][key], original[key], payload.get(key))
+        preserves_field(schema, schema["properties"][key], original[key], payload.get(key))
         for key in (original.keys() & schema["properties"].keys()) - checked_separately
     )
 
@@ -400,6 +425,13 @@ def _matches_publication(command: str, dispatch: dict[str, Any], publication: Pu
 
 def _matches_correction(commands: list[str], dispatch: dict[str, Any], rows: tuple[PublicationFile, ...]) -> bool:
     operations = _publication_commands(dispatch, rows)
+    if not rows and dispatch["mode"] == "independent-review" and operations == (PublicationOperation.REVIEW, PublicationOperation.PUBLISH):
+        # A failed preview consumes no attempt. Retain each direct-stdin preview before the one real submission.
+        return (
+            bool(commands)
+            and _matches_publication(commands[-1], dispatch, operations[-1])
+            and all(_matches_publication(command, dispatch, operations[0]) for command in commands[:-1])
+        )
     if len(commands) not in (1, len(operations)) or len(commands) > len(operations):
         return False
     # A Python preflight registers the file without executing a shell command.
@@ -436,15 +468,16 @@ class PublicationBindings:
     direct_prefix: int = 0
 
 
-def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], submitted_digest: str | None) -> PublicationBindings:
-    """Bind the first submission and enforce one correction for every transport."""
-    attempts = stdin_rejections(dispatch)
-    if not attempts:
-        return PublicationBindings((), {})
-    if len(attempts) > 1:
-        msg = "publication correction exhausted. Retain both rejected submissions."
-        raise ValueError(msg)
-    receipt_path = attempts[0]
+def rejected_payload(content: bytes) -> dict[str, Any] | None:
+    """An unreadable submission binds its original bytes but supplies no correctable evidence."""
+    try:
+        return parse_json_object(content)
+    except EvaluationBoundaryError:
+        return None
+
+
+def _verified_rejection(dispatch: dict[str, Any], receipt_path: Path) -> tuple[dict[str, Any], str]:
+    """Authenticate the original bytes and dispatch before comparing any proposed fields."""
     owner = correction_owner(dispatch)
     receipt, digest = read_stdin_rejection(receipt_path, owner)
     previous = receipt["payload"]
@@ -454,11 +487,60 @@ def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], subm
         or receipt["owner"] != owner
         or receipt["contract_digest"] != digest_json(read_json_object(Path(dispatch["worker_payload_persistence"]["input_path"])))
         or digest_bytes(content) != receipt["payload_digest"]
-        or canonical_json(parse_json_object(content)) != canonical_json(previous)
-        or not _preserves_history(dispatch, receipt, payload)
+        or canonical_json(rejected_payload(content)) != canonical_json(previous)
+        or (previous is None and (receipt.get("retry_allowed") is not False or receipt.get("requires_dispatch_restore")))
     ):
-        msg = "publication correction requires this node's original rejection, findings, validation requirements, failed checks and read history"
+        msg = "publication correction requires this node's original rejection, contract and read history"
         raise ValueError(msg)
+    return receipt, digest
+
+
+def preview_retry_state(dispatch: dict[str, Any]) -> tuple[int, bool]:
+    """Report the active worker's retained budget without recording the preview as an attempt."""
+    attempts = stdin_rejections(dispatch)
+    if len(attempts) >= 2:
+        return 2, False
+    if not attempts:
+        return 1, True
+    first, _ = _verified_rejection(dispatch, attempts[0])
+    return 1, first.get("retry_allowed") is True
+
+
+def incomplete_finding_diagnostics(dispatch: dict[str, Any], payload: dict[str, Any]) -> list[SchemaDiagnostic]:
+    """Supplement structural errors with evidence conflicts from the same independent review."""
+    attempts = stdin_rejections(dispatch)
+    if dispatch["mode"] != "independent-review" or len(attempts) != 1:
+        return []
+    receipt, _ = _verified_rejection(dispatch, attempts[0])
+    if receipt["payload"] is None:
+        return []
+    return _bound_finding_diagnostics(_judgment_schema(dispatch), receipt["payload"], payload)
+
+
+def _require_preserved_history(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Explain a conflicting finding without changing the rules for accepting evidence."""
+    if _preserves_history(dispatch, receipt, payload):
+        return
+    if dispatch["mode"] == "independent-review" and receipt.get("retry_allowed"):
+        schema = _judgment_schema(dispatch)
+        if diagnostics := _bound_finding_diagnostics(schema, receipt["payload"], payload):
+            raise SchemaValidationError(schema["$id"], tuple(diagnostics))
+    msg = "publication correction requires this node's original rejection, findings, validation requirements, failed checks and read history"
+    raise ValueError(msg)
+
+
+def _original_submission(dispatch: dict[str, Any], payload: dict[str, Any], submitted_digest: str | None) -> PublicationBindings:
+    """Bind the first submission and enforce one correction for every transport."""
+    attempts = stdin_rejections(dispatch)
+    if not attempts:
+        return PublicationBindings((), {})
+    if len(attempts) > 1:
+        msg = "publication correction exhausted. Retain both rejected submissions."
+        raise ValueError(msg)
+    receipt_path = attempts[0]
+    receipt, digest = _verified_rejection(dispatch, receipt_path)
+    _require_preserved_history(dispatch, receipt, payload)
+    previous = receipt["payload"]
     original = publication_files(previous)
     if publication_files(payload)[: len(original)] != original or receipt["input_path"] != (original[-1].path if original else None):
         msg = "publication correction requires this node's original input and read history"

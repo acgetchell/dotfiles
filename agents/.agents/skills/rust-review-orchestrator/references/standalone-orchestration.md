@@ -84,7 +84,7 @@ Keep purely synchronous state atomicity in `rust-invariant-state-transitions`.
 
 ### 6. Implementation Lenses
 
-- Always use `rust-style-hygiene` for naming, import organization, and path clarity in the reviewed Rust code, including private implementation changes and code examples.
+- Always use `rust-style-hygiene` for naming, import organization, and path clarity in the reviewed Rust code, including private implementation changes and code examples. Require the [embedded Rust check](../../rust-production-review/references/embedded-rust.md) for generators and fixture-only changes too.
 - Use `rust-iter-control-flow` only for material iterator, closure, loop, pattern-matching, exhaustiveness, or allocation-through-control-flow questions.
 - Use `rust-simplification-review` only when deletion, deduplication, redundant helpers/tests, public-surface reduction, or substantial simplification is plausible or requested.
 - Use `rust-invariant-performance` only for demonstrated or plausible hot paths, allocation/data movement, complexity, benchmark-guided optimization, or performance-sensitive invariants.

@@ -45,15 +45,46 @@ def forbidden_artifacts(node_id: str, entries: dict[str, dict[str, Any]]) -> lis
     return sorted(forbidden)
 
 
+def group_artifacts(selectors: set[str]) -> dict[str, list[str]]:
+    """Store each artifact directory once, retaining both exact paths and sidecar globs."""
+    groups: dict[str, list[str]] = {}
+    for selector in sorted(selectors):
+        path = Path(selector)
+        groups.setdefault(str(path.parent), []).append(path.name)
+    return groups
+
+
+def artifact_selectors(dispatch: dict[str, Any]) -> list[str]:
+    """Expand a dispatch or read the flat selectors in earlier immutable records."""
+    stored = dispatch.get("fresh_context_forbidden_artifacts", [])
+    if isinstance(stored, dict):
+        artifacts = []
+        for directory, names in stored.items():
+            if not isinstance(names, list) or not names:
+                msg = "isolation requires a nonempty list of artifact names"
+                raise ValueError(msg)
+            for name in names:
+                if not isinstance(name, str) or name in {"", ".."} or Path(name).name != name:
+                    msg = "isolation requires artifact basenames"
+                    raise ValueError(msg)
+                artifacts.append(str(Path(directory) / name))
+    elif isinstance(stored, list):
+        artifacts = stored
+    else:
+        msg = "isolation requires artifact selectors or directory groups"
+        raise TypeError(msg)
+    if any(not isinstance(path, str) or not Path(path).is_absolute() for path in artifacts):
+        msg = "isolation requires absolute artifact selectors; rematerialize the dispatch"
+        raise ValueError(msg)
+    return sorted(artifacts)
+
+
 def isolation_violations(dispatch: dict[str, Any], payload: dict[str, Any]) -> tuple[str, ...]:
     """Apply the compiler's artifact boundary to truthful command and read ledgers."""
     if dispatch.get("fresh_context") is not True or dispatch.get("mode") not in {"audit", "independent-review"}:
         return ()
     root = Path(dispatch.get("repository_root", Path.cwd()))
-    artifacts = dispatch.get("fresh_context_forbidden_artifacts", [])
-    if any(not Path(path).is_absolute() for path in artifacts):
-        msg = "isolation requires absolute artifact selectors; rematerialize the dispatch"
-        raise ValueError(msg)
+    artifacts = artifact_selectors(dispatch)
 
     @cache
     def selector(path: str) -> str:

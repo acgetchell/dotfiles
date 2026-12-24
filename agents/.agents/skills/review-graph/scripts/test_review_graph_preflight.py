@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 import review_graph_preflight as preflight
 import review_graph_runtime as runtime
+from graph_tool import install_tool
 from review_graph_schema import SchemaValidationError
 from test_support_review_graph_scheduling import _preflight_request
 
@@ -19,7 +20,7 @@ from test_support_review_graph_scheduling import _preflight_request
 def _executable(path: Path) -> None:
     """Install an executable Python stub whose exit code exposes an accidental launch."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"#!{sys.executable} -IS\nraise SystemExit(99)\n", encoding="utf-8")
+    install_tool(path)
     path.chmod(0o755)
 
 
@@ -30,7 +31,7 @@ def _uv_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
     unit.update(commands=["just check ci", "just coverage-rust coverage-summary"], working_directories=[str(tmp_path)] * 2)
     request["command_policy"] = [{"command": command, "disposition": "allowed", "reason": "inspected nested locked uv recipes"} for command in unit["commands"]]
     host = tmp_path / "host-bin"
-    for name in ("uv", "just"):
+    for name in ("env", "uv", "just"):
         _executable(host / name)
     monkeypatch.setenv("PATH", str(host))
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "fixture"\nversion = "0.1.0"\nrequires-python = ">=3.14"\n', encoding="utf-8")

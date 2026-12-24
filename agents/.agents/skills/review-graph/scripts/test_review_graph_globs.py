@@ -4,7 +4,7 @@ lazy from pathlib import Path
 
 import pytest
 import review_graph_globs as globs
-from review_graph_isolation import isolation_violations
+from review_graph_isolation import group_artifacts, isolation_violations
 
 
 @pytest.mark.parametrize(
@@ -19,16 +19,27 @@ from review_graph_isolation import isolation_violations
         ("/source/*.receipt.jsonl", False),
         ("/source/**/validation-001.*", False),
         ("/artifact-store/other/*.receipt.jsonl", False),
+        ("/other-store/peer.json", True),
+        ("/other/peer.json", False),
     ],
 )
-def test_intersecting_sidecars_keep_directory_identity(tmp_path: Path, operand: str, blocked: bool) -> None:
+@pytest.mark.parametrize("grouped", [False, True], ids=["historical", "grouped"])
+def test_intersecting_sidecars_keep_directory_identity(tmp_path: Path, operand: str, blocked: bool, *, grouped: bool) -> None:
+    selectors = ["/artifact-store/validation-001.*", "/other-store/peer.json"]
     dispatch = {
         "fresh_context": True,
         "mode": "audit",
         "repository_root": str(tmp_path),
-        "fresh_context_forbidden_artifacts": ["/artifact-store/validation-001.*"],
+        "fresh_context_forbidden_artifacts": group_artifacts(set(selectors)) if grouped else selectors,
     }
     assert bool(isolation_violations(dispatch, {"commands_executed": [f"cat {operand}"]})) is blocked
+
+
+@pytest.mark.parametrize("names", [[], [".."], ["../other"], ["/another/place"], "not-a-list"])
+def test_malformed_group_cannot_change_the_isolation_boundary(names: object) -> None:
+    dispatch = {"fresh_context": True, "mode": "audit", "fresh_context_forbidden_artifacts": {"/store": names}}
+    with pytest.raises(ValueError, match="isolation requires"):
+        isolation_violations(dispatch, {"commands_executed": ["cat /store/peer.json"]})
 
 
 def test_hash_in_filename_cannot_hide_later_peer_glob(tmp_path: Path) -> None:

@@ -1,0 +1,700 @@
+"""Regression inputs are parsed as data and never evaluated."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from embedded_python import Finding, ShellPlatform, inspect_source
+
+CHECK = Path(__file__).with_name("embedded_python.py")
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        pytest.param(b'["env", "uv", "run", "--python", "python3", "--", "python", "-c", code]', [Finding(1, 1, "python -c", dynamic=True)], id="uv-selector"),
+        pytest.param(b'["env", "echo", "python", "-c", data]', [], id="echo-argument"),
+        pytest.param(b'["poetry", "run", "echo", "python", "-c", code]', [], id="poetry-data"),
+        pytest.param(b'["poetry", "run", "python", "-c", code]', [Finding(1, 1, "python -c", dynamic=True)], id="poetry-python"),
+        pytest.param(b'["uv", "pip", "install", "python", "-c", data]', [], id="uv-pip-data"),
+        pytest.param(b'["/usr/bin/env", "-u", "python", "--", "A=1", sys.executable, "-c", code]', [Finding(1, 1, "python -c", dynamic=True)], id="unset"),
+        pytest.param(b'["env", "-C", root, "PATH=/bin", "env", "echo", "python", "-c", data]', [], id="nested-env"),
+        pytest.param(b'["uv", "run", "env", "-C", root, f"A={value}", "python", "-c", code]', [Finding(1, 1, "python -c", dynamic=True)], id="uv-env"),
+        pytest.param(b'["env", "-S", "python -I", "-c", "print(1)"]', [Finding(1, 1, "python -c", dynamic=False)], id="split-string"),
+        pytest.param(b'["env", "--split-string=echo python", "-c", data]', [], id="split-data"),
+        pytest.param(b'["env", f"ROOT={root}", "uv", "run", "named.py", "python", "-c", data]', [], id="script-arguments"),
+    ],
+)
+def test_env_preserves_the_command_boundary(argv: bytes, expected: list[Finding]) -> None:
+    assert inspect_source(b"subprocess.run(" + argv + b")", Path("driver.py")) == expected
+
+
+def test_uv_run_consumes_the_interpreter_selector_before_the_command() -> None:
+    data = b"""\
+subprocess.run(["uv", "run", "--python", sys.executable, "--", "python", "-c", code])
+subprocess.run(["uv", "run", "-p", "/opt/bin/python", "--locked", "python3", "-c", "print(1)"])
+subprocess.run(["uv", "run", "--python=3.15", "--group", "dev", sys.executable], input=code)
+"""
+    assert inspect_source(data, Path("driver.py")) == [
+        Finding(1, 1, "python -c", dynamic=True),
+        Finding(2, 2, "python -c", dynamic=False),
+        Finding(3, 3, "python stdin", dynamic=True),
+    ]
+
+
+def test_uv_run_does_not_treat_script_arguments_as_a_command() -> None:
+    data = b"""\
+subprocess.run(["uv", "run", "--python", sys.executable, "--", "named.py", "-c", data])
+subprocess.run(["uv", "run", "named.py", "python", "-c", data])
+subprocess.run(["uv", "run", "--python", sys.executable, "--version"], input=data)
+subprocess.run(["uv", "run", "-m", "tool", "python", "-c", data])
+"""
+    assert inspect_source(data, Path("driver.py")) == []
+
+
+def test_uv_run_with_global_options_separates_tool_and_command_arguments() -> None:
+    data = b"""\
+prefix = ["uv", "--offline", "--project", root, "run", "--python", sys.executable]
+subprocess.run([*prefix, "--", "python", "-c", code])
+subprocess.run(["uv", "--offline", "run", "--", "tool", "python", "-c", data])
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(2, 2, "python -c", dynamic=True)]
+
+
+def test_uv_run_keeps_implicit_python_inputs_after_a_selector() -> None:
+    data = b"""\
+prefix = ["uv", "run", "--python", sys.executable]
+subprocess.run([*prefix, "-"], input=code)
+script = root / "generated.py"
+script.write_text(code)
+subprocess.run([*prefix, "--", script, "-c", data])
+subprocess.run([*prefix, "named.py", "-c", data])
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(2, 2, "python stdin", dynamic=True), Finding(4, 5, "generated script", dynamic=True)]
+
+
+def test_attached_options_respect_the_interpreter_boundary() -> None:
+    data = b"""\
+subprocess.run([sys.executable, "-cprint(1)"])
+subprocess.run(["python", "-Icprint(2)"])
+subprocess.run(["python", "-mtool", "-c", "data"])
+subprocess.run(["python", "-mjson.tool"], input=data)
+subprocess.run(["python", "-VV"], input=data)
+subprocess.run(["python", "-Wignore", "-Xdev", "-c", code])
+"""
+    assert inspect_source(data, Path("driver.py")) == [
+        Finding(1, 1, "python -c", dynamic=False),
+        Finding(2, 2, "python -c", dynamic=False),
+        Finding(6, 6, "python -c", dynamic=True),
+    ]
+
+
+def test_keyword_write_and_subprocess_arguments() -> None:
+    data = b'program.write_text(data="print(1)")\nsubprocess.run(args=[sys.executable, program])\n'
+    assert inspect_source(data, Path("driver.py")) == [Finding(1, 2, "generated script", dynamic=False)]
+
+
+def test_interpolated_and_concatenated_interpreter_options() -> None:
+    source = b"""\
+subprocess.run(["python", f"-c{code}"])
+subprocess.run(["python", "-Ic" + code])
+subprocess.run(["python", "-c" + "print(1)"])
+subprocess.run(["python", f"-m{module}", "-c", data])
+subprocess.run(["python", f"-W{warning}", "-c", code])
+"""
+    assert inspect_source(source, Path("driver.py")) == [
+        Finding(1, 1, "python -c", dynamic=True),
+        Finding(2, 2, "python -c", dynamic=True),
+        Finding(3, 3, "python -c", dynamic=False),
+        Finding(5, 5, "python -c", dynamic=True),
+    ]
+
+
+def test_source_to_execution_sites(tmp_path: Path) -> None:
+    fixture = tmp_path / "test_isolated.py"
+    fixture.write_bytes(
+        b"import subprocess, sys\n"
+        b"def invoke(argv):\n"
+        b"    subprocess.run(argv, check=True)\n"
+        b'code = """import os\nprint(os.getcwd())"""\n'
+        b'command = [sys.executable, "-I", "-c", code]\n'
+        b"invoke(command)\n"
+        b'dynamic = f"print({value})"\n'
+        b"exec(dynamic)\n"
+        b'program = tmp_path / "worker.py"\n'
+        b'program.write_text("print(" + user + ")")\n'
+        b'invoke(["python3.15", str(program)])\n'
+    )
+    assert inspect_source(fixture.read_bytes(), fixture) == [
+        Finding(4, 3, "python -c", dynamic=False),
+        Finding(8, 9, "exec", dynamic=True),
+        Finding(11, 3, "generated script", dynamic=True),
+    ]
+    result = subprocess.run([sys.executable, "-I", str(CHECK), str(fixture)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert result.returncode == 1
+    assert result.stderr == ""
+    assert f"{fixture}:4 -> {fixture}:3" in result.stdout
+    assert "fixed source escapes ordinary module checks" in result.stdout
+    assert "dynamic data can become code" in result.stdout
+    assert result.stdout.count("named script or module") == 3
+
+
+def test_scope_is_execution_sensitive() -> None:
+    data = b"""
+subprocess.run([sys.executable, "-I", "named.py", "-c", value])
+subprocess.run(["git", "-c", "maintenance.auto=false", "status"])
+ast.parse("print(1)")
+notebook = {"cells": [{"source": "print('hello')"}]}
+sample = tmp / "lint.py"
+sample.write_text("print(1)")
+run_linter(sample)
+subprocess.run(["python", "-m", "pytest", "-c", "pytest.ini"])
+"""
+    assert inspect_source(data, Path("conftest.py")) == []
+
+
+def test_saved_argv_keeps_dynamic_source_when_parameter_is_cleared() -> None:
+    data = b"""\
+def launch(source):
+    argv = [sys.executable, "-c", source]
+    source = None
+    subprocess.run(argv)
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(2, 4, "python -c", dynamic=True)]
+
+
+def test_saved_argv_does_not_turn_a_script_into_an_option() -> None:
+    data = b"""\
+def launch(script):
+    argv: tuple = (sys.executable, script, "data")
+    script = "-c"
+    subprocess.run(args=argv)
+launch("named.py")
+"""
+    assert inspect_source(data, Path("driver.py")) == []
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        pytest.param(rb"""subprocess.run(r'C:\Python315\python.exe -c "print(1)"')""", [Finding(1, 1, "python -c", dynamic=False)], id="drive"),
+        pytest.param(rb"""subprocess.run(r'.venv\Scripts\python.exe -c "print(1)"')""", [Finding(1, 1, "python -c", dynamic=False)], id="relative"),
+        pytest.param(rb"""subprocess.run(r'\\server\tools\python.exe -I -c "print(1)"')""", [Finding(1, 1, "python -c", dynamic=False)], id="unc"),
+        pytest.param(rb"""subprocess.run(r'"C:\Program Files\Python\python.exe" -c "print(1)"')""", [Finding(1, 1, "python -c", dynamic=False)], id="quoted"),
+        pytest.param(rb"""subprocess.run([r'C:\Python315\python.exe -c "print(1)"'])""", [], id="one-argv-element"),
+        pytest.param(rb"""subprocess.run(r'C:\Python315\python.exe named.py -c "data"')""", [], id="script-argument"),
+        pytest.param(rb"""subprocess.run(r'C:\tools\other.exe C:\Python315\python.exe -c "data"')""", [], id="other-program"),
+        pytest.param(rb"""subprocess.run(r'tool\ python -c "data"', shell=True)""", [], id="escaped-space"),
+    ],
+)
+def test_windows_command_boundaries(command: bytes, expected: list[Finding]) -> None:
+    assert inspect_source(command, Path("driver.py")) == expected
+
+
+def test_single_executable_paths_preserve_spaces_and_windows_separators() -> None:
+    data = b"""\
+subprocess.run(["/opt/My Tools/python"], input=code)
+command = (r"C:\\Program Files\\Python\\python.exe",)
+subprocess.run(args=command, input=b"print(1)")
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(1, 1, "python stdin", dynamic=True), Finding(3, 3, "python stdin", dynamic=False)]
+
+
+def test_direct_executable_path_and_quoted_shell_command_read_stdin() -> None:
+    data = b"""\
+subprocess.run("/opt/My Tools/python", input=b"print(1)")
+interpreter = r"C:\\Program Files\\Python\\python.exe"
+subprocess.run(args=interpreter, shell=False, input=source)
+subprocess.run('"/opt/My Tools/python" -I', shell=True, input=source)
+subprocess.run("echo /opt/My Tools/python", shell=True, input=source)
+"""
+    assert inspect_source(data, Path("driver.py")) == [
+        Finding(1, 1, "python stdin", dynamic=False),
+        Finding(3, 3, "python stdin", dynamic=True),
+        Finding(4, 4, "python stdin", dynamic=True),
+    ]
+
+
+@pytest.mark.parametrize(("platform", "lines"), [("posix", [3, 4]), ("windows", [2, 4]), ("both", [2, 3, 4])])
+def test_shell_parameters_are_separate_from_the_command(platform: ShellPlatform, lines: list[int]) -> None:
+    data = b"""\
+use_shell = True
+subprocess.run(["python", "-c", "shell data"], shell=use_shell)
+subprocess.run(["python -c 'print(1)'", "shell data"], shell=True)
+os.system("python -c 'print(2)'")
+"""
+    assert inspect_source(data, Path("driver.py"), shell_platform=platform) == [Finding(line, line, "python -c", dynamic=False) for line in lines]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        pytest.param(b'["python"] + ["-c", "data"]', [], id="list-parameters"),
+        pytest.param(b'''"python " + "-c 'print(1)'"''', [Finding(1, 1, "python -c", dynamic=False)], id="scalar-command"),
+        pytest.param(b'''"echo " + "python -c 'print(1)'"''', [], id="scalar-data"),
+        pytest.param(b"""["python -c 'print(1)'"] + ["arg"]""", [Finding(1, 1, "python -c", dynamic=False)], id="list-command"),
+        pytest.param(b'("python",) + ("-c",) + ("data",)', [], id="tuple-parameters"),
+        pytest.param(b'() + ("python -c pass",) + ("arg",)', [Finding(1, 1, "python -c", dynamic=False)], id="tuple-command"),
+        pytest.param(b'["python -c pass"] + extra', [Finding(1, 1, "python -c", dynamic=False)], id="unknown-tail"),
+        pytest.param(b'["python"] + ["-c", "data"] + extra', [], id="parameters-before-tail"),
+    ],
+)
+def test_concatenated_shell_arguments(command: bytes, expected: list[Finding]) -> None:
+    assert inspect_source(b"subprocess.run(" + command + b", shell=True)", Path("driver.py"), shell_platform="posix") == expected
+
+
+def test_portable_review_includes_windows_shell_arguments() -> None:
+    source = b'subprocess.run(["python", "-c", "print(1)"], shell=True)\nsubprocess.run(["git", "-c", data], shell=True)'
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 1, "python -c", dynamic=False)]
+
+
+def test_single_argument_is_not_a_shell_command() -> None:
+    data = b"""\
+command = "python -c 'print(1)'"
+subprocess.run([command])
+subprocess.run(command, shell=True)
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(1, 3, "python -c", dynamic=False)]
+
+
+def test_wrapper_captures_inline_arguments_in_the_callers_scope() -> None:
+    data = b"""\
+def launch(argv):
+    flag = "-c"
+    source = None
+    subprocess.run(argv)
+flag = "-m"
+launch([sys.executable, flag, "module"])
+launch(argv=[sys.executable, "-c", source])
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(7, 4, "python -c", dynamic=True)]
+
+
+def test_async_wrapper_receives_awaited_calls() -> None:
+    source = b"""\
+async def launch(argv):
+    await asyncio.create_subprocess_exec(*argv)
+async def main():
+    await launch(["python", "-c", "print(1)"])
+    await launch(["python", "-m", "tool"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(4, 2, "python -c", dynamic=False)]
+
+
+@pytest.mark.parametrize(
+    ("default", "initial", "replacement", "expected"),
+    [
+        ("argv", "-m", "-c", [Finding(1, 3, "python -c", dynamic=False)]),
+        ("argv", "-c", "-m", []),
+        ("[*argv]", "-c", "-m", [Finding(1, 3, "python -c", dynamic=False)]),
+        ("shlex.join(argv)", "-m", "-c", []),
+    ],
+)
+def test_wrapper_default_list_identity(default: str, initial: str, replacement: str, expected: list[Finding]) -> None:
+    source = f"""\
+argv = ["python", "{initial}", "print(1)"]
+def launch(command={default}):
+    subprocess.run(command)
+argv[1] = "{replacement}"
+launch()
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+def test_joined_command_keeps_the_arguments_used_at_join_time() -> None:
+    data = b"""\
+argv = [sys.executable, "-c", code]
+command = shlex.join(argv)
+argv = [sys.executable, "-m", "tool"]
+subprocess.run(command, shell=True)
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(1, 4, "python -c", dynamic=True)]
+
+
+def test_argv_takes_the_option_value_at_construction() -> None:
+    data = b"""\
+flag = "-c"
+argv = [sys.executable, flag, code]
+flag = "-m"
+subprocess.run(argv)
+prefix = [sys.executable]
+module = (*prefix, flag, "tool")
+flag = "-c"
+subprocess.run(module)
+"""
+    assert inspect_source(data, Path("controller.py")) == [Finding(2, 4, "python -c", dynamic=True)]
+
+
+@pytest.mark.parametrize(
+    ("initial", "mutation", "expected"),
+    [
+        ('[sys.executable, "-c", "print(1)"]', "argv[2] = payload", [Finding(3, 4, "python -c", dynamic=True)]),
+        ('[sys.executable, "-c", "print(1)"]', 'alias[1] = "-m"', []),
+        ('[sys.executable, "-c"]', "alias.append(payload)", [Finding(3, 4, "python -c", dynamic=True)]),
+        ("[sys.executable]", 'argv.extend(["-c", payload])', [Finding(3, 4, "python -c", dynamic=True)]),
+        ("[sys.executable]", 'alias += ["-c", payload]', [Finding(3, 4, "python -c", dynamic=True)]),
+        ('[sys.executable, "-m", "app"]', 'alias.append("-c")', []),
+        ('[*["python", *("-m",)], "pass"]', 'alias[1] = "-c"', [Finding(1, 4, "python -c", dynamic=False)]),
+        ('[*("python", "-c"), "app"]', 'argv[-2] = "-m"', []),
+        ('["python", "-c", "print(0)", *extra]', 'argv[2] = "print(1)"', [Finding(3, 4, "python -c", dynamic=False)]),
+        ('["python", "-c", "app", *extra]', 'alias[1] = "-m"', []),
+        ('["python", "-c", payload, *extra, "arg"]', "argv[-1] = data", [Finding(1, 4, "python -c", dynamic=True)]),
+    ],
+)
+def test_list_mutation_at_launch(initial: str, mutation: str, expected: list[Finding]) -> None:
+    source = f"argv = {initial}\nalias = argv\n{mutation}\nsubprocess.run(argv)\n"
+    assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+def test_list_mutation_preserves_copied_arguments() -> None:
+    data = b"""\
+argv = [sys.executable, "-c", "pass"]
+saved = [*argv]
+joined = shlex.join(argv)
+argv[1] = "-m"
+subprocess.run(saved)
+subprocess.run(joined, shell=True)
+subprocess.run(argv)
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(1, 5, "python -c", dynamic=False), Finding(1, 6, "python -c", dynamic=False)]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        b'args = ["python", "-c", "pass"]\nargs[index] = data',
+        b'def prefix():\n    return []\nargs = [*prefix(), "-c", "print(1)"]\nargs[0] = "python"',
+        b'args = []\nargs.extend([*prefix(), "-c"])\nargs.append(code)\nargs[0] = "python"',
+        b'args = ["python", "-c", "pass", *extra, "arg"]\nargs[-2] = data',
+        b'items = []\nitems.extend(load_items())\nargs = ["python"]\nalias = args\nalias.extend(items)',
+    ],
+)
+def test_unresolved_mutation_is_incomplete(tmp_path: Path, setup: bytes) -> None:
+    path = tmp_path / "driver.py"
+    path.write_bytes(setup + b"\nsubprocess.run(args)\n")
+    result = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], capture_output=True, check=False)  # noqa: S603 - named local scanner
+    assert result.returncode == 2
+    assert b"incomplete review" in result.stderr
+    assert result.stdout == b""
+
+
+@pytest.mark.parametrize("copy", [b"copied = []\ncopied.extend(items)", b"copied = [*items]\ncopied.append(code)"])
+def test_unrelated_mutation_does_not_hide_execution(copy: bytes) -> None:
+    source = b"items = []\nitems.extend(load_items())\n" + copy + b'\nexec("print(1)")\n'
+    assert inspect_source(source, Path("driver.py")) == [Finding(5, 5, "exec", dynamic=False)]
+
+
+def test_nested_argument_lists_capture_options_before_rebinding() -> None:
+    data = b"""\
+flag = "-c"
+argv = [sys.executable] + [flag, code]
+expanded = [sys.executable, *[flag, code]]
+flag = "-m"
+subprocess.run(argv)
+subprocess.run(expanded)
+module = [sys.executable] + [flag, "tool"]
+unpacked = (sys.executable, *(flag, "tool"))
+flag = "-c"
+subprocess.run(module)
+subprocess.run(unpacked)
+"""
+    assert inspect_source(data, Path("controller.py")) == [Finding(2, 5, "python -c", dynamic=True), Finding(3, 6, "python -c", dynamic=True)]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"from app import main as run\nsubprocess.run", [Finding(2, 2, "python -c", dynamic=True)], id="qualified-run"),
+        pytest.param(b"from subprocess import run as launch\nclient.launch", [], id="unrelated-method"),
+        pytest.param(b"def local():\n    from subprocess import run as launch\nlaunch", [], id="local-import"),
+        pytest.param(b"class Local:\n    from subprocess import run as launch\nlaunch", [], id="class-import"),
+        pytest.param(
+            b"from subprocess import run as launch\nclass C:\n    launch = print\n    def run_it(self): launch",
+            [Finding(4, 4, "python -c", dynamic=True)],
+            id="method-skips-class",
+        ),
+        pytest.param(b"launch = print\nclass C:\n    from subprocess import run as launch\n    def run_it(self): launch", [], id="class-alias-invisible"),
+        pytest.param(b"from subprocess import run as launch\ndef local(launch):\n    launch", [], id="parameter"),
+        pytest.param(b"from subprocess import run as launch\nlaunch = log\nlaunch", [], id="reassigned"),
+        pytest.param(b"from subprocess import run as launch\ndef launch(argv): print(argv)\nlaunch", [], id="function-replaces-alias"),
+        pytest.param(b"from subprocess import run as launch\nclass launch: pass\nlaunch", [], id="class-replaces-alias"),
+        pytest.param(
+            b"from subprocess import run as launch\ndef launch(argv, invoke=launch): invoke(argv)\nlaunch",
+            [Finding(3, 2, "python -c", dynamic=True)],
+            id="replacement-keeps-default",
+        ),
+        pytest.param(
+            b"from subprocess import run as launch\ndef invoke(argv): launch(argv)\ninvoke", [Finding(3, 2, "python -c", dynamic=True)], id="forwarded-alias"
+        ),
+        pytest.param(b"from subprocess import run as launch\ndef invoke(argv, launch=print): launch(argv)\ninvoke", [], id="default-shadows-alias"),
+        pytest.param(
+            b"from subprocess import run as launch\ndef invoke(argv, *, launch=launch): launch(argv)\nlaunch = print\ninvoke",
+            [Finding(4, 2, "python -c", dynamic=True)],
+            id="default-captures-alias",
+        ),
+        pytest.param(
+            b"def invoke(argv): launch(argv)\ndef caller():\n    from subprocess import run as launch\n    invoke", [], id="caller-alias-invisible-to-wrapper"
+        ),
+        pytest.param(
+            b"from subprocess import run as launch\nasync def local():\n    from app import main as launch\nlaunch",
+            [Finding(4, 4, "python -c", dynamic=True)],
+            id="outer-import",
+        ),
+        pytest.param(
+            b"def wrapper():\n    from subprocess import run as launch\n    subprocess.run(['git'])\nwrapper()\nlaunch", [], id="wrapper-local-import"
+        ),
+    ],
+)
+def test_import_aliases_apply_only_to_visible_names(source: bytes, expected: list[Finding]) -> None:
+    assert inspect_source(source + b'([sys.executable, "-c", code])', Path("driver.py")) == expected
+
+
+@pytest.mark.parametrize(
+    ("argument", "mutation", "initial", "expected"),
+    [
+        ("argv", 'command[1] = "-c"', "-m", [Finding(1, 6, "python -c", dynamic=False)]),
+        ("argv", 'command[1] = "-m"', "-c", []),
+        ("[*argv]", 'command[1] = "-c"', "-m", []),
+        ("argv", 'command = ["python", "-c", code]', "-m", []),
+    ],
+)
+def test_wrapper_updates_shared_arguments_only(argument: str, mutation: str, initial: str, expected: list[Finding]) -> None:
+    source = f"""\
+argv = ["python", "{initial}", "print(1)"]
+def prepare(command):
+    {mutation}
+    subprocess.run(["echo", "ready"])
+prepare({argument})
+subprocess.run(argv)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+@pytest.mark.parametrize(("call", "expected"), [("prepare(path)", [Finding(3, 6, "generated script", dynamic=False)]), ("", [])])
+def test_only_called_wrapper_writes_reach_caller(call: str, expected: list[Finding]) -> None:
+    source = f"""\
+path = Path("generated.py")
+def prepare(script):
+    script.write_text("print(1)")
+    subprocess.run(["echo", "ready"])
+{call}
+subprocess.run([sys.executable, path])
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+def test_aliases_scope_and_reassigned_argv() -> None:
+    data = b"""
+from subprocess import run as launch
+def first():
+    args = [sys.executable, "-c", "print(1)"]
+    launch(args)
+def second():
+    args = ["git", "-c", "color.ui=false"]
+    args = ["env", *args]
+    launch(args)
+    launch(["python", "-c", "print({})".format(value)])
+"""
+    assert inspect_source(data, Path("controller.py")) == [Finding(4, 5, "python -c", dynamic=False), Finding(10, 10, "python -c", dynamic=True)]
+
+
+def test_method_defaults_are_evaluated_in_the_class_body() -> None:
+    source = b"""\
+class C:
+    from subprocess import run as launch
+    def method(self, value=launch(["python", "-c", code])):
+        launch(["python", "-c", code])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(3, 3, "python -c", dynamic=True)]
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"), [('launch(["python", "-c", "print(1)"])', [Finding(7, 1, "python -c", dynamic=False)]), ('launch(["python", "-m", "tool"])', [])]
+)
+def test_wrapper_local_class_does_not_hide_callers_function(call: str, expected: list[Finding]) -> None:
+    source = f"""\
+def launch(argv): subprocess.run(argv)
+def prepare():
+    class launch: pass
+    subprocess.run(["echo", "ready"])
+prepare()
+
+{call}
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+def test_wrapper_mutation_reaches_other_wrappers_default() -> None:
+    source = b"""\
+argv = ["python", "-m", "print(1)"]
+def launch(command=argv): subprocess.run(command)
+def prepare(command):
+    command[1] = "-c"
+    subprocess.run(["echo", "ready"])
+prepare(argv)
+launch()
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 2, "python -c", dynamic=False)]
+
+
+def test_same_named_wrappers_keep_their_defining_scope() -> None:
+    source = b"""\
+import sys, subprocess
+def first():
+    def invoke(argv): subprocess.run(argv)
+    invoke([sys.executable, '-c', code])
+def second():
+    def invoke(argv): subprocess.run(['echo', 'hello'])
+    invoke([sys.executable, '-c', code])
+def third():
+    invoke([sys.executable, '-c', code])
+def invoke(argv): subprocess.run(argv)
+first()
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(4, 3, "python -c", dynamic=True), Finding(9, 10, "python -c", dynamic=True)]
+
+
+@pytest.mark.parametrize("path", ["Path(root, name)", "root / name"])
+def test_executable_basename_is_bound_when_constructed(path: str) -> None:
+    source = f"""\
+name = "python"
+runner = {path}
+name = "git"
+interpreter = name
+other = Path(root, interpreter)
+interpreter = "python"
+subprocess.run([runner, "-c", code])
+subprocess.run([other, "-c", code])
+subprocess.run([root / name, "-c", code])
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(7, 7, "python -c", dynamic=True)]
+
+
+def test_attached_options_remain_one_argument_across_rebinding() -> None:
+    source = b"""\
+flag = "-c"
+argv = [sys.executable, flag + code]
+flag = "-m"
+module = [sys.executable, flag + name, "-c", code]
+subprocess.run(argv)
+flag = "-c"
+subprocess.run(module)
+code = "print(1)"
+subprocess.run([sys.executable, flag + code])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(2, 5, "python -c", dynamic=True), Finding(9, 9, "python -c", dynamic=False)]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        pytest.param("#!{sys.executable}", [Finding(1, 3, "generated executable", dynamic=True)], id="interpreter"),
+        pytest.param("#! {sys.executable} -I", [Finding(1, 3, "generated executable", dynamic=True)], id="interpreter-options"),
+        pytest.param("#!/bin/sh {sys.executable}", [], id="shell-argument"),
+        pytest.param("#!/bin/sh python", [], id="literal-shell-argument"),
+        pytest.param("#!{other.executable}", [], id="unknown-tool"),
+        pytest.param("#!{sys.executable}-wrapper", [], id="suffix"),
+    ],
+)
+def test_generated_executable_shebang(header: str, expected: list[Finding]) -> None:
+    source = f'tool.write_text(f"{header}\\nprint(1)\\n")\ntool.chmod(0o700)\nsubprocess.run([tool])\n'
+    source += 'unused.write_text(f"#!{sys.executable}\\nprint(2)\\n")\n'
+    assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+def test_selected_interpreter_and_input_channels() -> None:
+    data = b"""
+python = venv / "bin" / "python"
+fixed = "print(" + "1)"
+subprocess.run([str(python), "-Ic", fixed])
+subprocess.run([sys.executable, "-"], input=f"print({value})", text=True)
+helper = tmp / "tool"
+helper.write_text("#!/bin/sh\\necho example")
+subprocess.run([str(helper)])
+helper.write_text("#!/usr/bin/env python3\\nprint(1)")
+subprocess.run([str(helper)])
+"""
+    assert inspect_source(data, Path("support.py")) == [
+        Finding(3, 4, "python -c", dynamic=False),
+        Finding(5, 5, "python stdin", dynamic=True),
+        Finding(9, 10, "generated executable", dynamic=False),
+    ]
+
+
+def test_cross_platform_runner_forwards_positional_arguments() -> None:
+    data = b"""
+python = bin_dir / ("python.exe" if is_windows else "python")
+def invoke(*options):
+    return subprocess.run([str(python), *options])
+source = "import fixture_dependency"
+invoke("-I", "-c", source)
+"""
+    assert inspect_source(data, Path("probe.py")) == [Finding(5, 4, "python -c", dynamic=False)]
+
+
+def test_varargs_source_does_not_abort_later_files(tmp_path: Path) -> None:
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_bytes(b'def invoke(*parts):\n    subprocess.run([sys.executable, "-c", str(parts)])\ninvoke("print(1)")\n')
+    later = tmp_path / "later.py"
+    later.write_bytes(b'exec("print(2)")\n')
+    result = subprocess.run(  # noqa: S603 - inspect both files without running them.
+        [sys.executable, "-I", str(CHECK), str(wrapper), str(later)], text=True, capture_output=True, check=False, timeout=10
+    )
+    assert result.returncode == 1
+    assert result.stderr == ""
+    assert f"{wrapper}:3 -> {wrapper}:2 (python -c)" in result.stdout
+    assert f"{later}:1 -> {later}:1 (exec)" in result.stdout
+
+
+def test_implicit_stdin_and_option_operands() -> None:
+    data = b"""\
+code = "print(1)"
+subprocess.run([sys.executable], input=code)
+subprocess.run(["python", "-I"], input=code)
+subprocess.run(["python", "-X", "dev", "-c", code])
+subprocess.run(["python", "-W", "error", "--check-hash-based-pycs", "always"], input=code)
+subprocess.run(["python", "-X", "dev", "named.py"], input=code)
+subprocess.run(["python", "-m", "package"], input=code)
+subprocess.run(["python", "--version"], input=code)
+subprocess.run(["python", "--", "named.py", "-c", code], input=code)
+"""
+    assert inspect_source(data, Path("driver.py")) == [
+        Finding(1, 2, "python stdin", dynamic=False),
+        Finding(1, 3, "python stdin", dynamic=False),
+        Finding(1, 4, "python -c", dynamic=False),
+        Finding(1, 5, "python stdin", dynamic=False),
+    ]
+
+
+def test_rewrapped_argv_keeps_prior_values() -> None:
+    data = b"""\
+args = [sys.executable, "-c", "print(1)"]
+args = ["env", *args]
+subprocess.run(args)
+other = ["python", "-c", dynamic]
+other: list[str] = ["env"] + other
+subprocess.run(other)
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(1, 3, "python -c", dynamic=False), Finding(4, 6, "python -c", dynamic=True)]
+
+
+def test_multipart_paths_keep_interpreter_and_script_names() -> None:
+    data = b"""\
+program = Path(root, "scripts", "run.py")
+program.write_text("print(1)")
+subprocess.run([sys.executable, Path(root, "scripts", "other.py")])
+subprocess.run([sys.executable, str(program)])
+subprocess.run([Path(root, "bin", "python"), "-c", "print(2)"])
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(2, 4, "generated script", dynamic=False), Finding(5, 5, "python -c", dynamic=False)]
+
+
+def test_literal_script_path_matches_multipart_write() -> None:
+    data = b'Path("src", "main.py").write_text(code)\nsubprocess.run(["python", "other/main.py"])\nsubprocess.run(["python", "src/main.py"])\n'
+    assert inspect_source(data, Path("driver.py")) == [Finding(1, 3, "generated script", dynamic=True)]
+
+
+def test_multipart_path_matches_division_at_launch() -> None:
+    data = b'Path(root, "scripts", "run.py").write_text(code)\nsubprocess.run([sys.executable, root / "scripts" / "run.py"])\n'
+    assert inspect_source(data, Path("driver.py")) == [Finding(1, 2, "generated script", dynamic=True)]

@@ -27,6 +27,56 @@ and handoff. Preserve distinct failure categories and necessary combinations;
 reduce incidental setup rather than deleting behavioral coverage. Do not impose
 a universal test pyramid or a fixed number of integration tests.
 
+## Choose A Pytest Fixture
+
+Trace each proposed helper to its consumer. Check nearby fixtures, the
+applicable `conftest.py` and enabled plugins before adding another file.
+
+- For variation in inputs or outcomes, use `pytest.mark.parametrize` with
+  meaningful case IDs. Share setup and teardown through a fixture at the
+  narrowest useful scope. Keep mutable state local to each case.
+- For in-process behavior, use `tmp_path`, `monkeypatch` and `capsys` or
+  `capfd` as appropriate. A patch in the parent does not follow a new
+  interpreter. Keep a real child when interpreter flags, executable lookup,
+  installation, stream transport, process lifetime or teardown matter.
+- For pytest behavior, consider `pytester` when its working directory,
+  plugins and launch options fit. Use a collection hook to observe items
+  and imports directly. Keep the real recipe when argument forwarding,
+  worker selection or failure propagation is under test.
+- Related nested cases can share one module outside default discovery.
+  Select a case by node ID such as `cases.py::test_worker`. Check that
+  intentional failures stay out of ordinary runs, the selected cases run
+  exactly once and the expected failure reaches the parent. Collection
+  still imports the whole module, so isolate incompatible import effects.
+
+Keep separate files when their identity, contents or execution environment
+are observable. Avoid combining unrelated tools behind a growing mode switch
+or moving executable source back into strings to reduce the file count.
+
+## Changed Subprocess Arguments
+
+Compare the old and new argv, including position shifts, interpreter flags,
+removed inline imports and new script or check names. Search unchanged tests,
+shared fixtures, mocks, call recorders and failure injectors for both sets of
+values. Trace comparisons, membership checks, slices and nested wrappers to the
+patched boundary. A matching diagnostic or notebook literal alone is insufficient.
+
+This local AST helper identifies common argv comparisons in candidate files.
+Use distinctive removed values without secrets. Inspect other aliases,
+positional indexing and dynamically assembled selectors directly.
+
+```sh
+python -I "$SKILLS_ROOT/python-test-quality/scripts/argument_selectors.py" \
+  --removed 'import fixture_dependency' -- tests/conftest.py tests/test_controller.py
+```
+
+Confirm each selected test reaches the intended failure and records the exact
+calls, including count, order and arguments. Run focused pytest cases allowed
+by repository policy. Inspect nested fixtures for prohibited Git operations.
+Record node IDs, results and reasons for every unverified case. Respect reserved
+full CI gates and validator ownership. Passing a changed test file alone leaves
+unchanged affected callers unverified.
+
 ## Control Preparation Cost
 
 Trace fixtures and helper calls through subprocesses, repository scans,

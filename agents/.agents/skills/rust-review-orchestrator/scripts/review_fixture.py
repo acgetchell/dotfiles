@@ -38,6 +38,7 @@ SELECTED = [
     "rust-error-variants",
     "rust-scientific-correctness",
     "rust-invariant-performance",
+    "rust-style-hygiene",
     "rust-test-quality",
     "rust-production-review",
 ]
@@ -46,7 +47,6 @@ SKIPPED = {
     "rust-cli-design": "Example only; no argument or process interface",
     "rust-borrowed-view-audit": "No snapshot, cache, borrowed-view, or provenance change",
     "rust-concurrency-async": "Synchronous deterministic kernel",
-    "rust-style-hygiene": "No material naming/import concern",
     "rust-iter-control-flow": "No separate iterator-contract change; transition loop belongs to state/performance",
     "rust-simplification-review": "No requested simplification or duplicate API migration",
 }
@@ -64,7 +64,10 @@ def run(command: list[str], cwd: Path) -> str:
 
 def instruction_paths(skill: str) -> list[str]:
     """Return this controlled fixture's applicable bodies and references."""
-    return [f"{skill}/SKILL.md", *(f"{skill}/{name}" for name in REFERENCES.get(skill, []))]
+    paths = [f"{skill}/SKILL.md", *(f"{skill}/{name}" for name in REFERENCES.get(skill, []))]
+    if skill == "rust-style-hygiene":
+        paths.extend(["rust-production-review/references/embedded-rust.md", "rust-production-review/scripts/embedded_rust.py"])
+    return paths
 
 
 def receive_view(
@@ -155,12 +158,7 @@ def measure_resumable_delivery(root: Path, output: Path, *, original_source: str
 def prepare_repaired_source(source: Path) -> None:
     """Copy the controlled fixture and remove the two discarded callback calls."""
     shutil.copytree(SCRIPT / "fixtures/warmup", source)
-    adaptive = source / "src/adaptive.rs"
-    adaptive.write_bytes(
-        adaptive.read_bytes()
-        .replace(b"self.step_mut().outcome", b"self.proposal.transition(&mut self.state)")
-        .replace(b"self.step_delayed().outcome", b"self.proposal.transition(&mut self.state)")
-    )
+    shutil.copyfile(SCRIPT / "fixtures/repaired/adaptive.rs", source / "src/adaptive.rs")
 
 
 def _fixture_libraries(message: object) -> tuple[Path, ...] | None:

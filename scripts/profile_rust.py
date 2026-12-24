@@ -42,7 +42,7 @@ def pinned_rust_version(checkout: Path) -> str:
     return checkout_toolchain(checkout).channel
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.argv[1:] != ["--probe-tomllib"]:
     try:
         print(pinned_rust_version(Path(__file__).resolve().parents[1]))
     except (OSError, ValueError) as error:

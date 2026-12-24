@@ -38,18 +38,6 @@ GIT_LOCATION_VARIABLES = frozenset(
     }
 )
 
-# Keep both streams on disk so a killed review still has diagnostics. The pinned
-# RRT supervisor contains this isolated launcher and all descendants as one job.
-_LOGGED_COMMAND = """\
-import subprocess
-import sys
-with open(sys.argv[1], "wb") as stdout, open(sys.argv[2], "wb") as stderr:
-    result = subprocess.run(sys.argv[3:], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
-    if result.returncode < 0:
-        stderr.write(f"Review process terminated by signal {-result.returncode}.\\n".encode())
-raise SystemExit(result.returncode)
-"""
-
 
 def _review_environment() -> dict[str, str]:
     """Use the selected checkout for all Git operations, including those in the review recipe."""
@@ -63,7 +51,7 @@ def _run_review(base: str, tree: Path, timeout: int) -> subprocess.CompletedProc
         stdout, stderr = (Path(directory) / name for name in ("stdout", "stderr"))
         stdout.touch()
         stderr.touch()
-        launcher = (sys.executable, "-I", "-S", "-c", _LOGGED_COMMAND, str(stdout), str(stderr), *command)
+        launcher = (sys.executable, "-I", "-S", str(Path(__file__).with_name("logged_command.py")), str(stdout), str(stderr), *command)
         try:
             capture_process_tree(tree, launcher, _review_environment(), timeout)
         except subprocess.TimeoutExpired as error:

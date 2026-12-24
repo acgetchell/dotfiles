@@ -34,28 +34,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     binaries = tmp_path / "bin"
     binaries.mkdir()
     uv = binaries / "uv"
-    uv.write_text(
-        f"#!{sys.executable}\nimport json, os, sys, time\nfrom pathlib import Path\n"
-        f"PIN = {pin!r}\n"
-        "if sys.argv[1:] == ['--version']:\n print('uv', PIN); sys.exit(0)\n"
-        "if sys.argv[1:3] == ['pip', 'install']:\n"
-        " if os.environ.get('UV_OFFLINE') or os.environ.get('FORBID_INSTALL'): sys.exit(9)\n"
-        " assert '--only-binary' in sys.argv and '--no-python-downloads' in sys.argv\n"
-        " requested = sys.argv[-1].removeprefix('uv==')\n"
-        " staged = Path(sys.argv[sys.argv.index('--target')+1]) / 'bin/uv'\n"
-        " staged.parent.mkdir()\n"
-        " staged.write_text(Path(__file__).read_text().replace(f'PIN = {PIN!r}', f'PIN = {requested!r}', 1))\n"
-        " staged.chmod(0o700)\n"
-        " sys.exit(0)\n"
-        "with Path(os.environ['OBSERVATIONS']).open('a') as stream:\n"
-        " stream.write(json.dumps({'argv':sys.argv[1:], 'offline':os.environ.get('UV_OFFLINE'), "
-        "'downloads':os.environ.get('UV_PYTHON_DOWNLOADS'), 'environment':os.environ.get('UV_PROJECT_ENVIRONMENT'), "
-        "'uv':PIN})+'\\n')\n"
-        "if os.environ.get('MUTATE_SOURCE'):\n Path('pyproject.toml').write_text('changed')\n"
-        "if os.environ.get('FAIL_COMMAND'):\n print('offline cache unavailable private-marker',file=sys.stderr); sys.exit(7)\n"
-        "if os.environ.get('CHILD_PID'):\n Path(os.environ['CHILD_PID']).write_text(str(os.getpid())); time.sleep(60)\n"
-    )
-    uv.chmod(0o700)
+    executable(uv, "cloud_uv", pin=pin)
     monkeypatch.setenv("PATH", f"{binaries}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("OBSERVATIONS", str(tmp_path / "observations.jsonl"))
     return root
@@ -84,7 +63,7 @@ def mixed_inventory(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
         f'[[repository]]\nname="second"\npath={json.dumps(str(second))}\ngroups=["tools", "build"]\n'
         'tools=[["setup-tools", "check-tools"]]\n'
     )
-    executable(tmp_path / "bin/just", 'os.execvp("uv", ["uv", *args])')
+    executable(tmp_path / "bin/just", "response", delegate_uv=True)
     prefix = tmp_path / "persistent tools"
     monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", str(prefix))
     return inventory, second, prefix / "uv/0.13.7/uv"
@@ -109,30 +88,7 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
     monkeypatch.setenv("RUSTUP_TOOLCHAIN", "stable")
     for tool in ("rustup", "rustc", "cargo"):
         binary = tmp_path / "bin" / tool
-        binary.write_text(
-            f"#!{sys.executable}\n"
-            "import os, sys, tomllib\nfrom pathlib import Path\n"
-            "assert 'RUSTUP_TOOLCHAIN' not in os.environ\n"
-            "state = Path(os.environ['RETAINED_RUST'])\n"
-            "tool = Path(sys.argv[0]).name\n"
-            "if tool == 'rustup' and sys.argv[1:] == ['override', 'list']:\n"
-            "    print(os.environ.get('OVERRIDE_PATH', Path.cwd().parent), 'stable', sep='\\t')\n"
-            "elif tool == 'rustup' and sys.argv[1:2] == ['run']:\n"
-            "    assert sys.argv[2:] == [state.read_text(), 'cargo', '--version']\n"
-            "    assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'\n"
-            "    print('cargo 1.99.0 (fixture)')\n"
-            "elif tool == 'rustup':\n"
-            f"    assert sys.argv[1:] == ['toolchain', 'install', '--no-self-update', '{pin}', '--profile=minimal', "
-            "'--component=clippy', '--component=rustfmt', '--target=wasm32-wasip1']\n"
-            "    assert 'UV_OFFLINE' not in os.environ\n"
-            "    config = tomllib.loads(Path('rust-toolchain.toml').read_text())['toolchain']\n"
-            "    state.write_text(config['channel'])\n"
-            "else:\n"
-            "    assert os.environ['RUSTUP_AUTO_INSTALL'] == '0'\n"
-            "    print('cargo 1.99.0 (fixture)' if tool == 'cargo' else f'rustc {state.read_text()}')\n",
-            encoding="utf-8",
-        )
-        binary.chmod(0o700)
+        executable(binary, "cloud_rust")
 
     profile = cloud_profile.RepositoryProfile("fixture", checkout)
     for mode in ("provision", "startup", "doctor"):
@@ -151,7 +107,7 @@ def test_checkout_rust_pin_is_installed_before_build_and_checked_offline(checkou
     assert before == (tmp_path / "observations.jsonl").read_bytes()
     assert not retained.exists()
 
-    executable(tmp_path / "bin/rustc", 'print("rustc 1.60.0 (shadowed)")')
+    executable(tmp_path / "bin/rustc", output="rustc 1.60.0 (shadowed)")
     with pytest.raises(ValueError, match="correct PATH or unload the conflicting site module"):
         cloud_profile.run_repository(profile, "provision", {})
     assert retained.read_text() == pin
@@ -175,15 +131,15 @@ def test_cloud_checkout_reuses_pinned_site_module_without_rustup(checkout: Path,
     (checkout / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n', encoding="utf-8")
     sysroot = tmp_path / "site rust"
     (sysroot / "bin").mkdir(parents=True)
-    executable(binaries / "rustc", f'print({str(sysroot)!r} if args[0] == "--print" else "rustc 1.99.1 (site)")')
-    executable(binaries / "cargo", 'print("cargo 1.99.0 (site)")')
+    executable(binaries / "rustc", sysroot=sysroot, output="rustc 1.99.1 (site)")
+    executable(binaries / "cargo", output="cargo 1.99.0 (site)")
     shutil.copy2(binaries / "cargo", sysroot / "bin/cargo")
     profile = cloud_profile.RepositoryProfile("fixture", checkout)
     for mode in ("provision", "startup", "doctor"):
         report = {}
         cloud_profile.run_repository(profile, mode, report)
         assert report["rust_required_version"] == "1.99.1"
-    executable(binaries / "cargo", 'print("cargo 1.50.0 (unrelated)")')
+    executable(binaries / "cargo", output="cargo 1.50.0 (unrelated)")
     before = (tmp_path / "observations.jsonl").read_bytes()
     with pytest.raises(ValueError, match=r"expected rustc 1\.99\.1 and its bundled Cargo"):
         cloud_profile.run_repository(profile, "provision", {})
@@ -243,8 +199,7 @@ def test_offline_modes_fail_closed_for_invalid_retained_uv(
     alternate = tmp_path / "alternate"
     alternate.mkdir()
     candidate = alternate / "uv"
-    candidate.write_text(bootstrap.read_text().replace(f"PIN = {PROFILE_UV_PIN!r}", "PIN = '0.13.7'", 1))
-    candidate.chmod(0o700)
+    executable(candidate, "cloud_uv", pin="0.13.7")
     monkeypatch.setenv("PATH", f"{os.environ['PATH']}{os.pathsep}{alternate}")
     if retained_state != "missing":
         retained.parent.mkdir(parents=True)
@@ -368,8 +323,8 @@ def test_cloud_launcher_ignores_ambient_python_home(tmp_path: Path) -> None:
     binaries = tmp_path / "bin"
     binaries.mkdir()
     # Isolate platform selection so every review host exercises Python isolation.
-    executable(binaries / "uname", 'print({"-s": "Darwin", "-m": "x86_64"}[args[0]])')
-    executable(binaries / "uv", f"print({sys.executable!r})")
+    executable(binaries / "uname", system="Darwin")
+    executable(binaries / "uv", output=sys.executable)
     bash = shutil.which("bash")
     assert bash is not None
     result = subprocess.run(  # noqa: S603 - real repository launcher with an isolated tool-discovery fixture.

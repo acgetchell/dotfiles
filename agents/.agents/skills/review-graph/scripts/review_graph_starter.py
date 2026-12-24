@@ -50,6 +50,24 @@ def _starter_mode(capture: dict[str, Any], choices: dict[str, Any]) -> str:
     return mode
 
 
+def _external_artifacts(root: Path, defaults: dict[Path, str], declared: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Keep a single grant for each built-in output, including explicit declarations."""
+    artifacts = [{"path": str(path), "kind": kind, "repository_status": "outside-repository"} for path, kind in defaults.items()]
+    for index, item in enumerate(declared):
+        path = Path(item["path"])
+        if not path.is_absolute() or not path.resolve().is_relative_to(root):
+            msg = f"$.external_artifacts[{index}].path must be absolute and inside artifact_root; use ignored_outputs for repository-relative outputs"
+            raise ValueError(msg)
+        kind = defaults.get(path.parent.resolve() / path.name)
+        if kind is not None:
+            if item["kind"] != kind:
+                msg = f"$.external_artifacts[{index}].kind must be {kind} for the starter output {path}"
+                raise ValueError(msg)
+            continue
+        artifacts.append({**item, "repository_status": "outside-repository"})
+    return artifacts
+
+
 def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[str, Any]:
     """Expand choices without inferring authorization, environment, or output policy."""
     require_schema(choices, STARTER_SCHEMA)
@@ -62,8 +80,10 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
         raise ValueError(msg)
     validate_isolation_root(str(root), repository)
     root = root.resolve()
-    cache, log = root / "uv-cache", root / "ci.log"
-    command = f"{shlex.join(['env', f'UV_CACHE_DIR={cache}', 'just', 'ci'])} > {shlex.quote(str(log))} 2>&1"
+    log = root / "ci.log"
+    caches = {"UV_CACHE_DIR": root / "uv-cache", "XDG_CACHE_HOME": root / "xdg-cache"}
+    overrides = [f"{name}={path}" for name, path in caches.items()]
+    command = f"{shlex.join(['env', *overrides, 'just', 'ci'])} > {shlex.quote(str(log))} 2>&1"
     ignored = [{**item, "repository_status": "ignored"} for item in choices["ignored_outputs"]]
     for index, item in enumerate(ignored):
         path = Path(item["path"])
@@ -73,12 +93,9 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
                 'declare external output in external_artifacts: [{"path": "/tmp/review-proof/validation/cache", "kind": "cache"}]'
             )
             raise ValueError(msg)
-    external = [{**item, "repository_status": "outside-repository"} for item in choices.get("external_artifacts", [])]
-    for index, item in enumerate(external):
-        path = Path(item["path"])
-        if not path.is_absolute() or not path.resolve().is_relative_to(root):
-            msg = f"$.external_artifacts[{index}].path must be absolute and inside artifact_root; use ignored_outputs for repository-relative outputs"
-            raise ValueError(msg)
+    defaults = dict.fromkeys(caches.values(), "cache")
+    defaults[log] = "log"
+    external = _external_artifacts(root, defaults, choices.get("external_artifacts", []))
     instructions = set(choices["instruction_paths"])
     if mode == "baseline" and (repository / "AGENTS.md").is_file():
         instructions.add("AGENTS.md")
@@ -97,7 +114,7 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
                 "requirement_id": "repository-ci",
                 "commands": [command],
                 "working_directories": [str(repository)],
-                "environment": f"{choices['environment']}; UV_CACHE_DIR={cache}",
+                "environment": "; ".join([choices["environment"], *overrides]),
                 "toolchain": choices["toolchain"],
                 "features": choices["features"],
                 "platform": choices["platform"],
@@ -117,12 +134,7 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
                 "isolation_root": str(root),
                 "requires_isolation": False,
                 "expected_workspace_effects": [item["path"] for item in ignored],
-                "allowed_artifacts": [
-                    {"path": str(cache), "kind": "cache", "repository_status": "outside-repository"},
-                    {"path": str(log), "kind": "log", "repository_status": "outside-repository"},
-                    *external,
-                    *ignored,
-                ],
+                "allowed_artifacts": [*external, *ignored],
                 "canonical_recipe": "just ci",
                 "baseline": True,
             }

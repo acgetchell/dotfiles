@@ -7,9 +7,8 @@ description: "Perform a broad Rust production audit, or reconcile specialist evi
 
 Rust-orchestrator passes use the shared [execution-v1 contract](../rust-review-orchestrator/references/execution-v1.md).
 
-Review Rust as long-lived production software whose correctness, soundness, portability, and public contracts matter. Follow the repository's declared edition, MSRV, feature/target support, safety policy, and semver promises.
-
-Prioritize observable defects, invariant corruption, unsoundness, scientifically invalid behavior, and release risk over stylistic churn.
+Respect edition, MSRV, features, targets, safety and semver contracts.
+Prioritize observable defects, broken invariants, unsoundness, scientific errors and release risk.
 
 ## Select the Mode
 
@@ -31,7 +30,8 @@ after focused passes.
 
 ### Standalone broad review
 
-Use this mode only when invoked directly for a broad Rust, release-readiness, or whole-repository audit. Read [references/standalone-review.md](references/standalone-review.md) completely, then apply the common residual workflow below.
+For direct production, release or baseline audits, read
+[standalone review](references/standalone-review.md), then apply the residual workflow.
 
 ## Ground Rules
 
@@ -67,13 +67,19 @@ standalone or non-graph orchestration within its authorized scope.
 
 Check that dependency APIs and enabled features match resolved versions, public dependency exposure is intentional, migrations account for semantic behavior, and removals eliminate transitive assumptions. Route manifest/publishing policy to `rust-cargo-hygiene` and workflow mechanics to `project-tooling-review`.
 
-For a migration, separate source changes, behavior changes, feature/MSRV effects, target effects, public API effects, and validation. Prefer one dependency boundary at a time when practical.
+Separate migration behavior, API, feature, MSRV and target effects. Validate one dependency boundary at a time where practical.
 
 ### 2. Reconcile unsafe and trust boundaries
 
 Identify `unsafe`, FFI, raw-pointer, unchecked-index, uninitialized-memory, layout, and external-invariant boundaries not already covered. Require a local safety argument, minimal unsafe scope, documented caller obligations, and evidence that safe code cannot violate the assumptions.
 
 Do not introduce unsafe for performance without representative measurement and a proof burden proportionate to the new trusted surface. When a project forbids unsafe, verify enforcement rather than performing a speculative unsafe audit.
+
+Standalone reviews run [scripts/embedded_rust.py](scripts/embedded_rust.py)
+on scoped Rust and Python drivers. Apply the [embedded Rust check](references/embedded-rust.md)
+to fixed and interpolated source, including fixtures and generated modules.
+In synthesis require the source reader's compiler traces, risks, dispositions
+and coverage. Report missing evidence as blocked without rerunning the check.
 
 ### 3. Review residual performance and simplification
 

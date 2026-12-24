@@ -22,6 +22,11 @@ Classify effects rather than routing only by extension:
 - build/package: `Cargo.toml`, `Cargo.lock`, `.cargo/**`, `build.rs`, toolchain and lint files
 - docs/tooling: README/docs, workflows, `justfile`, configuration
 
+Follow scripts that write, patch or compile Rust, even without a changed
+`.rs` file. Select the Rust router and `rust.style` for those drivers through
+semantic overrides when path matching misses them. Include the driver in
+the review surface. Production synthesis must flag missing source evidence.
+
 ## Individual Skill Selection
 
 | Changed contract | Select |
@@ -40,7 +45,7 @@ Classify effects rather than routing only by extension:
 | Snapshot, clone/cache, canonical owner, handle provenance, lifetime-bound view or transaction shape | `rust-borrowed-view-audit` |
 | Formula, numerical/geometry/topology behavior, tolerance, exactness, stochastic semantics, scientific claim | `rust-scientific-correctness` |
 | Async, threads, locks, channels, atomics, Send/Sync, blocking, scheduling, cancellation | `rust-concurrency-async` |
-| Every review containing Rust code or examples: naming, imports, path clarity, and applicable repository file conventions | `rust-style-hygiene` |
+| All Rust code, examples, build scripts and fixture-only changes, including non-Rust generators. Check [embedded Rust](../../rust-production-review/references/embedded-rust.md), naming, imports, paths and repository file conventions. | `rust-style-hygiene` |
 | Iterator/loop/closure/pattern/exhaustiveness or control-flow allocation | `rust-iter-control-flow` |
 | Deletion, deduplication, redundant helper/test/API, accidental complexity | `rust-simplification-review` |
 | Hot path, allocation, data movement, complexity, benchmarked optimization | `rust-invariant-performance` |

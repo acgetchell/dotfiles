@@ -25,7 +25,14 @@ def private_output_blockers(grants: dict[str, str]) -> list[str]:
             require_private_output(Path(path), OutputKind(kind))
         except OSError as error:
             location = error.filename or path
-            blockers.append(f"Cannot use validator output {path}: {error.strerror} at {location}. Plan a fresh private output path before dispatch.")
+            guidance = "Plan a fresh private output path before dispatch."
+            if kind == OutputKind.DIRECTORY:
+                guidance = (
+                    "For a new gate, plan a fresh private directory. For a verification follow-up, preserve the prior evidence. "
+                    "Only for an idle, disposable run-owned directory, archive it outside the grants and create an empty private directory "
+                    "at the same approved path. Never move or clear user or shared caches. Rerun preflight."
+                )
+            blockers.append(f"Cannot use validator output {path}: {error.strerror} at {location}. {guidance}")
     return blockers
 
 

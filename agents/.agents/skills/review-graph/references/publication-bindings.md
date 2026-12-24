@@ -1,6 +1,6 @@
 # Publication Bindings
 
-Read for optional coverage partitions or publication binding diagnostics.
+Consult this guide before publication for coverage partitions or binding rules.
 Compact dispatches contain the applicable shapes/examples; full schemas remain
 available lazily.
 
@@ -39,21 +39,43 @@ and run the final entry verbatim.
 }
 ```
 
-For a correction, preserve every original command. If you run a read-only
-preflight, use `worker_payload_persistence.review_command` from the canonical
-dispatch. Append its exact command before the publish command. Both read
-the same corrected file. Record the file operations in the same order.
+## Independent findings and corrections
+
+Before the first publication, consult the [typed recovery guide](typed-results.md)
+if needed. Use the copy named in the execution instructions. Record its read
+command and include its path in `nearby_contract_owners`. Complete all source
+and reference reads before publishing. The correction permits no new reads.
+
+Each independent finding requires `severity`, `location`, `summary`, `evidence`,
+`impact`, `owner` and `remediation`. Use `owner` for the responsible reviewer
+or area, such as `python.parse`. Put the proposed fix in `remediation`. Check
+both before submitting. Any valid owner text is bound, even if it describes a
+fix. A missing `$.findings[0].remediation` can be supplied while preserving
+`$.findings[0].owner`. Stop if that would misrepresent the evidence.
+
+Use the read-only preflight before the first publication and before a
+correction. Independent execution instructions include the exact command
+from `worker_payload_persistence.review_command`. Send the proposed payload
+on stdin, including the preflight and intended publication in order. Publish
+those bytes only after the preflight succeeds. For a correction, preserve
+every original command. Independent reviewers using direct stdin append
+each exact preflight command in order, including failed previews, and one
+publication. For file input, run the preflight and publication on the
+same file for each attempt.
+Record the file operations in the same order.
 A direct Python preflight adds a file operation without a shell command.
 
 ```json
 {
   "publication_inputs": [
+    {"operation": "review", "path": "/proof/attempt-1.json"},
     {"operation": "publish", "path": "/proof/attempt-1.json"},
     {"operation": "review", "path": "/proof/attempt-2.json"},
     {"operation": "publish", "path": "/proof/attempt-2.json"}
   ],
   "commands_executed": [
     "cat src/example.rs",
+    "/env/bin/python /graph/review_graph_runtime.py review-worker-payload-write --input /proof/a.worker-payload-contract.json < /proof/attempt-1.json",
     "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/attempt-1.json",
     "/env/bin/python /graph/review_graph_runtime.py review-worker-payload-write --input /proof/a.worker-payload-contract.json < /proof/attempt-2.json",
     "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/attempt-2.json"
@@ -61,9 +83,9 @@ A direct Python preflight adds a file operation without a shell command.
 }
 ```
 
-The example shows a correction. The first attempt contains only the
-first record. Preserve the first file and all inspection history. Append
-the corrected file's optional review and one final `publish` or `persist`
+The example shows a correction. The first attempt contains the first
+two file records. Preserve the first file and all inspection history. Append
+the corrected file's review and one final `publish` or `persist`
 operation. Use the same file for that review and publication. Every file
 for one attempt must contain its exact bytes, including whitespace.
 
@@ -74,7 +96,10 @@ semantic rejection share the same single correction. Keep every valid
 fact in order, including findings, Git declarations, failed checks and
 valid entries in malformed lists. A scalar command can become an array
 without changing its text. Keep repeated invocations. A read-only preflight
-does not consume an attempt. A second distinct rejection blocks publication.
+does not consume an attempt. Repeating identical first-attempt bytes preserves
+the first receipt and its budget. A second distinct rejection sets
+`retry_allowed` to false in the receipt and diagnostics. Retain both receipts
+and stop. A terminal first rejection also blocks further corrections.
 Approval retries require identical bytes.
 
 When the planned validation identity is unavailable, pause publication.

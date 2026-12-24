@@ -34,7 +34,7 @@ Run selected rows in contract-dependency order. Establish build and platform con
 | Skill | Select when | Skip when |
 |---|---|---|
 | `python-build-portability` | Whole-package baseline (inspect build/install and supported-platform evidence regardless of staged diff), wheels, sdists, package discovery/data, installed imports, entry points, extras, markers, supported runtimes/platforms, native extensions, external consumers; platform-sensitive scripts and fixtures, including unpackaged tooling | Changed-file scope covers only workflow commands or tool pins and no Python platform contract is affected |
-| `python-style-hygiene` | Python source, tests, stubs, or code examples (including documentation) are in scope, even when lint passes. | The scope contains no Python code or examples. |
+| `python-style-hygiene` | All Python source, tests, stubs and examples, including documentation and fixture-only changes. Require the [embedded Python check](../../python-production-review/references/embedded-python.md) even when lint passes. | The scope contains no Python code or examples. |
 | `python-api-design` | Material public or cross-module concepts, imports/exports, callable signatures, return shapes, protocols, callbacks, stubs, extension hooks, or compatibility | Private helpers with no material shared caller contract |
 | `jupyter-notebook-review` | Notebook cells, metadata, outputs, execution, plotting, environments, or notebook artifacts. Select a CLI that runs fixture-built notebooks and writes execution reports even with no tracked `.ipynb`. | A generic CSV reader imported by a notebook has no notebook-specific behavior. |
 | `python-cli-review` | User-visible command arguments, output, privacy, application files, dates/times, or exit behavior | Only parser/model or support-transform internals are in scope |
@@ -42,7 +42,7 @@ Run selected rows in contract-dependency order. Establish build and platform con
 | `python-error-handling` | Exception or typed failure contracts, translation, suppression, retries, cancellation, cleanup failures or diagnostics affect caller decisions | Routine input rejection with unchanged propagation, reporting and recovery |
 | `python-scientific-review` | Mathematical, numerical, statistical, geometric, stochastic, dataframe-computation, or scientific-oracle behavior | Plot formatting or generic file plumbing only |
 | `python-support-scripts` | Release, changelog, benchmark, CI, fixture, diagnostic, generated-artifact, or development subprocess behavior | User application or scientific algorithm code |
-| `python-test-quality` | Tests, fixtures, test helpers or pytest configuration are in scope, test or coverage review was requested or a specific gap affects assertions, isolation, install or platform coverage | No selection trigger applies and a specialist can rerun existing pytest coverage |
+| `python-test-quality` | Tests, fixtures, test helpers, [unchanged subprocess selectors](../../python-test-quality/references/runtime-and-selection.md#changed-subprocess-arguments) or pytest configuration are affected, test or coverage review was requested or a specific gap affects assertions, isolation, install or platform coverage | No selection trigger applies and a specialist can rerun existing pytest coverage |
 | `python-simplification-review` | Pruning or suite reduction is requested; redundant code, tests, fixtures, wrappers, compatibility paths, or accidental complexity are material | No concrete deletion or consolidation opportunity and no simplification request |
 | `python-production-review` | Always select for final synthesis, including when the Python orchestrator is invoked directly. Run after any selected specialists and reconcile findings, ordinary modules, integration risks and readiness | Required even when no narrower specialist applies |
 
@@ -73,6 +73,13 @@ path, shell, subprocess, and fixture assumptions relevant even when changed
 files contain no `sys.platform` branch. Consult the portability owner and the
 applicable support/test platform references; record actual reads, not only
 selected skill names.
+
+For a changed subprocess protocol, compare both argument lists and search for
+removed values in unchanged mocks, recorders, fixtures and failure injectors.
+Route affected tests to Python test quality. Record each selected pytest case,
+its result or why it remains unverified, including Git restrictions or
+reserved CI gates. In graph mode request exact validation through the parent.
+Production synthesis must flag missing source-reader evidence.
 
 ## Regression Repair Guard
 

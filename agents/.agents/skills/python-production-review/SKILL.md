@@ -5,8 +5,6 @@ description: "Perform a broad Python production audit, or reconcile specialist e
 
 # Python Production Review
 
-Synthesize specialist findings or perform a standalone Python production review.
-
 ## Choose The Mode
 
 ### Orchestrated Mode
@@ -35,7 +33,7 @@ edit, run validators, route work, load another review skill, or create subagents
 
 ### Standalone Mode
 
-Use when invoked directly for a broad production review or when no focused orchestrator ran.
+Use for direct reviews without an orchestrator.
 
 - Read [`references/standalone-review.md`](references/standalone-review.md).
 - Select only checklist sections that match the changed surface.
@@ -77,9 +75,10 @@ When annotation evaluation or the Python floor changes, read
 
 ### Correctness And State
 
-Trace important operations from accepted input to committed result. Check coordinated mutation, cache/index coherence, idempotence, retries, partial failures, and observable post-error state. Prefer building a valid replacement before publishing it when multiple values must change together.
-
-Use the parsing specialist for construction-time domain invariants; retain multi-component lifecycle and integration behavior here when no narrower state specialist applies.
+Trace accepted input through coordinated mutation, cache and index coherence, retries,
+idempotence and post-error state. Check partial failures and atomic replacement.
+Build a valid replacement before publishing coordinated changes.
+Parsing owns construction invariants. Retain cross-component lifecycles here.
 
 ### Exceptions And Diagnostics
 
@@ -91,11 +90,12 @@ Check library log propagation and application ownership of handlers.
 
 ### Resource And Lifetime Contracts
 
-Check files, sockets, subprocesses, temporary paths, database connections, locks, generators, iterators, context managers, callbacks, and background work for deterministic cleanup. Trace early returns, exceptions, cancellation, partial iteration, and interpreter shutdown where relevant.
-
-Flag resources whose ownership is unclear, generators that defer required cleanup without a documented close path, callbacks retaining objects unexpectedly, and import-time acquisition of external resources.
-
-Check cleanup when acquiring a later resource fails.
+Check deterministic cleanup of files, sockets, subprocesses, temporary paths,
+database connections, locks, iterators, context managers and background work
+on early return, exceptions, cancellation, partial iteration, shutdown and
+later acquisition failure. Flag unclear ownership, import-time acquisition,
+callbacks retaining objects unexpectedly and generators without a documented
+close path.
 
 ### Async And Concurrency
 
@@ -103,7 +103,16 @@ When async, threads, processes, signals, or callbacks are present, check cancell
 
 ### Security And Privacy
 
-Check unsafe deserialization, shell construction, path traversal, broad deletion, temporary-file exposure, secret logging, private-record output, dynamic imports, and trust placed in environment variables or external metadata. Keep findings tied to reachable behavior rather than generic hardening advice.
+Check reachable unsafe deserialization, shell construction, path traversal,
+broad deletion, temporary-file exposure, secret logging, private-record output,
+dynamic imports and trust in environment variables or external metadata.
+
+Standalone reviews must run [scripts/embedded_python.py](scripts/embedded_python.py)
+on the supplied Python scope. Trace fixed and interpolated strings through
+wrappers into `python -c`, dynamic execution and generated scripts. Apply the
+[shared check](references/embedded-python.md), including test fixtures.
+In synthesis require the source reader's locations, risks, dispositions
+and coverage. Report missing evidence as blocked without rerunning the check.
 
 ### Integration And Simplification
 

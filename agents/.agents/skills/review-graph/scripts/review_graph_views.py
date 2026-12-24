@@ -107,6 +107,23 @@ def _dispatch_read_instructions(dispatch: dict[str, Any]) -> str:
     return instructions
 
 
+def independent_publication_guidance(dispatch: dict[str, Any]) -> str:
+    """Supply the recovery steps and the exact read-only command before the ledger is bound."""
+    schema = dispatch["payload_schema"]
+    fields = ", ".join(schema["required_shape"]["findings"][0])
+    guide = Path(schema["path"]).parents[1] / "typed-results.md"
+    preflight = shlex.join(dispatch["worker_payload_persistence"]["review_command"])
+    return (
+        f" Each finding requires {fields}. Use owner for the responsible reviewer (for example python.parse) and remediation for the proposed fix. "
+        f"For recovery details before the first publication, run {shlex.join(['cat', '--', str(guide)])} and record the read in nearby_contract_owners. "
+        "Before publishing and before correcting, send the proposed JSON on stdin to the read-only preflight command below.\n"
+        f"{preflight}\n"
+        "Preflight consumes no attempt. A rejection binds valid values and the entire command history. "
+        "If retry_allowed is true, fill missing fields from evidence in one correction. "
+        "Keep each direct-stdin preflight in order, then append one publication. Further inspection requires stopping and reporting the blocker."
+    )
+
+
 def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> bytes:
     """Preserve semantic tasks and commands without duplicating compiler identities."""
     dispatch = entry["dispatch"]
@@ -170,13 +187,14 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
         view["instructions"] += audit_coverage_guidance(dispatch.get("coverage_reuse"))
         view["instructions"] += (
             " Give each finding one inspected primary path in location, optionally with a line or range (src/module.py:12-18). "
-            "Put other affected paths in evidence."
+            "Put other affected paths in evidence. Write each finding field on one nonblank line. Finish all reads before publishing."
             " Put source gaps in scope_limitations, uncertainty in unresolved_uncertainties, platform caveats in requirement-bound validation_limits. "
             "Unavailable checks block readiness independently of source judgments; failed checks reopen their owning contract. "
             "Record exact Git commands with semantic git_dependencies; unknown dependencies remain conservative."
         )
     elif mode == "independent-review":
         view["instructions"] += " " + ISOLATION_INSTRUCTIONS
+        view["instructions"] += independent_publication_guidance(dispatch)
         view["instructions"] += (
             " Work fresh and conclusion-blind from raw source only. Account for every owned path and dispatched adversarial check. "
             "Pending/delegated tests are not passed checks. Observe before/after captures; "
@@ -246,15 +264,10 @@ def bind_execution_instructions(entry: dict[str, Any], *, renderer: ExecutionRen
 @lru_cache(maxsize=128)
 def _frozen_view(scripts: str, manifest_digest: str, canonical_bytes: bytes) -> bytes:
     """Render only after the caller verifies the complete immutable runtime inventory."""
-    code = (
-        "import json, sys; sys.path.insert(0, sys.argv[1]); "
-        "import review_graph_views as views; raw = sys.stdin.buffer.read(); "
-        "render = views._render_execution_view; "
-        "sys.stdout.buffer.write(render(json.loads(raw), raw))"
-    )
+    renderer = Path(__file__).with_name("render_frozen_view.py")
     try:
         result = subprocess.run(  # noqa: S603 - original interpreter and verified frozen renderer, no submitted commands.
-            [sys.executable, "-E", "-s", "-P", "-B", "-c", code, scripts], input=canonical_bytes, capture_output=True, check=True, timeout=30
+            [sys.executable, "-E", "-s", "-P", "-B", str(renderer), scripts], input=canonical_bytes, capture_output=True, check=True, timeout=30
         )
     except subprocess.TimeoutExpired as error:
         msg = "historical execution renderer exceeded 30 seconds; preserve the snapshot and retained Python runtime"

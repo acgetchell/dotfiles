@@ -83,13 +83,13 @@ def test_generated_justfile(tmp_path: Path) -> None:
     just = shutil.which("just")
     assert just is not None
     path = r"C:\apps with spaces\python.exe"
+    shutil.copyfile(Path(__file__).with_name("just_arguments.py"), tmp_path / "just_arguments.py")
+    # Pass the recipe line to Python as a script path, with no intervening shell.
     (tmp_path / "justfile").write_text(
+        'set shell := ["python", "-I"]\n'
+        'set windows-shell := ["python", "-I"]\n'
         "set positional-arguments\n"
-        "[script('python')]\n"
-        f"probe status target='{path}':\n"
-        "    import json, sys\n"
-        "    print(json.dumps(sys.argv[2:]))\n"
-        "    sys.exit(int(sys.argv[1]))\n",
+        f"probe status target='{path}':\n    @just_arguments.py\n",
         encoding="utf-8",
     )
     for status in (0, 37):

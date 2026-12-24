@@ -60,6 +60,10 @@ Route declaration and semver policy for an MSRV bump to `rust-cargo-hygiene`; th
 
 ### 4. Audit targets, build scripts, and generated artifacts
 
+Trace generated modules and compiler inputs with the
+[embedded Rust check](../rust-production-review/references/embedded-rust.md).
+Confirm the build consumes the intended bytes under each applicable configuration.
+
 Check:
 
 - target-specific dependencies and `cfg` predicates use the intended target vocabulary

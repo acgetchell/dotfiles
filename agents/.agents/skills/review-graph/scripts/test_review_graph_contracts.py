@@ -662,3 +662,89 @@ def test_trace_prioritized_prompt_budgets(budgets: dict[str, int]) -> None:
         words = _word_count((entrypoint,))
 
         assert words <= budget, f"{skill_id} graph/orchestrator entrypoint is {words} words"
+
+
+def test_standalone_production_runs_the_embedded_python_check() -> None:
+    production = SKILL_ROOT / "python-production-review"
+    security = (production / "SKILL.md").read_text().split("### Security And Privacy")[1].split("### ")[0]
+    assert "Standalone" in security
+    assert "scripts/embedded_python.py" in security
+    assert (production / "scripts/embedded_python.py").is_file()
+    assert "missing evidence" in security
+    assert "blocked" in security
+
+
+@pytest.mark.parametrize("path", ["src/controller.py", "tests/fixtures/conftest.py"])
+def test_source_reader_owns_embedded_python_even_for_fixture_only_review(tmp_path: Path, path: str) -> None:
+    routers = ["review-graph", "python-review-orchestrator"]
+    rule = SKILL_ROOT / "python-production-review/references/embedded-python.md"
+    check = SKILL_ROOT / "python-production-review/scripts/embedded_python.py"
+    routing = (SKILL_ROOT / "python-review-orchestrator/references/check-routing.md").read_text()
+    row = next(line for line in routing.splitlines() if line.startswith("| `python-style-hygiene`"))
+    assert "embedded-python.md" in row
+    assert "fixture-only" in row
+    for owner in ("python-style-hygiene", "python-support-scripts", "python-test-quality"):
+        assert "python-production-review/references/embedded-python.md" in (SKILL_ROOT / owner / "SKILL.md").read_text()
+    document = _sparse_plan_document()
+    decisions = _assessed_fixture_candidates([path], routers, {"python.style": "Check for embedded Python across this source surface"})
+    document.update(captured_paths=[path], consulted_routers=routers, routing_overrides=decisions)
+    plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=tmp_path)
+    assert plan.dispatch_allowed, plan.blockers
+    reader = next(node for node in plan.actual_worker_nodes if node.skill_id == "python-style-hygiene")
+    synthesis = next(node for node in plan.actual_worker_nodes if node.skill_id == "python-production-review")
+    assert reader.coverage == (path,)
+    assert reader.node_id in synthesis.predecessors
+    assert {str(rule), str(check)} <= set(reader.static_references)
+    assert "scripts/embedded_python.py" in rule.read_text()
+
+
+def test_standalone_rust_production_owns_embedded_rust_check() -> None:
+    production = SKILL_ROOT / "rust-production-review"
+    trust = (production / "SKILL.md").read_text().split("### 2. Reconcile unsafe and trust boundaries")[1].split("### ")[0]
+    assert "Standalone" in trust
+    assert "scripts/embedded_rust.py" in trust
+    assert "references/embedded-rust.md" in trust
+    assert "missing evidence" in trust
+    assert "blocked" in trust
+    assert (production / "scripts/embedded_rust.py").is_file()
+
+
+@pytest.mark.parametrize("path", ["src/controller.rs", "build.rs", "tools/fixtures/input.rs"])
+def test_source_reader_owns_embedded_rust_even_for_fixture_only_review(tmp_path: Path, path: str) -> None:
+    routers = ["review-graph", "rust-review-orchestrator"]
+    document = _sparse_plan_document()
+    decisions = _assessed_fixture_candidates([path], routers, {"rust.style": "Check embedded Rust across the scoped source"})
+    document.update(captured_paths=[path], consulted_routers=routers, routing_overrides=decisions)
+    plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=tmp_path)
+    assert plan.dispatch_allowed, plan.blockers
+    reader = next(node for node in plan.actual_worker_nodes if node.skill_id == "rust-style-hygiene")
+    synthesis = next(node for node in plan.actual_worker_nodes if node.skill_id == "rust-production-review")
+    assert reader.coverage == (path,)
+    assert reader.node_id in synthesis.predecessors
+    rule = SKILL_ROOT / "rust-production-review/references/embedded-rust.md"
+    check = SKILL_ROOT / "rust-production-review/scripts/embedded_rust.py"
+    assert {str(rule), str(check)} <= set(reader.static_references)
+    assert "scripts/embedded_rust.py" in rule.read_text()
+    routing = (SKILL_ROOT / "rust-review-orchestrator/references/check-routing.md").read_text()
+    row = next(line for line in routing.splitlines() if "| `rust-style-hygiene` |" in line)
+    assert "embedded-rust.md" in row
+    assert "fixture-only" in row
+    for owner in ("rust-style-hygiene", "rust-build-portability", "rust-test-quality", "python-support-scripts"):
+        assert "rust-production-review/references/embedded-rust.md" in (SKILL_ROOT / owner / "SKILL.md").read_text()
+
+
+def test_python_only_rust_fixture_reaches_the_same_source_reader(tmp_path: Path) -> None:
+    path = "scripts/test_generate.py"
+    routers = ["review-graph", "python-review-orchestrator", "rust-review-orchestrator"]
+    reason = "The Python fixture writes a Rust module and invokes Cargo"
+    overrides = _assessed_fixture_candidates([path], routers, {"python.style": reason})
+    for catalog_id in ("repo.rust", "rust.style"):
+        overrides.append({"catalog_id": catalog_id, "disposition": "selected", "reason": reason, "applicability_evidence": [reason], "review_surface": [path]})
+    document = _sparse_plan_document()
+    document.update(captured_paths=[path], consulted_routers=routers, routing_overrides=overrides)
+    plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=tmp_path)
+    assert plan.dispatch_allowed, plan.blockers
+    reader = next(node for node in plan.actual_worker_nodes if node.skill_id == "rust-style-hygiene")
+    assert reader.coverage == (path,)
+    assert str(SKILL_ROOT / "rust-production-review/scripts/embedded_rust.py") in reader.static_references
+    assert "rust-production-review/references/embedded-rust.md" in (SKILL_ROOT / "python-style-hygiene/SKILL.md").read_text()

@@ -4,9 +4,11 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import pytest
 from capture_scope import _scope_data
@@ -20,12 +22,14 @@ from review_graph_runtime import (
     advance_after_mutation,
     main as runtime_main,
     materialize_dispatches,
+    preflight_validation,
     publish_worker_payload_bytes,
     resume_after_external_metadata,
 )
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
 from review_graph_starter import STARTER_EXAMPLE, STARTER_SCHEMA, starter_template
-from test_support_review_graph import _run_test_git
+from review_graph_validation_outputs import obligation_identity
+from test_support_review_graph import _run_fixture_launch, _run_test_git
 from test_support_review_graph_evidence import _accept, _compact_audit_payload
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_sessions import _fixture, _invoke
@@ -36,6 +40,23 @@ def test_starter_comparison_is_commit_handoff_eligible(tmp_path: Path) -> None:
     target = starter_template(capture, choices)["change_target"]
     assert fixed_branch_comparison(target, capture["merge_base"])
     assert shlex.split(target) == ["git", "--literal-pathspecs", "diff", capture["merge_base"], "--", *capture["requested_paths"]]
+
+
+@pytest.mark.parametrize("name", ["uv-cache", "xdg-cache"])
+def test_explicit_starter_cache_reuses_default_grant(tmp_path: Path, name: str) -> None:
+    capture, choices = _fixture(tmp_path)
+    path = str(Path(choices["artifact_root"]) / name)
+    choices["external_artifacts"] = [{"path": path, "kind": "cache"}]
+    status, output = _invoke(tmp_path, capture, choices)
+    assert status == 0
+    assert json.loads(output.read_bytes())["preflight_input"]["cache_paths"].count(path) == 1
+
+
+def test_explicit_starter_cache_rejects_conflicting_kind(tmp_path: Path) -> None:
+    capture, choices = _fixture(tmp_path)
+    choices["external_artifacts"] = [{"path": str(Path(choices["artifact_root"]) / "xdg-cache"), "kind": "report"}]
+    with pytest.raises(ValueError, match=r"\$.external_artifacts\[0\].kind.*cache"):
+        starter_template(capture, choices)
 
 
 def test_generated_branch_comparison_shows_edits_undone_on_later_sides(tmp_path: Path) -> None:
@@ -478,3 +499,72 @@ def test_starter_preflight_continuation_preserves_plan(tmp_path: Path, capsys: p
     (tmp_path / "choices.json").write_text(json.dumps(choices))
     assert main(receipt["preflight_retry_command"][2:]) == 2
     assert "cannot change planning choices" in capsys.readouterr().err
+
+
+def _recover_private_cache(request: dict[str, Any], root: Path, repo: Path) -> tuple[Path, Path]:
+    """Preserve prior cache evidence and repeat preflight with an identical gate."""
+    unit = request["plan"]["coalesced_validation_units"][0]
+    identity = obligation_identity(deepcopy(unit), str(repo))
+    cache = root / "uv-cache"
+    member = cache / "archive-v0/debugpy/public_api.py"
+    member.parent.mkdir(parents=True)
+    member.write_bytes(b"prior data")
+    alias = root.parent / "alias"
+    alias.hardlink_to(member)
+    report = preflight_validation(request)
+    assert report["status"] == "blocked"
+    [reason] = report["units"][0]["execution_blockers"]
+    assert "multiple hard links" in reason
+    assert str(member) in reason
+    assert "same approved path" in reason
+    assert "shared" in reason
+    preserved = cache.rename(root.parent / "prior-cache")
+    cache.mkdir(mode=0o700)
+    assert preflight_validation(request)["status"] == "ready"
+    assert obligation_identity(unit, str(repo)) == identity
+    assert not list(cache.iterdir())
+    return alias, preserved / member.relative_to(cache)
+
+
+@pytest.mark.parametrize("grant", [True, False])
+def test_confined_nested_cache_and_followup(tmp_path: Path, *, grant: bool) -> None:
+    capture, choices = _fixture(tmp_path)
+    repo = Path(capture["repository_root"])
+    root = Path(choices["artifact_root"])
+    xdg = root / "xdg-cache"
+    choices["command_policy"]["reason"] = "Local Just recipe runs the confined cache fixture and echoes completion."
+    choices["execution_prerequisites"].update(executables=["env", "just", sys.executable], reason="Native Just and the current Python interpreter")
+    protected = tmp_path / "undeclared"
+    child = shlex.join([sys.executable, "-I", str(Path(__file__).with_name("nested_cache_fixture.py")), str(protected)])
+    (repo / "justfile").write_text(f"ci:\n    @{child}\n    @echo later\n")
+    capture = _scope_data("git", repo, "branch", capture["merge_base"], capture["requested_paths"])
+    status, output = _invoke(tmp_path, capture, choices)
+    assert status == 0
+    bundle = json.loads(output.read_bytes())
+    request = bundle["preflight_input"]
+    unit = request["plan"]["coalesced_validation_units"][0]
+    assert str(xdg) in request["cache_paths"]
+    assert f"XDG_CACHE_HOME={xdg}" in unit["environment"]
+    alias, prior_member = _recover_private_cache(request, root, repo)
+    entries = materialize_dispatches(bundle["materialization_input"])["dispatches"]
+    entry = next(item for item in entries if item["dispatch"]["mode"] == "validation")
+    if not grant:
+        dispatch = entry["dispatch"]
+        artifacts = dispatch["validation_unit"]["allowed_artifacts"]
+        artifacts[:] = [item for item in artifacts if item["path"] != str(xdg)]
+        del dispatch["timing_prerequisite"]["write_paths"][str(xdg)]
+    run, _elapsed = _run_fixture_launch(entry, 0)
+    log = (root / "ci.log").read_text()
+    assert not protected.exists()
+    assert (root / "uv-cache/receipt").read_bytes() == b"fresh"
+    assert alias.samefile(prior_member)
+    assert alias.read_bytes() == b"prior data"
+    if grant:
+        assert run.returncode == 0, (log, run.stderr)
+        assert (xdg / "zizmor/tmp").read_bytes() == b"audit"
+        assert log.splitlines() == ["undeclared write blocked", "later"]
+    else:
+        assert run.returncode != 0
+        assert "PermissionError" in log
+        assert "later" not in log
+        assert not xdg.exists()

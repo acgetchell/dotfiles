@@ -1946,27 +1946,9 @@ def test_worker_publishes_payload_from_only_runtime_emitted_input(tmp_path: Path
     entry = next(item for item in ready["ready_dispatches"] if item["dispatch"].get("mode") == "audit")
     worker_directory = tmp_path / "empty-worker-directory"
     worker_directory.mkdir()
-    worker = """
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-entry = json.loads(Path(sys.argv[1]).read_text())
-dispatch = entry["dispatch"]
-payload = {
-    "changes": [], "commands_executed": [], "command_policy_attested": True,
-    "files_inspected": dispatch["owned_paths"], "nearby_contract_owners": dispatch["required_read_paths"],
-    "findings": [], "validation_requirements": [], "handoffs": [],
-    "limitations": [], "scope_limitations": [], "status": "no-findings"
-}
-payload_bytes = (json.dumps(payload, sort_keys=True) + "\\n").encode()
-subprocess.run(dispatch["worker_payload_persistence"]["publish_command"], input=payload_bytes, capture_output=True, check=True)
-sys.stdout.buffer.write(payload_bytes)
-"""
-
+    worker = str(Path(__file__).with_name("publication_fixture.py"))
     result = subprocess.run(  # noqa: S603 - isolated protocol fixture, no review/validation commands executed.
-        [sys.executable, "-I", "-c", worker, entry["worker_input_path"]], cwd=worker_directory, capture_output=True, text=True, timeout=30, check=False
+        [sys.executable, "-I", worker, entry["worker_input_path"]], cwd=worker_directory, capture_output=True, text=True, timeout=30, check=False
     )
 
     assert result.returncode == 0, result.stderr

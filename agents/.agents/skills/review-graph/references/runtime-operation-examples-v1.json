@@ -29,12 +29,14 @@
     "plan": {},
     "repository_root": "/tmp/repository",
     "cache_paths": [
-      ".uv-cache"
+      "/tmp/review/uv-cache",
+      "/tmp/review/xdg-cache"
     ],
     "execution_prerequisites": [
       {
         "node_id": "validation-001",
         "executables": [
+          "env",
           "just",
           "uv"
         ],
@@ -55,7 +57,7 @@
     ],
     "command_policy": [
       {
-        "command": "just ci",
+        "command": "env UV_CACHE_DIR=/tmp/review/uv-cache XDG_CACHE_HOME=/tmp/review/xdg-cache just ci",
         "disposition": "blocked",
         "reason": "nested test fixtures mutate Git, which this task forbids"
       }

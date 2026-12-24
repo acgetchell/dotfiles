@@ -1,0 +1,750 @@
+"""Inspect source as data without compiling the supplied programs."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from embedded_rust import Finding, inspect_source
+
+CHECK = Path(__file__).with_name("embedded_rust.py")
+
+
+@pytest.mark.parametrize("assignment", ['argv = ["rustc", path]', 'argv: tuple = ("rustc", str(path))'])
+def test_saved_argv_keeps_generated_input_after_path_rebinding(assignment: str) -> None:
+    source = f"""\
+path = Path("generated.rs")
+path.write_text(code)
+{assignment}
+path = Path("other.rs")
+subprocess.run(argv)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 5, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize("assignment", ['argv = ("rustc", path)', 'argv: list = ["rustc", str(path)]'])
+def test_saved_argv_does_not_pick_up_rebound_generated_input(assignment: str) -> None:
+    source = f"""\
+Path("generated.rs").write_text(code)
+path = Path("other.rs")
+{assignment}
+path = Path("generated.rs")
+subprocess.run(args=argv)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == []
+
+
+def test_saved_argv_uses_file_contents_at_each_launch() -> None:
+    source = b"""\
+path = Path("generated.rs")
+argv = ["rustc", path]
+path = Path("other.rs")
+saved = argv
+Path("generated.rs").write_text(code)
+subprocess.run(saved)
+Path("generated.rs").write_text(fixture.read_text())
+subprocess.run(saved)
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(5, 6, "rustc", dynamic=True)]
+
+
+def test_local_run_wrapper_keeps_its_own_argument_position() -> None:
+    source = b"""\
+subprocess.run(["rustc", "-"], input=code)
+def run(cwd, argv):
+    subprocess.run(argv, cwd=cwd)
+Path("generated.rs").write_text(code)
+run(root, ["rustc", "generated.rs"])
+subprocess.run(args=["rustc", "generated.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [
+        Finding(1, 1, "rustc stdin", dynamic=True),
+        Finding(4, 5, "rustc", dynamic=True),
+        Finding(4, 6, "rustc", dynamic=True),
+    ]
+
+
+def test_same_named_methods_and_local_wrappers_do_not_mask_imported_run() -> None:
+    source = b"""\
+from subprocess import run
+class Driver:
+    def run(self, argv):
+        subprocess.run(argv)
+    def compile(self):
+        run(["rustc", "-"], input=code)
+def other():
+    def run(context, argv, **options):
+        subprocess.run(argv, **options)
+    run(["rustc", "-"], ["helper"], input=code)
+    run(root, ["rustc", "-"], input=code)
+run(["rustc", "-"], input=code)
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(line, line, "rustc stdin", dynamic=True) for line in (6, 11, 12)]
+
+
+@pytest.mark.parametrize(
+    ("driver", "source"),
+    [
+        (
+            "driver.py",
+            b"""\
+Path("program.tmp").write_text("fn main() {}")
+subprocess.run(["rustc", "--crate-name", "program", "program.tmp"])
+subprocess.run(["rustc", "named.rs", "-o", "program.tmp"])
+subprocess.run(["rustc", "--out-dir", "program.tmp", "named.rs"])
+subprocess.run(["cargo", "check"])
+""",
+        ),
+        (
+            "driver.rs",
+            b"""\
+fs::write("program.tmp", "fn main() {}")?;
+Command::new("rustc").args(["--crate-name", "program", "program.tmp"]).status()?;
+Command::new("rustc").arg("named.rs").arg("-o").arg("program.tmp").status()?;
+Command::new("rustc").args(["--out-dir", "program.tmp", "named.rs"]).status()?;
+Command::new("cargo").arg("check").status()?;
+""",
+        ),
+    ],
+    ids=["python", "rust"],
+)
+def test_direct_compiler_input_is_distinct_from_option_values(driver: str, source: bytes) -> None:
+    assert inspect_source(source, Path(driver)) == [Finding(1, 2, "rustc", dynamic=False)]
+
+
+def test_compiler_option_values_are_not_input_even_with_a_module_suffix() -> None:
+    source = b"""\
+Path("output.rs").write_bytes(code)
+subprocess.run(["rustc", "--edition=2024", "-o", "output.rs", "fixture.rs"])
+subprocess.run(["rustc", "fixture.rs", "-o", "-"], input=code)
+subprocess.run(["rustc", "--crate-name=demo", "--", "output.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 4, "rustc", dynamic=True)]
+
+
+def test_only_rust_command_arguments_feed_the_compiler() -> None:
+    source = b"""\
+fs::write("program.tmp", generated)?;
+Command::new("rustc").env("MODE", "dev").arg("program.tmp").status()?;
+Command::new("rustc").current_dir("program.tmp").arg("named.rs").status()?;
+Command::new("rustc").arg("named.rs").arg("-o").arg("program.tmp").status()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(1, 2, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    ['arg("--out-dir").arg(std::env::temp_dir()).arg("demo.rs")', 'args(["--out-dir", output(), "demo.rs"])', 'args(["--out-dir", output(), "demo.rs"],)'],
+)
+def test_unresolved_option_operand_retains_its_position(arguments: str) -> None:
+    source = f"""\
+fs::write("demo.rs", "fn main() {{}}")?;
+Command::new("rustc").{arguments}.status()?;
+Command::new("rustc").arg("named.rs").arg("-o").arg("demo.rs").status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(1, 2, "rustc", dynamic=False)]
+
+
+def test_python_class_does_not_change_the_method_or_module_path() -> None:
+    source = b"""\
+path = Path("generated.rs")
+path.write_text(code)
+class Options:
+    path = Path("other.rs")
+    subprocess.run(["rustc", path])
+    Path("class.rs").write_text(code)
+    def compile(self):
+        subprocess.run(["rustc", path])
+subprocess.run(["rustc", path])
+subprocess.run(["rustc", "class.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [
+        Finding(2, 8, "rustc", dynamic=True),
+        Finding(2, 9, "rustc", dynamic=True),
+        Finding(6, 10, "rustc", dynamic=True),
+    ]
+
+
+def test_formatted_options_and_equivalent_paths() -> None:
+    source = b"""\
+Path("demo.rs").write_text(code)
+subprocess.run(["rustc", f"--edition={edition}", "demo.rs"])
+subprocess.run(["rustc", "named.rs", f"--emit={output}", "-o", "demo.rs"])
+Path("src", "main.rs").write_text(code)
+subprocess.run(["rustc", "other/main.rs"])
+subprocess.run(["rustc", "src/main.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 2, "rustc", dynamic=True), Finding(4, 6, "rustc", dynamic=True)]
+
+
+def test_local_import_shadows_only_the_enclosing_wrapper() -> None:
+    source = b"""\
+def run(label, argv, **kwargs):
+    subprocess.run(argv, **kwargs)
+def compile_here():
+    from subprocess import run
+    run(["rustc", "-"], input=code)
+run(["rustc", "-"], ["other"], input=code)
+run("check", ["rustc", "-"], input=code)
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(line, line, "rustc stdin", dynamic=True) for line in (5, 7)]
+
+
+def test_keyword_calls_and_last_file_contents() -> None:
+    source = b"""\
+path = Path("demo.rs")
+path.write_bytes(data=b"fn main() {}")
+subprocess.run(args=["rustc", path])
+path.write_text(code)
+path.write_text(fixture.read_text())
+subprocess.run(["rustc", path])
+subprocess.run(args=["rustc", "-"], input=b"fn main() {}")
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(2, 3, "rustc", dynamic=False), Finding(7, 7, "rustc stdin", dynamic=False)]
+
+
+def test_constructed_tools_match_only_the_executable_basename() -> None:
+    data = b"""\
+subprocess.run([Path(root, "bin", "rustc"), "-"], input=b"fn main() {}")
+path = root / "src" / "generated.rs"
+path.write_text(code)
+compiler = root / "bin" / "rustc.exe"
+subprocess.run([str(compiler), path])
+subprocess.run([root / "bin" / "cargo", "check"])
+"""
+    assert inspect_source(data, Path("driver.py")) == [
+        Finding(1, 1, "rustc stdin", dynamic=False),
+        Finding(3, 5, "rustc", dynamic=True),
+        Finding(3, 6, "cargo check", dynamic=True),
+    ]
+
+
+def test_constructed_tools_keep_directories_and_arguments_distinct() -> None:
+    data = b"""\
+Path(root, "src", "demo.rs").write_text(code)
+subprocess.run([Path(root, "rustc", "other"), "-"], input=code)
+subprocess.run(["helper", root / "bin" / "rustc", "-"], input=code)
+subprocess.run([root / "bin" / "rustc", root / "tests" / "demo.rs"])
+"""
+    assert inspect_source(data, Path("driver.py")) == []
+
+
+def test_constructed_tools_bind_the_name_when_the_path_is_built() -> None:
+    data = b"""\
+name = "rustc"
+compiler = root / "bin" / name
+name = "other"
+helper = Path(root, "bin", name)
+subprocess.run([compiler, "-"], input=code)
+name = "rustc"
+subprocess.run([helper, "-"], input=code)
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(5, 5, "rustc stdin", dynamic=True)]
+
+
+def test_saved_replacement_keeps_dynamic_parameter_after_rebinding() -> None:
+    data = b"""\
+def launch(expr):
+    generated = fixture.read_text().replace("TOKEN", expr)
+    expr = "fixed"
+    subprocess.run(["rustc", "-"], input=generated.encode())
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(2, 4, "rustc stdin", dynamic=True)]
+
+
+def test_saved_replacement_does_not_pick_up_later_dynamic_values() -> None:
+    data = b"""\
+text = fixture.read_text()
+patch = "fixed"
+generated: str = text.replace("TOKEN", patch)
+text = dynamic
+patch = dynamic
+Path("out.rs").write_text(generated.replace("a", "b"))
+subprocess.run(["rustc", "out.rs"])
+"""
+    assert inspect_source(data, Path("driver.py")) == [Finding(2, 7, "rustc", dynamic=False)]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "dynamic"),
+    [
+        ('token, ""', True),
+        ('"x", "", count', True),
+        ('"x", "", count=limit', True),
+        ('"x", "", -limit', True),
+        ('"x", "", 1', False),
+        ('"x", "", -1', False),
+        ('"x", "", count=+2', False),
+    ],
+)
+def test_replacement_inputs_control_the_generated_source(arguments: str, *, dynamic: bool) -> None:
+    source = f'text = template.read_text().replace({arguments})\nsubprocess.run(["rustc", "-"], input=text)\n'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 2, "rustc stdin", dynamic=dynamic)]
+
+
+def test_literal_replacements_preserve_dynamic_origin() -> None:
+    source = b"""code = f"fn main() {{ {expr} }}\\r\\n"
+subprocess.run(["rustc", "-"], input=code.replace("\\r\\n", "\\n").encode())
+subprocess.run(["rustc", "-"], input=base.read_text().replace("TOKEN", value).replace("a", "b"))
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 2, "rustc stdin", dynamic=True), Finding(3, 3, "rustc stdin", dynamic=True)]
+
+
+def test_block_shadowing_restores_names_but_keeps_writes_and_assignments() -> None:
+    source = b"""\
+fn compile() {
+    let file = "generated.rs";
+    let mut alias = "other.rs";
+    fs::write(file, generated)?;
+    {
+        let file = "other.rs";
+        Command::new("rustc").arg(file).status()?;
+        alias = "inside.rs";
+        fs::write(alias, generated)?;
+    }
+    Command::new("rustc").arg(file).status()?;
+    Command::new("rustc").arg(alias).status()?;
+}
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(4, 11, "rustc", dynamic=True), Finding(9, 12, "rustc", dynamic=True)]
+
+
+def test_rust_literal_path_aliases_and_overwritten_sources() -> None:
+    source = b"""\
+let file = "demo.rs";
+std::fs::write(file, "fn main() {}")?;
+Command::new("rustc").arg("demo.rs").status()?;
+fs::write("demo.rs", generated)?;
+Command::new("rustc").arg(file).status()?;
+fs::write(file, fs::read("fixture.rs")?)?;
+Command::new("rustc").arg(file).status()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(2, 3, "rustc", dynamic=False), Finding(4, 5, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize("read", ["read", "read_to_string"])
+@pytest.mark.parametrize("stage", ["tmp.rs", "program.tmp"])
+def test_rust_file_copies_keep_the_origin_at_read_time(read: str, stage: str) -> None:
+    source = f"""\
+fs::write("{stage}", generated)?;
+fs::write("main.rs", fs::{read}("{stage}")?)?;
+Command::new("rustc").arg("main.rs").status()?;
+let input = PathBuf::from("{stage}");
+let saved = std::fs::{read}(&input).unwrap();
+fs::write(&input, include_bytes!("{stage}"))?;
+fs::write("main.rs", fs::{read}("{stage}")?)?;
+Command::new("rustc").arg("main.rs").status()?;
+fs::write("main.rs", saved)?;
+Command::new("rustc").arg("main.rs").status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(1, 3, "rustc", dynamic=True), Finding(1, 10, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize("read", ["read", "read_to_string"])
+def test_rust_parameter_paths_are_local_to_the_driver(read: str) -> None:
+    source = f"""\
+fn run(stage: &Path, other: &Path, generated: &[u8]) {{
+    fs::write(stage, generated)?;
+    fs::write("main.rs", fs::{read}(stage)?)?;
+    Command::new("rustc").arg("main.rs").status()?;
+    fs::write("main.rs", fs::{read}(other)?)?;
+    Command::new("rustc").arg("main.rs").status()?;
+}}
+fn copy(stage: &Path) {{
+    fs::write("main.rs", fs::{read}(stage)?)?;
+    Command::new("rustc").arg("main.rs").status()?;
+}}
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(2, 4, "rustc", dynamic=True)]
+
+
+def test_rust_copy_uses_the_entire_read_path() -> None:
+    source = b"""\
+let file = "input.rs";
+fs::write(left.join(file), "fn main() {}")?;
+fs::write("main.rs", fs::read(right.join(file))?)?;
+Command::new("rustc").arg("main.rs").status()?;
+fs::write("main.rs", fs::read(left.join(file))?)?;
+Command::new("rustc").arg("main.rs").status()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(2, 6, "rustc", dynamic=False)]
+
+
+@pytest.mark.parametrize("read", ["read_bytes()", "read_text().encode()"])
+@pytest.mark.parametrize("stage", ["source.rs", "program.tmp"])
+def test_compiler_stdin_uses_contents_at_read_time(read: str, stage: str) -> None:
+    source = f"""\
+src = Path("{stage}")
+original = src.{read}
+src.write_bytes(code)
+subprocess.run(["rustc", "-"], input=src.{read})
+saved = src.{read}
+src.write_bytes(template.read_bytes())
+subprocess.run(["rustc", "-"], input=saved)
+subprocess.run(["rustc", "-"], input=src.{read})
+subprocess.run(["rustc", "-"], input=original)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(3, 4, "rustc stdin", dynamic=True), Finding(3, 7, "rustc stdin", dynamic=True)]
+
+
+@pytest.mark.parametrize("driver", ["driver.py", "build.rs"])
+def test_only_rust_sources_imply_cargo_generation(driver: str) -> None:
+    source = (
+        b'Path("build.log").write_text(log)\nsubprocess.run(["cargo", "build"])\n'
+        if driver == "driver.py"
+        else b'fs::write("build.log", log)?;\nCommand::new("cargo").arg("build").status()?;'
+    )
+    assert inspect_source(source, Path(driver)) == []
+
+
+@pytest.mark.parametrize("invoke_early", [False, True])
+def test_helper_reads_current_input_at_each_call(*, invoke_early: bool) -> None:
+    source = b"""\
+src = Path("main.rs")
+src.write_bytes(code)
+def compile_now():
+    subprocess.run(["rustc", "-"], input=src.read_bytes())
+"""
+    if invoke_early:
+        source += b"compile_now()\n"
+    source += b"src.write_bytes(template.read_bytes())\ncompile_now()\n"
+    assert inspect_source(source, Path("driver.py")) == ([Finding(2, 4, "rustc stdin", dynamic=True)] if invoke_early else [])
+
+
+def test_function_definition_preserves_outer_writes_and_pending_cargo() -> None:
+    source = b"""\
+Path("main.rs").write_text(code)
+def restore():
+    Path("main.rs").write_text(template.read_text())
+    Path("other.rs").write_text(other)
+subprocess.run(["rustc", "main.rs"])
+subprocess.run(["cargo", "check"])
+Path("main.rs").write_text(template.read_text())
+subprocess.run(["rustc", "main.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 5, "rustc", dynamic=True), Finding(1, 6, "cargo check", dynamic=True)]
+
+
+def test_called_helpers_update_the_outer_file_at_each_call() -> None:
+    source = b"""\
+def generate():
+    Path("main.rs").write_text(code)
+def restore():
+    Path("main.rs").write_text(template.read_text())
+generate()
+subprocess.run(["rustc", "main.rs"])
+restore()
+subprocess.run(["rustc", "main.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(2, 6, "rustc", dynamic=True)]
+
+
+def test_rust_reassignment_updates_source_and_destination() -> None:
+    source = b"""\
+let mut src = include_str!("base.rs");
+src = "fn main() {}";
+fs::write("out.rs", src)?;
+Command::new("rustc").arg("out.rs").status()?;
+src = include_str!("base.rs");
+fs::write("out.rs", src)?;
+Command::new("rustc").arg("out.rs").status()?;
+let mut file = "old.rs";
+file = "new.rs";
+fs::write(file, generated)?;
+Command::new("rustc").arg("old.rs").status()?;
+Command::new("rustc").arg("new.rs").status()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(2, 4, "rustc", dynamic=False), Finding(10, 12, "rustc", dynamic=True)]
+
+
+def test_compiler_stdin_uses_executable_basename() -> None:
+    source = b"""\
+let mut child = Command::new("/opt/bin/rustc").arg("-").stdin(Stdio::piped()).spawn()?;
+let mut stdin = child.stdin.take().unwrap();
+stdin.write_all(b"fn main() {}")?;
+let mut other = Command::new("other").arg("rustc").arg("-").stdin(Stdio::piped()).spawn()?;
+let mut stdin = other.stdin.take().unwrap();
+stdin.write_all(b"data")?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(3, 3, "rustc stdin", dynamic=False)]
+
+
+def test_rustc_stdin_belongs_to_the_child_across_other_commands() -> None:
+    source = b"""\
+let mut child = Command::new("rustc").arg("-").stdin(Stdio::piped()).spawn()?;
+log.write_all(b"log text")?;
+Command::new("helper").status()?;
+child.stdin.take().unwrap().write_all(b"fn main() {}")?;
+child = Command::new("helper").stdin(Stdio::piped()).spawn()?;
+child.stdin.take().unwrap().write_all(b"data")?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(4, 4, "rustc stdin", dynamic=False)]
+
+
+def test_separate_output_directories_do_not_overwrite_one_another() -> None:
+    source = b"""\
+fs::write(left.join("main.rs"), generated)?;
+fs::write(right.join("main.rs"), include_bytes!("fixture.rs"))?;
+Command::new("rustc").arg(right.join("main.rs")).status()?;
+Command::new("rustc").arg(left.join("main.rs")).status()?;
+let file = left.join("main.rs");
+Command::new("rustc").arg(file).status()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(1, 4, "rustc", dynamic=True), Finding(1, 6, "rustc", dynamic=True)]
+
+
+def test_raw_and_quoted_components_resolve_to_the_same_path() -> None:
+    source = b"""\
+let file = root.join("src").join(r#"main.rs"#);
+fs::write(file, generated)?;
+Command::new("rustc").arg(root.join("src").join("main.rs")).status()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(2, 3, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize(
+    ("quoted", "raw"), [(r"out\\demo.rs", r"out\demo.rs"), (r"mod\x2e\u{72}s", "mod.rs"), (r"out\"demo.rs", 'out"demo.rs'), (r"dir\\n.rs", r"dir\n.rs")]
+)
+def test_rust_quoted_path_preserves_literal_identity(quoted: str, raw: str) -> None:
+    source = f"""fs::write(r#"{raw}"#, generated)?;
+Command::new("rustc").arg(r#"{quoted}"#).status()?;
+Command::new("rustc").arg("{quoted}").status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(1, 3, "rustc", dynamic=True)]
+
+
+def test_rust_constant_sources_and_function_parameters() -> None:
+    source = b"""\
+const TEMPLATE: &str = include_str!("fixture.rs");
+const INLINE: &str = "fn main() {}";
+fn copy() {
+    fs::write("out.rs", TEMPLATE)?;
+    Command::new("rustc").arg("out.rs").status()?;
+    fs::write("out.rs", INLINE)?;
+    Command::new("rustc").arg("out.rs").status()?;
+}
+fn compile(TEMPLATE: &str) {
+    fs::write("out.rs", TEMPLATE)?;
+    Command::new("rustc").arg("out.rs").status()?;
+}
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(2, 7, "rustc", dynamic=False), Finding(10, 11, "rustc", dynamic=True)]
+
+
+def test_rust_join_resolves_constant_at_write_and_launch() -> None:
+    source = b"""\
+const FILE: &str = "demo.rs";
+fs::write(out.join(FILE), generated)?;
+Command::new("rustc").arg(out.join("demo.rs")).status()?;
+Command::new("rustc").arg(out.join(FILE)).status()?;
+"""
+    assert inspect_source(source, Path("build.rs")) == [
+        Finding(2, 2, "build.rs generation", dynamic=True),
+        Finding(2, 3, "rustc", dynamic=True),
+        Finding(2, 4, "rustc", dynamic=True),
+    ]
+
+
+def test_rust_pathbuf_constructor_preserves_compiler_input() -> None:
+    source = b"""\
+let file = std::path::PathBuf::from("demo.rs");
+std::fs::write(&file, "fn main() {}")?;
+Command::new("rustc").arg(&file).status()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(2, 3, "rustc", dynamic=False)]
+
+
+def test_cargo_lead_does_not_consume_the_compiler_input() -> None:
+    source = b"""\
+Path("demo.rs").write_text(source)
+subprocess.run(["cargo", "check"])
+subprocess.run(["cargo", "test"])
+subprocess.run(["rustc", "demo.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 2, "cargo check", dynamic=True), Finding(1, 4, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize("method", ["status", "output", "spawn"])
+def test_only_launched_commands_consume_pending_sources(method: str) -> None:
+    source = f"""\
+fs::write("generated.rs", "pub fn generated() {{}}")?;
+Command::new("cargo").arg("check");
+Command::new("rustc").arg("generated.rs").env("result", other.output()?);
+Command::new("cargo").arg("test").{method}()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(1, 4, "cargo test", dynamic=False)]
+
+
+def test_saved_builder_consumes_at_launch_and_keeps_its_arguments() -> None:
+    source = b"""\
+let mut compiler = Command::new("rustc");
+compiler.arg("demo.rs");
+fs::write("demo.rs", source)?;
+compiler.status()?;
+let mut check = Command::new("cargo");
+check.arg("test");
+check.output()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(3, 4, "rustc", dynamic=True), Finding(3, 7, "cargo test", dynamic=True)]
+
+
+def test_python_driver_tracks_module_and_patch_through_real_launch_sites() -> None:
+    source = b'''
+def invoke(args):
+    subprocess.run(args, check=True)
+module = repo / "src/helper.rs"
+code = b"""pub fn answer() -> u8 {
+    42
+}"""
+module.write_bytes(code)
+clippy = [cargo, "clippy", "--offline"]
+invoke(clippy)
+adaptive = source / "src/adaptive.rs"
+adaptive.write_bytes(adaptive.read_bytes().replace(b"old()", b"new()"))
+subprocess.run(["cargo", "test"])
+'''
+    assert inspect_source(source, Path("driver.py")) == [Finding(5, 10, "cargo clippy", dynamic=False), Finding(12, 13, "cargo test", dynamic=False)]
+
+
+def test_compiler_stdin_and_generated_path(tmp_path: Path) -> None:
+    driver = tmp_path / "test compiler.py"
+    driver.write_bytes(
+        b'code = f"fn main() {{ {value} }}".encode()\n'
+        b'subprocess.run(["rustc", "-"], input=code)\n'
+        b'path = root / "generated.rs"\n'
+        b'path.write_text("fn main() { " + expression + " }")\n'
+        b'run(["rustc", str(path)])\n'
+    )
+    result = subprocess.run([sys.executable, "-I", str(CHECK), "--", str(driver)], capture_output=True, text=True, check=False, timeout=10)  # noqa: S603
+    assert result.returncode == 1
+    assert result.stderr == ""
+    assert f"{driver}:1 -> {driver}:2 (rustc stdin)" in result.stdout
+    assert f"{driver}:4 -> {driver}:5 (rustc)" in result.stdout
+    assert result.stdout.count("data can become Rust syntax") == 2
+    assert result.stdout.count(".rs fixture") == 2
+    assert "expression" not in result.stdout
+
+
+def test_rust_raw_strings_formatting_and_generated_includes() -> None:
+    source = b"""
+let code = r#"fn main() {
+    println!("hello");
+}"#;
+let file = dir.join("demo.rs");
+std::fs::write(&file, code)?;
+Command::new("rustc").arg(&file).status()?;
+let derived = format!("pub const COUNT: usize = {};", input);
+fs::write("generated.rs", derived)?;
+include!("generated.rs");
+"""
+    assert inspect_source(source, Path("tests/driver.rs")) == [Finding(2, 7, "rustc", dynamic=False), Finding(8, 10, "include!", dynamic=True)]
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        ("build.rs", b'let generated = format!("pub fn {}() {{}}", value);\nfs::write(out.join("gen.rs"), generated)?;'),
+        ("probe.rs", b'let child = Command::new("rustc").arg("-").spawn()?;\nchild.stdin.take()?.write_all(format!("fn {}() {{}}", value).as_bytes())?;'),
+    ],
+)
+def test_rust_dynamic_programs_have_actionable_diagnostics(name: str, source: bytes) -> None:
+    [finding] = inspect_source(source, Path(name))
+    assert finding.dynamic
+    assert finding.execution == 2
+    assert "data can become Rust syntax" in finding.diagnostic(Path(name))
+
+
+def test_named_sources_parser_inputs_and_unrelated_literals_are_data() -> None:
+    driver = b"""
+sample = "fn main() {}"
+parser.parse(sample)
+notebook = {"cells": [{"source": sample}]}
+subprocess.run(["git", "-c", "example.key=fn main() {}"])
+path = tmp / "copied.rs"
+path.write_bytes((fixtures / "probe.rs").read_bytes())
+subprocess.run(["rustc", str(path)])
+subprocess.run(["cargo", "metadata"])
+"""
+    rust = b"""
+// fs::write("example.rs", "fn main() {}")?;
+/* outer /* nested */ fs::write("example.rs", "fn wrong() {}")?; */
+let text = r#"fn main() {}"#;
+syn::parse_file(text)?;
+std::fs::write("log.txt", text)?;
+Command::new("rustc").arg("tests/fixtures/probe.rs").status()?;
+"""
+    assert inspect_source(driver, Path("test_tools.py")) == []
+    assert inspect_source(rust, Path("src/lib.rs")) == []
+
+
+def test_incomplete_scope_has_distinct_status(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.rs"
+    result = subprocess.run([sys.executable, "-I", str(CHECK), str(missing)], capture_output=True, text=True, check=False, timeout=10)  # noqa: S603
+    assert result.returncode == 2
+    assert str(missing) in result.stderr
+
+
+def test_build_script_resolves_joined_output_and_ignores_named_inputs() -> None:
+    source = b"""
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let template = include_str!("fixtures/example.rs");
+    fs::write(out.join("copy.rs"), template).unwrap();
+    let source = r#"pub const VALUE: u32 = 1;"#;
+    fs::write(out.join("settings.rs"), source).unwrap();
+}
+"""
+    assert inspect_source(source, Path("build.rs")) == [Finding(6, 7, "build.rs generation", dynamic=False)]
+
+
+def test_transformed_templates_are_generated_sources() -> None:
+    source = b"""\
+let template = include_str!("base.rs");
+fs::write(out.join("a.rs"), include_str!("base.rs").replace("TOKEN", input))?;
+fs::write(out.join("b.rs"), template.replace("TOKEN", input))?;
+let modified = fs::read_to_string(path)?.replace("TOKEN", input);
+fs::write(out.join("c.rs"), modified)?;
+fs::write(out.join("d.rs"), format!("{}{}", include_str!("base.rs"), input))?;
+fs::write(out.join("copy.rs"), fs::read_to_string(path)?)?;
+fs::write(out.join("unchanged.rs"), template.as_bytes())?;
+fs::write(out.join("bytes.rs"), include_bytes!("base.rs"))?;
+"""
+    assert inspect_source(source, Path("build.rs")) == [
+        Finding(2, 2, "build.rs generation", dynamic=True),
+        Finding(3, 3, "build.rs generation", dynamic=True),
+        Finding(4, 5, "build.rs generation", dynamic=True),
+        Finding(6, 6, "build.rs generation", dynamic=True),
+    ]
+
+
+@pytest.mark.parametrize("literal", [b"""'"'""", b"""b'"'"""])
+def test_quote_character_does_not_hide_following_write(literal: bytes) -> None:
+    source = b"let quote = " + literal + b';\nfs::write("gen.rs", "pub fn f() {}")?;'
+    assert inspect_source(source, Path("build.rs")) == [Finding(2, 2, "build.rs generation", dynamic=False)]
+
+
+def test_multipart_paths_keep_rust_filename_and_siblings_distinct() -> None:
+    source = b"""\
+output = Path(root, "generated.rs")
+output.write_text("fn main() {}")
+subprocess.run(["rustc", Path(root, "other.rs")])
+subprocess.run(["rustc", str(output)])
+Path(root, "src", "module.rs").write_text(code)
+subprocess.run(["cargo", "check"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [
+        Finding(2, 4, "rustc", dynamic=False),
+        Finding(2, 6, "cargo check", dynamic=False),
+        Finding(5, 6, "cargo check", dynamic=True),
+    ]
+
+
+def test_multipart_path_matches_division_at_launch() -> None:
+    source = b'Path(root, "src", "main.rs").write_text(code)\nsubprocess.run(["rustc", root / "src" / "main.rs"])\n'
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 2, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize("driver", ["rust-style-hygiene/scripts/file_conventions_fixture.py", "rust-review-orchestrator/scripts/review_fixture.py"])
+def test_compiled_dotfiles_fixtures_remain_external(driver: str) -> None:
+    path = CHECK.parents[2] / driver
+    assert inspect_source(path.read_bytes(), path) == []

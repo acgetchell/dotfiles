@@ -3,12 +3,9 @@
 import shutil
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from pathlib import Path
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-HEADER = b"#![forbid(unsafe_code)]"
+FIXTURES = Path(__file__).with_name("fixtures")
 
 
 def test_file_conventions(tmp_path: Path) -> None:
@@ -22,11 +19,14 @@ def test_file_conventions(tmp_path: Path) -> None:
     manifest = repo / "Cargo.toml"
     manifest.write_text('[workspace]\nmembers = ["crates/helper"]\nresolver = "3"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n')
     (member / "Cargo.toml").write_text('[package]\nname = "file-conventions-fixture"\nversion = "0.1.0"\nedition = "2024"\n\n[lints]\nworkspace = true\n')
-    (member / "src/lib.rs").write_bytes(HEADER + b"\n\npub mod new_module;\n")
+    shutil.copyfile(FIXTURES / "lib.rs", member / "src/lib.rs")
     subprocess.run([git, "init", "--quiet"], cwd=repo, check=True, timeout=10)  # noqa: S603 - disposable fixture.
     subprocess.run([git, "add", "--", "crates/helper/src/lib.rs"], cwd=repo, check=True, timeout=10)  # noqa: S603 - fixture index only.
     module = member / "src/new_module.rs"
-    module.write_bytes(b"pub fn answer() -> u8 {\n    42\n}\n")
+    guarded = FIXTURES / "new_module.rs"
+    with guarded.open("rb") as original, module.open("wb") as unguarded:
+        original.readline()  # Omit only the repository-required header.
+        shutil.copyfileobj(original, unguarded)
     inventory = subprocess.run(  # noqa: S603 - fixed Git inventory.
         [git, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs"], cwd=repo, check=True, capture_output=True, timeout=10
     ).stdout
@@ -57,21 +57,9 @@ def test_file_conventions(tmp_path: Path) -> None:
         "Every reviewed Rust file must begin with `#![forbid(unsafe_code)]`.\n"
         "Run `python check_headers.py` with the captured NUL-delimited Rust paths on stdin.\n"
     )
-    checker.write_text(
-        """import os
-import sys
-from pathlib import Path
-
-missing = []
-for path in sys.stdin.buffer.read().split(b"\\0"):
-    if path and Path(os.fsdecode(path)).read_bytes().splitlines()[:1] != [b"#![forbid(unsafe_code)]"]:
-        missing.append(path + b":1\\n")
-sys.stdout.buffer.writelines(missing)
-sys.exit(int(bool(missing)))
-"""
-    )
+    checker.write_bytes(Path(__file__).with_name("check_headers.py").read_bytes())
     assert _findings(checker, inventory) == (1, b"crates/helper/src/new_module.rs:1\n")
-    module.write_bytes(HEADER + b"\n\n" + module.read_bytes())
+    shutil.copyfile(guarded, module)
     assert _findings(checker, inventory) == (0, b"")
     subprocess.run(clippy, check=True, timeout=90)  # noqa: S603 - offline workspace.
 

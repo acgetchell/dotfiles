@@ -142,7 +142,11 @@ def test_changed_validation_contract_requires_fresh_partitioned_audit(tmp_path: 
     assert {key: Path(fresh[key]).read_bytes() for key in original} == original
 
 
-def test_fixed_partial_recheck_dispatch_bytes_and_seeded_findings(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prefix", ["", "validator-1yko0bwy/df-3cbkxm7l/cases/popen-gw3"], ids=["default", "nested-validator"])
+def test_fixed_partial_recheck_dispatch_bytes_and_seeded_findings(tmp_path: Path, prefix: str) -> None:
+    if prefix:
+        tmp_path = tmp_path / prefix
+        tmp_path.mkdir(parents=True)
     fresh, partial, result, payload = _proof_fixture(tmp_path, unrelated_paths=92)
     assert set(fresh["dispatch"]["payload_schema"]["optional_shapes"]) == {"coverage_units"}
     assert partial["dispatch"]["payload_schema"]["optional_shapes"] == {}

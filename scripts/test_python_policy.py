@@ -13,10 +13,26 @@ from xml.etree import ElementTree as ET
 import pytest
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
 
-from test_support_tools import executable
+from test_support_tools import FIXTURES, executable
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_TESTS = "agents/.agents/skills/review-graph/scripts/test_review_graph_contracts.py"
+
+
+def test_fixture_launcher_preserves_spaced_virtualenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    environment = tmp_path / "reviewer's environment"
+    interpreter = Path(sys.executable)
+    environment.symlink_to(interpreter.parent.parent, target_is_directory=True)
+    monkeypatch.setattr(sys, "executable", str(environment / interpreter.parent.name / interpreter.name))
+    tool = tmp_path / "uv stand-in"
+    log = tmp_path / "calls.jsonl"
+    executable(tool, "policy_uv", mode="parallel", log=log, contract=CONTRACT_TESTS)
+    result = subprocess.run(  # noqa: S603 - exercise the local fixture with the active pytest installation.
+        [tool, "run", "--locked", "pytest", "--version"], cwd=tmp_path, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert "pytest " in result.stdout
+    assert json.loads(log.read_bytes()) == ["--version"]
 
 
 def test_native_scan_uses_the_configured_root_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -60,7 +76,7 @@ def test_scanner_guard_rejects_executable_in_stale_environment(tmp_path: Path) -
         [uv, "venv", "--python", str(scanner_environment / "bin/python"), str(stale)], check=True, capture_output=True, timeout=30
     )
     scanner = stale / "bin/semgrep"
-    executable(scanner, "sys.exit(0)")
+    executable(scanner)
 
     def snapshot() -> dict[str, tuple[str, bytes | str]]:
         """Preserve object types, file bytes, and literal symlink targets."""
@@ -106,31 +122,31 @@ def test_scanner_guard_accepts_root_python_selector() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_python_sync_selects_one_environment_for_tooling_and_scanner(tmp_path: Path) -> None:
-    """Execute the real recipe and preserve the caller's shared environment."""
+@pytest.fixture
+def policy_just(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Resolve real Just before putting the test's uv launcher first on PATH."""
     just = shutil.which("just")
     assert just is not None
-    log = tmp_path / "sync-environments.jsonl"
-    version = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text())["tool"]["uv"]["required-version"].removeprefix("==")
-    launcher = tmp_path / "uv"
-    launcher.write_text(
-        f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
-        f"if sys.argv[1:] == ['--version']: print('uv {version}'); sys.exit(0)\n"
-        "record = {'argv': sys.argv[1:], 'python': os.environ.get('UV_PYTHON'), 'environment': os.environ.get('UV_PROJECT_ENVIRONMENT')}\n"
-        f"with Path({str(log)!r}).open('a') as output: output.write(json.dumps(record) + '\\n')\n",
-        encoding="utf-8",
-    )
-    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    return just
+
+
+def _record_uv(tmp_path: Path, mode: str, **settings: object) -> Path:
+    """Install the pinned uv stand-in and return this test's call log."""
+    log = tmp_path / "launches.jsonl"
+    version = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["required-version"].removeprefix("==")
+    executable(tmp_path / "uv", "policy_uv", mode=mode, log=log, version=version, contract=CONTRACT_TESTS, **settings)
+    return log
+
+
+def test_python_sync_selects_one_environment_for_tooling_and_scanner(tmp_path: Path, policy_just: str) -> None:
+    """Execute the real recipe and preserve the caller's shared environment."""
+    log = _record_uv(tmp_path, "environment")
     scanner_environment = tmp_path / "scanner environment"
     result = subprocess.run(  # noqa: S603 - real recipe with a recording uv launcher; no packages are installed.
-        [just, "python-sync"],
+        [policy_just, "python-sync"],
         cwd=REPOSITORY_ROOT,
-        env={
-            **os.environ,
-            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
-            "UV_PYTHON": sys.executable,
-            "UV_PROJECT_ENVIRONMENT": str(scanner_environment),
-        },
+        env={**os.environ, "UV_PYTHON": sys.executable, "UV_PROJECT_ENVIRONMENT": str(scanner_environment)},
         check=False,
         capture_output=True,
         text=True,
@@ -142,7 +158,7 @@ def test_python_sync_selects_one_environment_for_tooling_and_scanner(tmp_path: P
     assert root["argv"] == ["sync", "--locked", "--group", "dev"]
     assert root["python"] == sys.executable
     assert root["environment"] == str(scanner_environment)
-    assert helper["argv"] == ["run", "--locked", "--isolated", "--only-group", "tooling", "python", "-I", "-c", "import research_repo_tools"]
+    assert helper["argv"] == ["run", "--locked", "--isolated", "--only-group", "tooling", "python", "-I", "scripts/import_probe.py", "tooling"]
 
 
 def test_offline_helper_cache_is_independent_of_satisfied_project(tmp_path: Path) -> None:
@@ -160,7 +176,8 @@ def test_offline_helper_cache_is_independent_of_satisfied_project(tmp_path: Path
     index = tmp_path / "index"
     package_index = index / "research-repo-tools"
     consumer = tmp_path / "consumer"
-    consumer.mkdir()
+    (consumer / "scripts").mkdir(parents=True)
+    shutil.copy2(REPOSITORY_ROOT / "scripts/import_probe.py", consumer / "scripts")
     shutil.copy2(REPOSITORY_ROOT / "justfile", consumer / "justfile")
     pin = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["required-version"]
     (consumer / "pyproject.toml").write_text(
@@ -264,55 +281,47 @@ def test_ci_runs_disjoint_prompt_and_remaining_test_phases_once(request: pytest.
             assert is_contract, item.nodeid
 
 
-def test_contract_gate_collects_only_its_module(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def policy_cases(tmp_path: Path) -> Path:
+    """Keep child reports and worker markers beside an isolated copy."""
+    return shutil.copyfile(FIXTURES / "policy_cases.py", tmp_path / "test_policy_cases.py")
+
+
+def test_contract_gate_collects_only_its_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The bounded early collector must not import other review-graph test modules."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYTEST_ADDOPTS", "-v")
     arguments = [CONTRACT_TESTS, "--collect-only", "-q", "--color=no"]
-    program = (
-        "import sys, pytest\n"
-        "from pathlib import Path\n"
-        "class Inventory:\n"
-        "    def pytest_collection_finish(self, session):\n"
-        "        self.items = list(session.items)\n"
-        "inventory = Inventory()\n"
-        f"code = pytest.main({arguments!r}, plugins=[inventory])\n"
-        "unexpected = [name for name in sys.modules if name.startswith('test_review_graph_') and name != 'test_review_graph_contracts']\n"
-        "assert not unexpected, unexpected\n"
-        "assert inventory.items\n"
-        f"assert all(item.path == Path({CONTRACT_TESTS!r}).resolve() for item in inventory.items)\n"
-        "assert any('test_ordinary_validator_and_all_surface_prompt_budgets' in item.name for item in inventory.items)\n"
-        "raise SystemExit(code)\n"
-    )
+    report = tmp_path / "collection.json"
+    monkeypatch.setenv("COLLECTION_REPORT", str(report))
     result = subprocess.run(  # noqa: S603 - only the explicit local contract module is collected.
-        [sys.executable, "-c", program], cwd=REPOSITORY_ROOT, capture_output=True, text=True, check=False, timeout=30
+        [sys.executable, "-m", "pytest", "-p", "scripts.fixtures.policy_cases", *arguments],
+        cwd=REPOSITORY_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    unexpected, items = json.loads(report.read_bytes())
+    assert not unexpected
+    assert items
+    contract_path = REPOSITORY_ROOT / CONTRACT_TESTS
+    assert all(Path(path) == contract_path for path, _name in items)
+    assert any("test_ordinary_validator_and_all_surface_prompt_budgets" in name for _path, name in items)
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_worker_cleans_implicit_temp_directories_on_session_exit(tmp_path: Path, *, failure: bool) -> None:
+def test_worker_cleans_implicit_temp_directories_on_session_exit(tmp_path: Path, policy_cases: Path, *, failure: bool) -> None:
     """Observe real worker and child allocations before and after pytest teardown."""
-    probe = tmp_path / "test_scratch.py"
-    probe.write_text(
-        "import json, subprocess, sys, tempfile\n"
-        "from pathlib import Path\n"
-        "def test_scratch():\n"
-        "    local = tempfile.mkdtemp(prefix='review-graph-control-')\n"
-        "    child = subprocess.check_output([sys.executable, '-c', 'import tempfile\\nprint(tempfile.mkdtemp())'], text=True).strip()\n"
-        "    assert Path(local).is_dir() and Path(child).is_dir()\n"
-        "    Path(__file__).with_suffix('.json').write_bytes(json.dumps([local, child]).encode())\n"
-        f"    assert not {failure!r}\n",
-        encoding="utf-8",
-        newline="\n",
-    )
     base = tmp_path / "worker"
     base.mkdir()
     sibling = base / "other-session"
     sibling.touch()
     result = subprocess.run(  # noqa: S603 - run only the local scratch fixture and repository conftest.
-        [sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-p", "no:cacheprovider", str(probe)],
+        [sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-p", "no:cacheprovider", f"{policy_cases}::test_scratch"],
         cwd=REPOSITORY_ROOT,
-        env={**os.environ, "PYTEST_ADDOPTS": "", "TMPDIR": str(base), "TEMP": str(base), "TMP": str(base)},
+        env={**os.environ, "PYTEST_ADDOPTS": "", "TMPDIR": str(base), "TEMP": str(base), "TMP": str(base), "SCRATCH_FAILURE": str(int(failure))},
         capture_output=True,
         text=True,
         check=False,
@@ -320,7 +329,7 @@ def test_worker_cleans_implicit_temp_directories_on_session_exit(tmp_path: Path,
     )
     assert result.returncode == int(failure), result.stdout + result.stderr
     assert list(base.iterdir()) == [sibling]
-    for directory in json.loads(probe.with_suffix(".json").read_bytes()):
+    for directory in json.loads(policy_cases.with_suffix(".json").read_bytes()):
         assert Path(directory).is_relative_to(base)
         assert not Path(directory).exists()
 
@@ -359,127 +368,52 @@ def test_capture_fixture_ignores_inherited_index_and_commit_signing(tmp_path: Pa
     assert "1 passed" in result.stdout
 
 
-def _assert_focused_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: str | None) -> None:
+@pytest.mark.parametrize("workers", [pytest.param(None, id="default"), "2", "0"])
+def test_focused_selection_forwards_arguments_once(tmp_path: Path, policy_just: str, monkeypatch: pytest.MonkeyPatch, workers: str | None) -> None:
     """Real Just preserves selector arguments and runs each phase once."""
     if workers is None:
         monkeypatch.delenv("DOTFILES_TEST_WORKERS", raising=False)
     else:
         monkeypatch.setenv("DOTFILES_TEST_WORKERS", workers)
-    just_executable = shutil.which("just")
-    assert just_executable is not None
-    log = tmp_path / "launches.jsonl"
-    version = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text())["tool"]["uv"]["required-version"].removeprefix("==")
-    launcher = tmp_path / "uv"
-    launcher.write_text(
-        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
-        f"with Path({str(log)!r}).open('a') as output: output.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        f"if sys.argv[1:] == ['--version']: print('uv {version}')\n",
-        encoding="utf-8",
-    )
-    launcher.chmod(0o755)
+    log = _record_uv(tmp_path, "record")
     selection = [str(tmp_path / "test quoted.py"), "-k", "selected or other", "--durations=25", "-n", "0"]
     result = subprocess.run(  # noqa: S603 - real recipe uses a recording launcher instead of running tests.
-        [just_executable, "test-python", *selection],
-        cwd=REPOSITORY_ROOT,
-        env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]},
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
+        [policy_just, "test-python", *selection], cwd=REPOSITORY_ROOT, capture_output=True, text=True, check=False, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert [json.loads(line) for line in log.read_text().splitlines()] == [
         ["--version"],
         ["run", "--locked", "pytest", CONTRACT_TESTS, "-n", "0"],
         ["sync", "--locked", "--group", "dev"],
-        ["run", "--locked", "--isolated", "--only-group", "tooling", "python", "-I", "-c", "import research_repo_tools"],
+        ["run", "--locked", "--isolated", "--only-group", "tooling", "python", "-I", "scripts/import_probe.py", "tooling"],
         ["run", "--locked", "pytest", "--ignore", CONTRACT_TESTS, "-n", workers or "4", "--dist", "worksteal", "--max-worker-restart", "0", *selection],
     ]
 
 
-def test_focused_selection_forwards_arguments_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _assert_focused_selection(tmp_path, monkeypatch, None)
-
-
-@pytest.mark.parametrize("workers", ["2", "0"])
-def test_worker_override_preserves_selection_and_serial_contract_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: str) -> None:
-    _assert_focused_selection(tmp_path, monkeypatch, workers)
-
-
-def test_prompt_regression_stops_recipe_before_remaining_tests(tmp_path: Path) -> None:
+def test_prompt_regression_stops_recipe_before_remaining_tests(tmp_path: Path, policy_cases: Path, policy_just: str) -> None:
     """An actual budget assertion survives recipe propagation without starting phase two."""
-    just_executable = shutil.which("just")
-    assert just_executable is not None
-    test_source = tmp_path / "test_budget_regression.py"
+    selection = f"{policy_cases}::test_regression"
     graph_scripts = REPOSITORY_ROOT / "agents/.agents/skills/review-graph/scripts"
-    test_source.write_text(
-        f"import sys\nsys.path.insert(0, {str(graph_scripts)!r})\n"
-        "import test_review_graph_contracts as contracts\n"
-        "def test_regression(monkeypatch):\n"
-        "    monkeypatch.setattr(contracts, 'ORDINARY_PROMPT_WORD_BUDGET', 0)\n"
-        "    contracts.test_ordinary_validator_and_all_surface_prompt_budgets()\n",
-        encoding="utf-8",
-    )
-    log = tmp_path / "launches.jsonl"
-    version = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text())["tool"]["uv"]["required-version"].removeprefix("==")
-    launcher = tmp_path / "uv"
-    launcher.write_text(
-        f"#!{sys.executable}\nimport json, subprocess, sys\nfrom pathlib import Path\n"
-        f"with Path({str(log)!r}).open('a') as output: output.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        f"if sys.argv[1:] == ['--version']: print('uv {version}'); sys.exit(0)\n"
-        f"if sys.argv[1:] == ['run', '--locked', 'pytest', {CONTRACT_TESTS!r}, '-n', '0']:\n"
-        f"    sys.exit(subprocess.run([sys.executable, '-m', 'pytest', {str(test_source)!r}, '--color=no']).returncode)\n"
-        "sys.exit('Unexpected command after failed contract gate')\n",
-        encoding="utf-8",
-    )
-    launcher.chmod(0o755)
+    log = _record_uv(tmp_path, "budget", scripts=graph_scripts, test=selection)
     result = subprocess.run(  # noqa: S603 - isolated launcher injects a failing budget, never edits reviewed instructions.
-        [just_executable, "test-python"],
-        cwd=REPOSITORY_ROOT,
-        env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]},
-        capture_output=True,
-        text=True,
-        check=False,
+        [policy_just, "test-python"], cwd=REPOSITORY_ROOT, capture_output=True, text=True, check=False
     )
     assert result.returncode != 0
     assert "ordinary coordinator prompt proxy is" in result.stdout
     assert [json.loads(line) for line in log.read_text().splitlines()] == [["--version"], ["run", "--locked", "pytest", CONTRACT_TESTS, "-n", "0"]]
 
 
-def test_parallel_recipe_runs_every_case_and_propagates_worker_failure(tmp_path: Path) -> None:
+def test_parallel_recipe_runs_every_case_and_propagates_worker_failure(tmp_path: Path, policy_cases: Path, policy_just: str) -> None:
     """Real workers retain passing cases and an intentional assertion failure."""
-    just_executable = shutil.which("just")
-    assert just_executable is not None
-    version = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text())["tool"]["uv"]["required-version"].removeprefix("==")
-    launcher = tmp_path / "uv"
-    delegations = tmp_path / "pytest-arguments.jsonl"
-    launcher.write_text(
-        f"#!{sys.executable}\nimport json, subprocess, sys\nfrom pathlib import Path\n"
-        f"if sys.argv[1:] == ['--version']: print('uv {version}'); sys.exit(0)\n"
-        f"if sys.argv[1:] == ['run', '--locked', 'pytest', {CONTRACT_TESTS!r}, '-n', '0']: sys.exit(0)\n"
-        "if sys.argv[1:4] in (['sync', '--locked', '--group'], ['run', '--locked', '--isolated']): sys.exit(0)\n"
-        "assert sys.argv[1:4] == ['run', '--locked', 'pytest']\n"
-        f"with Path({str(delegations)!r}).open('a') as output: output.write(json.dumps(sys.argv[4:]) + '\\n')\n"
-        "sys.exit(subprocess.run([sys.executable, '-m', 'pytest', *sys.argv[4:]]).returncode)\n",
-        encoding="utf-8",
-    )
-    launcher.chmod(0o755)
-    test_source = tmp_path / "test_parallel_failure.py"
-    test_source.write_text(
-        "import os\nfrom pathlib import Path\nimport pytest\n"
-        "@pytest.mark.parametrize('case', range(8))\n"
-        "def test_case(case):\n"
-        f"    Path({str(tmp_path)!r}, f'executed-{{case}}').write_text(os.environ['PYTEST_XDIST_WORKER'])\n"
-        "    assert case != 3, 'intentional parallel regression'\n",
-        encoding="utf-8",
-    )
+    delegations = _record_uv(tmp_path, "parallel")
+    selection = f"{policy_cases}::test_case"
     report = tmp_path / "results.xml"
     unrelated_temp_root = tmp_path / "unrelated-pytest-runs"
     unrelated_temp_root.mkdir()
     result = subprocess.run(  # noqa: S603 - the contract gate is stubbed; real workers execute an isolated failing fixture.
-        [just_executable, "test-python", str(test_source), "-n", "2", "--color=no", f"--junitxml={report}", f"--basetemp={tmp_path / 'nested-pytest'}"],
+        [policy_just, "test-python", selection, "-n", "2", "--color=no", f"--junitxml={report}", f"--basetemp={tmp_path / 'nested-pytest'}"],
         cwd=REPOSITORY_ROOT,
-        env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "PYTEST_ADDOPTS": "", "PYTEST_DEBUG_TEMPROOT": str(unrelated_temp_root)},
+        env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DEBUG_TEMPROOT": str(unrelated_temp_root)},
         capture_output=True,
         text=True,
         check=False,
@@ -489,7 +423,7 @@ def test_parallel_recipe_runs_every_case_and_propagates_worker_failure(tmp_path:
     assert "intentional parallel regression" in result.stdout
     arguments = [json.loads(line) for line in delegations.read_text().splitlines()]
     assert len(arguments) == 1
-    assert str(test_source) in arguments[0]
+    assert selection in arguments[0]
     cases = list(ET.parse(report).iter("testcase"))  # noqa: S314 - generated by this local pytest fixture, never supplied externally.
     assert {case.attrib["name"] for case in cases} == {f"test_case[{index}]" for index in range(8)}
     assert len(cases) == 8

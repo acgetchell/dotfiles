@@ -86,6 +86,9 @@ For scientific or numerical behavior, cover supported dimensions/features and ad
 
 ### 6. Test compile and configuration contracts
 
+Apply the [embedded Rust check](../rust-production-review/references/embedded-rust.md)
+to fixtures and their drivers. Preserve real compiler outcomes and diagnostics.
+
 When public generics, macros, features, cfg-selected APIs, targets, MSRV, or downstream usage changes, check:
 
 - minimal external consumers use only published paths and dependencies

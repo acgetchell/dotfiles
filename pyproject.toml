@@ -17,7 +17,8 @@ override-dependencies = [
   "jsonschema==4.26.0",
   "mcp==1.30.0",
   "tomli==2.5.0",
-  "wcmatch==11.2",
+  # Match upstream's fix for GHSA-5fhc-4v76-7q52 ahead of the next tooling release.
+  "wcmatch==13.0.2",
 ]
 
 [tool.research-repo-tools.toolchain]

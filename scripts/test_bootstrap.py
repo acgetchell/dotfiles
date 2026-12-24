@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from research_repo_tools.tool_pins import update_text
 
-from test_support_tools import executable, tool_bytes
+from test_support_tools import executable
 
 
 def prepare_legacy_skill(tmp_path: Path, skill: Path) -> None:
@@ -46,7 +46,7 @@ def write_bootstrap_justfile(repository: Path, checkout: Path, just: str) -> Non
 def test_bootstrap_rejects_other_hosts_before_setup(tmp_path: Path, system: str) -> None:
     binaries = tmp_path / "bin"
     binaries.mkdir()
-    executable(binaries / "uname", f"print({{'-s': {system!r}}}[args[0]])")
+    executable(binaries / "uname", system=system)
     repository = Path(__file__).resolve().parents[1]
     environment = {"PATH": f"{binaries}:/usr/bin:/bin", "HOME": str(tmp_path), "DOTFILES_DIR": str(tmp_path / "absent checkout")}
     # Rosetta can create its own HOME/.cache before Bash executes any script.
@@ -63,34 +63,17 @@ def test_bootstrap_rejects_other_hosts_before_setup(tmp_path: Path, system: str)
 
 def _macos_tools(binaries: Path, checkout: Path, just: str, installed_version: str | None) -> None:
     """Model macOS host tools and capture their calls for the parent test."""
-    executable(binaries / "uname", 'print({"-s": "Darwin"}[args[0]])')
-    executable(
-        binaries / "git",
-        """import json
-Path(os.environ["HOME"], "clone.json").write_text(json.dumps(args))
-destination = Path(args[3])
-destination.mkdir()
-(destination / "oh-my-zsh.sh").write_text("installed")""",
-    )
-    executable(binaries / "brew", 'if args[0] == "--prefix": print(os.environ["FAKE_PREFIX"])')
-    updated = tool_bytes('print("cargo-install-update 22.1.1")')
-    executable(
-        binaries / "cargo",
-        f"""import json
-with Path(os.environ["INSTALL_LOG"]).open("a") as log:
-    print(json.dumps([args, os.environ.get("RUSTUP_TOOLCHAIN"), os.getcwd()]), file=log)
-if args[0] == "install":
-    target = Path(os.environ["FAKE_PREFIX"], "bin/cargo-install-update")
-    target.write_bytes({updated!r})
-    target.chmod(0o700)""",
-    )
+    executable(binaries / "uname", system="Darwin")
+    executable(binaries / "updated", output="cargo-install-update 22.1.1")
+    for name in ("git", "brew", "cargo"):
+        executable(binaries / name, "bootstrap_tool")
     for tool in ("dprint", "rumdl"):
         version = subprocess.run(  # noqa: S603 - resolved Just executable and fixed pin queries.
             [just, "--justfile", str(checkout / "justfile"), "--evaluate", f"{tool}_version"], check=True, capture_output=True, text=True
         ).stdout.strip()
-        executable(binaries / tool, f"print({f'{tool} {version}'!r})")
+        executable(binaries / tool, output=f"{tool} {version}")
     if installed_version is not None:
-        executable(binaries / "cargo-install-update", f"print('cargo-install-update {installed_version}')")
+        executable(binaries / "cargo-install-update", output=f"cargo-install-update {installed_version}")
 
 
 @pytest.mark.parametrize(

@@ -35,7 +35,11 @@ def test_rust_style_coverage_is_per_skill_and_focused_scope_stays_focused(tmp_pa
     _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
     document = bootstrap_document(capture, template)
     projection = runtime.build_routing_projection_document(document)
-    paths = [*conventional, *other_rust, "state.rs"] if mode == "baseline" else conventional
+    # Project every captured Rust input, including generators and fixtures.
+    # The unchanged state.rs belongs only to the baseline.
+    paths = [*conventional, *other_rust]
+    if mode == "baseline":
+        paths.append("state.rs")
     matched = next(item["matched_paths"] for item in projection["entries"] if item["catalog_id"] == "rust.style")
     assert set(matched) == set(paths)
     override = {

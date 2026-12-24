@@ -35,31 +35,39 @@ def _context_blockers(context: list[str], owned: list[str]) -> list[str]:
     return []
 
 
-def _evidence_blockers(payload: dict[str, Any], dispatch: dict[str, Any]) -> list[str]:
-    """Check supplied coverage and observations separately from presentation."""
+def check_blockers(checks: list[dict[str, Any]], dispatch: dict[str, Any], *, accepted: bool, paths: set[str]) -> list[str]:
+    """Validate bound check IDs and paths against the available inspection scope."""
     blockers = []
-    checks = {check["check_id"]: check for check in payload["adversarial_checks"]}
-    if len(checks) != len(payload["adversarial_checks"]):
+    supplied = {check["check_id"] for check in checks}
+    if len(supplied) != len(checks):
         blockers.append("$.adversarial_checks contains duplicate check_id values")
     required = {key for key, label in CHECK_LABELS.items() if label in dispatch.get("adversarial_checks", [])}
     unknown_labels = set(dispatch.get("adversarial_checks", [])) - set(CHECK_LABELS.values())
     if unknown_labels:
         blockers.append("dispatch contains unsupported adversarial check labels")
+    if accepted and required - supplied:
+        blockers.append("$.adversarial_checks missing dispatched checks: " + ", ".join(sorted(required - supplied)))
+    for index, check in enumerate(checks):
+        inspected = set(check["inspected_paths"])
+        if len(check["inspected_paths"]) != len(inspected):
+            blockers.append(f"$.adversarial_checks[{index}].inspected_paths contains duplicate paths")
+        if not inspected <= paths:
+            blockers.append(f"$.adversarial_checks[{index}].inspected_paths must refer to inspected files")
+    return blockers
+
+
+def _evidence_blockers(payload: dict[str, Any], dispatch: dict[str, Any]) -> list[str]:
+    """Check supplied coverage and observations separately from presentation."""
     accepted = payload["status"] != "blocked"
-    if accepted and required - checks.keys():
-        blockers.append("$.adversarial_checks missing dispatched checks: " + ", ".join(sorted(required - checks.keys())))
+    checks = payload["adversarial_checks"]
     paths = set(payload["files_inspected"])
+    blockers = check_blockers(checks, dispatch, accepted=accepted, paths=paths)
     if len(paths) != len(payload["files_inspected"]) or (accepted and paths != set(dispatch["planned_paths"])):
         blockers.append("$.files_inspected must equal the exact dispatched paths without duplicates")
     if not paths <= set(dispatch["planned_paths"]):
         blockers.append("$.files_inspected contains paths outside the dispatch")
     context = payload.get("nearby_contract_owners", [])
     blockers.extend(_context_blockers(context, dispatch["planned_paths"]))
-    for index, check in enumerate(payload["adversarial_checks"]):
-        if len(check["inspected_paths"]) != len(set(check["inspected_paths"])):
-            blockers.append(f"$.adversarial_checks[{index}].inspected_paths contains duplicate paths")
-        if not set(check["inspected_paths"]) <= paths:
-            blockers.append(f"$.adversarial_checks[{index}].inspected_paths must refer to inspected files")
     blockers.extend(
         f"$.{field} differs from the independently captured dispatch state" for field in ("before_state", "after_state") if payload[field] != dispatch[field]
     )

@@ -304,10 +304,7 @@ def test_staged_repair_can_recover_validation_and_finish(tmp_path: Path, checks_
         executor = tmp_path / "executor"
         executor.mkdir()
         script = executor / "aggregate.py"
-        script.write_text(
-            'import os\nprint("2 checks passed", flush=True)\nif os.environ["FIXTURE_SOCKET_ACCESS"] != "permitted":\n'
-            '    raise PermissionError(1, "Operation not permitted")\nprint("build completed")\n'
-        )
+        script.write_bytes(Path(__file__).with_name("aggregate_fixture.py").read_bytes())
         request["planning_template"]["validation_requirements"][0].update(
             commands=[shlex.join([sys.executable, str(script)])],
             working_directories=[str(executor)],

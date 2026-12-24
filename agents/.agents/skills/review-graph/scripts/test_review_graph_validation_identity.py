@@ -43,7 +43,7 @@ def _runtime_cli(arguments: list[str]) -> None:
 
 def _absolute_command() -> str:
     """Build a shell-quoted no-op command using the running interpreter's absolute path."""
-    return shlex.join((sys.executable, "-c", "pass"))
+    return shlex.join((sys.executable, "-V"))
 
 
 def test_absolute_validator_command_materializes_with_source_path_ownership(tmp_path: Path) -> None:

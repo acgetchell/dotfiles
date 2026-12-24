@@ -14,6 +14,11 @@ preferences distinct from correctness or production-readiness blockers.
 
 ## Scope
 
+Run the [production check for embedded Rust](../rust-production-review/references/embedded-rust.md)
+on scoped code and its generators, including fixture-only changes. Trace
+literals, interpolation and patches to their compiler inputs. Return source
+and consumer locations, risks, dispositions, coverage and limits for synthesis.
+
 Focus on:
 
 - newly added or modified Rust code

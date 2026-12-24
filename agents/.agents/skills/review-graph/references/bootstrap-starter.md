@@ -95,7 +95,12 @@ untracked files that need direct inspection. If installed user guidance also
 applies, add `--user-instruction "$HOME/.agents/AGENTS.md"` at bootstrap.
 See [required instruction corpora](instruction-corpora.md).
 
-The generated command sets `UV_CACHE_DIR` to `artifact_root/uv-cache` and redirects
+The generated command sets `UV_CACHE_DIR` to `artifact_root/uv-cache` and
+`XDG_CACHE_HOME` to `artifact_root/xdg-cache`. Both are declared private caches.
+Nested tools such as online zizmor can use the XDG cache independently of uv.
+For custom recipes and verification follow-ups, see
+[cache planning and recovery](validation-preflight.md#private-caches).
+The starter redirects
 stdout/stderr to `artifact_root/ci.log`, with shell-quoted paths and the original
 `just ci` exit status. Confirm nested recipes honor the cache override. The gate
 executes later under the existing validator protocol.

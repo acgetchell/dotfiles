@@ -511,7 +511,7 @@ def test_redirected_replacement_has_its_own_correction_history(tmp_path: Path) -
     assert Path(contract["worker_payload_path"]).read_bytes() == second.read_bytes()
 
 
-@pytest.mark.parametrize("different", ["neither", "review", "publication", "missing-worker"])
+@pytest.mark.parametrize("different", ["neither", "review", "publication", "missing-worker", "missing-worker-with-ledger"])
 def test_redirected_cli_only_promises_recovery_for_verified_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], different: str
 ) -> None:
@@ -524,7 +524,9 @@ def test_redirected_cli_only_promises_recovery_for_verified_inputs(
     content = json.dumps({**payload, "unknown_field": True}).encode()
     source.write_bytes(content + (b"\n" if different == "review" else b""))
     first.write_bytes(content + (b"\n" if different == "publication" else b""))
-    if different == "missing-worker":
+    if different == "missing-worker-with-ledger":
+        monkeypatch.setenv("REVIEW_GRAPH_USAGE_LEDGER", str(tmp_path / "usage.jsonl"))
+    if different.startswith("missing-worker"):
         Path(entry["worker_input_path"]).unlink()
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(content), encoding="utf-8"))
     assert runtime.main(["publish-worker-payload", "--input", entry["worker_payload_contract_path"]]) == 2
@@ -532,7 +534,7 @@ def test_redirected_cli_only_promises_recovery_for_verified_inputs(
     assert any("unknown_field" in item["path"] for item in diagnostic["diagnostics"])
     assert not Path(entry["worker_payload_path"]).exists()
     assert diagnostic["retry_allowed"] is (different == "neither")
-    if different == "missing-worker":
+    if different.startswith("missing-worker"):
         assert not runtime.stdin_rejections(entry["dispatch"])
         return
     if different != "neither":

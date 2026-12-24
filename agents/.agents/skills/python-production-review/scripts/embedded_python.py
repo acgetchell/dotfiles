@@ -1,0 +1,618 @@
+"""Trace embedded Python to execution sites in explicitly supplied Python files."""
+
+import argparse
+import ast
+import re
+import shlex
+import sys
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Literal, override
+
+PROCESS = {"run", "call", "check_call", "check_output", "Popen", "create_subprocess_exec", "create_subprocess_shell", "system"}
+PYTHON = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+SHORT_OPTION = re.compile(r"-[bBdEiIOPqRsSuvx]*([cmVhWX?])")
+# From `uv run --help`. Only options with a separate operand consume another argument.
+UV_VALUE_OPTIONS = {
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--default-index",
+    "--directory",
+    "--env-file",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra",
+    "--extra-index-url",
+    "--find-links",
+    "--fork-strategy",
+    "--group",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-editable-package",
+    "--no-extra",
+    "--no-group",
+    "--no-sources-package",
+    "--only-group",
+    "--package",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "--python-platform",
+    "--refresh-package",
+    "--reinstall-package",
+    "--resolution",
+    "--tls-ca-store",
+    "--upgrade-group",
+    "--upgrade-package",
+    "--with",
+    "--with-editable",
+    "--with-requirements",
+    "-C",
+    "-P",
+    "-f",
+    "-i",
+    "-p",
+    "-w",
+}
+
+
+@dataclass(frozen=True, order=True)
+class Finding:
+    """A candidate source and its consumer, without disclosing the literal text."""
+
+    source: int
+    execution: int
+    sink: str
+    dynamic: bool
+
+    def diagnostic(self, path: Path) -> str:
+        """Give the reviewer both locations and a concrete replacement."""
+        risk = "dynamic data can become code" if self.dynamic else "fixed source escapes ordinary module checks"
+        return f"{path}:{self.source} -> {path}:{self.execution} ({self.sink}): {risk}. Reuse a named script or module and pass data via argv or JSON."
+
+
+def _name(node: ast.expr) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    return node.attr if isinstance(node, ast.Attribute) else ""
+
+
+def _literal(node: ast.expr) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _option_prefix(node: ast.expr) -> tuple[str, bool]:
+    """Return the known prefix and whether more text follows at runtime."""
+    if isinstance(node, ast.JoinedStr):
+        parts = node.values
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        parts = [node.left, node.right]
+    else:
+        value = _literal(node)
+        return value or "", value is None
+    prefix = ""
+    for part in parts:
+        text, dynamic = _option_prefix(part)
+        prefix += text
+        if dynamic:
+            return prefix, True
+    return prefix, False
+
+
+def _python(node: ast.expr) -> bool:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        node = node.right
+    if isinstance(node, ast.IfExp):
+        return _python(node.body) and _python(node.orelse)
+    if isinstance(node, ast.Attribute) and node.attr == "executable":
+        return True
+    stem = (_literal(node) or _name(node)).replace("\\", "/").split("/")[-1]
+    return bool(PYTHON.fullmatch(stem)) or stem.endswith(("_python", "interpreter"))
+
+
+def _after_options(args: list[ast.expr], *, poetry: bool = False) -> list[ast.expr]:
+    """Skip global or run options without treating their operands as the command."""
+    operands = {"-C", "--directory", "-P", "--project"} if poetry else UV_VALUE_OPTIONS
+    options = enumerate(args)
+    for index, arg in options:
+        option = _literal(arg)
+        if option == "--":
+            return args[index + 1 :]
+        if option in {"-m", "--module", "-s", "--script", "--gui-script"}:
+            return []
+        if option in operands:
+            next(options, None)
+        elif option is None or option == "-" or not option.startswith("-"):
+            return args[index:]
+    return []
+
+
+def _uv_run_command(args: list[ast.expr]) -> list[ast.expr]:
+    """uv runs a .py file or stdin as Python even when the interpreter is implicit."""
+    command = _after_options(args)
+    if command:
+        script = command[0]
+        name = _literal(script.right if isinstance(script, ast.BinOp) and isinstance(script.op, ast.Div) else script)
+        if name is not None and (name == "-" or name.endswith(".py")):
+            return [ast.copy_location(ast.Constant("python"), script), *command]
+    return command
+
+
+def _env_command(args: list[ast.expr]) -> list[ast.expr]:
+    """Consume env's options and assignments, leaving the utility and its arguments intact."""
+    words = deque(args)
+    while words and (option := _literal(words[0]) or "").startswith("-"):
+        source = words.popleft()
+        if option in {"-", "--"}:
+            break
+        if option in {"-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0"} and words:
+            words.popleft()
+            continue
+        if option in {"-S", "--split-string"}:
+            if not words:
+                return []
+            source = words.popleft()
+            value = _literal(source)
+        elif option.startswith(("-S", "--split-string=")):
+            value = option[2:] if option.startswith("-S") else option.partition("=")[2]
+        else:
+            continue
+        if value is None:
+            return []
+        try:
+            parts = shlex.split(value)
+        except ValueError:
+            return []
+        words.extendleft(ast.copy_location(ast.Constant(part), source) for part in reversed(parts))
+    while words and "=" in _option_prefix(words[0])[0]:
+        words.popleft()
+    return list(words)
+
+
+def _launcher_command(argv: list[ast.expr]) -> list[ast.expr]:
+    """Identify the command before examining any arguments passed to it."""
+    while argv:
+        launcher = (_literal(argv[0]) or "").replace("\\", "/").split("/")[-1].removesuffix(".exe")
+        if launcher == "env":
+            argv = _env_command(argv[1:])
+            continue
+        if launcher in {"uv", "poetry"}:
+            action = _after_options(argv[1:], poetry=launcher == "poetry")
+            if not action or _literal(action[0]) != "run":
+                return []
+            argv = _uv_run_command(action[1:]) if launcher == "uv" else _after_options(action[1:], poetry=True)
+            continue
+        break
+    return argv
+
+
+def _fixed(node: ast.expr) -> bool:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _fixed(node.left) and _fixed(node.right)
+    if isinstance(node, ast.JoinedStr):
+        return all(isinstance(part, ast.Constant) for part in node.values)
+    return isinstance(node, ast.Constant)
+
+
+def _path_join(left: ast.expr, right: ast.expr, site: ast.expr) -> ast.expr:
+    """Match literal path components to a single filename without consulting the host."""
+    base, name = _literal(left), _literal(right)
+    if base is not None and name is not None:
+        return ast.copy_location(ast.Constant(str(PurePosixPath(base, name))), site)
+    return ast.copy_location(ast.BinOp(left=left, op=ast.Div(), right=right), site)
+
+
+def _list_index(node: ast.expr, items: list[ast.expr]) -> int | None:
+    """Resolve a position only when counting from its end crosses no unknown unpacking."""
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub | ast.UAdd):
+        sign = -1 if isinstance(node.op, ast.USub) else 1
+        node = node.operand
+    if not isinstance(node, ast.Constant) or not isinstance(node.value, int):
+        return None
+    slot = sign * node.value
+    if not -len(items) <= slot < len(items):
+        return None
+    span = items[slot:] if slot < 0 else items[: slot + 1]
+    return None if any(isinstance(item, ast.Starred) for item in span) else slot
+
+
+def _starts_with_sequence(node: ast.expr) -> bool:
+    """The left operand identifies an argv sequence even when its tail is dynamic."""
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        node = node.left
+    return isinstance(node, ast.List | ast.Tuple)
+
+
+def _shebang_part(part: ast.expr) -> str:
+    """Keep unknown interpolation inside its token without evaluating it."""
+    match part:
+        case ast.FormattedValue(value=ast.Attribute(value=ast.Name(id="sys"), attr="executable"), conversion=-1, format_spec=None):
+            return "python"
+        case _:
+            return _literal(part) or "?"
+
+
+def _python_shebang(node: ast.expr) -> bool:
+    if isinstance(node, ast.JoinedStr):
+        source = "".join(map(_shebang_part, node.values))
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str | bytes):
+        source = node.value.decode(errors="replace") if isinstance(node.value, bytes) else node.value
+    else:
+        return False
+    if not source.startswith("#!"):
+        return False
+    words = iter(source.partition("\n")[0][2:].split())
+    interpreter = next(words, "")
+    if interpreter.rsplit("/", 1)[-1] == "env":
+        interpreter = next((word for word in words if not word.startswith("-") and "=" not in word), "")
+    return PYTHON.fullmatch(interpreter.rsplit("/", 1)[-1]) is not None
+
+
+def _command_words(line: str) -> list[str]:
+    """Preserve Windows path separators in unquoted drive, UNC and relative commands."""
+    # A backslash before whitespace can instead quote a space in a POSIX command.
+    if not re.match(r"""\s*[^/\s"'\\]*\\\S""", line):
+        return shlex.split(line)
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = lexer.escape = ""
+    return list(lexer)
+
+
+type ShellPlatform = Literal["posix", "windows", "both"]
+type Function = ast.FunctionDef | ast.AsyncFunctionDef
+type Wrapper = tuple[Function, dict[str, ast.expr], dict[str, ast.expr]]
+type Scope = tuple[dict[str, ast.expr], dict[str, Wrapper]]
+
+
+def _replace_aliases(scope: Scope, original: ast.List, updated: ast.List) -> None:
+    """Follow shared list identities through names and captured defaults in this scope."""
+    bindings, wrappers = scope
+    bindings.update({name: updated for name, bound in bindings.items() if bound is original})
+    for name, (function, owner, defaults) in wrappers.items():
+        changed = {param: updated for param, bound in defaults.items() if bound is original}
+        if changed:
+            wrappers[name] = (function, owner, defaults | changed)
+
+
+class Review(ast.NodeVisitor):
+    """Follow local bindings and calls without importing or executing inspected code."""
+
+    def __init__(self, tree: ast.Module, shell_platform: ShellPlatform) -> None:
+        """Collect local process wrappers, including definitions below their callers."""
+        self.shell_platform = shell_platform
+        self.bindings: dict[str, ast.expr] = {}
+        self.uncertain: set[ast.List] = set()
+        self.writes: dict[str, ast.expr] = {}
+        self.findings: set[Finding] = set()
+        # Imports only nominate wrappers here. Resolve the call in its own scope.
+        self.candidates = PROCESS | {
+            alias.asname for alias in ast.walk(tree) if isinstance(alias, ast.alias) and alias.name in PROCESS and alias.asname is not None
+        }
+        self.wrappers: dict[str, Wrapper] = {}
+        self.class_parent: Scope | None = None
+        self._declare_wrappers(tree.body)
+        self.caller: Scope | None = None
+
+    def _declare_wrappers(self, body: list[ast.stmt]) -> None:
+        """Support forward calls without importing helpers from unrelated scopes."""
+        for node in body:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                self.wrappers.pop(node.name, None)
+                defaults = [*node.args.defaults, *node.args.kw_defaults]
+                if any(value is not None and _name(value) in self.candidates for value in defaults) or any(
+                    isinstance(call, ast.Call) and _name(call.func) in self.candidates for call in ast.walk(node)
+                ):
+                    self.wrappers[node.name] = (node, self.bindings, {})
+
+    def resolve(self, node: ast.expr) -> ast.expr:
+        """Unwrap conversions and retrieve the value captured at assignment."""
+        while isinstance(node, ast.Call) and node.args and _name(node.func) in {"str", "fspath", "Path", "dedent", "compile"}:
+            if _name(node.func) == "Path" and len(node.args) > 1:
+                # Compare Path(root, name) with root / name without touching disk.
+                path = self.resolve(node.args[0])
+                for part in node.args[1:]:
+                    path = _path_join(path, self.resolve(part), node)
+                return path
+            node = node.args[0]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            return _path_join(self.resolve(node.left), self.resolve(node.right), node)
+        # An unresolved name in a saved value belongs to its original scope and time.
+        return self.bindings.get(node.id, node) if isinstance(node, ast.Name) else node
+
+    @override
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        """Keep imports in the same lexical scope as assignments and parameters."""
+        for alias in node.names:
+            self.bindings[alias.asname or alias.name] = ast.copy_location(ast.Name(id=alias.name, ctx=ast.Load()), alias)
+
+    def _assignment(self, raw: ast.expr) -> ast.expr:
+        """Capture unpacking and concatenation before rebinding the old argv."""
+        # Recurse only into the current expression. Bound sequences already captured their elements.
+        if isinstance(raw, ast.List | ast.Tuple):
+            items: list[ast.expr] = []
+            for item in raw.elts:
+                if not isinstance(item, ast.Starred):
+                    items.append(self._assignment(item))
+                    continue
+                sequence = self._assignment(item.value)
+                if isinstance(sequence, ast.List | ast.Tuple) and sequence not in self.uncertain:
+                    items.extend(sequence.elts)
+                else:
+                    # Keep unknown widths explicit until a consumer needs a position.
+                    items.append(ast.copy_location(ast.Starred(value=sequence, ctx=item.ctx), item))
+            return ast.copy_location(type(raw)(elts=items, ctx=raw.ctx), raw)
+        if isinstance(raw, ast.BinOp) and isinstance(raw.op, ast.Add):
+            left, right = self._assignment(raw.left), self._assignment(raw.right)
+            if (prefix := _literal(left)) is not None and (suffix := _literal(right)) is not None:
+                return ast.copy_location(ast.Constant(prefix + suffix), raw)
+            if isinstance(left, ast.List) and isinstance(right, ast.List) and left not in self.uncertain and right not in self.uncertain:
+                return ast.copy_location(ast.List(elts=[*left.elts, *right.elts], ctx=ast.Load()), raw)
+            return ast.copy_location(ast.BinOp(left=left, op=raw.op, right=right), raw)
+        if isinstance(raw, ast.Call) and _name(raw.func) == "join" and raw.args:
+            args = [self._assignment(raw.args[0]), *raw.args[1:]]
+            return ast.copy_location(ast.Call(func=raw.func, args=args, keywords=raw.keywords), raw)
+        return self.resolve(raw)
+
+    def _mutate(self, target: ast.expr, operation: str, value: ast.expr, index: ast.expr | None = None) -> None:
+        """Update aliases together while keeping earlier copies and shlex.join snapshots intact."""
+        original = self.resolve(target)
+        if not isinstance(original, ast.List) or original in self.uncertain:
+            return
+        items = original.elts.copy()
+        updated = ast.copy_location(ast.List(elts=items, ctx=ast.Load()), original)
+        if operation == "append":
+            items.append(value)
+        elif operation == "extend" and isinstance(value, ast.List | ast.Tuple) and value not in self.uncertain:
+            items.extend(value.elts)
+        elif index is not None and (slot := _list_index(index, items)) is not None:
+            items[slot] = value
+        else:
+            self.uncertain.add(updated)
+        _replace_aliases((self.bindings, self.wrappers), original, updated)
+        if self.caller is not None:
+            _replace_aliases(self.caller, original, updated)
+
+    @override
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        """Follow in-place list concatenation without rebinding independent copies."""
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Add):
+            self._mutate(node.target, "extend", self._assignment(node.value))
+
+    @override
+    def visit_Assign(self, node: ast.Assign) -> None:
+        """Record values after evaluating their input calls."""
+        self.generic_visit(node)
+        value = self._assignment(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self.bindings[target.id] = value
+            elif isinstance(target, ast.Subscript):
+                self._mutate(target.value, "set", value, self.resolve(target.slice))
+
+    @override
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        """Track annotated local assignments."""
+        self.generic_visit(node)
+        if isinstance(node.target, ast.Name) and node.value:
+            self.bindings[node.target.id] = self._assignment(node.value)
+
+    @override
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        """Class locals are visible to defaults and decorators, but not method bodies."""
+        outer, wrappers, parent = self.bindings, self.wrappers, self.class_parent
+        self.class_parent = parent or (outer, wrappers)
+        bindings, inherited = self.class_parent
+        self.bindings, self.wrappers = bindings.copy(), inherited.copy()
+        self._declare_wrappers(node.body)
+        self.generic_visit(node)
+        self.bindings, self.wrappers, self.class_parent = outer, wrappers, parent
+        self.bindings.pop(node.name, None)
+        self.wrappers.pop(node.name, None)
+
+    @override
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """Keep function-local assignments separate."""
+        outer, wrappers, parent = self.bindings, self.wrappers, self.class_parent
+        bindings, inherited = parent or (outer, wrappers)
+        self.visit(node.args)
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        if (wrapper := self.wrappers.get(node.name)) is not None and wrapper[0] is node:
+            # Defaults capture their values at definition time. Other names stay live.
+            args = node.args
+            positional = args.posonlyargs + args.args
+            pairs = zip(reversed(positional), reversed(args.defaults), strict=False)
+            defaults = {param.arg: self._assignment(value) for param, value in pairs}
+            defaults.update({param.arg: self._assignment(value) for param, value in zip(args.kwonlyargs, args.kw_defaults, strict=True) if value is not None})
+            self.wrappers[node.name] = (wrapper[0], bindings, defaults)
+        self.bindings.pop(node.name, None)
+        writes, caller = self.writes, self.caller
+        self.bindings, self.wrappers, self.class_parent = bindings.copy(), inherited.copy(), None
+        self.writes = writes.copy()
+        self.caller = None if caller is None else ({}, {})
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            self.bindings.pop(arg.arg, None)
+            self.wrappers.pop(arg.arg, None)
+        self._declare_wrappers(node.body)
+        for statement in node.body:
+            self.visit(statement)
+        self.writes, self.caller = writes, caller
+        self.bindings, self.wrappers, self.class_parent = outer, wrappers, parent
+
+    @override
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        """Apply the same lexical boundary to coroutines."""
+        self.visit_FunctionDef(node)
+
+    def _record(self, source: ast.expr, site: ast.Call, sink: str) -> None:
+        """Record an already bound source without consulting later assignments."""
+        if isinstance(source, ast.Call) and _name(source.func) in {"read_bytes", "read_text"} and sink.startswith("generated"):
+            return
+        if isinstance(source, ast.Constant) and not isinstance(source.value, str | bytes):
+            return
+        self.findings.add(Finding(source.lineno, site.lineno, sink, not _fixed(source)))
+
+    def _argv(self, value: ast.expr) -> list[ast.expr]:
+        """Flatten captured sequences without resolving their elements again."""
+        if value in self.uncertain:
+            msg = "Cannot resolve a mutated argument list"
+            raise ValueError(msg)
+        if isinstance(value, ast.List | ast.Tuple):
+            return [part for item in value.elts for part in (self._argv(item.value) if isinstance(item, ast.Starred) else [item])]
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add) and _starts_with_sequence(value):
+            return self._argv(value.left) + self._argv(value.right)
+        if isinstance(value, ast.Call) and _name(value.func) == "join" and value.args:
+            return self._argv(value.args[0])
+        return [value]
+
+    def _process(self, command: ast.expr, site: ast.Call, *, shell: bool) -> None:
+        value = self._assignment(command)
+        argv: list[ast.expr] = self._argv(value)
+        if shell and argv and _starts_with_sequence(value):
+            # Windows serializes the entire sequence. POSIX passes the tail as shell parameters.
+            if self.shell_platform != "posix":
+                self._launch(argv, site)
+            if self.shell_platform == "windows":
+                return
+            value = argv[0]
+            argv = self._argv(value)
+        if (line := _literal(value)) is not None and (shell or not (_python(value) or ast.unparse(value) in self.writes)):
+            # A direct executable path can contain spaces. Other scalar commands
+            # can still carry arguments, including command lines on Windows.
+            try:
+                argv = [ast.copy_location(ast.Constant(word), value) for word in _command_words(line)]
+            except ValueError:
+                return
+        self._launch(argv, site)
+
+    def _launch(self, argv: list[ast.expr], site: ast.Call) -> None:
+        if not argv:
+            return
+        argv = _launcher_command(argv)
+        if argv and _python(argv[0]):
+            self._interpreter(argv[1:], site)
+        elif argv and (source := self.writes.get(ast.unparse(argv[0]))) and _python_shebang(source):
+            self._record(source, site, "generated executable")
+
+    def _interpreter(self, args: list[ast.expr], site: ast.Call) -> None:
+        """Stop at the first program, module or script, including attached option values."""
+        remaining = iter(args)
+        script = None
+        for arg in remaining:
+            flag, dynamic = _option_prefix(arg)
+            match = SHORT_OPTION.match(flag)
+            option = f"-{match[1]}" if match else flag
+            attached = match is not None and (dynamic or match.end() < len(flag))
+            if option in {"-W", "-X", "--check-hash-based-pycs"}:
+                if not attached and next(remaining, None) is None:
+                    return
+                continue
+            if option == "-c":
+                code = arg if attached else next(remaining, None)
+                if code is not None:
+                    self._record(code, site, "python -c")
+                return
+            if option in {"-m", "-V", "-h", "--version", "--help", "--help-env", "--help-xoptions", "--help-all", "-?"}:
+                return
+            if flag == "--":
+                script = next(remaining, None)
+                break
+            if flag == "-" or not flag.startswith("-"):
+                script = arg
+                break
+        self._script_or_stdin(script, site)
+
+    def _script_or_stdin(self, script: ast.expr | None, site: ast.Call) -> None:
+        if script is None or _literal(script) == "-":
+            for keyword in site.keywords:
+                if keyword.arg == "input":
+                    self._record(self.resolve(keyword.value), site, "python stdin")
+        elif source := self.writes.get(ast.unparse(script)):
+            self._record(source, site, "generated script")
+
+    def _wrapper(self, call: ast.Call, function: Function, scope: dict[str, ast.expr], defaults: dict[str, ast.expr]) -> None:
+        outer = self.bindings, self.wrappers
+        params = [*function.args.posonlyargs, *function.args.args]
+        values = {param.arg: self._assignment(arg) for param, arg in zip(params, call.args, strict=False)}
+        if function.args.vararg:
+            rest = ast.copy_location(ast.Tuple(elts=call.args[len(params) :], ctx=ast.Load()), call)
+            values[function.args.vararg.arg] = self._assignment(rest)
+        values.update({kw.arg: self._assignment(kw.value) for kw in call.keywords if kw.arg is not None})
+        # Unlike the speculative definition walk, a call shares file writes and list objects.
+        self.bindings, self.wrappers = scope | defaults | values, self.wrappers.copy()
+        self.caller = outer
+        for statement in function.body:
+            self.visit(statement)
+        self.caller = None
+        self.bindings, self.wrappers = outer
+
+    @override
+    def visit_Call(self, node: ast.Call) -> None:
+        """Only report strings connected to execution, never parser inputs alone."""
+        self.generic_visit(node)
+        name = _name(self.resolve(node.func)) if isinstance(node.func, ast.Name) else _name(node.func)
+        if self.caller is None and isinstance(node.func, ast.Name) and name in self.wrappers:
+            self._wrapper(node, *self.wrappers[name])
+        parameter = "data" if name in {"write_text", "write_bytes"} else "args"
+        first = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == parameter), None)
+        if first is None:
+            return
+        if name in {"append", "extend"} and isinstance(node.func, ast.Attribute):
+            self._mutate(node.func.value, name, self._assignment(first))
+        elif name in {"exec", "eval"}:
+            self._record(self.resolve(first), node, name)
+        elif name in {"write_text", "write_bytes"} and isinstance(node.func, ast.Attribute):
+            self.writes[ast.unparse(self.resolve(node.func.value))] = self.resolve(first)
+        elif name in PROCESS:
+            shell = name in {"system", "create_subprocess_shell"} or any(
+                kw.arg == "shell" and isinstance(option := self.resolve(kw.value), ast.Constant) and option.value is True for kw in node.keywords
+            )
+            command = ast.List(elts=node.args, ctx=ast.Load()) if name == "create_subprocess_exec" else first
+            self._process(command, node, shell=shell)
+
+
+def inspect_source(source: bytes, path: Path, *, shell_platform: ShellPlatform = "both") -> list[Finding]:
+    """Return ordered execution candidates with one-based line numbers."""
+    tree = ast.parse(source, filename=str(path))
+    review = Review(tree, shell_platform)
+    review.visit(tree)
+    return sorted(review.findings)
+
+
+def main() -> int:
+    """Scan the caller's exact file list, reporting incomplete coverage separately."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--shell-platform", choices=("posix", "windows", "both"), default="both", help="interpret shell=True argument sequences for these targets"
+    )
+    parser.add_argument("paths", type=Path, nargs="+")
+    args = parser.parse_args()
+    status = 0
+    for path in args.paths:
+        try:
+            for finding in inspect_source(path.read_bytes(), path, shell_platform=args.shell_platform):
+                print(finding.diagnostic(path))
+                status = max(status, 1)
+        except (OSError, SyntaxError, ValueError, RecursionError) as error:
+            print(f"{path}: incomplete review ({type(error).__name__})", file=sys.stderr)
+            status = 2
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

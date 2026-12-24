@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from capture_scope import _scope_data, persist_capture
+from graph_tool import install_tool
 from review_graph_bootstrap import main
 from review_graph_reuse import source_snapshot
 from review_graph_starter import STARTER_EXAMPLE
@@ -35,7 +36,7 @@ def _fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     host = tmp_path / "host"
     host.mkdir()
     just = host / "just"
-    just.write_text(f'#!{sys.executable} -IS\nimport os, sys\nprint(os.environ.get("UV_CACHE_DIR", ""))\nsys.exit(7)\n')
+    install_tool(just)
     just.chmod(0o755)
     choices["execution_prerequisites"] = {
         "executables": [str(just)],

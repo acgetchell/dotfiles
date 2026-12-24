@@ -20,18 +20,8 @@ def test_label_import_defers_validation_without_changing_serialization() -> None
         "unexpected-exceptions": "unexpected exception types",
         "test-boundaries": "changed tests and boundary cases",
     }
-    program = (
-        "import json, sys\n"
-        "from review_graph_independent import CHECK_LABELS\n"
-        "assert 'review_graph_git' not in sys.modules\n"
-        "assert 'review_graph_schema' not in sys.modules\n"
-        "try: CHECK_LABELS['fallback'] = 'changed'\n"
-        "except TypeError: pass\n"
-        "else: raise AssertionError('mutable protocol labels')\n"
-        "print(json.dumps(CHECK_LABELS))\n"
-    )
     result = subprocess.run(  # noqa: S603 - fresh local interpreter, fixed import probe.
-        [sys.executable, "-c", program], cwd=GRAPH_SCRIPTS, capture_output=True, text=True, check=False, timeout=30
+        [sys.executable, str(Path(__file__).with_name("import_probe.py")), "labels"], cwd=GRAPH_SCRIPTS, capture_output=True, text=True, check=False, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout == json.dumps(labels) + "\n"
@@ -46,9 +36,13 @@ def test_label_import_defers_validation_without_changing_serialization() -> None
 )
 def test_metadata_import_defers_operational_dependencies(module: str, directory: Path, deferred: tuple[str, ...]) -> None:
     """Fresh processes prove import isolation without test-suite preloading."""
-    program = f"import sys\nimport {module}\nassert not set({deferred!r}) & sys.modules.keys()\nprint('deferred')\n"
     result = subprocess.run(  # noqa: S603 - fixed local modules in fresh interpreter.
-        [sys.executable, "-c", program], cwd=directory, capture_output=True, text=True, check=False, timeout=30
+        [sys.executable, str(Path(__file__).with_name("import_probe.py")), "deferred", module, *deferred],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == "deferred\n"

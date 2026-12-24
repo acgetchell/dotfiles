@@ -4,12 +4,13 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tomllib
 from importlib.metadata import metadata
 from pathlib import Path
 
 import pytest
+
+from test_support_tools import executable
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -73,21 +74,8 @@ def test_migration_bootstraps_target_release_outside_old_environment(tmp_path: P
     # A future migration must start even with an obsolete selector and no lock/venv.
     (checkout / ".python-version").write_text("3.13\n", encoding="utf-8")
     log = tmp_path / "calls.jsonl"
-    body = f"""#!{sys.executable}
-import json, os, sys
-from pathlib import Path
-name, args = Path(sys.argv[0]).name, sys.argv[1:]
-with Path({str(log)!r}).open("a", encoding="utf-8") as stream:
-    stream.write(json.dumps([name, *args]) + "\\n")
-if name == "uvx":
-    sys.exit({adopt_exit})
-if args[:5] == ["run", "--no-project", "python", "scripts/rrt_release.py", "version"]:
-    os.execv(sys.executable, [sys.executable, *args[3:]])
-"""
     for name in ("uv", "uvx"):
-        launcher = tmp_path / name
-        launcher.write_text(body, encoding="utf-8")
-        launcher.chmod(0o755)
+        executable(tmp_path / name, "shared_tool", mode="migration", log=log, adopt_exit=adopt_exit)
     just = shutil.which("just")
     assert just is not None
     result = subprocess.run(  # noqa: S603 - real recipe with an isolated noninstalling bootstrap stand-in.

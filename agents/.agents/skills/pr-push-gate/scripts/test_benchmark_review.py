@@ -398,8 +398,9 @@ def test_supervisor_failure_preserves_both_logs(
 
     def fail(_tree: Path, command: tuple[str, ...], environment: dict[str, str], _timeout: int) -> None:
         assert "GIT_INDEX_FILE" not in environment
-        Path(command[5]).write_bytes(b"partial stdout\n")
-        Path(command[6]).write_bytes(b"partial stderr\n")
+        assert Path(command[3]).name == "logged_command.py"
+        Path(command[4]).write_bytes(b"partial stdout\n")
+        Path(command[5]).write_bytes(b"partial stderr\n")
         msg = "review interrupted"
         raise failure(msg)
 
@@ -414,21 +415,17 @@ def test_supervisor_failure_preserves_both_logs(
 
 def test_timeout_releases_descendant_resources_and_preserves_its_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Run with the real just executable installed by the locked RRT tooling environment."""
-    shell = json.dumps([sys.executable, "-c"])
-    (tmp_path / "justfile").write_text(
-        f"set shell := {shell}\nset windows-shell := {shell}\nreview base:\n"
-        '    @import subprocess, sys, time; subprocess.Popen([sys.executable, "child.py"]); time.sleep(90)\n'
-    )
+    fixture = tmp_path / "café review_timeout_fixture.py"
+    fixture.write_bytes(Path(__file__).with_name("review_timeout_fixture.py").read_bytes())
+    # Just expects braced Unicode escapes. Keep non-ASCII path characters literal.
+    shell = json.dumps([sys.executable, str(fixture)], ensure_ascii=False)
+    (tmp_path / "justfile").write_text(f"set shell := {shell}\nset windows-shell := {shell}\nreview base:\n    @parent\n", encoding="utf-8")
     # Exercise the standalone PATH example with just available only beside the tooling Python.
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent))
     with socket.socket(type=socket.SOCK_DGRAM) as ready:
         ready.bind(("127.0.0.1", 0))
         ready.settimeout(30)
-        (tmp_path / "child.py").write_text(
-            'import socket, time\ns = socket.socket()\ns.bind(("127.0.0.1", 0))\ns.listen()\n'
-            "port = str(s.getsockname()[1])\nprint(port, flush=True)\n"
-            f'with socket.socket(type=socket.SOCK_DGRAM) as ready: ready.sendto(port.encode(), ("127.0.0.1", {ready.getsockname()[1]}))\ntime.sleep(90)\n'
-        )
+        monkeypatch.setenv("READY_PORT", str(ready.getsockname()[1]))
         enter = subprocess.Popen.__enter__
         ready_port = None
 

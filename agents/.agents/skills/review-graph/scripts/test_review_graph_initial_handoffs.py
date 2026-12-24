@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import review_graph_runtime as runtime
 from capture_scope import _scope_data, persist_capture
+from graph_tool import install_tool
 from review_graph_bootstrap import RUNTIME_SCHEMA, bootstrap_document
 from review_graph_execution import capture_execution_context, command_prefix
 from review_graph_isolation import IsolationPublicationError
@@ -459,7 +460,7 @@ def test_timing_requires_shell_execute_permission_at_preparation_and_dispatch(tm
     _, entries = _worker_input_fixture(tmp_path)
     dispatch = next(entry["dispatch"] for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "validation")
     shell = tmp_path / "validator-shell"
-    shell.write_text(f'#!{sys.executable} -IS\nimport os, sys\nos.execv("/bin/sh", ["sh", *sys.argv[1:]])\n')
+    install_tool(shell)
     shell.chmod(0o600)
     policy = {"shell_argv": [str(shell), "-c"]}
     with pytest.raises(ValueError, match="executable"):
@@ -956,27 +957,7 @@ def test_timed_validator_writes_only_declared_outputs(tmp_path: Path, alias: str
     previous.write_bytes(b"history")
     # The fixture reads its destination at runtime, outside the command text.
     program = tmp_path / "validator.py"
-    program.write_text(
-        "from pathlib import Path\n"
-        "Path('outputs/report').write_text('result')\n"
-        "import tempfile\n"
-        "with tempfile.NamedTemporaryFile() as temp:\n"
-        "    temp.write(b'scratch')\n"
-        "    Path('ci.log').write_text(str(Path(temp.name).parent))\n"
-        "Path('coverage/reports/current.xml').write_text('report')\n"
-        "try:\n"
-        "    Path('coverage/retained.xml').write_text('replacement')\n"
-        "except PermissionError:\n"
-        "    pass\n"
-        "else:\n"
-        "    raise AssertionError('write to retained coverage')\n"
-        "try:\n"
-        "    Path('ret' + 'ained').write_text('replacement')\n"
-        "except PermissionError:\n"
-        "    pass\n"
-        "else:\n"
-        "    raise AssertionError('write outside grant')\n"
-    )
+    shutil.copyfile(Path(__file__).with_name("confined_fixture.py"), program)
     command = shlex.join([sys.executable, str(program)])
     dispatch = {
         "mode": "validation",
