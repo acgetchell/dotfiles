@@ -379,9 +379,10 @@ def _over_budget(*choices: ast.expr) -> bool:
     return False
 
 
-def _replace_aliases(scopes: list[Scope], original: ast.expr, updated: ast.expr) -> None:
+def _replace_aliases(scope: Scope, replacements: dict[ast.expr, ast.expr], shared: dict[str, ast.expr] | None = None) -> None:
     """Follow shared list identities through names and captured defaults in this scope."""
-    replacements = {original: updated}
+    if not replacements:
+        return
 
     def replace(value: ast.expr) -> ast.expr:
         if isinstance(value, ast.IfExp) and value not in replacements:
@@ -391,10 +392,12 @@ def _replace_aliases(scopes: list[Scope], original: ast.expr, updated: ast.expr)
             )
         return replacements.get(value, value)
 
-    for bindings, wrappers in scopes:
-        bindings.update({name: replace(bound) for name, bound in bindings.items()})
-        for name, (function, owner, defaults) in wrappers.items():
-            wrappers[name] = (function, owner, {param: replace(bound) for param, bound in defaults.items()})
+    bindings, wrappers = scope
+    bindings.update({name: replace(bound) for name, bound in bindings.items()})
+    if shared is not None:
+        shared.update({name: replace(bound) for name, bound in shared.items()})
+    for name, (function, owner, defaults) in wrappers.items():
+        wrappers[name] = (function, owner, {param: replace(bound) for param, bound in defaults.items()})
 
 
 class Review(ast.NodeVisitor):
@@ -414,7 +417,8 @@ class Review(ast.NodeVisitor):
         self.wrappers: dict[str, Wrapper] = {}
         self.class_parent: Scope | None = None
         self._declare_wrappers(tree.body)
-        self.caller: Scope | None = None
+        self.shared: dict[str, ast.expr] | None = None
+        self.mutated: set[str] = set()
         self.decisions: dict[ast.expr, bool] = {}
         self.literal_arguments: dict[str, ast.Constant] = {}
 
@@ -452,7 +456,7 @@ class Review(ast.NodeVisitor):
 
     def _condition(self, test: ast.expr) -> ast.expr:
         """Command normalization and definition-time globals do not prove truthiness."""
-        if isinstance(test, ast.Name) and self.caller is not None:
+        if isinstance(test, ast.Name) and self.shared is not None:
             literal = self.literal_arguments.get(test.id)
             if literal is not None and self.bindings.get(test.id) is literal:
                 return literal
@@ -495,14 +499,11 @@ class Review(ast.NodeVisitor):
         updated = self._changed_list(original, operation, value, index)
         if updated is original:
             return
-        local = self.bindings, self.wrappers
-        if self.caller is None or not self.decisions:
-            _replace_aliases([local] if self.caller is None else [local, self.caller], original, updated)
-            return
-        _replace_aliases([local], original, updated)
-        # A callable can be selected on just one path. Its caller keeps the
-        # original list on every other path, including through nested aliases.
-        _replace_aliases([self.caller], original, _guarded(self.decisions, updated, original))
+        # Keep nested aliases synchronized but guard only directly mutated
+        # objects at return. Guarding every alias would split their identities.
+        if self.shared is not None:
+            self.mutated.update(name for name, bound in self.shared.items() if bound is original)
+        _replace_aliases((self.bindings, self.wrappers), {original: updated}, self.shared)
 
     def _changed_list(self, original: ast.expr, operation: str, value: ast.expr, index: ast.expr | None) -> ast.expr:
         if isinstance(original, ast.IfExp):
@@ -551,28 +552,30 @@ class Review(ast.NodeVisitor):
             for statement in node.body if bool(test.value) else node.orelse:
                 self.visit(statement)
             return
-        before = self.bindings.copy()
+        # A shared list and its local aliases must receive the same merged node.
+        scopes = [self.bindings] if self.shared is None else [self.bindings, self.shared]
+        before = [scope.copy() for scope in scopes]
         parent = self.decisions
         self.decisions = parent | {node.test: True}
         for statement in node.body:
             self.visit(statement)
-        taken = self.bindings.copy()
-        self.bindings.clear()
-        self.bindings.update(before)
+        taken = [scope.copy() for scope in scopes]
+        for scope, previous in zip(scopes, before, strict=True):
+            scope.clear()
+            scope.update(previous)
         self.decisions = parent | {node.test: False}
         for statement in node.orelse:
             self.visit(statement)
         self.decisions = parent
         merged: dict[tuple[ast.expr, ast.expr], ast.expr] = {}
-        for name, left in taken.items():
-            right = self.bindings.get(name)
-            if right is None:
-                self.bindings[name] = left
-            elif left is not right:
-                pair = left, right
-                if pair not in merged:
-                    merged[pair] = self._merge_choice(node, left, right)
-                self.bindings[name] = merged[pair]
+        for scope, branch in zip(scopes, taken, strict=True):
+            for name, left in branch.items():
+                right = scope.setdefault(name, left)
+                if left is not right:
+                    pair = left, right
+                    if pair not in merged:
+                        merged[pair] = self._merge_choice(node, left, right)
+                    scope[name] = merged[pair]
 
     def _merge_choice(self, node: ast.If, left: ast.expr, right: ast.expr) -> ast.expr:
         """Collapse excess alternatives now, but diagnose them only if used as a command."""
@@ -630,17 +633,17 @@ class Review(ast.NodeVisitor):
             defaults.update({param.arg: self._assignment(value) for param, value in zip(args.kwonlyargs, args.kw_defaults, strict=True) if value is not None})
             self.wrappers[node.name] = (wrapper[0], bindings, defaults)
         self.bindings.pop(node.name, None)
-        writes, caller = self.writes, self.caller
+        writes, shared = self.writes, self.shared
         self.bindings, self.wrappers, self.class_parent = bindings.copy(), inherited.copy(), None
         self.writes = writes.copy()
-        self.caller = None if caller is None else ({}, {})
+        self.shared = None if shared is None else {}
         for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
             self.bindings.pop(arg.arg, None)
             self.wrappers.pop(arg.arg, None)
         self._declare_wrappers(node.body)
         for statement in node.body:
             self.visit(statement)
-        self.writes, self.caller = writes, caller
+        self.writes, self.shared = writes, shared
         self.bindings, self.wrappers, self.class_parent = outer, wrappers, parent
 
     @override
@@ -746,13 +749,20 @@ class Review(ast.NodeVisitor):
         self.literal_arguments = {name: arg for name, arg in arguments.items() if isinstance(arg, ast.Constant) and name not in rebound}
         # Unlike the speculative definition walk, a call shares file writes and list objects.
         self.bindings, self.wrappers = scope | defaults | values, self.wrappers.copy()
-        self.caller = outer
+        # Track entry objects independently of local rebinding. Publish mutations
+        # once after all branches, restricted to paths that called this wrapper.
+        entry: dict[str, ast.expr] = {name: bound for name, bound in self.bindings.items() if isinstance(bound, ast.List | ast.IfExp)}
+        shared = entry.copy()
+        self.shared = shared
         # Decisions use AST identity. Each invocation has fresh tests while
         # captured arguments and writes retain their original choices.
         for statement in copy.deepcopy(function.body):
             self.visit(statement)
         self.literal_arguments.clear()
-        self.caller = None
+        changes = {old: _guarded(self.decisions, shared[name], old) for name, old in entry.items() if name in self.mutated}
+        self.mutated.clear()
+        _replace_aliases(outer, changes)
+        self.shared = None
         self.bindings, self.wrappers = outer
 
     def _list_call(self, target: ast.expr, operation: str, node: ast.Call) -> None:
@@ -780,7 +790,7 @@ class Review(ast.NodeVisitor):
         raise ValueError(msg)
 
     def _dispatch(self, node: ast.Call, name: str, path: _CallPath) -> None:
-        if self.caller is None and isinstance(node.func, ast.Name) and name in self.wrappers:
+        if self.shared is None and isinstance(node.func, ast.Name) and name in self.wrappers:
             parent, self.decisions = self.decisions, path.decisions
             self._wrapper(node, *self.wrappers[name])
             self.decisions = parent

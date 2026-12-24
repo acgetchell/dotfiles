@@ -613,6 +613,46 @@ subprocess.run(argv)
     assert inspect_source(source.encode(), Path("driver.py")) == expected
 
 
+@pytest.mark.parametrize(("option", "count"), [("-c", 1), ("-m", 0)])
+def test_caller_keeps_shared_arguments_after_wrapper_branches(option: str, count: int) -> None:
+    source = f"""\
+import subprocess
+
+argv = ["echo"]
+def prepare(flag):
+    if flag:
+        argv.append("extra")
+    argv.clear()
+    argv.extend(["python", "{option}", "pass"])
+    subprocess.run(["echo"])
+
+prepare(bool(1))
+subprocess.run(argv)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(8, 12, "python -c", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("option", "count"), [("-c", 1), ("-m", 0)])
+def test_wrapper_mutates_conditional_alias_after_original(option: str, count: int) -> None:
+    source = f"""\
+import subprocess
+
+flag = True
+argv = ["echo"]
+selected = argv if flag else ["echo"]
+
+def prepare():
+    argv.append("extra")
+    selected.clear()
+    selected.extend(["python", "{option}", "pass"])
+    subprocess.run(["echo"])
+
+prepare()
+subprocess.run(selected)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(10, 14, "python -c", dynamic=False)] * count
+
+
 @pytest.mark.parametrize(("otherwise", "count"), [("print", 1), ("copy_module", 0)])
 def test_wrapper_copy_only_overwrites_the_selected_path(otherwise: str, count: int) -> None:
     source = f"""\
