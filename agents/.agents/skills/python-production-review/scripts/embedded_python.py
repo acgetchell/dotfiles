@@ -214,19 +214,57 @@ def _path_join(left: ast.expr, right: ast.expr, site: ast.expr) -> ast.expr:
     return ast.copy_location(ast.BinOp(left=left, op=ast.Div(), right=right), site)
 
 
-def _list_index(node: ast.expr, items: list[ast.expr]) -> int | None:
-    """Resolve a position only when counting from its end crosses no unknown unpacking."""
+def _signed_integer(node: ast.expr) -> int | None:
+    """Resolve a signed integer literal without evaluating an expression."""
     sign = 1
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub | ast.UAdd):
         sign = -1 if isinstance(node.op, ast.USub) else 1
         node = node.operand
     if not isinstance(node, ast.Constant) or not isinstance(node.value, int):
         return None
-    slot = sign * node.value
-    if not -len(items) <= slot < len(items):
+    return sign * node.value
+
+
+def _list_index(node: ast.expr, items: list[ast.expr]) -> int | None:
+    """Resolve a position only when counting from its end crosses no unknown unpacking."""
+    slot = _signed_integer(node)
+    if slot is None or not -len(items) <= slot < len(items):
         return None
     span = items[slot:] if slot < 0 else items[: slot + 1]
     return None if any(isinstance(item, ast.Starred) for item in span) else slot
+
+
+def _remove_literal(items: list[ast.expr], target: str) -> bool:
+    """An unknown earlier value might be the first match."""
+    for position, item in enumerate(items):
+        if (literal := _literal(item)) is None:
+            return False
+        if literal == target:
+            items.pop(position)
+            return True
+    return False
+
+
+def _edit_list(items: list[ast.expr], operation: str, value: ast.expr, index: ast.expr | None) -> bool:
+    """Apply only deterministic position changes. Other mutations invalidate a later launch."""
+    if operation == "clear":
+        items.clear()
+    elif operation == "reverse":
+        items.reverse()
+    elif operation == "insert" and index is not None and (position := _signed_integer(index)) is not None:
+        if any(isinstance(item, ast.Starred) for item in items):
+            return False
+        items.insert(max(-len(items), min(len(items), position)), value)
+    elif operation == "remove" and (target := _literal(value)) is not None:
+        return _remove_literal(items, target)
+    elif index is not None and (slot := _list_index(index, items)) is not None:
+        if operation == "pop":
+            items.pop(slot)
+        else:
+            items[slot] = value
+    else:
+        return False
+    return True
 
 
 def _starts_with_sequence(node: ast.expr) -> bool:
@@ -276,9 +314,25 @@ type ShellPlatform = Literal["posix", "windows", "both"]
 type Function = ast.FunctionDef | ast.AsyncFunctionDef
 type Wrapper = tuple[Function, dict[str, ast.expr], dict[str, ast.expr]]
 type Scope = tuple[dict[str, ast.expr], dict[str, Wrapper]]
+MAX_ALTERNATIVES = 64
 
 
-def _replace_aliases(scope: Scope, original: ast.List, updated: ast.List) -> None:
+def _over_budget(*choices: ast.expr) -> bool:
+    """Bound each set of alternatives before copying a list or joining branches."""
+    remaining = MAX_ALTERNATIVES
+    pending = list(choices)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, ast.IfExp):
+            pending.extend((value.body, value.orelse))
+        else:
+            remaining -= 1
+            if remaining < 0:
+                return True
+    return False
+
+
+def _replace_aliases(scope: Scope, original: ast.expr, updated: ast.expr) -> None:
     """Follow shared list identities through names and captured defaults in this scope."""
     bindings, wrappers = scope
     bindings.update({name: updated for name, bound in bindings.items() if bound is original})
@@ -370,28 +424,88 @@ class Review(ast.NodeVisitor):
     def _mutate(self, target: ast.expr, operation: str, value: ast.expr, index: ast.expr | None = None) -> None:
         """Update aliases together while keeping earlier copies and shlex.join snapshots intact."""
         original = self.resolve(target)
-        if not isinstance(original, ast.List) or original in self.uncertain:
+        if _over_budget(original):
+            msg = "Too many conditional argument alternatives"
+            raise ValueError(msg)
+        updated = self._changed_list(original, operation, value, index)
+        if updated is original:
             return
+        _replace_aliases((self.bindings, self.wrappers), original, updated)
+        if self.caller is not None:
+            _replace_aliases(self.caller, original, updated)
+
+    def _changed_list(self, original: ast.expr, operation: str, value: ast.expr, index: ast.expr | None) -> ast.expr:
+        if isinstance(original, ast.IfExp):
+            left = self._changed_list(original.body, operation, value, index)
+            right = self._changed_list(original.orelse, operation, value, index)
+            return ast.copy_location(ast.IfExp(test=original.test, body=left, orelse=right), original)
+        if not isinstance(original, ast.List) or original in self.uncertain:
+            return original
         items = original.elts.copy()
         updated = ast.copy_location(ast.List(elts=items, ctx=ast.Load()), original)
         if operation == "append":
             items.append(value)
         elif operation == "extend" and isinstance(value, ast.List | ast.Tuple) and value not in self.uncertain:
             items.extend(value.elts)
-        elif index is not None and (slot := _list_index(index, items)) is not None:
-            items[slot] = value
-        else:
+        elif not _edit_list(items, operation, value, index):
             self.uncertain.add(updated)
-        _replace_aliases((self.bindings, self.wrappers), original, updated)
-        if self.caller is not None:
-            _replace_aliases(self.caller, original, updated)
+        return updated
 
     @override
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        """Follow in-place list concatenation without rebinding independent copies."""
+        """List addition mutates aliases. String addition rebinds just the target."""
         self.generic_visit(node)
         if isinstance(node.op, ast.Add):
-            self._mutate(node.target, "extend", self._assignment(node.value))
+            if isinstance(self.resolve(node.target), ast.List | ast.IfExp):
+                self._mutate(node.target, "extend", self._assignment(node.value))
+            elif isinstance(node.target, ast.Name):
+                addition = ast.copy_location(ast.BinOp(left=node.target, op=node.op, right=node.value), node)
+                self.bindings[node.target.id] = self._assignment(addition)
+
+    @override
+    def visit_Delete(self, node: ast.Delete) -> None:
+        """Account for removal through a subscript or an alias."""
+        self.generic_visit(node)
+        for target in node.targets:
+            if isinstance(target, ast.Subscript):
+                self._mutate(target.value, "pop", target, self.resolve(target.slice))
+            elif isinstance(target, ast.Name):
+                self.bindings.pop(target.id, None)
+
+    @override
+    def visit_If(self, node: ast.If) -> None:
+        """Keep alternatives until a command consumer is known."""
+        self.visit(node.test)
+        if isinstance(node.test, ast.Constant):
+            for statement in node.body if bool(node.test.value) else node.orelse:
+                self.visit(statement)
+            return
+        before = self.bindings.copy()
+        for statement in node.body:
+            self.visit(statement)
+        taken = self.bindings.copy()
+        self.bindings.clear()
+        self.bindings.update(before)
+        for statement in node.orelse:
+            self.visit(statement)
+        merged: dict[tuple[ast.expr, ast.expr], ast.expr] = {}
+        for name, left in taken.items():
+            right = self.bindings.get(name)
+            if right is None:
+                self.bindings[name] = left
+            elif left is not right:
+                pair = left, right
+                if pair not in merged:
+                    merged[pair] = self._merge_choice(node, left, right)
+                self.bindings[name] = merged[pair]
+
+    def _merge_choice(self, node: ast.If, left: ast.expr, right: ast.expr) -> ast.expr:
+        """Collapse excess alternatives now, but diagnose them only if used as a command."""
+        if _over_budget(left, right):
+            unknown = ast.copy_location(ast.List(elts=[], ctx=ast.Load()), node)
+            self.uncertain.add(unknown)
+            return unknown
+        return ast.copy_location(ast.IfExp(test=node.test, body=left, orelse=right), node)
 
     @override
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -470,7 +584,7 @@ class Review(ast.NodeVisitor):
     def _argv(self, value: ast.expr) -> list[ast.expr]:
         """Flatten captured sequences without resolving their elements again."""
         if value in self.uncertain:
-            msg = "Cannot resolve a mutated argument list"
+            msg = "Cannot resolve a conditional or mutated argument list"
             raise ValueError(msg)
         if isinstance(value, ast.List | ast.Tuple):
             return [part for item in value.elts for part in (self._argv(item.value) if isinstance(item, ast.Starred) else [item])]
@@ -480,8 +594,11 @@ class Review(ast.NodeVisitor):
             return self._argv(value.args[0])
         return [value]
 
-    def _process(self, command: ast.expr, site: ast.Call, *, shell: bool) -> None:
-        value = self._assignment(command)
+    def _process(self, value: ast.expr, site: ast.Call, *, shell: bool) -> None:
+        if isinstance(value, ast.IfExp):
+            self._process(value.body, site, shell=shell)
+            self._process(value.orelse, site, shell=shell)
+            return
         argv: list[ast.expr] = self._argv(value)
         if shell and argv and _starts_with_sequence(value):
             # Windows serializes the entire sequence. POSIX passes the tail as shell parameters.
@@ -561,6 +678,16 @@ class Review(ast.NodeVisitor):
         self.caller = None
         self.bindings, self.wrappers = outer
 
+    def _list_call(self, target: ast.expr, operation: str, node: ast.Call) -> None:
+        """Capture method arguments before editing the shared list."""
+        args = [self._assignment(arg) for arg in node.args]
+        if operation == "insert" and len(args) == 2:
+            self._mutate(target, operation, args[1], args[0])
+        elif operation == "pop":
+            self._mutate(target, operation, node, args[0] if args else ast.Constant(-1))
+        else:
+            self._mutate(target, operation, args[0] if args else node)
+
     @override
     def visit_Call(self, node: ast.Call) -> None:
         """Only report strings connected to execution, never parser inputs alone."""
@@ -568,13 +695,14 @@ class Review(ast.NodeVisitor):
         name = _name(self.resolve(node.func)) if isinstance(node.func, ast.Name) else _name(node.func)
         if self.caller is None and isinstance(node.func, ast.Name) and name in self.wrappers:
             self._wrapper(node, *self.wrappers[name])
+        if isinstance(node.func, ast.Attribute) and name in {"append", "extend", "insert", "pop", "remove", "reverse", "clear", "sort"}:
+            self._list_call(node.func.value, name, node)
+            return
         parameter = "data" if name in {"write_text", "write_bytes"} else "args"
         first = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == parameter), None)
         if first is None:
             return
-        if name in {"append", "extend"} and isinstance(node.func, ast.Attribute):
-            self._mutate(node.func.value, name, self._assignment(first))
-        elif name in {"exec", "eval"}:
+        if name in {"exec", "eval"}:
             self._record(self.resolve(first), node, name)
         elif name in {"write_text", "write_bytes"} and isinstance(node.func, ast.Attribute):
             self.writes[ast.unparse(self.resolve(node.func.value))] = self.resolve(first)
@@ -583,7 +711,7 @@ class Review(ast.NodeVisitor):
                 kw.arg == "shell" and isinstance(option := self.resolve(kw.value), ast.Constant) and option.value is True for kw in node.keywords
             )
             command = ast.List(elts=node.args, ctx=ast.Load()) if name == "create_subprocess_exec" else first
-            self._process(command, node, shell=shell)
+            self._process(self._assignment(command), node, shell=shell)
 
 
 def inspect_source(source: bytes, path: Path, *, shell_platform: ShellPlatform = "both") -> list[Finding]:

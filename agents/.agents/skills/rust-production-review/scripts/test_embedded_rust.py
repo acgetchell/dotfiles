@@ -575,6 +575,182 @@ Command::new("cargo").arg("test").{method}()?;
     assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(1, 4, "cargo test", dynamic=False)]
 
 
+@pytest.mark.parametrize(("argument", "expected"), [("args", True), ("&alias", True), ("other", False), ("options", False)])
+def test_saved_rust_argument_arrays_capture_elements(argument: str, *, expected: bool) -> None:
+    source = f"""\
+fs::write("demo.rs", "fn main() {{}}")?;
+let file = "demo.rs";
+let args = [file];
+let alias = args;
+let file = "other.rs";
+let other = [file];
+let options = ["-o", "demo.rs", file];
+Command::new("rustc").args({argument}).status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == ([Finding(1, 8, "rustc", dynamic=False)] if expected else [])
+
+
+@pytest.mark.parametrize("driver", ["driver.py", "driver.rs"])
+@pytest.mark.parametrize("overwrite", ["conditional", "unconditional", "both", "different", "partial", "multiple"])
+def test_compiler_sees_all_possible_file_origins(driver: str, overwrite: str) -> None:
+    if driver == "driver.py":
+        write = "path.write_text(fixture.read_text())"
+        start = 'path = Path("out.rs")\npath.write_text("fn main() {}")'
+        end = 'subprocess.run(["rustc", path])'
+        branch = f"if use_fixture: {write}"
+        alternative = "else: path.write_text(program)"
+        other_copy = f"else: {write}"
+        partial = f"elif other: {write}"
+        multiple = "if edit: path.write_text(program)"
+    else:
+        write = 'fs::write(path, include_bytes!("fixture.rs"))?;'
+        start = 'let path = "out.rs";\nfs::write(path, "fn main() {}")?;'
+        end = 'Command::new("rustc").arg(path).status()?;'
+        branch = f"if use_fixture {{ {write} }}"
+        alternative = "else { fs::write(path, program)?; }"
+        other_copy = f"else {{ {write} }}"
+        partial = f"else if other {{ {write} }}"
+        multiple = "if edit { fs::write(path, program)?; }"
+    body = {
+        "conditional": branch,
+        "unconditional": write,
+        "both": branch + "\n" + other_copy,
+        "different": branch + "\n" + alternative,
+        "partial": branch + "\n" + partial,
+        "multiple": multiple,
+    }
+    expected = {
+        "conditional": [Finding(2, 4, "rustc", dynamic=False)],
+        "different": [Finding(4, 5, "rustc", dynamic=True)],
+        "partial": [Finding(2, 5, "rustc", dynamic=False)],
+        "multiple": [Finding(2, 4, "rustc", dynamic=False), Finding(3, 4, "rustc", dynamic=True)],
+    }
+    assert inspect_source(f"{start}\n{body[overwrite]}\n{end}".encode(), Path(driver)) == expected.get(overwrite, [])
+
+
+@pytest.mark.parametrize(
+    ("initial", "updated", "use", "compiled"),
+    [("demo.rs", "other.rs", "args", False), ("demo.rs", "other.rs", "copy", True), ("other.rs", "demo.rs", "args", True)],
+)
+def test_saved_array_slot_replacement(initial: str, updated: str, use: str, *, compiled: bool) -> None:
+    source = f"""\
+fs::write("demo.rs", "fn main() {{}}")?;
+let mut args = ["{initial}"];
+let copy = args;
+args[0] = "{updated}";
+Command::new("rustc").args({use}).status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == ([Finding(1, 5, "rustc", dynamic=False)] if compiled else [])
+
+
+def test_python_branch_reassignments_reach_compiler() -> None:
+    source = b"""\
+program = "fn main() {}"
+if flag:
+    program = supplied
+Path("out.rs").write_text(program)
+subprocess.run(["rustc", "out.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 5, "rustc", dynamic=False), Finding(3, 5, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize(
+    ("target", "original", "changed", "command"),
+    [("path", '"other.rs"', '"demo.rs"', '["rustc", path]'), ("args", '["rustc", "other.rs"]', '["rustc", "demo.rs"]', "args")],
+)
+def test_python_branch_selects_compiler_input(target: str, original: str, changed: str, command: str) -> None:
+    source = f'Path("demo.rs").write_text(program)\n{target} = {original}\nif flag: {target} = {changed}\nsubprocess.run({command})'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 4, "rustc", dynamic=True)]
+
+
+def test_python_conditional_path_components_at_write_read_and_launch() -> None:
+    source = b"""\
+root = Path("a")
+if flag: root = Path("b")
+(root / "demo.rs").write_text(program)
+subprocess.run(["rustc", "a/demo.rs"])
+subprocess.run(["rustc", "-"], input=Path(root, "demo.rs").read_text())
+Path("a/next.rs").write_text(other)
+subprocess.run(["rustc", root / "next.rs"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [
+        Finding(3, 4, "rustc", dynamic=True),
+        Finding(3, 5, "rustc stdin", dynamic=True),
+        Finding(6, 7, "rustc", dynamic=True),
+    ]
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_only_feasible_python_command_combinations_reach_cargo(*, independent: bool) -> None:
+    branch = 'if other: action = "--version"' if independent else '    action = "--version"'
+    source = f"""\
+Path("demo.rs").write_text(program)
+tool = "echo"
+action = "check"
+if flag:
+    tool = "cargo"
+{branch}
+subprocess.run([tool, action])
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == ([Finding(1, 7, "cargo check", dynamic=True)] if independent else [])
+
+
+@pytest.mark.parametrize("consumer", ["", 'Command::new("echo").args(counts).status()?;', 'Command::new("rustc").args(counts);'])
+def test_unrelated_indexed_array_keeps_real_findings(consumer: str) -> None:
+    source = f"""\
+let mut counts = [0, 0];
+counts[index] = 1;
+{consumer}
+fs::write("demo.rs", program)?;
+Command::new("rustc").arg("demo.rs").status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(4, 5, "rustc", dynamic=True)]
+
+
+def test_unresolved_array_at_compiler_launch_requires_manual_review() -> None:
+    source = b'let mut args = ["demo.rs"]; args[index] = file; Command::new("rustc").args(args).status()?;'
+    with pytest.raises(ValueError, match="Unresolved compiler argument"):
+        inspect_source(source, Path("driver.rs"))
+
+
+@pytest.mark.parametrize("otherwise", ["", 'else { args[0] = "last.rs"; }'])
+def test_conditional_array_writes_preserve_only_reachable_inputs(otherwise: str) -> None:
+    source = f"""\
+fs::write("demo.rs", program)?;
+let mut args = ["demo.rs"];
+if flag {{ args[0] = "other.rs"; }} {otherwise}
+Command::new("rustc").args(args).status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == ([] if otherwise else [Finding(1, 4, "rustc", dynamic=True)])
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_rust_builder_and_array_choices_share_one_branch(*, independent: bool) -> None:
+    branch = '} if other { args = ["--version"];' if independent else '    args = ["--version"];'
+    source = f"""\
+fs::write("demo.rs", program)?;
+let mut cmd = Command::new("echo");
+let mut args = ["check"];
+if flag {{
+    cmd = Command::new("cargo");
+{branch}
+}}
+cmd.args(args).status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == ([Finding(1, 8, "cargo check", dynamic=True)] if independent else [])
+
+
+@pytest.mark.parametrize("compiler_first", [False, True])
+def test_branch_budget_cannot_discard_a_compiler_launch(*, compiler_first: bool) -> None:
+    alternatives = "\n".join(f'if flag{i} {{ cmd.arg("arg{i}"); }}' for i in range(6))
+    echo = f'cmd = Command::new("echo");\n{alternatives}'
+    compiler = 'cmd = Command::new("rustc"); cmd.arg("demo.rs");'
+    first, second = (compiler, echo) if compiler_first else (echo, compiler)
+    source = f"let mut cmd;\nif flag {{ {first} }} else {{ {second} }}\ncmd.status()?;"
+    with pytest.raises(ValueError, match="Unresolved compiler argument"):
+        inspect_source(source.encode(), Path("driver.rs"))
+
+
 def test_saved_builder_consumes_at_launch_and_keeps_its_arguments() -> None:
     source = b"""\
 let mut compiler = Command::new("rustc");

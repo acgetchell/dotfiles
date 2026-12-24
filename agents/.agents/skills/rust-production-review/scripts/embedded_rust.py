@@ -74,6 +74,13 @@ class Source:
 
     line: int
     dynamic: bool
+    alternatives: frozenset[tuple[int, bool]] = frozenset()
+
+    def with_alternative(self, other: Source) -> Source:
+        """Retain both file origins without nesting the conditional history."""
+        if self == other:
+            return self
+        return Source(self.line, self.dynamic, self.alternatives | other.alternatives | {(other.line, other.dynamic)})
 
 
 def _executable(args: list[str]) -> str:
@@ -99,6 +106,55 @@ def _rustc_input(args: list[str]) -> str | None:
     return None
 
 
+MAX_ALTERNATIVES = 64
+type Decisions = frozenset[tuple[object, bool]]
+type Variant = tuple[tuple[str, ...], Decisions]
+
+
+@dataclass(frozen=True)
+class Arguments:
+    """Values captured by a Rust argument array or a saved command builder."""
+
+    variants: frozenset[Variant]
+    builder: bool = False
+    incomplete: bool = False
+
+    @classmethod
+    def fixed(cls, *words: str, builder: bool = False) -> Arguments:
+        """A literal argument list is independent of any earlier branch choices."""
+        return cls(frozenset({(words, frozenset())}), builder)
+
+    def _may_compile(self) -> bool:
+        """Arrays can feed any builder. Check executable names before discarding variants."""
+        return not self.builder or any(_executable(list(words)) in {"cargo", "rustc"} for words, _ in self.variants)
+
+    def extend(self, tail: Arguments) -> Arguments:
+        """Defer a budget or index diagnostic until an actual compiler launch."""
+        variants: set[Variant] = set()
+        for prefix, left in self.variants:
+            for suffix, right in tail.variants:
+                if any((key, not side) in right for key, side in left):
+                    continue
+                variants.add((prefix + suffix, left | right))
+                if len(variants) > MAX_ALTERNATIVES:
+                    return Arguments(self.variants, builder=True, incomplete=self.incomplete or self._may_compile())
+        incomplete = self.incomplete or (tail.incomplete and self._may_compile())
+        return Arguments(frozenset(variants), builder=True, incomplete=incomplete)
+
+    def union(self, other: Arguments, branch: object) -> Arguments:
+        """Keep the state from each arm without constructing impossible mixed arrays."""
+        if self == other:
+            return self
+        if len(self.variants) + len(other.variants) > MAX_ALTERNATIVES:
+            incomplete = self.incomplete or other.incomplete or self._may_compile() or other._may_compile()
+            return Arguments(self.variants, self.builder, incomplete)
+        variants = frozenset((words, decisions | {(branch, side)}) for side, arm in ((True, self), (False, other)) for words, decisions in arm.variants)
+        return Arguments(variants, self.builder, self.incomplete or other.incomplete)
+
+
+type ProcessState = Arguments | str
+
+
 class Review:
     """Associate generated modules with subsequent compiler or workspace calls."""
 
@@ -106,11 +162,33 @@ class Review:
         """Start with a fresh file-local inventory."""
         self.writes: dict[str, Source] = {}
         self.pending_cargo: set[str] = set()
+        self.streams: dict[str, ProcessState] = {}
         self.findings: set[Finding] = set()
+
+    def fork(self) -> Review:
+        """Start another path with the file contents visible at the branch point."""
+        branch = Review()
+        branch.writes = self.writes.copy()
+        branch.pending_cargo = self.pending_cargo.copy()
+        branch.streams = self.streams.copy()
+        return branch
+
+    def merge(self, branch: Review) -> None:
+        """Keep every origin that can still reach a compiler after either path."""
+        self.findings.update(branch.findings)
+        self.pending_cargo.update(branch.pending_cargo)
+        decision = object()
+        for name, other in branch.streams.items():
+            current = self.streams.setdefault(name, other)
+            if isinstance(current, Arguments) and isinstance(other, Arguments):
+                self.streams[name] = current.union(other, decision)
+        for path, source in branch.writes.items():
+            self.writes[path] = self.writes.get(path, source).with_alternative(source)
 
     def report(self, source: Source, line: int, sink: str) -> None:
         """Retain one finding per distinct source and consumer."""
         self.findings.add(Finding(source.line, line, sink, source.dynamic))
+        self.findings.update(Finding(origin, line, sink, dynamic) for origin, dynamic in source.alternatives)
 
     def write(self, path: str, source: Source | None) -> None:
         """A named fixture copy supersedes any earlier generated content at the same path."""
@@ -206,6 +284,43 @@ def _wrappers(tree: ast.AST, inherited: dict[str, tuple[int, str]]) -> dict[str,
     return wrappers
 
 
+def _selected(node: ast.expr, decisions: dict[ast.expr, bool]) -> ast.expr:
+    """Apply the same branch decision throughout a command or a constructed path."""
+    if isinstance(node, ast.IfExp):
+        return _selected(node.body if decisions[node.test] else node.orelse, decisions)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div | ast.Add):
+        return ast.copy_location(ast.BinOp(left=_selected(node.left, decisions), op=node.op, right=_selected(node.right, decisions)), node)
+    if isinstance(node, ast.List | ast.Tuple):
+        return ast.copy_location(type(node)(elts=[_selected(item, decisions) for item in node.elts], ctx=node.ctx), node)
+    return node
+
+
+def _choices(value: ast.expr) -> Iterator[ast.expr]:
+    """Split only reachable, undecided tests and bound the total number of paths."""
+    pending: list[dict[ast.expr, bool]] = [{}]
+    remaining = MAX_ALTERNATIVES
+    while pending:
+        decisions = pending.pop()
+        try:
+            selected = _selected(value, decisions)
+        except KeyError as missing:
+            (test,) = missing.args
+            remaining -= 1
+            if not remaining:
+                msg = "Too many conditional compiler inputs"
+                raise ValueError(msg) from missing
+            pending.extend((decisions | {test: False}, decisions | {test: True}))
+        else:
+            yield selected
+
+
+def _commands(value: ast.expr) -> Iterator[list[str]]:
+    """Keep correlated arguments together while allowing independent choices."""
+    for command in _choices(value):
+        if isinstance(command, ast.List | ast.Tuple):
+            yield [_argument_text(item, executable=index == 0) for index, item in enumerate(command.elts)]
+
+
 class PythonDriver(ast.NodeVisitor):
     """Recognize local argument lists, compiler stdin, .rs writes and byte patches."""
 
@@ -254,7 +369,13 @@ class PythonDriver(ast.NodeVisitor):
 
     def source(self, raw: ast.expr) -> Source | None:
         """Keep dynamic origins through literal edits, including chains of replacements."""
-        node = self.resolve(raw)
+        source = None
+        for node in _choices(self.resolve(raw)):
+            if (origin := self._origin(node)) is not None:
+                source = origin if source is None else source.with_alternative(origin)
+        return source
+
+    def _origin(self, node: ast.expr) -> Source | None:
         if isinstance(node, ast.Call) and node in self.origins:
             return self.origins[node]
         if isinstance(node, ast.Constant) and not isinstance(node.value, str | bytes):
@@ -287,6 +408,28 @@ class PythonDriver(ast.NodeVisitor):
             self.review.findings.update(findings)
 
     @override
+    def visit_If(self, node: ast.If) -> None:
+        """A fixture overwrite only supersedes the prior file on the path that executes it."""
+        self.visit(node.test)
+        if isinstance(node.test, ast.Constant):
+            for statement in node.body if bool(node.test.value) else node.orelse:
+                self.visit(statement)
+            return
+        outer, values = self.review, self.values
+        self.review, self.values = outer.fork(), values.copy()
+        for statement in node.body:
+            self.visit(statement)
+        branch, assigned = self.review, self.values
+        self.review, self.values = outer, values
+        for statement in node.orelse:
+            self.visit(statement)
+        self.review.merge(branch)
+        for name, value in assigned.items():
+            other = self.values.setdefault(name, value)
+            if other is not value:
+                self.values[name] = ast.copy_location(ast.IfExp(test=node.test, body=value, orelse=other), node)
+
+    @override
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         """Class bodies execute writes, but their local names do not enclose methods."""
         outer, helpers, wrappers, parent = self.values, self.helpers, self.wrappers, self.class_parent
@@ -303,9 +446,7 @@ class PythonDriver(ast.NodeVisitor):
         for decorator in node.decorator_list:
             self.visit(decorator)
         caller = self.review
-        self.review = Review()
-        self.review.writes = caller.writes.copy()
-        self.review.pending_cargo = caller.pending_cargo.copy()
+        self.review = caller.fork()
         self._body(node)
         findings = self.review.findings
         self.review = caller
@@ -334,6 +475,26 @@ class PythonDriver(ast.NodeVisitor):
         """Use the same scope rules for async drivers."""
         self.visit_FunctionDef(node)
 
+    def _read(self, value: ast.expr) -> Source | None:
+        """A saved read observes only writes that can precede this call."""
+        origin = None
+        for path in _choices(self.resolve(value)):
+            if (written := self.review.writes.get(_argument_text(path))) is not None:
+                origin = written if origin is None else origin.with_alternative(written)
+        return origin
+
+    def _write(self, value: ast.expr, data: ast.expr | None) -> None:
+        """A write to one of several destinations cannot replace all of them."""
+        if data is None:
+            return
+        paths = {_argument_text(path) for path in _choices(self.resolve(value))}
+        prior = self.review.fork() if len(paths) > 1 else None
+        source = self.source(data)
+        for target in paths:
+            self.review.write(target, source)
+        if prior is not None:
+            self.review.merge(prior)
+
     @override
     def visit_Call(self, node: ast.Call) -> None:
         """Pair file writes and forwarded argument lists with their consumers."""
@@ -345,8 +506,7 @@ class PythonDriver(ast.NodeVisitor):
             self._body(helper)
             return
         if name in {"read_text", "read_bytes"} and isinstance(node.func, ast.Attribute):
-            # A saved read keeps the content it observed, even across later writes.
-            self.origins[node] = self.review.writes.get(_argument_text(self.resolve(node.func.value)))
+            self.origins[node] = self._read(node.func.value)
             return
         if name == "replace" and isinstance(node.func, ast.Attribute) and len(node.args) >= 2:
             # Search text, replacement and count all affect the compiled source.
@@ -356,9 +516,7 @@ class PythonDriver(ast.NodeVisitor):
             self.origins[node] = Source(dynamic.lineno, dynamic=True) if dynamic else self.source(node.func.value) or Source(inputs[1].lineno, dynamic=False)
             return
         if name in {"write_text", "write_bytes"} and isinstance(node.func, ast.Attribute):
-            path = _argument_text(self.resolve(node.func.value))
-            if (data := _argument(node, 0, "data")) is not None:
-                self.review.write(path, self.source(data))
+            self._write(node.func.value, _argument(node, 0, "data"))
             return
         if isinstance(node.func, ast.Name) and name in self.wrappers:
             argv = _argument(node, *self.wrappers[name])
@@ -368,10 +526,10 @@ class PythonDriver(ast.NodeVisitor):
             argv = _argument(node, 0, "args")
         else:
             return
-        if argv is not None and isinstance(command := self._binding(argv), ast.List | ast.Tuple):
+        if argv is not None:
             stdin = next((self.source(item.value) for item in node.keywords if item.arg == "input"), None)
-            args = [_argument_text(item, executable=index == 0) for index, item in enumerate(command.elts)]
-            self.review.consume(args, node.lineno, stdin)
+            for args in _commands(self._binding(argv)):
+                self.review.consume(args, node.lineno, stdin)
 
 
 # Match one character or escape between apostrophes, leaving lifetimes alone.
@@ -537,52 +695,71 @@ def _array_elements(tokens: list[str]) -> Iterator[list[str]]:
         yield tokens[start:-1]
 
 
-def _command_launch(tokens: list[str], index: int, paths: dict[str, str], args: list[str]) -> str | None:
+def _argument_array(tokens: list[str], paths: dict[str, str], streams: dict[str, ProcessState]) -> Arguments | None:
+    """Snapshot inline arrays and their aliases independently of path and builder bindings."""
+    if tokens[:1] == ["&"]:
+        tokens = tokens[1:]
+    if tokens[:1] == ["["] and tokens[-1] == "]":
+        return Arguments.fixed(*(_rust_path(element, paths) or "" for element in _array_elements(tokens)))
+    saved = streams.get(tokens[0]) if len(tokens) == 1 else None
+    return saved if isinstance(saved, Arguments) and not saved.builder else None
+
+
+def _command_launch(tokens: list[str], index: int, paths: dict[str, str], args: Arguments, streams: dict[str, ProcessState]) -> tuple[Arguments, str | None]:
     """Collect arguments until a method on this builder actually launches the process."""
     while tokens[index : index + 1] in (["::"], ["."]) and tokens[index + 2 : index + 3] == ["("]:
         end = _closing_paren(tokens, index + 2)
         if end is None:
-            return None
+            return args, None
         method = tokens[index + 1]
         if method in {"status", "output", "spawn", "exec"}:
-            return method
+            return args, method
         argument = tokens[index + 3 : end]
         if argument[-1:] == [","]:
             argument.pop()
         if method == "args":
-            if argument[:1] == ["&"]:
-                argument = argument[1:]
-            if argument[:1] == ["["] and argument[-1] == "]":
-                args.extend(_rust_path(element, paths) or "" for element in _array_elements(argument))
-            else:
-                args.extend(_rust_arguments(argument, paths))
+            array = _argument_array(argument, paths, streams)
+            args = args.extend(array or Arguments.fixed(*_rust_arguments(argument, paths)))
         elif method in {"new", "arg"}:
             # One unknown expression still occupies one argument position.
-            args.append(_rust_path(argument, paths) or "")
+            args = args.extend(Arguments.fixed(_rust_path(argument, paths) or ""))
         index = end + 1
-    return None
+    return args, None
 
 
-type ProcessState = list[str] | str
+def _consume_builder(command: Arguments, review: Review, line: int) -> bool:
+    """Inspect each reachable launch, deferring uncertainty for noncompiler commands."""
+    if command.incomplete:
+        msg = "Unresolved compiler argument array assignment or excess alternatives"
+        raise ValueError(msg)
+    stdin = False
+    for variant in sorted({words for words, _ in command.variants}):
+        args = list(variant)
+        stdin = review.consume(args, line) or stdin
+    return stdin
 
 
-def _rust_command(tokens: list[str], paths: dict[str, str], review: Review, line: int, stream: ProcessState | None) -> ProcessState | None:
+def _rust_command(tokens: list[str], paths: dict[str, str], review: Review, line: int) -> ProcessState | None:
     """Retain the builder until launch, then follow a spawned compiler reading stdin."""
     if "include" in tokens and "!" in tokens:
         review.consume(["include!", *(_value(item) for item in tokens if '"' in item)], line)
-    if isinstance(stream, list):
+    streams = review.streams
+    stream = streams.get(tokens[0])
+    if isinstance(stream, Arguments) and stream.builder:
         args, index = stream, 1
     elif "Command" in tokens:
         index = tokens.index("Command") + 1
         if tokens[index : index + 3] != ["::", "new", "("]:
             return None
-        args = []
+        args = Arguments.fixed(builder=True)
     else:
-        return None
-    launch = _command_launch(tokens, index, paths, args)
+        return _argument_array(tokens, paths, streams)
+    args, launch = _command_launch(tokens, index, paths, args, streams)
+    if isinstance(stream, Arguments) and stream.builder:
+        streams[tokens[0]] = args
     if launch is None:
         return args
-    return "child" if review.consume(args, line) and launch == "spawn" else None
+    return "child" if _consume_builder(args, review, line) and launch == "spawn" else None
 
 
 type Statements = Iterator[tuple[int, list[str]]]
@@ -641,15 +818,60 @@ def _block_statements(statements: Statements, paths: dict[str, str], bindings: d
         yield line, statement
 
 
+def _conditional_writes(statements: Statements, review: Review) -> Statements:
+    """Defer a Rust branch join until the following statement rules out an else arm."""
+    blocks: list[list[Review]] = []
+    pending: list[Review] = []
+    alternate: list[Review] = []
+    for line, tokens in statements:
+        if pending and tokens[0] == "else":
+            # Every arm starts at the same fork. Only a final else excludes a fallthrough.
+            original = pending[0]
+            alternate = [*pending, review.fork()] if tokens[1:2] == ["if"] else [*pending[1:], review.fork()]
+            review.writes = original.writes.copy()
+            review.pending_cargo = original.pending_cargo.copy()
+            review.streams.clear()
+            review.streams.update(original.streams)
+        else:
+            for branch in pending:
+                review.merge(branch)
+        pending = []
+        if tokens[0] == "if":
+            alternate = [review.fork()]
+        elif tokens == ["{"]:
+            blocks.append(alternate)
+            alternate = []
+        elif tokens == ["}"]:
+            pending = blocks.pop()
+        yield line, tokens
+    for branch in pending:
+        review.merge(branch)
+
+
+def _update_array(tokens: list[str], paths: dict[str, str], streams: dict[str, ProcessState]) -> None:
+    """Replace one literal slot without changing an earlier array copy."""
+    array = streams.get(tokens[0])
+    if not isinstance(array, Arguments) or array.builder or tokens[1:2] != ["["] or "=" not in tokens:
+        return
+    index = int(tokens[2]) if tokens[3:5] == ["]", "="] and tokens[2].isdecimal() else -1
+    if index < 0 or any(index >= len(args) for args, _ in array.variants):
+        streams[tokens[0]] = Arguments(array.variants, incomplete=True)
+        return
+    value = _rust_path(tokens[5:], paths) or ""
+    variants = frozenset(((*args[:index], value, *args[index + 1 :]), decisions) for args, decisions in array.variants)
+    streams[tokens[0]] = Arguments(variants, incomplete=array.incomplete)
+
+
 def _rust_scope(statements: Statements, path: Path, review: Review, paths: dict[str, str], bindings: dict[str, Source | None]) -> None:
     """Track writes and reads in one function, inheriting module paths and constant sources."""
-    streams: dict[str, ProcessState] = {}
+    streams = review.streams
     local = _local_statements(statements, path, review, paths, bindings)
-    for line, statement in _block_statements(local, paths, bindings, streams):
+    for line, statement in _block_statements(_conditional_writes(local, review), paths, bindings, streams):
+        _update_array(statement, paths, streams)
         name, tokens = _assignment(statement)
         stream = streams.get(tokens[0])
         stdin = stream == "pipe" or (stream == "child" and tokens[1:3] == [".", "stdin"])
-        process = _rust_command(tokens, paths, review, line, stream)
+        process = _rust_command(tokens, paths, review, line)
         if name is not None:
             bindings[name] = _rust_source(line, tokens, bindings, paths, review.writes)
             _bind_path(name, tokens, paths)

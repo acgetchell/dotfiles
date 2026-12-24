@@ -335,6 +335,13 @@ subprocess.run(module)
         ("[sys.executable]", 'argv.extend(["-c", payload])', [Finding(3, 4, "python -c", dynamic=True)]),
         ("[sys.executable]", 'alias += ["-c", payload]', [Finding(3, 4, "python -c", dynamic=True)]),
         ('[sys.executable, "-m", "app"]', 'alias.append("-c")', []),
+        ('["-c", "print(1)"]', "alias.insert(0, sys.executable)", [Finding(1, 4, "python -c", dynamic=False)]),
+        ('["python", "-c", "app"]', 'argv.insert(1, "-m")', []),
+        ('["python", "-c", "app"]', 'alias.remove("-c")', []),
+        ('["python", "-c", "app"]', "argv.clear()", []),
+        ('["python", "-c", "app"]', "del argv[1]", []),
+        ('["python", "-m", "-c", code]', "alias.pop(1)", [Finding(1, 4, "python -c", dynamic=True)]),
+        ('[code, "-c", "python"]', "argv.reverse()", [Finding(1, 4, "python -c", dynamic=True)]),
         ('[*["python", *("-m",)], "pass"]', 'alias[1] = "-c"', [Finding(1, 4, "python -c", dynamic=False)]),
         ('[*("python", "-c"), "app"]', 'argv[-2] = "-m"', []),
         ('["python", "-c", "print(0)", *extra]', 'argv[2] = "print(1)"', [Finding(3, 4, "python -c", dynamic=False)]),
@@ -345,6 +352,47 @@ subprocess.run(module)
 def test_list_mutation_at_launch(initial: str, mutation: str, expected: list[Finding]) -> None:
     source = f"argv = {initial}\nalias = argv\n{mutation}\nsubprocess.run(argv)\n"
     assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+@pytest.mark.parametrize(("part", "dynamic"), [("user", True), ('"1"', False)])
+def test_augmented_string_keeps_inputs_and_original_copy(part: str, *, dynamic: bool) -> None:
+    source = f'source = "print("\nsaved = source\nsource += {part}\nsource += ")"\nexec(source)\nexec(saved)'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 6, "exec", dynamic=False), Finding(4, 5, "exec", dynamic=dynamic)]
+
+
+@pytest.mark.parametrize(
+    ("branch", "expected"),
+    [
+        ('if use_module:\n    argv = ["python", "-m", "tool"]', [Finding(1, 4, "python -c", dynamic=True)]),
+        ('if use_module:\n    argv[1] = "-m"', [Finding(1, 4, "python -c", dynamic=True)]),
+        ('if flag:\n    argv = ["git"]\nelse:\n    argv = ["python", "tool.py"]', []),
+        ('if True:\n    argv = ["python", "-m", "tool"]', []),
+        ('if guard:\n    argv = ["python", "-m", "tool"]\nargv[1] = "-m"', []),
+    ],
+)
+def test_launch_after_conditional_assignment(branch: str, expected: list[Finding]) -> None:
+    source = f'argv = ["python", "-c", code]\n{branch}\nsubprocess.run(argv)'
+    assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+@pytest.mark.parametrize(("binding", "count"), [("argv", 1), ("[*argv]", 0)])
+def test_branch_merge_preserves_shared_list_identity(binding: str, count: int) -> None:
+    source = f"""\
+argv = ["python", "-m", "payload"]
+alias = {binding}
+if flag:
+    argv.append("extra")
+alias[1] = "-c"
+subprocess.run(argv)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 6, "python -c", dynamic=False)] * count
+
+
+def test_conditional_argument_budget_reports_incomplete_scan() -> None:
+    source = b'argv = ["python", "-m", "tool"]\n' + b"if flag: argv.append(value)\n" * 10
+    with pytest.raises(ValueError, match="conditional"):
+        inspect_source(source + b"subprocess.run(argv)", Path("driver.py"))
+    assert inspect_source(source + b'exec("pass")', Path("driver.py")) == [Finding(12, 12, "exec", dynamic=False)]
 
 
 def test_list_mutation_preserves_copied_arguments() -> None:
@@ -360,10 +408,18 @@ subprocess.run(argv)
     assert inspect_source(data, Path("driver.py")) == [Finding(1, 5, "python -c", dynamic=False), Finding(1, 6, "python -c", dynamic=False)]
 
 
+def test_augmented_command_remains_resolvable() -> None:
+    source = b'cmd = "python "\ncmd += "-c pass"\nsubprocess.run(cmd, shell=True)'
+    assert inspect_source(source, Path("driver.py")) == [Finding(2, 3, "python -c", dynamic=False)]
+
+
 @pytest.mark.parametrize(
     "setup",
     [
         b'args = ["python", "-c", "pass"]\nargs[index] = data',
+        b'args = ["python", "-c", "pass"]\nargs.sort()',
+        b'args = ["python", "-c", "pass"]\nargs.pop(index)',
+        b'args = ["python", "-c", "pass"]\nargs.insert(index, flag)',
         b'def prefix():\n    return []\nargs = [*prefix(), "-c", "print(1)"]\nargs[0] = "python"',
         b'args = []\nargs.extend([*prefix(), "-c"])\nargs.append(code)\nargs[0] = "python"',
         b'args = ["python", "-c", "pass", *extra, "arg"]\nargs[-2] = data',
