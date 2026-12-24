@@ -68,6 +68,23 @@ def test_selector_tracks_only_the_command(tmp_path: Path, expression: str) -> No
     assert selectors(path, ["import fixture_dependency"]) == [("capture", 2)]
 
 
+@pytest.mark.parametrize(
+    ("iterable", "expected"),
+    [
+        ("[command for command in labels]", []),
+        ("[piece for piece in command]", [("capture", 2)]),
+        ("[command for command in command]", [("capture", 2)]),
+        ("[item for command in labels for item in command]", []),
+        ("[part for command in labels for part in request.command]", [("capture", 2)]),
+        ("[part for command in labels for part in request.labels]", []),
+    ],
+)
+def test_nested_comprehension_reads_only_visible_arguments(tmp_path: Path, iterable: str, expected: list[tuple[str, int]]) -> None:
+    path = tmp_path / "double.py"
+    path.write_text(f'def capture(command, labels, request):\n    return any("fixture_dependency" in token for token in {iterable})\n', encoding="utf-8")
+    assert selectors(path, ["import fixture_dependency"]) == expected
+
+
 def test_comprehension_target_does_not_escape_or_shadow_unrelated_items(tmp_path: Path) -> None:
     path = tmp_path / "double.py"
     path.write_bytes(

@@ -10,7 +10,25 @@ ARGUMENT_NAMES = {"argv", "args", "cmd", "command", "arguments"}
 
 
 def _argument(node: ast.AST, names: set[str]) -> bool:
-    return any((isinstance(part, ast.Name) and part.id in names) or (isinstance(part, ast.Attribute) and part.attr in names) for part in ast.walk(node))
+    """Check the iterator before its target shadows names in the rest of the comprehension."""
+    if isinstance(node, ast.Name):
+        return isinstance(node.ctx, ast.Load) and node.id in names
+    if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and node.attr in ARGUMENT_NAMES:
+        return True
+    if isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
+        for generator in node.generators:
+            if _argument(generator.iter, names):
+                return True
+            names = names - _targets(generator.target)
+            if any(_argument(condition, names) for condition in generator.ifs):
+                return True
+        return any(_argument(result, names) for result in _results(node))
+    return any(_argument(child, names) for child in ast.iter_child_nodes(node))
+
+
+def _results(node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> list[ast.expr]:
+    results = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+    return [result for result in results if result is not None]
 
 
 def _selector(value: object, removed: list[str]) -> bool:
@@ -55,10 +73,8 @@ class _Selectors:
             names = _bind(_targets(generator.target), generator.iter, names)
             for condition in generator.ifs:
                 self.visit(condition, names)
-        results = [part.key, part.value] if isinstance(part, ast.DictComp) else [part.elt]
-        for result in results:
-            if result is not None:
-                self.visit(result, names)
+        for result in _results(part):
+            self.visit(result, names)
 
     def loop(self, part: ast.For | ast.AsyncFor, names: set[str]) -> None:
         """Carry new names between iterations, rebinding the loop target on entry."""

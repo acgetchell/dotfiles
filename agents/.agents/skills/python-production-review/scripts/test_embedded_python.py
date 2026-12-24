@@ -307,6 +307,47 @@ subprocess.run(args)
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(7, 11, "python -c", dynamic=False)] * count
 
 
+@pytest.mark.parametrize(("skip", "count"), [("True", 1), ("False", 0), ("unknown", 1)])
+def test_nested_wrapper_early_return_preserves_caller_arguments(skip: str, count: int) -> None:
+    source = f"""\
+import subprocess
+
+def inner(argv):
+    argv.clear()
+    subprocess.run(["echo"])
+
+def outer(argv, skip):
+    if skip:
+        return
+    inner(argv)
+    subprocess.run(["echo"])
+
+argv = ["python", "-c", "pass"]
+outer(argv, {skip})
+subprocess.run(argv)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(13, 15, "python -c", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("skip", "count"), [("True", 0), ("False", 1), ("unknown", 1)])
+def test_wrapper_only_launches_on_continuing_path(skip: str, count: int) -> None:
+    source = f"""\
+def outer(argv, skip):
+    if skip:
+        return subprocess.run(["echo"])
+    subprocess.run(argv)
+outer(["python", "-c", "pass"], {skip})
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(5, 4, "python -c", dynamic=False)] * count
+
+
+def test_return_budget_counts_reachable_paths_across_sibling_branches() -> None:
+    branches = b"    if enabled:\n        if done: return\n" * 7
+    source = b"def launch(argv):\n" + branches + b"    subprocess.run(argv)\n"
+    with pytest.raises(ValueError, match="conditional returns"):
+        inspect_source(source, Path("driver.py"))
+
+
 def test_wrapper_cycle_preserves_reachable_sink() -> None:
     source = b"""\
 def inner(argv):
@@ -373,6 +414,30 @@ argv[1] = "{replacement}"
 launch()
 """
     assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+@pytest.mark.parametrize(
+    ("branch", "other", "after", "count"),
+    [
+        ('if stop: return\n        mode = "-m"', 'mode = "-c"', "argv[1] = mode", 1),
+        ('argv[1] = "-c"\n        return', "pass", "pass", 0),
+        ('argv[1] = "-m"', 'argv[1] = "-c"', "pass", 1),
+        ('argv[1] = "-c"', 'argv[1] = "-m"', 'argv[1] = "-m"', 0),
+    ],
+)
+def test_wrapper_default_follows_only_reachable_mutations(branch: str, other: str, after: str, count: int) -> None:
+    source = f"""\
+def outer(flag, stop):
+    argv = ["python", "-m", "print(1)"]
+    def launch(command=argv): subprocess.run(command)
+    if flag:
+        {branch}
+    else:
+        {other}
+    {after}
+    launch()
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 3, "python -c", dynamic=False)] * count
 
 
 def test_joined_command_keeps_the_arguments_used_at_join_time() -> None:

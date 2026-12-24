@@ -417,6 +417,11 @@ def _replace_aliases(scope: Scope, replacements: dict[ast.expr, ast.expr], share
         wrappers[name] = (function, owner, {param: replace(bound) for param, bound in defaults.items()})
 
 
+def _can_return(body: list[ast.stmt]) -> bool:
+    """Look for early returns through conditionals without entering nested functions."""
+    return any(isinstance(node, ast.Return) or (isinstance(node, ast.If) and (_can_return(node.body) or _can_return(node.orelse))) for node in body)
+
+
 class Review(ast.NodeVisitor):
     """Follow local bindings and calls without importing or executing inspected code."""
 
@@ -440,6 +445,7 @@ class Review(ast.NodeVisitor):
         self.literal_arguments: dict[str, ast.Constant] = {}
         self.active: frozenset[int] = frozenset()
         self.remaining_calls = MAX_ALTERNATIVES
+        self.return_paths = 1
 
     def declare_wrappers(self, body: list[ast.stmt]) -> None:
         """Support forward calls without importing helpers from unrelated scopes."""
@@ -574,29 +580,62 @@ class Review(ast.NodeVisitor):
     @override
     def visit_If(self, node: ast.If) -> None:
         """Keep alternatives until a command consumer is known."""
+        self._branch(node, [])
+
+    def visit_block(self, body: list[ast.stmt]) -> None:
+        """Visit return values, then stop. Only continuing arms can run the remaining statements."""
+        for index, statement in enumerate(body):
+            if isinstance(statement, ast.If) and (_can_return(statement.body) or _can_return(statement.orelse)):
+                self._branch(statement, body[index + 1 :])
+                return
+            self.visit(statement)
+            if isinstance(statement, ast.Return):
+                return
+
+    def _branch(self, node: ast.If, rest: list[ast.stmt]) -> None:
         self.visit(node.test)
         test = self._condition(node.test)
         if isinstance(test, ast.Constant):
-            for statement in node.body if bool(test.value) else node.orelse:
-                self.visit(statement)
+            self.visit_block((node.body if bool(test.value) else node.orelse) + rest)
             return
+        if rest:
+            self.return_paths += 1
+            if self.return_paths > MAX_ALTERNATIVES:
+                msg = "Too many conditional returns in process wrapper"
+                raise ValueError(msg)
         # A shared list and its local aliases must receive the same merged node.
         scopes = [self.bindings] if self.shared is None else [self.bindings, self.shared]
         before = [scope.copy() for scope in scopes]
+        # _replace_aliases replaces default mappings, so a shallow snapshot
+        # preserves their entry identities as well as each wrapper's owner.
+        wrappers = self.wrappers.copy()
         parent = self.decisions
         self.decisions = parent | {node.test: True}
-        for statement in node.body:
-            self.visit(statement)
+        self.visit_block(node.body + rest)
         taken = [scope.copy() for scope in scopes]
+        taken_wrappers = self.wrappers.copy()
+        self.wrappers.clear()
+        self.wrappers.update(wrappers)
         for scope, previous in zip(scopes, before, strict=True):
             scope.clear()
             scope.update(previous)
         self.decisions = parent | {node.test: False}
-        for statement in node.orelse:
-            self.visit(statement)
+        self.visit_block(node.orelse + rest)
         self.decisions = parent
+        pairs = list(zip(scopes, taken, strict=True))
+        for name, (function, owner, defaults) in self.wrappers.items():
+            other = taken_wrappers.get(name)
+            if other is not None and other[0] is function and other[2] is not defaults and defaults:
+                # Join captured defaults with the same cache as local aliases.
+                local = defaults.copy()
+                self.wrappers[name] = (function, owner, local)
+                pairs.append((local, other[2]))
+        self._merge_scopes(node, pairs)
+
+    def _merge_scopes(self, node: ast.If, pairs: list[tuple[dict[str, ast.expr], dict[str, ast.expr]]]) -> None:
+        """Preserve references shared by bindings, arguments and default values."""
         merged: dict[tuple[ast.expr, ast.expr], ast.expr] = {}
-        for scope, branch in zip(scopes, taken, strict=True):
+        for scope, branch in pairs:
             for name, left in branch.items():
                 right = scope.setdefault(name, left)
                 if left is not right:
@@ -669,8 +708,9 @@ class Review(ast.NodeVisitor):
             self.bindings.pop(arg.arg, None)
             self.wrappers.pop(arg.arg, None)
         self.declare_wrappers(node.body)
-        for statement in node.body:
-            self.visit(statement)
+        enclosing_paths, self.return_paths = self.return_paths, 1
+        self.visit_block(node.body)
+        self.return_paths = enclosing_paths
         self.writes, self.shared = writes, shared
         self.bindings, self.wrappers, self.class_parent = outer, wrappers, parent
 
@@ -783,6 +823,7 @@ class Review(ast.NodeVisitor):
         child = copy.copy(self)
         child.active = self.active | {function.lineno}
         child.remaining_calls = self.remaining_calls - 1
+        child.return_paths = 1
         child.decisions = path.decisions
         child.literal_arguments = {name: arg for name, arg in arguments.items() if isinstance(arg, ast.Constant) and name not in rebound}
         bindings, wrappers = scope
@@ -797,8 +838,7 @@ class Review(ast.NodeVisitor):
         # captured arguments and writes retain their original choices.
         body = copy.deepcopy(function.body)
         child.declare_wrappers(body)
-        for statement in body:
-            child.visit(statement)
+        child.visit_block(body)
         if self.active:
             self.remaining_calls = child.remaining_calls
         self._publish({old: _guarded(path.decisions, child.shared[name], old) for name, old in entry.items() if name in child.mutated})
