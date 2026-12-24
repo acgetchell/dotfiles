@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from test_support_git import isolated_git
+from test_support_tools import executable
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -49,32 +50,12 @@ def test_review_recipe_preserves_scope_and_shared_exit_status(tmp_path: Path, mo
     environment = os.environ.copy()
     root, head = _consumer(tmp_path, real_git, environment)
     log = tmp_path / "review.json"
-    executable = tmp_path / "coderabbit"
-    executable.write_text(
-        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
-        'if sys.argv[1:] == ["--version"]:\n    print("0.7.7")\n    raise SystemExit(0)\n'
-        f"Path({str(log)!r}).write_text(json.dumps(sys.argv[1:]))\nraise SystemExit(23)\n",
-        encoding="utf-8",
-    )
-    executable.chmod(0o755)
+    executable(tmp_path / "coderabbit", "shared_tool", mode="review", log=log)
     # Model read-only Git inspection, including remote freshness for the default
     # base. Explicit local overrides retain their offline behavior.
     git_log = tmp_path / "git.jsonl"
     git = tmp_path / "git"
-    git.write_text(
-        f"#!{sys.executable}\nimport json, subprocess, sys\nfrom pathlib import Path\n"
-        f"with Path({str(git_log)!r}).open('a') as stream:\n    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        'if sys.argv[1:] == ["--no-pager", "ls-remote", "--exit-code", "origin", "refs/heads/main"]:\n'
-        f'    print({"b" * 40 if stale else head!r} + "\\trefs/heads/main")\n'
-        # v0.2.9 binds the real worktree/index/config before dispatch. Delegate
-        # only its read-only inventory, retaining the modeled remote freshness.
-        'elif any(command in sys.argv[1:] for command in ("rev-parse", "ls-files", "ls-tree", "merge-base")) or '
-        '("config" in sys.argv[1:] and "--list" in sys.argv[1:]):\n'
-        f"    raise SystemExit(subprocess.run([{real_git!r}, *sys.argv[1:]], check=False).returncode)\n"
-        'else:\n    raise SystemExit("unexpected Git operation")\n',
-        encoding="utf-8",
-    )
-    git.chmod(0o755)
+    executable(git, "shared_tool", mode="git", log=git_log, head="b" * 40 if stale else head, git=real_git)
     just = shutil.which("just")
     assert just is not None
     environment = {

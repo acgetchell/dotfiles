@@ -92,7 +92,7 @@ def test_capture_ignores_diff_drivers_that_hide_source_changes(tmp_path: Path, m
     _git(repo, "add", "--", source.name)
     marker = repo / ".git/driver-ran"
     driver = repo / ".git/hide-diff.py"
-    driver.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\nprint('same')\n")
+    driver.write_bytes(Path(__file__).with_name("graph_tool.py").read_bytes())
     _git(repo, "config", f"diff.hide.{driver_kind}", shlex.join((sys.executable, str(driver))))
     _git(repo, "config", "diff.hide.trustExitCode", "true")
     (repo / ".git/info/attributes").write_text("*.bin diff=hide\n")

@@ -103,11 +103,19 @@ from review_graph_git import (
 from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import audit_observations, capture_request, source_observations, validation_observations
 from review_graph_hosted import hosted_coverage
-from review_graph_independent import CHECK_LABELS, SCHEMA as _INDEPENDENT_PAYLOAD_SCHEMA, render_independent_payload
+from review_graph_independent import CHECK_LABELS, SCHEMA as _INDEPENDENT_PAYLOAD_SCHEMA, check_blockers, render_independent_payload
 from review_graph_instruction_delta import reconcile_instructions, resolved_unit, retained_input_texts
 from review_graph_instructions import instruction_context, instruction_preflight, load_manifest, read_demand
 from review_graph_integrity import canonical_json, changed_identity_keys, digest_bytes, digest_json, parse_sha256_digest
-from review_graph_isolation import ISOLATION_INSTRUCTIONS, IsolationPublicationError, IsolationViolationError, forbidden_artifacts, isolation_violations
+from review_graph_isolation import (
+    ISOLATION_INSTRUCTIONS,
+    IsolationPublicationError,
+    IsolationViolationError,
+    artifact_selectors,
+    forbidden_artifacts,
+    group_artifacts,
+    isolation_violations,
+)
 from review_graph_lifecycle import ComprehensiveRestart, ControlReference, RepairBudgetExtension, ReviewLifecycle, SourceRestart, lifecycle_from_document
 from review_graph_metrics import projected_waves, source_demand
 from review_graph_path_inventory import captured_path_inventory, dependency_paths, restore_path_inventory
@@ -202,12 +210,16 @@ from review_graph_read_provenance import (
     bind_publication_inputs,
     bind_runtime_reads,
     correction_owner,
+    incomplete_finding_diagnostics,
     isolation_attempts,
     normalized_read_provenance,
     permits_attestation_repair,
+    preserves_field,
+    preview_retry_state,
     publication_files,
     read_stdin_rejection,
     rejected_entries,
+    rejected_payload,
     rejected_read_ledgers,
     stdin_rejections,
 )
@@ -245,7 +257,15 @@ from review_graph_reuse import (
     verify_reuse_inputs,
 )
 from review_graph_scheduling import select_execution_lanes
-from review_graph_schema import SchemaDiagnostic, SchemaValidationError, load_schema, require_schema, require_schema_definition, resolve_schema_ref
+from review_graph_schema import (
+    SchemaDiagnostic,
+    SchemaValidationError,
+    load_schema,
+    require_schema,
+    require_schema_definition,
+    resolve_schema_ref,
+    schema_diagnostics,
+)
 from review_graph_scope import capture_summary, excluded_paths, partial_coverage_units, scope_exclusions, specialist_inspections, validate_partial_obligations
 from review_graph_session import RuntimeReference, current_execution_context, runtime_command, verify_current_snapshot, verify_snapshot
 from review_graph_source_change import recapture_request, verify_live_snapshot, verify_live_source
@@ -280,7 +300,14 @@ from review_graph_validation import (
 )
 from review_graph_validation_contracts import ContractBinding, load_contract_binding, object_fields, validation_reuse_prerequisite
 from review_graph_validation_outputs import obligation_identity, output_path, private_output_blockers
-from review_graph_views import TIMING_LEDGER_INSTRUCTIONS, audit_coverage_guidance, bind_execution_instructions, execution_view_bytes, materialization_renderer
+from review_graph_views import (
+    TIMING_LEDGER_INSTRUCTIONS,
+    audit_coverage_guidance,
+    bind_execution_instructions,
+    execution_view_bytes,
+    independent_publication_guidance,
+    materialization_renderer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -292,6 +319,7 @@ _READ_ONLY_MODES = frozenset({"audit", "revalidation", "synthesis"})
 _REVIEW_MODES = _READ_ONLY_MODES | {"fix"}
 _REVIEW_STATUSES = frozenset({"blocked", "completed", "no-findings"})
 _SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
+_FINDING_TEXT_FIELDS = ("location", "summary", "evidence", "remediation")
 _JOURNAL_STATUSES = frozenset({"accepted", "awaiting-replan", "blocked", "in-flight", "invalidated"})
 _SCHEMA_ROOT = Path(__file__).resolve().parents[1] / "references" / "schemas"
 _REVIEW_PAYLOAD_SCHEMA = _SCHEMA_ROOT / "review-payload.schema.json"
@@ -531,10 +559,14 @@ def _publish_materialization_with_result(
             _fsync_directory(output_path.parent)
 
 
+def _single_line(value: str) -> bool:
+    return bool(value.strip()) and "\n" not in value
+
+
 def _required_text(item: dict[str, Any], name: str, default: str | None = None) -> str:
     """Read nonblank text without a line feed, using the default only for an absent field."""
     value = item.get(name, default)
-    if not isinstance(value, str) or not value.strip() or "\n" in value:
+    if not isinstance(value, str) or not _single_line(value):
         msg = f"{name} must be nonblank text without a line feed"
         raise ValueError(msg)
     return value
@@ -587,10 +619,17 @@ def _finding_records(payload: dict[str, Any], node_id: str) -> tuple[tuple[str, 
         if severity not in _SEVERITIES:
             msg = f"finding {ordinal} has invalid severity {severity}"
             raise ValueError(msg)
-        for field_name in ("location", "summary", "evidence", "remediation"):
+        for field_name in _FINDING_TEXT_FIELDS:
             _required_text(finding, field_name)
         records.append((f"{node_id}-finding-{ordinal}", finding))
     return tuple(records)
+
+
+def _check_output_paths(paths: Iterable[str]) -> None:
+    """A validation destination must be independent of the reviewer's working directory."""
+    if any(not Path(path).is_absolute() for path in paths):
+        msg = "proposed output_paths must be absolute"
+        raise ValueError(msg)
 
 
 def _check_proposed_validation(requirement: dict[str, Any], requirement_id: str) -> None:
@@ -600,9 +639,7 @@ def _check_proposed_validation(requirement: dict[str, Any], requirement_id: str)
         keys = (keys - {"commands"}) | {"doi_plan"}
     elif "output_paths" in requirement:
         keys = keys | {"output_paths"}
-        if any(not Path(path).is_absolute() for path in _text_list(requirement, "output_paths", required=True)):
-            msg = "proposed output_paths must be absolute"
-            raise ValueError(msg)
+        _check_output_paths(_text_list(requirement, "output_paths", required=True))
     if frozenset(requirement) != keys:
         msg = f"validation requirement {requirement_id} must contain the complete proposed execution identity"
         raise ValueError(msg)
@@ -612,17 +649,31 @@ def _check_proposed_validation(requirement: dict[str, Any], requirement_id: str)
         _text_list(requirement, "commands", required=True)
 
 
-def _validation_records(payload: dict[str, Any]) -> tuple[tuple[str, dict[str, Any]], ...]:
-    """Parse requested validations, distinguishing planned references from new requirements and rejecting duplicate IDs."""
+def _validation_line(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.splitlines() == [value]
+
+
+def _validation_requests(payload: dict[str, Any]) -> _IdentifiedRecords:
+    """Check immutable request fields shared by raw and resolved validations."""
     records: list[tuple[str, dict[str, Any]]] = []
     for requirement in _records(payload, "validation_requirements"):
         requirement_id = _required_text(requirement, "requirement_id")
         _required_text(requirement, "owner")
         for field_name in ("reason", "expected_evidence"):
-            value = requirement.get(field_name)
-            if not isinstance(value, str) or not value.strip() or value.splitlines() != [value]:
+            if not _validation_line(requirement.get(field_name)):
                 msg = f"{field_name} must be one non-empty line"
                 raise ValueError(msg)
+        records.append((requirement_id, requirement))
+    if len({key for key, _ in records}) != len(records):
+        msg = "validation requirement IDs must be unique"
+        raise ValueError(msg)
+    return tuple(records)
+
+
+def _validation_records(payload: dict[str, Any]) -> _IdentifiedRecords:
+    """Parse planned references and proposed executions after resolving DOI inputs."""
+    records: list[tuple[str, dict[str, Any]]] = []
+    for requirement_id, requirement in _validation_requests(payload):
         if "planned_validation_digest" in requirement:
             if frozenset(requirement) != _PLANNED_VALIDATION_REFERENCE_KEYS:
                 msg = f"planned validation reference {requirement_id} must contain only its ID, digest, owner, reason, and expected evidence"
@@ -633,10 +684,6 @@ def _validation_records(payload: dict[str, Any]) -> tuple[tuple[str, dict[str, A
             if "doi_plan" in requirement and not isinstance(requirement["doi_plan"], DoiPlan):
                 requirement = {**requirement, "doi_plan": DoiPlan.from_document(requirement["doi_plan"])}
         records.append((requirement_id, requirement))
-    identifiers = tuple(requirement_id for requirement_id, _ in records)
-    if len(identifiers) != len(set(identifiers)):
-        msg = "validation requirement IDs must be unique"
-        raise ValueError(msg)
     return tuple(records)
 
 
@@ -959,6 +1006,12 @@ def _review_normalized_record(
     }
 
 
+def _prohibited_commands(policy: dict[str, Any], commands: Iterable[str]) -> tuple[str, ...]:
+    """Check the recorded invocations against the exact commands reserved for validators."""
+    prohibited = set(_text_list(policy, "prohibited_commands"))
+    return tuple(command for command in commands if command in prohibited)
+
+
 def _review_command_policy_blockers(dispatch: dict[str, Any], payload: dict[str, Any]) -> tuple[str, ...]:
     """Report missing attestations, prohibited commands, and violations of the dispatch's read restrictions."""
     attested = payload.get("command_policy_attested")
@@ -970,9 +1023,7 @@ def _review_command_policy_blockers(dispatch: dict[str, Any], payload: dict[str,
         return ("review dispatch command_policy must be an object",)
     if attested is not True:
         return ("review payload must attest to the dispatched command policy",)
-    prohibited = set(_text_list(raw_policy, "prohibited_commands"))
-    duplicates = tuple(command for command in commands if command in prohibited)
-    if duplicates:
+    if duplicates := _prohibited_commands(raw_policy, commands):
         return ("review payload executed commands owned by planned validators: " + ", ".join(duplicates),)
     if violations := isolation_violations(dispatch, payload):
         return ("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations),)
@@ -1104,7 +1155,7 @@ def _protect_review_evidence(dispatch: dict[str, Any], output: Path, inputs: Rev
         store = Path(target).parent.resolve()
         reserved = _review_prefixes(dispatch["node_id"])
         if (report_path_key(output.parent) == report_path_key(store) and output.name.casefold().startswith(reserved)) or any(
-            output.full_match(selector, case_sensitive=False) for selector in dispatch.get("fresh_context_forbidden_artifacts", [])
+            output.full_match(selector, case_sensitive=False) for selector in artifact_selectors(dispatch)
         ):
             msg = f"Output {output} is reserved for review evidence. Choose a distinct literal report path."
             raise ValueError(msg)
@@ -1230,6 +1281,11 @@ def _review_validation_requirement_blockers(
         error.doi_plans = plans
         raise
     _require_correction_plans(dispatch, plans)
+    return _validation_identity_blockers(validations, planned)
+
+
+def _validation_identity_blockers(validations: _IdentifiedRecords, planned: Mapping[str, _PlannedValidation]) -> tuple[str, ...]:
+    """Check each supplied identity against its available dispatch plan."""
     blockers: list[str] = []
     for requirement_id, requirement in validations:
         unit = planned.get(requirement_id)
@@ -1252,16 +1308,19 @@ def _review_validation_requirement_blockers(
     return tuple(blockers)
 
 
-def _review_handoff_catalog_blockers(dispatch: dict[str, Any], handoffs: tuple[tuple[str, dict[str, Any]], ...]) -> tuple[str, ...]:
-    """Flag handoffs to destinations outside the dispatch's declared catalog."""
+def _handoff_catalog_ids(dispatch: dict[str, Any]) -> set[str]:
+    """Use the same destination set for publication and correction eligibility."""
     if dispatch.get("handoff_catalog_ids") is not None:
         # Saved dispatches can carry an explicit allowlist.
-        catalog_ids = set(_text_list(dispatch, "handoff_catalog_ids"))
-    elif "handoff_destinations" in dispatch:
-        catalog_ids = {_required_text(destination, "catalog_id") for destination in _records(dispatch, "handoff_destinations")}
-    else:
-        catalog_ids = {entry.catalog_id for entry in load_routing_catalog(DEFAULT_ROUTING_CATALOG, skill_roots=(DEFAULT_SKILL_ROOT,))}
-    unknown = tuple(sorted({_required_text(record, "catalog_id") for _handoff_id, record in handoffs} - catalog_ids))
+        return set(_text_list(dispatch, "handoff_catalog_ids"))
+    if "handoff_destinations" in dispatch:
+        return {_required_text(destination, "catalog_id") for destination in _records(dispatch, "handoff_destinations")}
+    return {entry.catalog_id for entry in load_routing_catalog(DEFAULT_ROUTING_CATALOG, skill_roots=(DEFAULT_SKILL_ROOT,))}
+
+
+def _review_handoff_catalog_blockers(dispatch: dict[str, Any], handoffs: tuple[tuple[str, dict[str, Any]], ...]) -> tuple[str, ...]:
+    """Flag handoffs to destinations outside the dispatch's declared catalog."""
+    unknown = tuple(sorted({_required_text(record, "catalog_id") for _handoff_id, record in handoffs} - _handoff_catalog_ids(dispatch)))
     return ("review payload contains unknown handoff catalog IDs: " + ", ".join(unknown),) if unknown else ()
 
 
@@ -1386,6 +1445,12 @@ def _validate_review_coverage_partitions(dispatch: dict[str, Any], payload: dict
     validate_coverage_units(payload, owned)
 
 
+def _covers_original(context: dict[str, Any], payload: dict[str, Any], collection: str, key: str) -> bool:
+    """Each inherited obligation needs a corresponding record in the delta audit."""
+    original = {item[key] for item in context[f"original_{collection}"]}
+    return original <= {item[key] for item in payload[collection]}
+
+
 def _validate_audit_caveats(dispatch: dict[str, Any], payload: dict[str, Any]) -> None:
     """Retain typed attestations and reject contradictions with dispatch facts."""
     if not any(key in payload for key in ("execution_facts", "validation_limits", "unresolved_uncertainties", "git_dependencies")):
@@ -1455,11 +1520,9 @@ def _compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  
     coverage_reuse = _reconciled_coverage(dispatch, payload)
     if coverage_reuse is not None:
         _verify_delta_context(_coverage_proof(coverage_reuse), dispatch)
-        old_requirements = {item["requirement_id"] for item in coverage_reuse["original_validation_requirements"]}
-        old_handoffs = {item["catalog_id"] for item in coverage_reuse["original_handoffs"]}
-        if not old_requirements <= {item["requirement_id"] for item in payload["validation_requirements"]} or not old_handoffs <= {
-            item["catalog_id"] for item in payload["handoffs"]
-        }:
+        if not _covers_original(coverage_reuse, payload, "validation_requirements", "requirement_id") or not _covers_original(
+            coverage_reuse, payload, "handoffs", "catalog_id"
+        ):
             msg = "delta review must reconcile original validation requirements and routing handoffs"
             raise ValueError(msg)
     _validate_review_coverage_partitions(dispatch, payload)
@@ -1738,6 +1801,12 @@ def _independent_scope_blockers(body: str, dispatch: dict[str, Any]) -> tuple[st
     return tuple(blockers)
 
 
+def _native_catalog_id(value: str) -> str:
+    """Use the native record spelling for both publication and corrections."""
+    value = value.strip()
+    return value[1:-1] if len(value) >= 2 and value.startswith("`") and value.endswith("`") else value
+
+
 def _independent_handoffs(body: str, node_id: str, dispatch: dict[str, Any]) -> tuple[tuple[str, dict[str, Any]], ...]:
     """Parse native routing records and check that the worker may hand off to each catalog destination."""
     if body == "none":
@@ -1748,8 +1817,7 @@ def _independent_handoffs(body: str, node_id: str, dispatch: dict[str, Any]) -> 
         raise ValueError(msg)
     output: list[tuple[str, dict[str, Any]]] = []
     for ordinal, (catalog_id, record_body) in enumerate(records, start=1):
-        if len(catalog_id) >= 2 and catalog_id.startswith("`") and catalog_id.endswith("`"):
-            catalog_id = catalog_id[1:-1]
+        catalog_id = _native_catalog_id(catalog_id)
         fields, blockers = _native_record_fields(record_body, section=f"independent Handoff {ordinal}", labels=("Observed trigger", "Reason", "Scope"))
         if blockers:
             msg = "; ".join(blockers)
@@ -2008,6 +2076,7 @@ def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any
         "artifact_digest": evidence.raw_result_digest,
         "evidence": asdict(evidence),
         "expectation": asdict(expectation),
+        **({"handoff_catalog_ids": sorted(_handoff_catalog_ids(dispatch))} if handoffs else {}),
         "native_input_digest": digest_bytes(native_content),
         "normalized_record": normalized,
     }
@@ -3712,7 +3781,8 @@ def _verify_independent_payload_binding(
             expected["## Scope Inspected"], expectation.audit_input_identity, section_limit=MAX_NATIVE_SECTION_BYTES
         )
     findings = _independent_findings(expected["## Findings"], evidence.node_id, evidence.status)
-    handoffs = _independent_handoffs(expected["## Routing Handoffs"], evidence.node_id, {})
+    # Replay the compiler's destination set even when the active catalog has changed.
+    handoffs = _independent_handoffs(expected["## Routing Handoffs"], evidence.node_id, metadata)
     expected["## Findings"] = _independent_findings_body(findings, evidence.status)
     expected["## Routing Handoffs"] = _handoffs_body(handoffs)
     sections, blockers = NativeHeadings(content.decode()).section_bodies((*_INDEPENDENT_NATIVE_SECTIONS, "## Review Graph Envelope", "## Machine Evidence"))
@@ -4790,8 +4860,8 @@ def _worker_prompt(contract: str, dispatch: dict[str, Any]) -> str:
             "with findings, or status=no-findings without findings, even when validator-owned execution remains pending. Never hide an inspection gap "
             "or semantic uncertainty in tests/branches to obtain acceptance. "
             "Record observed before_state/after_state and truthful mutation and command attestations. The compiler renders native headings, "
-            "labels and graph identities; never supply an unperformed check or borrow other reviewers' conclusions. "
-            f"Command policy: {command_policy}{provenance_text}{persistence_text}"
+            "labels and graph identities; never supply an unperformed check or borrow other reviewers' conclusions."
+            f"{independent_publication_guidance(dispatch)} Command policy: {command_policy}{provenance_text}{persistence_text}"
         )
     validation_text = (
         " Apply dispatch.executor_requirements.sandbox_permissions to the execution tool; it is a requirement, not an approval grant. "
@@ -4996,6 +5066,23 @@ def _preflight_audit_payload(contract: dict[str, Any], payload: dict[str, Any]) 
     }
 
 
+def _require_publication_schema(contract: dict[str, Any], payload: dict[str, Any], schema: Path) -> None:
+    """Report missing fields and conflicting evidence together before a binding correction."""
+    try:
+        require_schema(payload, schema)
+    except SchemaValidationError as error:
+        if schema != _INDEPENDENT_PAYLOAD_SCHEMA:
+            raise
+        guidance = " Supply the missing field from evidence and preserve valid values. A valid owner is bound even if it describes a fix."
+        diagnostics = [
+            replace(item, message=item.message + guidance) if item.code == "required" and item.path.startswith("$.findings[") else item
+            for item in error.diagnostics
+        ]
+        if stdin_rejections(contract):
+            diagnostics.extend(incomplete_finding_diagnostics(_publication_dispatch(contract), payload))
+        raise SchemaValidationError(error.schema_id, tuple(diagnostics)) from error
+
+
 def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_bytes: bytes) -> dict[str, Any]:
     """Reject incomplete worker output before it can replace a persisted payload."""
     contract = _required_text(contract_document, "result_contract")
@@ -5010,7 +5097,7 @@ def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_by
             # This boundary parses its schema before domain use and aggregates
             # independent coverage diagnostics for the same correction attempt.
             _validate_review_coverage_partitions(contract_document, payload)
-        require_schema(payload, schema)
+        _require_publication_schema(contract_document, payload, schema)
         bound = _publication_dispatch(contract_document)
         if violations := isolation_violations(bound, payload):
             raise IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
@@ -5085,8 +5172,15 @@ def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes
     result_contract = _required_text(contract_document, "result_contract")
     target = Path(_required_text(contract_document, "worker_payload_path")).resolve()
     target_path = str(target)
-    payload = _validate_worker_payload_bytes(contract_document, payload_bytes)
-    preflight = _preflight_audit_payload(contract_document, payload)
+    try:
+        payload = _validate_worker_payload_bytes(contract_document, payload_bytes)
+        preflight = _preflight_audit_payload(contract_document, payload)
+    except ValueError as error:
+        # A valid payload can still fail the retained-history check after a terminal rejection.
+        if contract_document.get("mode") in {"audit", "independent-review"} and stdin_rejections(contract_document):
+            attempt, allowed = preview_retry_state(_publication_dispatch(contract_document))
+            vars(error).update(attempt=attempt, retry_allowed=allowed and getattr(error, "retry_allowed", True))
+        raise
     plans = preflight.pop("doi_plans", {}) if preflight is not None else {}
     identity_record = _worker_write_identity(contract_document, payload_bytes, plans)
     eligibility = preflight.pop("reuse_eligibility", None) if preflight is not None else None
@@ -5142,16 +5236,17 @@ def _review_submission(contract_document: dict[str, Any], payload_bytes: bytes, 
     except IsolationViolationError as error:
         raise IsolationPublicationError(_retain_isolation_rejection(contract_document, payload_bytes, error)) from error
     except ValueError as error:
+        attempt = None
         try:
             attempt = _retain_rejection(contract_document, payload_bytes, error, history)
         except IsolationPublicationError:
             raise
         except (OSError, ValueError, KeyError, TypeError) as storage_error:
             error.add_note(f"Could not retain rejected stdin submission: {storage_error}")
-        else:
-            if isinstance(error, SchemaValidationError) and contract_document.get("mode") in {"audit", "independent-review"}:
-                count, allowed = attempt or (1, False)
-                raise _SubmissionSchemaError(error, count, retry_allowed=allowed) from error
+        if contract_document.get("mode") in {"audit", "independent-review"}:
+            # Preserve typed boundary errors and their diagnostics for Python callers.
+            count, allowed = attempt or (1, False)
+            vars(error).update(attempt=count, retry_allowed=allowed)
         raise
 
 
@@ -5639,7 +5734,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
                 common["audit_observations"] = observations
                 common["source_discovery"] = discovery_context(common, current_state=current_state)
                 common["artifact_read_command"] = artifact_command(common)
-            common["fresh_context_forbidden_artifacts"] = sorted(
+            common["fresh_context_forbidden_artifacts"] = group_artifacts(
                 {
                     *forbidden_artifacts(node.node_id, isolation_entries),
                     *(path for replacement in (*plan.audit_replacements, *plan.audit_continuations) for path in replacement["forbidden_artifacts"]),
@@ -5756,6 +5851,8 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             # Source context retains captured path types and source-read provenance;
             # it is not a planner-owned runtime file (and may be a symlink/gitlink).
             runtime_paths = {node.skill_path, *instruction_paths, *node.static_references, str(common["payload_schema"]["path"])}
+            if node.mode == "independent-review":
+                runtime_paths.add(str(_SCHEMA_ROOT.parent / "typed-results.md"))
             if binding := frozen_user_instruction():
                 runtime_paths.add(binding["resolved_path"])
             if shared := common.get("shared_inspection_evidence"):
@@ -13134,17 +13231,6 @@ def _validation_owner_warnings(contract: dict[str, Any], payload_bytes: bytes) -
     ]
 
 
-class _SubmissionSchemaError(SchemaValidationError):
-    """Keep the original diagnostics and the attempt count observed under the receipt lock."""
-
-    def __init__(self, error: SchemaValidationError, attempt: int, *, retry_allowed: bool) -> None:
-        super().__init__(error.schema_id, error.diagnostics)
-        for note in getattr(error, "__notes__", ()):
-            self.add_note(note)
-        self.attempt = attempt
-        self.retry_allowed = retry_allowed and attempt == 1
-
-
 def _rejected_snapshots(dispatch: dict[str, Any], payload: dict[str, Any], error: ValueError) -> list[dict[str, Any]] | None:
     """Capture each source before schema repair, even when the container or ID is missing."""
     if isinstance(error, _ReviewCorrectionError) and error.doi_plans is not None:
@@ -13161,46 +13247,363 @@ def _rejected_snapshots(dispatch: dict[str, Any], payload: dict[str, Any], error
     return snapshots
 
 
+def _text_field_allows_retry(value: object, field: dict[str, Any]) -> bool:
+    """A correction may unwrap one scalar or fill a schema-invalid placeholder."""
+    if isinstance(value, list):
+        values = rejected_entries(value)
+        if len(values) != 1:
+            return False
+        value = values[0]
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    if schema_diagnostics(value, field):
+        # Only blank text can be replaced under the evidence preservation rule.
+        return not value.strip()
+    # Schema-valid strings are bound, even if the audit renderer rejects them.
+    return _single_line(value)
+
+
+def _path_slots_allow_retry(values: object, schema: dict[str, Any], field: dict[str, Any]) -> bool:
+    """Allow shortening only when history accepts the remaining ordered path evidence."""
+    paths = _bound_strings(values)
+    if paths and preserves_field(schema, field, values, paths):
+        return True
+    item = field["items"]
+    return all(isinstance(value, str) or preserves_field(schema, item, value, None) for value in rejected_entries(values))
+
+
+def _record_allows_retry(record: object, schema: dict[str, Any], collection: str) -> bool:
+    """Retain immutable text and check placeholders against the actual record shape."""
+    item = schema["properties"][collection]["items"]
+    if not isinstance(record, dict):
+        return preserves_field(schema, item, record, {})
+    fields = item["properties"]
+    for key in fields.keys() & record.keys():
+        field = fields[key]
+        if "$ref" in field:
+            field = resolve_schema_ref(schema, field["$ref"])
+        if "items" in field:
+            # A schema-valid handoff scope is immutable and must name at least one path.
+            values = record[key]
+            if not _path_slots_allow_retry(values, schema, field):
+                return False
+            if not schema_diagnostics(values, {**field, "$defs": schema.get("$defs", {})}) and (not values or not all(s.strip() for s in values)):
+                return False
+        elif not _text_field_allows_retry(record[key], field):
+            return False
+    return True
+
+
+def _independent_text_allows_retry(status: list[Any], payload: dict[str, Any], schema: dict[str, Any]) -> bool:
+    """A final review needs an empty list. A blocked review needs concrete text."""
+    text = schema["$defs"]["text"]
+    if not all(_text_field_allows_retry(item, text) for item in rejected_entries(payload.get("no_finding_evidence"))):
+        return False
+    limitations = payload.get("limitations")
+    field = schema["properties"]["limitations"]
+    if status in (["completed"], ["no-findings"]):
+        return preserves_field(schema, field, limitations, [])
+    if status == ["blocked"] and limitations == []:
+        return False
+    return all(_text_field_allows_retry(item, text) for item in rejected_entries(limitations))
+
+
+def _bound_strings(value: object) -> list[str]:
+    """Collect nonblank text that must survive a correction, including wrapped scalars."""
+    return [item for item in rejected_entries(value) if isinstance(item, str) and item.strip()]
+
+
+def _checks_allow_retry(dispatch: dict[str, Any], checks: object, schema: dict[str, Any], *, accepted: bool) -> bool:
+    """Only malformed arrays can gain checks. Schema-valid arrays are immutable as a whole."""
+    field = schema["properties"]["adversarial_checks"]
+    paths = set(dispatch["planned_paths"])
+    if isinstance(checks, list) and not schema_diagnostics(checks, {**field, "$defs": schema["$defs"]}):
+        return not check_blockers(checks, dispatch, accepted=accepted, paths=paths)
+
+    fields = field["items"]["properties"]
+    text = resolve_schema_ref(schema, fields["evidence"]["$ref"])
+    entries = rejected_entries(checks)
+    supplied = []
+    for check in entries:
+        if not isinstance(check, dict):
+            if isinstance(check, str) and check.strip():
+                return False
+            continue
+        identifier = check.get("check_id")
+        if not _text_field_allows_retry(identifier, fields["check_id"]) or not _text_field_allows_retry(check.get("evidence"), text):
+            return False
+        supplied.extend(_bound_strings(identifier))
+        inspected = check.get("inspected_paths")
+        if not paths.issuperset(_bound_strings(inspected)) or not _path_slots_allow_retry(inspected, schema, fields["inspected_paths"]):
+            return False
+    return len(entries) <= len(CHECK_LABELS) and len(supplied) == len(set(supplied))
+
+
+def _independent_allows_retry(dispatch: dict[str, Any], payload: dict[str, Any], schema: dict[str, Any], status: list[Any]) -> bool:
+    """Missing fields can be supplied, but a valid array is bound as a whole."""
+    if status == ["completed"] and payload.get("findings") == []:
+        return False
+    fields = schema["properties"]
+    state = list(_current_metadata_state(dispatch))
+    if any(not preserves_field(schema, fields[key], payload.get(key), state) for key in ("before_state", "after_state")):
+        return False
+    for key in ("branches", "boundary_cases", "tests"):
+        if not _text_field_allows_retry(payload.get(key), resolve_schema_ref(schema, fields[key]["$ref"])):
+            return False
+    if not _checks_allow_retry(dispatch, payload.get("adversarial_checks"), schema, accepted=status in (["completed"], ["no-findings"])):
+        return False
+    return _independent_text_allows_retry(status, payload, schema)
+
+
+def _request_field_allows_retry(key: str, field: dict[str, Any], value: Any) -> bool:
+    """Apply the same semantic constraints to an immutable field as to a completed request."""
+    if field.get("type") == "string" or "enum" in field:
+        if not _text_field_allows_retry(value, field):
+            return False
+        return key not in {"reason", "expected_evidence"} or all(map(_validation_line, _bound_strings(value)))
+    if "items" in field and not schema_diagnostics(value, field):
+        return all(item.strip() for item in value)
+    return True
+
+
+def _planned_execution_allows_retry(request: dict[str, Any], fields: dict[str, Any], unit: _PlannedValidation) -> bool:
+    """Can the submitted execution fields be completed to the exact dispatched operation?"""
+    if not unit.required or len(set(unit.directories)) != 1:
+        return False
+    expected: dict[str, Any] = {"working_directory": unit.directories[0], "environment": unit.environment, "dependency_policy": unit.dependency_policy}
+    # DOI paths are resolved and sealed by the separate snapshot check.
+    if not isinstance(unit.operation, tuple):
+        return all(
+            preserves_field({}, fields[key], request.get(key), expected.get(key)) for key in ("commands", "output_paths", "environment", "dependency_policy")
+        )
+    expected["commands"] = list(unit.operation)
+    expected["doi_check"] = None
+    outputs = _bound_strings(request.get("output_paths"))
+    return unit.artifacts.issuperset(map(Path, outputs)) and all(preserves_field({}, fields[key], request.get(key), value) for key, value in expected.items())
+
+
+def _request_allows_retry(request: object, item: dict[str, Any], planned: Mapping[str, _PlannedValidation] | None) -> bool:
+    """Missing fields cannot make a supplied identity or destination replaceable."""
+    if not isinstance(request, dict):
+        return preserves_field(item, item, request, {})
+    variants = [shape["properties"] for shape in item["oneOf"]]
+    fields = {key: field for variant in variants for key, field in variant.items()}
+    bound = {key for key in fields.keys() & request.keys() if not preserves_field(item, fields[key], request[key], None)}
+    if not any(bound <= variant.keys() for variant in variants) or not all(_request_field_allows_retry(key, fields[key], request[key]) for key in bound):
+        return False
+    _check_output_paths(_bound_strings(request.get("output_paths")))
+    identifiers = _bound_strings(request.get("requirement_id"))
+    if planned is None or not identifiers:
+        return True
+    unit = planned.get(identifiers[0])
+    if digests := _bound_strings(request.get("planned_validation_digest")):
+        return unit is not None and unit.digest == digests[0]
+    return unit is None or bound <= _PLANNED_VALIDATION_REFERENCE_KEYS or _planned_execution_allows_retry(request, fields, unit)
+
+
+def _validation_ids_available(entries: list[Any], planned: Mapping[str, _PlannedValidation] | None) -> bool:
+    """Reserve explicit IDs before assigning any digest-only slots, independent of submission order."""
+    identifiers: set[str] = set()
+    needed: Counter[str] = Counter()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if keys := _bound_strings(entry.get("requirement_id")):
+            if len(keys) != 1 or keys[0] in identifiers:
+                return False
+            identifiers.add(keys[0])
+        else:
+            needed.update(_bound_strings(entry.get("planned_validation_digest")))
+    return planned is None or needed <= Counter(unit.digest for key, unit in planned.items() if key not in identifiers)
+
+
+def _audit_evidence_allows_retry(dispatch: dict[str, Any], payload: dict[str, Any], schema: dict[str, Any]) -> bool:
+    """Share the compiler's obligations for arrays that cannot change during correction."""
+    fields = schema["properties"]
+    if not preserves_field(schema, fields["changes"], payload.get("changes"), []):
+        return False
+    if context := dispatch.get("coverage_reuse"):
+        for collection, key in (("validation_requirements", "requirement_id"), ("handoffs", "catalog_id")):
+            if not schema_diagnostics(payload.get(collection), fields[collection]) and not _covers_original(context, payload, collection, key):
+                return False
+    for collection in ("validation_limits", "unresolved_uncertainties"):
+        reason = fields[collection]["items"]["properties"]["reason"]
+        for entry in rejected_entries(payload.get(collection)):
+            if isinstance(entry, dict) and not _text_field_allows_retry(entry.get("reason"), reason):
+                return False
+    limits = rejected_entries(payload.get("validation_limits"))
+    if not limits or schema_diagnostics(payload.get("validation_requirements"), fields["validation_requirements"]):
+        return True
+    ids = {entry["requirement_id"] for entry in payload["validation_requirements"]}
+    return all(ids.issuperset(_bound_strings(limit.get("requirement_id"))) for limit in limits if isinstance(limit, dict))
+
+
+def _doi_identities_match(dispatch: dict[str, Any], entries: list[Any], snapshots: list[dict[str, Any]], planned: Mapping[str, _PlannedValidation]) -> bool:
+    """Compare the sealed inputs and the exact reservation without reopening a bibliography."""
+    requests = (entry for entry in entries if isinstance(entry, dict) and "doi_check" in entry)
+    for entry, snapshot in zip(requests, snapshots, strict=True):
+        for key in _bound_strings(entry.get("requirement_id")):
+            unit = planned.get(key)
+            if unit is None:
+                continue
+            if not isinstance(unit.operation, DoiPlan) or unit.operation.snapshot.to_document() != snapshot:
+                return False
+            store = Path(dispatch["worker_payload_path"]).parent
+            request = DoiRequest.reserve(unit.operation.request.inputs, store=store, node_id=dispatch["node_id"], requirement_id=key)
+            directory = _review_doi_directory(entry, Path(dispatch["repository_root"]))
+            if request != unit.operation.request or unit.directories != (str(directory),):
+                return False
+    return True
+
+
+def _audit_validations_allow_retry(dispatch: dict[str, Any], payload: dict[str, Any], schema: dict[str, Any], snapshots: list[dict[str, Any]]) -> bool:
+    """Apply publication checks to complete requests and retain constraints on incomplete ones."""
+    field = schema["properties"]["validation_requirements"]
+    if not _audit_evidence_allows_retry(dispatch, payload, schema):
+        return False
+    entries = rejected_entries(payload.get("validation_requirements"))
+    if not entries:
+        return True
+    try:
+        planned = _dispatched_planned_validations(dispatch)
+    except OSError, TypeError, ValueError:
+        planned = None  # The original plan can be restored without editing the submission.
+    if not _validation_ids_available(entries, planned):
+        return False
+    item = field["items"]
+    bound = []
+    try:
+        for entry in entries:
+            # Raw DOI inputs are sealed by _rejected_snapshots. Check their execution
+            # fields here even when no plan has been constructed for this submission.
+            if not schema_diagnostics(entry, item) and "doi_check" not in entry:
+                bound.append(entry)
+            elif not _request_allows_retry(entry, item, planned):
+                return False
+        ordinary = _validation_records({"validation_requirements": bound})
+    except ValueError:
+        return False
+    return planned is None or (not _validation_identity_blockers(ordinary, planned) and _doi_identities_match(dispatch, entries, snapshots, planned))
+
+
+def _retry_reused_paths(dispatch: dict[str, Any], payload: dict[str, Any]) -> tuple[str, ...] | None:
+    """A pending reassessment can still require a full reinspection."""
+    context = dispatch.get("coverage_reuse")
+    if context and (context.get("validation_reassessment") or payload.get("instruction_reconciliations")):
+        try:
+            context = _reconciled_coverage(dispatch, payload)
+        except ValueError:
+            return None
+    return reused_paths(context)
+
+
+def _scope_allows_retry(dispatch: dict[str, Any], payload: dict[str, Any], schema: dict[str, Any]) -> bool:
+    """A correction may add missing reads, but cannot remove a recorded read or change its role."""
+    reads = rejected_read_ledgers(payload)
+    if _prohibited_commands(dispatch.get("command_policy") or {}, reads["commands_executed"]):
+        return False
+    inspected = set(reads["files_inspected"])
+    if dispatch["mode"] == "independent-review":
+        owned = set(dispatch["planned_paths"])
+        return inspected <= owned and owned.isdisjoint(reads["nearby_contract_owners"])
+    reused = _retry_reused_paths(dispatch, payload)
+    owned = set(dispatch["owned_paths"]) - set(reused or ())
+    limitations = rejected_entries(payload.get("scope_limitations"))
+    status = rejected_entries(payload.get("status"))
+    if not inspected <= owned or len(limitations) > len(owned - inspected) or (limitations and status == ["no-findings"]):
+        return False
+    if status == ["completed"] and reused == () and len(limitations) == len(owned):
+        return False
+    paths = [path for record in limitations if isinstance(record, dict) for path in _bound_strings(record.get("path"))]
+    if len(set(paths)) != len(paths) or not set(paths) <= owned - inspected:
+        return False
+    return all(_record_allows_retry(record, schema, "scope_limitations") for record in limitations)
+
+
+def _handoffs_allow_retry(dispatch: dict[str, Any], payload: dict[str, Any], schema: dict[str, Any]) -> bool:
+    """Missing handoff fields can be supplied, but known destinations must already be routable."""
+    handoffs = rejected_entries(payload.get("handoffs"))
+    if not handoffs:
+        return True
+    destinations = _handoff_catalog_ids(dispatch)
+    for record in handoffs:
+        if not _record_allows_retry(record, schema, "handoffs"):
+            return False
+        if not isinstance(record, dict):
+            continue
+        ids = _bound_strings(record.get("catalog_id"))
+        if dispatch["mode"] == "independent-review":
+            ids = list(map(_native_catalog_id, ids))
+            scope = record.get("scope")
+            if isinstance(scope, list) and not schema_diagnostics(scope, {**schema["$defs"]["strings"], "$defs": schema["$defs"]}):
+                paths, errors = _native_repository_path_list(", ".join(scope).strip(), label="independent handoff scope")
+                if errors or not paths:
+                    return False
+        if not destinations.issuperset(ids):
+            return False
+    return True
+
+
+def _judgments_allow_retry(dispatch: dict[str, Any], payload: dict[str, Any], snapshots: list[dict[str, Any]]) -> bool:
+    """Reject contradictions that cannot be repaired while preserving supplied evidence."""
+    independent = dispatch["mode"] == "independent-review"
+    schema = load_schema(_INDEPENDENT_PAYLOAD_SCHEMA if independent else _REVIEW_PAYLOAD_SCHEMA)
+    if not _scope_allows_retry(dispatch, payload, schema) or not _handoffs_allow_retry(dispatch, payload, schema):
+        return False
+    if not _text_field_allows_retry(payload.get("status"), schema["properties"]["status"]):
+        return False
+    status = rejected_entries(payload.get("status"))
+    findings = rejected_entries(payload.get("findings"))
+    if status == ["no-findings"] and findings:
+        return False
+    if independent and not _independent_allows_retry(dispatch, payload, schema, status):
+        return False
+    if not independent and not _audit_validations_allow_retry(dispatch, payload, schema, snapshots):
+        return False
+    return all(_record_allows_retry(finding, schema, "findings") for finding in findings)
+
+
 def _retain_rejection(document: dict[str, Any], content: bytes, error: ValueError, history: frozenset[Path]) -> tuple[int, bool] | None:
     """Seal the exact original bytes and facts before considering a correction."""
     if document.get("mode") not in {"audit", "independent-review"} or isinstance(error, IsolationPublicationError):
         return None
     try:
         require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "stdinWorkerPayloadContract")
-        payload = parse_json_object(content)
         dispatch = _publication_dispatch(document)
         if digest_json(document) != digest_json(read_json_object(Path(dispatch["worker_payload_persistence"]["input_path"]))):
             return None
-        violations = isolation_violations(
+        payload = rejected_payload(content)
+        violations = payload is not None and isolation_violations(
             dispatch, {**rejected_read_ledgers(payload), "publication_inputs": rejected_entries(payload.get("publication_inputs"))}
         )
     except KeyError, TypeError, ValueError, OSError:
         return None  # No verifiable submission. Preserve the original input diagnostic.
-    attestations = permits_attestation_repair(dispatch, payload)
     if violations:
         isolation = IsolationViolationError("fresh-context review read another node's worker/report/evidence artifact: " + "; ".join(violations))
         raise IsolationPublicationError(_retain_isolation_rejection(document, content, isolation)) from error
     target = Path(dispatch["worker_payload_path"])
     owner = correction_owner(dispatch)
     path = None
-    if attestations:
+    repairable = False
+    snapshots = _rejected_snapshots(dispatch, payload, error) if payload is not None else None
+    if payload is not None and permits_attestation_repair(dispatch, payload):
         try:
             files = publication_files(payload)
             path = files[-1].path if files else None
             if not stdin_rejections(dispatch):
                 bind_publication_inputs(dispatch, payload, content)
+            repairable = snapshots is not None and _judgments_allow_retry(dispatch, payload, snapshots)
         except (ValueError, OSError) as invalid:
             error.add_note(str(invalid))
-            attestations = False
-    snapshots = _rejected_snapshots(dispatch, payload, error)
-    bound = attestations and snapshots is not None
     receipt = {
         "node_id": dispatch["node_id"],
         "owner": owner,
         "doi_snapshots": snapshots,
         "invalid_locations": error.locations if isinstance(error, _ReviewCorrectionError) else [],
-        "retry_allowed": bound and (not isinstance(error, _ReviewCorrectionError) or error.retry_allowed),
-        **({"requires_dispatch_restore": True} if bound and isinstance(error, _UnavailableValidationIdentityError) else {}),
+        "retry_allowed": repairable and (not isinstance(error, _ReviewCorrectionError) or error.retry_allowed),
+        **({"requires_dispatch_restore": True} if repairable and isinstance(error, _UnavailableValidationIdentityError) else {}),
         "contract_digest": digest_json(document),
         "input_path": path,
         "content_base64": base64.b64encode(content).decode("ascii"),
@@ -13220,17 +13623,18 @@ def _seal_rejection(dispatch: dict[str, Any], target: Path, receipt: dict[str, A
     if target.exists(follow_symlinks=False) or _doi_approval_path(target).exists(follow_symlinks=False):
         return None
     owner = receipt["owner"]
-    retry_allowed = receipt["retry_allowed"] is True
-    data = (canonical_json(receipt) + "\n").encode()
-    name = f"{owner}.stdin-rejected.{digest_bytes(data).removeprefix('sha256:')}.json"
     attempts = stdin_rejections(dispatch)
     if len(attempts) >= 2:
         return len(attempts), False
-    first = read_stdin_rejection(attempts[0], owner)[0] if attempts else None
-    if first is not None and first["payload_digest"] == receipt["payload_digest"]:
-        return 1, first.get("retry_allowed") is True and retry_allowed
+    if attempts:
+        first, _ = read_stdin_rejection(attempts[0], owner)
+        if first["payload_digest"] == receipt["payload_digest"]:
+            return 1, first.get("retry_allowed") is True and receipt["retry_allowed"] is True
+        receipt["retry_allowed"] = False
+    data = (canonical_json(receipt) + "\n").encode()
+    name = f"{owner}.stdin-rejected.{digest_bytes(data).removeprefix('sha256:')}.json"
     _write_bytes_atomically_once(target.with_name(name), data, mode=0o400)
-    return len(attempts) + 1, retry_allowed
+    return len(attempts) + 1, receipt["retry_allowed"] is True
 
 
 def _worker_payload_cli_output(receipt: dict[str, Any], *, full_output: bool) -> dict[str, Any]:
@@ -13464,12 +13868,30 @@ def _usage_repository_root(document: dict[str, Any]) -> Path | None:
         binding = lifecycle_from_document(plan.get("review_lifecycle")).run_control
         if binding is not None:
             return run_control_repository(binding)
-    dispatch = _publication_dispatch(document) if "compiler_preflight" in document else document.get("dispatch")
+    try:
+        dispatch = _publication_dispatch(document) if "compiler_preflight" in document else document.get("dispatch")
+    except FileNotFoundError:
+        # Let publication diagnose the missing input after checking the payload schema.
+        # An unbound ledger must stay outside every Git worktree.
+        return None
     for source in (dispatch, document, document.get("new_capture")):
         if isinstance(source, dict) and "repository_root" in source:
             return Path(_required_text(source, "repository_root"))
     root = os.environ.get("REVIEW_GRAPH_REPOSITORY_ROOT", "")
     return Path(root) if root else None
+
+
+def _handoff_diagnostics(error: Exception, document: object) -> dict[str, Any]:
+    """Use the attempt recorded under the publication lock for every retained rejection."""
+    attempt = getattr(error, "attempt", None)
+    if attempt is not None:
+        allowed = getattr(error, "retry_allowed", False)
+    else:
+        if not isinstance(error, SchemaValidationError):
+            return {}
+        attempt = document.get("handoff_attempt", 1) if isinstance(document, dict) else 1
+        allowed = isinstance(attempt, int) and not isinstance(attempt, bool) and attempt == 1 and getattr(error, "retry_allowed", True)
+    return {"handoff_attempt": attempt, "maximum_handoff_attempts": 2, "retry_allowed": allowed}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -13512,34 +13934,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "artifact_write_review": review,
             }
             print(canonical_json(_worker_payload_cli_output(output, full_output=args.full_output)), file=sys.stderr)
-        elif isinstance(error, SchemaValidationError):
-            attempt = document.get("handoff_attempt", 1) if isinstance(document, dict) else 1
-            if isinstance(error, _SubmissionSchemaError):
-                attempt = error.attempt
-            retry_allowed = isinstance(attempt, int) and not isinstance(attempt, bool) and attempt == 1
-            if isinstance(error, (_ReviewCorrectionError, _SubmissionSchemaError)):
-                retry_allowed = retry_allowed and error.retry_allowed
+        else:
+            detail = (
+                error.as_dict()
+                if isinstance(error, SchemaValidationError)
+                else {"status": "rejected", "message": f"review_graph_runtime: {format_exception_diagnostics(error)}"}
+            )
             output = {
-                **error.as_dict(),
-                "handoff_attempt": attempt,
-                "maximum_handoff_attempts": 2,
-                "retry_allowed": retry_allowed and not notes,
+                **detail,
+                **_handoff_diagnostics(error, document),
                 **({"notes": notes} if notes else {}),
                 "rejection": EvaluationRejection.from_exception(error).as_dict(),
             }
             print(canonical_json(output), file=sys.stderr)
-        else:
-            print(
-                canonical_json(
-                    {
-                        "status": "rejected",
-                        "message": f"review_graph_runtime: {format_exception_diagnostics(error)}",
-                        **({"notes": notes} if notes else {}),
-                        "rejection": EvaluationRejection.from_exception(error).as_dict(),
-                    }
-                ),
-                file=sys.stderr,
-            )
         return 2
 
 

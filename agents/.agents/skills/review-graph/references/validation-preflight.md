@@ -102,11 +102,48 @@ digest additionally requires that identity. With a trusted repository root,
 planning rejects non-ignored workspace effects outside isolated execution before
 materialization. Effect paths may contain spaces; prose must not replace paths.
 
+## Private Caches
+
+Inspect nested commands too. An online zizmor audit can need
+`$XDG_CACHE_HOME/zizmor/tmp` even when uv has a writable cache.
+For a general `just check` requirement, adapt this fragment to a private
+external `isolation_root` and include any additional recipe outputs.
+
+```json
+{
+  "commands": ["env UV_CACHE_DIR=/tmp/review/uv-cache XDG_CACHE_HOME=/tmp/review/xdg-cache just check"],
+  "environment": "native host, UV_CACHE_DIR=/tmp/review/uv-cache, XDG_CACHE_HOME=/tmp/review/xdg-cache",
+  "isolation_root": "/tmp/review",
+  "allowed_artifacts": [
+    {"path": "/tmp/review/uv-cache", "kind": "cache", "repository_status": "outside-repository"},
+    {"path": "/tmp/review/xdg-cache", "kind": "cache", "repository_status": "outside-repository"}
+  ]
+}
+```
+
+Use the exact quoted launch command in `command_policy` and both absolute
+paths in `cache_paths`. Only the command sets the variables and only the
+artifact declarations grant writes. Check for overrides inside the recipe.
+Keep home and shared caches outside the grants. An undeclared write may still
+fail after a ready preflight. Preserve the first error and report unstarted
+commands under stop-on-failure.
+
 For local commands, preflight checks the planned output paths with the same
 read-only inspection used at launch. A hard-linked file in an existing build
 tree blocks that grant. Choose a fresh output directory, such as a dedicated
 `CARGO_TARGET_DIR` for Cargo, and declare the matching directory in the plan.
 Keep the original cache intact. The launcher checks again before execution.
+
+For verification follow-ups the original gate binds its command, environment
+and cache paths. Only eligible terminal log redirects can change destination.
+Preserve earlier logs, reports, receipts and snapshots outside active write
+grants. Confirm the affected cache is disposable, run-owned and idle before
+archiving the whole directory outside the grants without following links.
+Recreate an empty private directory at the same approved path and rerun
+preflight with the unchanged gate. Never clear or move user or shared caches.
+If ownership or preservation is uncertain, keep the gate blocked.
+
+## Other Blockers
 
 Configuration errors and execution blockers remain separate from repository
 findings. Resolve blockers or preserve blocked evidence and continue independent

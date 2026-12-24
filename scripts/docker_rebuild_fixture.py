@@ -43,6 +43,13 @@ def legacy_helper_origin() -> str:
     ).stdout
 
 
+def install_probe_source() -> None:
+    """Populate the source tree that the editable installation exposes."""
+    package = FIXTURE / "src/cloud_editable_fixture"
+    package.mkdir(parents=True)
+    shutil.copyfile(ROOT / "scripts/editable_fixture.py", package / "__init__.py")
+
+
 def prepare(uv: str, git: str) -> None:
     """Provision ordinary published build inputs and retain them for disconnected tests."""
     legacy = Path(os.environ["DOTFILES_REVIEW_PREFIX"]) / "helper"
@@ -57,9 +64,7 @@ def prepare(uv: str, git: str) -> None:
         "[build-system]\nrequires=[" + json.dumps(setuptools) + ']\nbuild-backend="setuptools.build_meta"\n'
         "[dependency-groups]\ndev=[]\n[tool.uv]\nrequired-version=" + json.dumps(metadata["tool"]["uv"]["required-version"]) + "\n"
     )
-    package = FIXTURE / "src/cloud_editable_fixture"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text('VALUE = "preserved source"\n')
+    install_probe_source()
     (FIXTURE / ".gitignore").write_text(".venv/\n*.egg-info/\nbuild/\n__pycache__/\n")
     shutil.copy2(ROOT / ".python-version", FIXTURE)
     run([uv, "lock"], cwd=FIXTURE)
@@ -73,13 +78,8 @@ def prepare(uv: str, git: str) -> None:
 
 def installed_version() -> str:
     """Probe installed metadata and import the actual editable source."""
-    result = run(
-        [
-            str(FIXTURE / ".venv/bin/python"),
-            "-c",
-            ("import importlib.metadata as m; from cloud_editable_fixture import VALUE; print(VALUE); print(m.version('cloud-editable-fixture'))"),
-        ]
-    )
+    source = FIXTURE / "src/cloud_editable_fixture/__init__.py"
+    result = run([str(FIXTURE / ".venv/bin/python"), "-I", str(ROOT / "scripts/import_probe.py"), "editable", str(source)])
     value, version = result.stdout.splitlines()
     assert value == "preserved source"
     return version

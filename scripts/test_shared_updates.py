@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from research_repo_tools.process import run_command
 
-from test_support_tools import tool_bytes
+from test_support_tools import executable, tool_bytes
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -44,8 +44,7 @@ def test_shared_updater_reconciles_dotfiles_mapping(tmp_path: Path, monkeypatch:
     shutil.copy2(REPOSITORY / "justfile", tmp_path)
     inventory = "".join(f"{tool} v1.2.3:\n    {tool}\n" for tool in mapping.values() if tool != "uv")
     cargo = tmp_path / "cargo"
-    cargo.write_text(f"#!{sys.executable}\nprint({inventory!r})\n", encoding="utf-8")
-    cargo.chmod(0o755)
+    executable(cargo, output=inventory)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
     run_shared(tmp_path, "update-tools")
@@ -93,34 +92,8 @@ def test_update_orders_managers_and_stops_after_failures(tmp_path: Path, *, over
     major, minor, patch = uv_version.split(".")
     upgraded_uv = f"{major}.{minor}.{int(patch) + 1}"
     # Host managers are stand-ins; execute the real Just recipes, including nested calls.
-    body = f"""#!{sys.executable}
-import json, os, subprocess, sys, tomllib
-from pathlib import Path
-name = Path(sys.argv[0]).name
-args = sys.argv[1:]
-manifest = Path({str(checkout / "pyproject.toml")!r})
-if name == "uname":
-    # Exercise the macOS manager contract on every test host through the real dispatcher.
-    print({{"-s": "Darwin", "-m": "x86_64"}}[args[0]])
-elif name == "uv" and args == ["--version"]:
-    print("uv " + tomllib.loads(manifest.read_text())["tool"]["uv"]["required-version"].removeprefix("=="))
-elif name == "cargo-install-update" and args == ["--version"]:
-    assert "RUSTUP_TOOLCHAIN" not in os.environ
-    print("cargo-install-update 22.1.1")
-elif name == "brew" and args in (["--prefix", "uv"], ["--prefix", "icu4c"]):
-    print({str(tmp_path)!r})
-else:
-    with Path({str(log)!r}).open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps([name, *args]) + "\\n")
-    if {failure!r} is not None and ({failure!r} in args or ({failure!r} == "release-sync" and "scripts/rrt_release.py" in args)):
-        raise SystemExit(23)
-    if name == "uv" and args[-2:] == ["deps", "update-uv"]:
-        manifest.write_text(manifest.read_text().replace({f'required-version = "=={uv_version}"'!r}, {f'required-version = "=={upgraded_uv}"'!r}))
-"""
     for name in ("brew", "uv", "cargo", "cargo-install-update", "uname"):
-        executable = binaries / name
-        executable.write_text(body, encoding="utf-8")
-        executable.chmod(0o755)
+        executable(binaries / name, "shared_tool", mode="update", log=log, manifest=manifest, failure=failure, old=uv_version, new=upgraded_uv)
     just = shutil.which("just")
     assert just is not None
     environment = {**os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}", "RUSTUP_TOOLCHAIN": "stable"}
@@ -161,31 +134,15 @@ def test_cargo_update_repairs_its_updater_before_upgrading_tools(tmp_path: Path,
     site_pkgconfig = tmp_path / "site-pkgconfig"
     log = tmp_path / "cargo-calls.jsonl"
     updater = binaries / "cargo-install-update"
-    broken = tool_bytes("sys.exit(134)")
-    repaired = tool_bytes('print("cargo-install-update repaired")')
+    broken = tool_bytes(status=134)
+    repaired = tool_bytes(output="cargo-install-update repaired")
+    (binaries / "repaired").write_bytes(repaired)
+    (binaries / "repaired").chmod(0o700)
     if state != "missing":
         updater.write_bytes(broken)
         updater.chmod(0o700)
-    body = f"""#!{sys.executable}
-import json, os, sys
-from pathlib import Path
-name, args = Path(sys.argv[0]).name, sys.argv[1:]
-if name == "brew":
-    print({str(tmp_path)!r})
-elif name == "cargo":
-    with Path({str(log)!r}).open("a") as stream:
-        stream.write(json.dumps({{"argv": args, "pkg_config_path": os.environ.get("PKG_CONFIG_PATH")}}) + "\\n")
-    if args[0] == "install":
-        if {state!r} == "repair-fails":
-            sys.exit(23)
-        updater = Path({str(updater)!r})
-        updater.write_bytes({repaired!r})
-        updater.chmod(0o700)
-"""
     for name in ("brew", "uv", "cargo"):
-        executable = binaries / name
-        executable.write_text(body)
-        executable.chmod(0o700)
+        executable(binaries / name, "shared_tool", mode="repair", log=log, state=state)
     just = shutil.which("just")
     assert just is not None
     pin = subprocess.run(  # noqa: S603 - resolve the consumer's actual updater pin.

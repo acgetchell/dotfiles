@@ -9,6 +9,14 @@ Review Python implementations and examples for readable contracts and idiomatic 
 
 ## Scope and evidence
 
+Run the production review [embedded Python check](../python-production-review/references/embedded-python.md)
+for all scoped Python code, including fixture-only changes. Return the scope,
+source-to-execution trace, dispositions, affected tests and limitations for
+production synthesis. Reuse matching evidence if another owner already ran it.
+If a Python driver produces or compiles Rust, flag the
+[embedded Rust check](../rust-production-review/references/embedded-rust.md)
+for the Rust source reviewer, including Python-only fixture changes.
+
 - In a change review, inspect changed functions, relevant neighboring imports, and direct callers. Include private implementation and examples within that scope.
 - For a whole-repo baseline, inventory first-party modules, scripts, tests, stubs, and examples. Inspect documented exports, registered entry points, cross-module helpers, and nontrivial internals. Identify generated or vendored code and report any unevaluated scope.
 - Use AST or configured lint results to find missing docstrings, imports, and other candidates. A public-looking name, lint warning, or docstring count is a lead. Verify against exports, call sites, the implementation, and consequential tests.

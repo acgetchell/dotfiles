@@ -119,8 +119,10 @@ appropriate repository status. Absolute paths in `ignored_outputs` fail with
 the exact field and replacement shape. JSON paths are literal; shell variables
 are not expanded. Roots cannot overlap the repository, including through symlinks.
 
-The generated gate sets `UV_CACHE_DIR` to `artifact_root/uv-cache` and redirects
-its log to `artifact_root/ci.log`; both are declared automatically. Examples for
+The generated gate declares `UV_CACHE_DIR` at `artifact_root/uv-cache`,
+`XDG_CACHE_HOME` at `artifact_root/xdg-cache` for nested tools such as zizmor,
+and its log at `artifact_root/ci.log`. See
+[cache planning and recovery](validation-preflight.md#private-caches). Examples for
 other Python outputs depend on the inspected recipe:
 
 - Repository `.venv` is a build output; `.pytest_cache` and concrete

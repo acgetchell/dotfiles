@@ -100,7 +100,11 @@ scope to preserve deliberately invalid Semgrep fixtures.
 
 Native scan recipes and the shared fixture runner use the root Python 3.15
 environment. The root dev group requests `research-repo-tools[semgrep]`
-and carries the published overrides for jsonschema, MCP, tomli, and wcmatch.
+and carries the published overrides for jsonschema, MCP, and tomli.
+The wcmatch 13.0.2 pin follows the upstream fix for
+[GHSA-5fhc-4v76-7q52](https://github.com/facelessuser/wcmatch/security/advisories/GHSA-5fhc-4v76-7q52).
+Toolchain adoption rejects conflicting pins. Use a supplier release that
+includes this fix when refreshing the shared overrides.
 Semgrep supplies its own Windows pywin32 and OpenTelemetry requirements.
 The tooling-only group keeps the base package. The scanner requires a wheel
 because the source distribution lacks the native engine. The shared package pins
@@ -161,6 +165,51 @@ The uv requirement is separate from Python inheritance. Its sole pin lives in
 conventional assignment without needing Python, and `just update-uv` reconciles
 it through the shared owner-aware updater. No local machine packages are
 installed by ordinary validation.
+
+## Executable Python in dotfiles
+
+The [Python production check](../agents/.agents/skills/python-production-review/references/embedded-python.md)
+follows strings to execution sites. Run it from the checkout root, including
+new files in the working tree.
+
+```sh
+git ls-files --cached --others --exclude-standard -z -- '*.py' '*.pyi' |
+  xargs -0 uv run --locked python -I agents/.agents/skills/python-production-review/scripts/embedded_python.py --
+```
+
+Interpreter probes, frozen rendering, timed children, Just and bootstrap
+checks now use named scripts or modules. POSIX tool doubles that must survive
+a rename or a simulated download carry a checked-in script and JSON settings
+in an executable ZIP. Other fixtures copy the script bytes, adding a shebang
+when the operating system selects the interpreter. Review shell and recipe
+launches separately and trace changed arguments into unchanged test doubles.
+
+Keep source as data where the consumer needs those bytes. Command parsers,
+routing examples and historical argv tests inspect command text. Notebook,
+Semgrep, type-checker and review fixtures analyze sample code. Snapshot
+integrity tests corrupt retained files to verify rejection before execution.
+The scanner's own examples exercise parsing without running their payloads.
+Revisit these exceptions if any consumer starts executing the samples.
+
+## Embedded Rust in dotfiles
+
+The [Rust production check](../agents/.agents/skills/rust-production-review/references/embedded-rust.md)
+traces Rust literals through drivers to the compiler. Include Python fixtures
+in the scan because they can write modules or patch an existing crate.
+
+```sh
+git ls-files --cached --others --exclude-standard -z -- '*.rs' '*.py' |
+  xargs -0 uv run --locked python -I agents/.agents/skills/rust-production-review/scripts/embedded_rust.py --
+```
+
+The [header fixture](../agents/.agents/skills/rust-style-hygiene/scripts/fixtures/new_module.rs)
+omits the first line in a temporary copy, then restores the complete module.
+The [warmup driver](../agents/.agents/skills/rust-review-orchestrator/scripts/review_fixture.py)
+compiles the original counterexample and a copy with a separate corrected
+module. Run `just rust-review-fixture` for that comparison. Review graph
+diffs, parser inputs, scanner regression samples and the smoke fixture's
+source digest use Rust text as data. Trace any new compiler consumer before
+retaining those exceptions.
 
 ## Scope decisions
 

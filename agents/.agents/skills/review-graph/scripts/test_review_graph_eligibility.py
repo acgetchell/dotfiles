@@ -178,7 +178,7 @@ def test_baseline_reports_blockers_before_accepting_and_preserves_only_proved_au
             assert not bind_runtime_reads(dispatch, {**payload, "commands_executed": rejected}).commands
             target_id = entry["node_id"]
             if context == "unknown-command":
-                commands.append(shlex.join([sys.executable, "-c", "pass # " + "long diagnostic " * 20]))
+                commands.append(shlex.join([sys.executable, str(Path(__file__).with_name("graph_child.py")), "noop", "long diagnostic " * 20]))
             elif context == "external-read":
                 external = tmp_path / "external.txt"
                 external.write_text("unbound context\n")

@@ -37,10 +37,7 @@ def _barrier_fixture(tmp_path: Path, *, resumes: int) -> tuple[dict[str, Any], d
     executor = tmp_path / "executor"
     executor.mkdir()
     script = executor / "aggregate.py"
-    script.write_text(
-        'import os\nprint("2 checks passed", flush=True)\nif os.environ["FIXTURE_SOCKET_ACCESS"] != "permitted":\n'
-        '    raise PermissionError(1, "Operation not permitted")\nprint("build completed")\n'
-    )
+    script.write_bytes(Path(__file__).with_name("aggregate_fixture.py").read_bytes())
     template = request["planning_template"]
     template["pre_review_validation_requirement_ids"] = [template["validation_requirements"][0]["requirement_id"]]
     template["validation_requirements"][0].update(

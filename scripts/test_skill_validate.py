@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Tests for skill_validate.py."""
 
+import runpy
 import shutil
 import subprocess
 import sys
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import pytest
+import yaml
 
 import skill_validate
 
@@ -26,21 +29,34 @@ def safe_loader(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
 
 def test_import_falls_back_without_libyaml() -> None:
     """An installation without the optional extension still imports and validates."""
-    program = (
-        "import sys, yaml\n"
-        "if hasattr(yaml, 'CSafeLoader'): del yaml.CSafeLoader\n"
-        "before = sys.path.copy()\n"
-        "import skill_validate\n"
-        "assert sys.path == before\n"
-        "assert skill_validate.frontmatter_yaml.SAFE_YAML_LOADER is skill_validate.frontmatter_yaml.PythonSkillLoader\n"
-        "assert issubclass(skill_validate.frontmatter_yaml.SAFE_YAML_LOADER, yaml.SafeLoader)\n"
-        "assert skill_validate.parse_frontmatter('name: example\\ndescription: Example.')[0] == {'name': 'example', 'description': 'Example.'}\n"
-        "assert 'research_repo_tools.selection' not in sys.modules\n"
-    )
     result = subprocess.run(  # noqa: S603 - isolated import probe, no source changes.
-        [sys.executable, "-c", program], cwd=skill_validate.Path(__file__).parent, capture_output=True, text=True, check=False, timeout=30
+        [sys.executable, str(skill_validate.Path(__file__).with_name("import_probe.py")), "yaml"],
+        cwd=skill_validate.Path(__file__).parent,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_import_probe_rejects_selection_loaded_during_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    probe = skill_validate.Path(__file__).with_name("import_probe.py")
+    selection = "research_repo_tools.selection"
+    parse = skill_validate.parse_frontmatter
+
+    def parse_with_import(text: str) -> tuple[dict[str, object] | None, str]:
+        monkeypatch.setitem(sys.modules, selection, ModuleType(selection))
+        return parse(text)
+
+    monkeypatch.setattr(sys, "argv", [str(probe), "yaml"])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    monkeypatch.setattr(skill_validate.frontmatter_yaml, "SAFE_YAML_LOADER", skill_validate.frontmatter_yaml.PythonSkillLoader)
+    monkeypatch.setattr(skill_validate, "parse_frontmatter", parse_with_import)
+    monkeypatch.delitem(sys.modules, selection, raising=False)
+    with pytest.raises(SystemExit, match=r"research_repo_tools\.selection"):
+        runpy.run_path(str(probe), run_name="__main__")
 
 
 @pytest.mark.parametrize("filename", ["SKILL.md", "agents/openai.yaml"])

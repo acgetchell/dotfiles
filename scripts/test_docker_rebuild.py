@@ -1,11 +1,14 @@
 """Keep untracked private files out of disposable build contexts."""
 
+import shutil
 import subprocess
+import venv
 from typing import TYPE_CHECKING
 
 import pytest
 
 import docker_rebuild
+import docker_rebuild_fixture as rebuild
 from test_support_git import commit_fixture
 
 if TYPE_CHECKING:
@@ -83,3 +86,21 @@ def test_snapshot_rejects_transient_content_copied_between_matching_source_check
         docker_rebuild.snapshot(context)
     assert selected.read_bytes() == original
     assert (context / selected.name).read_bytes() == edited
+
+
+def test_isolated_probe_reads_editable_source_and_installed_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the Docker probe locally with an editable path and no network."""
+    fixture = tmp_path / "editable fixture"
+    monkeypatch.setattr(rebuild, "FIXTURE", fixture)
+    rebuild.install_probe_source()
+    environment = fixture / ".venv"
+    venv.EnvBuilder(symlinks=True).create(environment)
+    (site,) = (environment / "lib").glob("python*/site-packages")
+    (site / "editable.pth").write_text(str(fixture / "src") + "\n", encoding="utf-8")
+    info = site / "cloud_editable_fixture-1.0.1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: cloud-editable-fixture\nVersion: 1.0.1\n")
+    # Without -I this module shadows the installed package with identical contents.
+    shutil.copyfile(rebuild.ROOT / "scripts/editable_fixture.py", tmp_path / "cloud_editable_fixture.py")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    assert rebuild.installed_version() == "1.0.1"

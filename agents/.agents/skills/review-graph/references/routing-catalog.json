@@ -41,7 +41,7 @@
       "default_priority": "correctness-invariants",
       "synthesis_dependency": null,
       "path_patterns": ["**/*.rs", "**/Cargo.toml", "**/Cargo.lock", ".cargo/**", "rust-toolchain*"],
-      "semantic_triggers": ["Rust behavior, API, tests, package metadata, examples, benchmarks, or validation coverage are in scope."]
+      "semantic_triggers": ["Rust behavior, API, tests, package metadata, examples, benchmarks, validation coverage or Rust generation in another language are in scope."]
     },
     {
       "catalog_id": "repo.python",
@@ -477,10 +477,11 @@
       "target_kind": "leaf",
       "default_priority": "optional-hygiene",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs", "tests/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"],
+      "path_patterns": ["**/*.rs"],
       "whole_repository_path_patterns": ["**/*.rs"],
       "requires_whole_repository_coverage": true,
-      "semantic_triggers": ["The repository specifies a per-file Rust convention, or naming, imports, path clarity, or redundant qualification are material."]
+      "required_static_references": ["$SKILLS_ROOT/rust-production-review/references/embedded-rust.md", "$SKILLS_ROOT/rust-production-review/scripts/embedded_rust.py"],
+      "semantic_triggers": ["All scoped Rust source, build scripts, examples and fixture-only changes, including non-Rust generators. Check embedded Rust, per-file conventions, naming, imports and paths."]
     },
     {
       "catalog_id": "rust.iter-control",
@@ -594,7 +595,8 @@
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
       "path_patterns": ["**/*.py", "**/*.pyi"],
-      "semantic_triggers": ["Python implementations or examples are in scope. Inspect function docstrings, naming, and import placement regardless of lint results."]
+      "required_static_references": ["$SKILLS_ROOT/python-production-review/references/embedded-python.md", "$SKILLS_ROOT/python-production-review/scripts/embedded_python.py"],
+      "semantic_triggers": ["Python code or examples, including fixture-only changes. Check embedded Python, docstrings, naming and imports regardless of lint results."]
     },
     {
       "catalog_id": "python.notebook",
@@ -693,7 +695,7 @@
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
       "path_patterns": ["tests/**/*.py", "test/**/*.py", "scripts/tests/**/*.py", "scripts/**/test_*.py", "scripts/**/*_test.py", "**/skills/*/scripts/**/test_*.py", "**/skills/*/scripts/**/*_test.py", "**/conftest.py", "pyproject.toml"],
-      "semantic_triggers": ["Tests, fixtures, pytest configuration, coverage, properties, async/subprocess evidence, or regression durability are material."]
+      "semantic_triggers": ["Tests, fixtures, pytest configuration, coverage, properties, async/subprocess evidence, unchanged argument selectors or regression durability are material."]
     },
     {
       "catalog_id": "python.simplification",

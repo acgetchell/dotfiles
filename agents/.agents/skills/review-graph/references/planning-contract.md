@@ -81,6 +81,12 @@ dependency, historical/archive, and user-excluded choices and receipt sidecar.
 Restricted captures retain their explicit scope; whole-repository accounting does
 not turn a branch review into a baseline audit.
 
+Include every captured Rust file in the style candidates, including build
+scripts and fixture-only changes. If a driver written in another language
+builds Rust, select the Rust router and `rust.style` for the driver explicitly.
+Require the [embedded Rust evidence](../../rust-production-review/references/embedded-rust.md)
+from the source reader before synthesis.
+
 Reconcile [per-specialist policy exclusions](partial-audits.md#classify-exclusions-before-dispatch)
 through `review_scope_exclusions` before dispatch. Preserve a reason and bound
 policy source for every excluded path. On unrestricted baseline and

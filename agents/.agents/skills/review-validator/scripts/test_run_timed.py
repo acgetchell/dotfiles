@@ -22,12 +22,7 @@ if TYPE_CHECKING:
     from typing import TextIO
 
 RUNNER = Path(run_timed.__file__).resolve()
-PROBE = """import json, os, sys, time
-time.sleep(0.1)
-print(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'env': os.environ.get('TIMING_TEST_VALUE')}))
-os.write(2, b'child stderr\\n')
-sys.exit(23)
-"""
+CHILD = str(RUNNER.with_name("timing_child.py"))
 
 
 class TimingRun:
@@ -43,9 +38,9 @@ class TimingRun:
     def digest(self) -> str:
         return "sha256:" + sha256(self.source.read_bytes()).hexdigest()
 
-    def launch(self, code: str = "pass", *arguments: str, executable: str = sys.executable) -> list[str]:
+    def launch(self, action: str = "noop", *arguments: str, executable: str = sys.executable) -> list[str]:
         """Write an exact native Python command and return the wrapper invocation."""
-        spec = {"schema_version": 1, "argv": [executable, "-c", code, *arguments], "working_directory": str(self.root)}
+        spec = {"schema_version": 1, "argv": [executable, CHILD, action, *arguments], "working_directory": str(self.root)}
         self.source.write_text(json.dumps(spec), encoding="utf-8")
         return [sys.executable, str(RUNNER), "--input", str(self.source), "--launch-digest", self.digest, "--receipt", str(self.receipt)]
 
@@ -89,7 +84,7 @@ def _shell_invocation(name: str, argv: list[str]) -> list[str] | str:
 @pytest.mark.parametrize("executor", ["direct", *(("cmd", "powershell", "pwsh") if os.name == "nt" else ("bash", "zsh"))])
 def test_native_executor_preserves_exit_arguments_environment_and_streams(timing: TimingRun, monkeypatch: pytest.MonkeyPatch, executor: str) -> None:
     arguments = ("", "two words", "quotes\"'", "$HOME; & | %PATH%", "café", "trailing\\") if executor == "direct" else ("", "literal $;&|%", "two words")
-    argv = timing.launch(PROBE, *arguments)
+    argv = timing.launch("probe", *arguments)
     monkeypatch.setenv("TIMING_TEST_VALUE", "inherited fixture value")
     outcome = _run_cli(argv if executor == "direct" else _shell_invocation(executor, argv))
     assert outcome.returncode == 23, outcome.stderr
@@ -108,7 +103,7 @@ def test_native_executor_preserves_exit_arguments_environment_and_streams(timing
     "failure", ["FileNotFoundError", pytest.param("UnicodeEncodeError", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX argv"))]
 )
 def test_launch_failure_is_not_an_executed_command_failure(timing: TimingRun, failure: str) -> None:
-    code = "from pathlib import Path; Path('child-started').touch()"
+    code = "touch"
     argv = timing.launch(code, executable=str(timing.root / "nonexistent-executable")) if failure == "FileNotFoundError" else timing.launch(code, "\ud800")
     outcome = _run_cli(argv)
     assert outcome.returncode == 2
@@ -125,7 +120,7 @@ def test_launch_failure_is_not_an_executed_command_failure(timing: TimingRun, fa
 
 
 def test_command_exit_two_is_still_an_executed_failure(timing: TimingRun) -> None:
-    outcome = _run_cli(timing.launch("raise SystemExit(2)"))
+    outcome = _run_cli(timing.launch("exit", "2"))
     assert outcome.returncode == 2
     finish = timing.events()[1]
     assert finish["status"] == "completed"
@@ -134,7 +129,7 @@ def test_command_exit_two_is_still_an_executed_failure(timing: TimingRun) -> Non
 
 
 def test_preflight_rejects_invalid_specs_before_launch(timing: TimingRun, subtests: pytest.Subtests, capsys: pytest.CaptureFixture[str]) -> None:
-    argv = timing.launch("from pathlib import Path; Path('child-started').touch()")[2:]
+    argv = timing.launch("touch")[2:]
     valid = json.loads(timing.source.read_bytes())
     invalid = {
         "wrapper": {"timing_wrapper": "time -p"},
@@ -165,7 +160,7 @@ def test_preflight_rejects_invalid_specs_before_launch(timing: TimingRun, subtes
 
 
 def test_stdout_redirect_is_not_a_launch_contract(timing: TimingRun) -> None:
-    argv = timing.launch("raise SystemExit(1)")
+    argv = timing.launch("exit", "1")
     output = timing.root / "data & notes.json"
     output.write_bytes(b"original")
     spec = json.loads(timing.source.read_bytes())
@@ -177,7 +172,7 @@ def test_stdout_redirect_is_not_a_launch_contract(timing: TimingRun) -> None:
 
 
 def test_receipt_failure_prevents_execution_and_preserves_old_evidence(timing: TimingRun) -> None:
-    argv = timing.launch("from pathlib import Path; Path('child-started').touch()")[2:]
+    argv = timing.launch("touch")[2:]
     timing.receipt.write_bytes(b"prior evidence\n")
     assert run_timed.main(argv) == 74
     assert timing.receipt.read_bytes() == b"prior evidence\n"
@@ -194,7 +189,7 @@ def test_monotonic_clock_supplies_duration(timing: TimingRun, monkeypatch: pytes
 
 
 def test_stdin_and_binary_output_are_not_reencoded(timing: TimingRun) -> None:
-    argv = timing.launch("import os; os.write(1, os.read(0, 4) + b'\\x00\\xff\\r\\n')")
+    argv = timing.launch("binary")
     outcome = subprocess.run(argv, input=b"data", capture_output=True, check=False, timeout=10)  # noqa: S603 -- fixture-owned arguments
     assert outcome.returncode == 0
     assert outcome.stdout == b"data\x00\xff\r\n"
@@ -204,7 +199,7 @@ def test_stdin_and_binary_output_are_not_reencoded(timing: TimingRun) -> None:
 def test_late_receipt_failure_does_not_reclassify_or_repeat_execution(
     timing: TimingRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    argv = timing.launch("with open('child-started', 'ab') as marker: marker.write(b'x')")[2:]
+    argv = timing.launch("append")[2:]
     record = run_timed._record
 
     def fail_final_record(stream: TextIO, event: dict[str, object]) -> None:
@@ -228,13 +223,7 @@ def _wait_for(path: Path) -> None:
 
 
 def test_polling_preserves_the_original_success_receipt(timing: TimingRun) -> None:
-    code = """from pathlib import Path
-import time
-Path('ready').touch()
-while not Path('release').exists():
-    time.sleep(0.01)
-"""
-    with subprocess.Popen(timing.launch(code), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:  # noqa: S603 -- fixture-owned arguments
+    with subprocess.Popen(timing.launch("wait"), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:  # noqa: S603 -- fixture-owned arguments
         try:
             _wait_for(timing.root / "ready")
             assert process.poll() is None
@@ -263,7 +252,7 @@ while not Path('release').exists():
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signal return codes")
 def test_signal_exit_retains_raw_code(timing: TimingRun) -> None:
-    outcome = _run_cli(timing.launch("import os, signal; os.kill(os.getpid(), signal.SIGTERM)"))
+    outcome = _run_cli(timing.launch("terminate"))
     assert outcome.returncode == 128 + signal.SIGTERM
     finish = timing.events()[1]
     assert finish["exit_code"] == -signal.SIGTERM
@@ -272,7 +261,7 @@ def test_signal_exit_retains_raw_code(timing: TimingRun) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX runner-only interrupt delivery")
 def test_interruption_is_not_success_or_not_run(timing: TimingRun) -> None:
-    argv = timing.launch("from pathlib import Path; import time; Path('ready').touch(); time.sleep(30)")
+    argv = timing.launch("ready")
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:  # noqa: S603 -- fixture-owned arguments
         try:
             _wait_for(timing.root / "ready")
@@ -290,7 +279,7 @@ def test_interruption_is_not_success_or_not_run(timing: TimingRun) -> None:
 
 
 def test_second_interrupt_reaps_child_and_records_completion(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
-    argv = timing.launch("import time; time.sleep(30)")
+    argv = timing.launch("sleep")
     launch = run_timed.read_launch(timing.source, expected_digest=timing.digest)
     assert isinstance(launch, run_timed.Launch)
     with subprocess.Popen(launch.argv, cwd=launch.working_directory) as process:  # noqa: S603 -- fixture-owned arguments
@@ -332,24 +321,8 @@ def test_confined_validator_cannot_change_retained_metadata(tmp_path: Path) -> N
     retained = tmp_path / "retained"
     retained.write_bytes(b"original")
     before = retained.stat()
-    program = """import os
-from pathlib import Path
-for update in (lambda: os.chmod('retained', 0o111), lambda: os.utime('retained', (1, 1))):
-    try:
-        update()
-    except PermissionError:
-        continue
-    raise AssertionError('metadata update allowed')
-Path('outputs/result').write_text('done')
-try:
-    Path('exact').mkdir()
-    Path('exact/child').write_text('unexpected')
-except (FileExistsError, PermissionError):
-    pass
-Path('exact').write_text('valid')
-"""
     grants = ((str(tmp_path / "outputs"), "directory"), (str(tmp_path / "exact"), "file"), (str(tmp_path / "unused"), "log"))
-    launch = run_timed.Launch((sys.executable, "-c", program), str(tmp_path), grants)
+    launch = run_timed.Launch((sys.executable, CHILD, "metadata"), str(tmp_path), grants)
     with (tmp_path / "receipt").open("x", encoding="utf-8") as stream:
         assert run_timed.execute(launch, stream) == 0
     assert (tmp_path / "exact").read_text() == "valid"
@@ -387,7 +360,7 @@ def test_failed_confinement_preserves_unstarted_workspace(tmp_path: Path, fault:
     grants = [(str(tmp_path / "new" / "report"), "file"), (str(tmp_path / "build"), "directory")]
     argv = (str(binary),)
     if fault != "exec":
-        argv = (sys.executable, "-c", "from pathlib import Path; Path('build/started').touch()")
+        argv = (sys.executable, CHILD, "build")
         # This child passes preflight, then its parent becomes the first file placeholder.
         conflict = retained if fault == "preflight" else tmp_path / "new/report/child"
         grants.append((str(conflict), "directory"))
@@ -425,7 +398,7 @@ def test_setup_failure_preserves_new_output_and_original_diagnostic(tmp_path: Pa
 
 @pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Graph write isolation runs on Linux and macOS")
 def test_interruption_during_handoff_reaps_the_confined_child(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
-    launch = run_timed.Launch((sys.executable, "-c", "import time; time.sleep(30)"), str(timing.root), ())
+    launch = run_timed.Launch((sys.executable, CHILD, "sleep"), str(timing.root), ())
     children: list[subprocess.Popen[bytes]] = []
     spawn = run_timed._spawn
 
@@ -458,7 +431,7 @@ def test_cleanup_failure_preserves_completed_status(timing: TimingRun, monkeypat
         return spawn(spec, resources)
 
     monkeypatch.setattr(run_timed, "_spawn", registered)
-    assert run_timed.main(timing.launch("raise SystemExit(23)")[2:]) == 23
+    assert run_timed.main(timing.launch("exit", "23")[2:]) == 23
     started, finished = timing.events()
     assert started["event"] == "attempt-started"
     assert finished["status"] == "completed"

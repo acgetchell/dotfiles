@@ -5,7 +5,7 @@ description: "Review Python development and release scripts for correct transfor
 
 # Python Support Scripts
 
-Review Python that supports development and releases. Treat these scripts as part of the release surface: broken transforms, flaky ordering, unsafe subprocesses, and partial artifact publication can invalidate CI or releases.
+Check automation for incorrect transforms, failed commands and partial publication.
 
 ## Scope And Boundaries
 
@@ -55,6 +55,10 @@ Sort filesystem, set, mapping, and external-command results before committed out
 Keep absolute paths, usernames, temporary roots, process IDs, nondeterministic hashes, and host metadata out of committed artifacts. Make reruns idempotent or document intentional replacement behavior.
 
 ## Subprocess Discipline
+
+Apply the [embedded Python check](../python-production-review/references/embedded-python.md)
+and check [Rust generators](../rust-production-review/references/embedded-rust.md) when present.
+Trace [changed arguments](../python-test-quality/references/runtime-and-selection.md#changed-subprocess-arguments) into unchanged doubles.
 
 Use argument arrays rather than interpolated shells. Check return status, preserve stderr/stdout context, set a timeout when a hang can block automation, and pass deterministic environment values when output is parsed.
 

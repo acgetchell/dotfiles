@@ -102,7 +102,7 @@ def test_bootstrap_freezes_resources_and_recovers_signed_dispatch_publication(tm
     # Simulate a concurrent update, including an incompatible schema/catalog.
     (live / "review-graph/scripts/review_graph_runtime.py").write_text("raise RuntimeError('changed live runtime')\n")
     environment = live / "review-graph/scripts/review_graph_environment.py"
-    environment.write_text(environment.read_text() + "\ndef check_helper_compatibility():\n    raise ValueError('updated live helper contract')\n")
+    environment.write_bytes(environment.read_bytes() + b"\n" + Path(__file__).with_name("incompatible_helper_fixture.py").read_bytes())
     (live / "review-graph/references/schemas/runtime-operation-inputs.schema.json").write_text("{}")
     (live / "review-graph/references/routing-catalog.json").write_text("{}")
     (live / "python-cli-review/SKILL.md").write_text("changed live skill")
@@ -270,7 +270,7 @@ def test_blocked_starter_resume_retains_original_runtime_and_plan(tmp_path: Path
     choices_path.write_text(json.dumps(choices))
     (live / "review-graph/scripts/review_graph_runtime.py").write_text("raise RuntimeError('live update')\n")
     environment = live / "review-graph/scripts/review_graph_environment.py"
-    environment.write_text(environment.read_text() + "\ndef check_helper_compatibility():\n    raise ValueError('updated live helper contract')\n")
+    environment.write_bytes(environment.read_bytes() + b"\n" + Path(__file__).with_name("incompatible_helper_fixture.py").read_bytes())
     (live / "review-graph/references/schemas/runtime-operation-inputs.schema.json").write_text("{}")
     resumed_path = tmp_path / "resumed.json"
     _cli(bootstrap, *arguments, "--resume-from", str(output), "--output", str(resumed_path))
@@ -431,7 +431,7 @@ def test_historical_renderer_excludes_launch_directory_imports(tmp_path: Path, m
     reference = freeze_runtime(SKILL_ROOT, tmp_path / "frozen", repository=SKILL_ROOT.parents[2])
     monkeypatch.setattr(runtime, "verify_current_snapshot", lambda: reference)
     marker = tmp_path / "imported-sentinel"
-    (tmp_path / "json.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_bytes(b'imported')\nraise RuntimeError('untrusted json')\n")
+    shutil.copyfile(Path(__file__).with_name("shadow_json_fixture.py"), tmp_path / "json.py")
     monkeypatch.chdir(tmp_path)
     lifecycle, entries = _worker_input_fixture(tmp_path)
     assert not marker.exists()

@@ -101,12 +101,8 @@ def capture_execution_context(raw: object, repository: Path) -> dict[str, Any]:
         msg = "environment-bearing Python runner requires an available env executable"
         raise ValueError(msg)
     identities = {str(path): file_digest(path) for path in [executable, *paths, *([Path(env_executable)] if env_executable is not None else [])]}
-    probe = (
-        "import hashlib,json,sys; from pathlib import Path; p=Path(sys.executable).resolve(); "
-        "print(json.dumps(dict(path=str(p),digest='sha256:'+hashlib.sha256(p.read_bytes()).hexdigest(),version=sys.version)))"
-    )
     result = subprocess.run(  # noqa: S603 - exact operator-approved runner, only an interpreter identity probe.
-        [*argv, "-c", probe], cwd=directory, env={**os.environ, **environment}, capture_output=True, text=True, check=True, timeout=60
+        [*argv, str(Path(__file__).resolve())], cwd=directory, env={**os.environ, **environment}, capture_output=True, text=True, check=True, timeout=60
     )
     if json.loads(result.stdout) != interpreter_identity():
         msg = "Python runner resolves to a different interpreter than the frozen runtime"
@@ -137,3 +133,7 @@ def command_prefix(context: dict[str, Any] | None) -> list[str]:
     verify_execution_context(context)
     prefix = [context["env_executable"], *(f"{key}={value}" for key, value in sorted(context["environment"].items()))] if context["environment"] else []
     return [*prefix, *context["argv"]]
+
+
+if __name__ == "__main__":
+    print(json.dumps(interpreter_identity()))

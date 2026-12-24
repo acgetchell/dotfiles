@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import platform
+import shlex
 import signal
 import subprocess
 import sys
@@ -41,10 +42,15 @@ def write_json(path: Path, value: object) -> None:
         stream.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+def child_command(action: str, *arguments: str) -> str:
+    """Replace the POSIX shell so the timing supervisor waits for the Python child itself."""
+    return shlex.join(["exec", sys.executable, "-I", str(Path(__file__).with_name("graph_child.py")), action, *arguments])
+
+
 def fixture_plan(repository: Path) -> GraphPlan:
     """Plan one scripted Rust audit, native validation, and required synthesis nodes."""
     identity = digest_bytes(CONTENT.encode())
-    command = f"from pathlib import Path; raise SystemExit(Path('state.rs').read_text() != {CONTENT!r})"
+    command = child_command("verify-source", identity)
     requirement = {
         "requirement_id": "smoke-validation",
         "source_state": [identity] * 3,
@@ -148,7 +154,7 @@ def run_validation(argv: list[str]) -> int:
 def validation_payload(entry: dict[str, Any], output: Path) -> dict[str, Any]:
     """Execute the planned command through the portable timing helper with a hard bound."""
     unit = entry["dispatch"]["validation_unit"]
-    writes, manifest = timing_documents(entry["dispatch"], {"shell_argv": [sys.executable, "-c"]})
+    writes, manifest = timing_documents(entry["dispatch"], {"shell_argv": ["/bin/sh", "-c"]})
     for path, data in writes.items():
         with path.open("xb") as stream:
             stream.write(data)

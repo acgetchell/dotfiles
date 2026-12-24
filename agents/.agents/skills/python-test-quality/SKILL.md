@@ -5,8 +5,6 @@ description: "Review Python tests and fixtures for meaningful assertions, isolat
 
 # Python Test Quality
 
-Evaluate whether tests prove behavior and address risks. Domain specialists define the expected behavior.
-
 ## Scope And Boundaries
 
 Review tests and fixtures in the supplied scope. When invoked directly without
@@ -24,13 +22,12 @@ When authorized, migrate to pytest assertions, `pytest.raises`, fixtures and `mo
 Recipes may launch pytest. Reject shell scripts and inline shell assertions
 even inside pytest wrappers. Preserve native platform coverage.
 
-Frame each test as a behavior scenario:
+Name the behavior. Make the starting state, action, expected effects and
+unchanged guarantees clear. Given/When/Then comments are optional.
 
-- **Given** a meaningful starting state and inputs
-- **When** one observable action occurs
-- **Then** outcomes, diagnostics, effects, and unchanged guarantees are explicit
-
-Use descriptive test names and clear arrange/act/assert structure. Given/When/Then comments are optional for complex cases. No BDD framework is required.
+Before adding a fixture file, check [pytest alternatives](references/runtime-and-selection.md#choose-a-pytest-fixture).
+Explain which behavior requires a separate program and which existing cases
+can share setup or an explicitly selected module.
 
 Prefer one behavioral reason to fail. Test public interfaces first. Exercise private helpers for otherwise unreachable parsing or transformation logic.
 
@@ -77,6 +74,9 @@ requires a revised diagnosis. Preserve integration coverage. Route pruning to
 [runtime and selection](references/runtime-and-selection.md).
 
 ## Async, Concurrency, And Subprocess Evidence
+
+Check fixtures for [embedded Python](../python-production-review/references/embedded-python.md).
+Trace [changed arguments](references/runtime-and-selection.md#changed-subprocess-arguments) into unchanged doubles.
 
 When relevant, test cancellation, timeout, shutdown, worker exceptions, backpressure, race-sensitive state, and cleanup. Avoid sleep-based synchronization when events, barriers, or deterministic fakes express the contract.
 

@@ -63,11 +63,7 @@ def test_validation_timeout_stops_the_child_and_retains_interruption(tmp_path: P
     scratch.mkdir()
     pid_file = scratch / "child.pid"
     marker = scratch / "child-completed.txt"
-    command = (
-        "import os, signal, time; from pathlib import Path; "
-        "signal.signal(signal.SIGINT, signal.SIG_IGN); "
-        f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(20); Path({str(marker)!r}).write_text('completed')"
-    )
+    command = review_graph_smoke.child_command("timeout", str(pid_file), str(marker))
     entry = {
         "node_id": "validator",
         "dispatch": {

@@ -21,6 +21,7 @@ from review_graph_session import freeze_runtime
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 SCRIPTS = Path(__file__).resolve().parent
+CHILD = str(SCRIPTS / "graph_child.py")
 VERSION = "0.2.3"
 DIST = f"research_repo_tools-{VERSION}.dist-info"
 SELECTORS = (
@@ -49,7 +50,7 @@ def _wheel(directory: Path) -> Path:
     """Write a minimal wheel whose import marker identifies the packaged distribution."""
     directory.mkdir()
     files = {
-        "research_repo_tools/__init__.py": b"ORIGIN = 'packaged distribution'\n",
+        "research_repo_tools/__init__.py": (SCRIPTS / "packaged_origin.py").read_bytes(),
         f"{DIST}/METADATA": f"Metadata-Version: 2.1\nName: research-repo-tools\nVersion: {VERSION}\n".encode(),
         f"{DIST}/WHEEL": b"Wheel-Version: 1.0\nGenerator: review-graph-fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
     }
@@ -70,12 +71,12 @@ def _editable(repository: Path, environment: dict[str, str]) -> Path:
     target = repository / ".venv"
     venv.EnvBuilder(with_pip=False, symlinks=True).create(target)
     python = target / "bin/python"
-    location = _run([str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], repository, environment)
+    location = _run([str(python), CHILD, "purelib"], repository, environment)
     assert location.returncode == 0, location.stderr
     site = Path(location.stdout.strip())
     source = repository / "src/research_repo_tools"
     source.mkdir(parents=True)
-    (source / "__init__.py").write_text("ORIGIN = 'unpublished editable consumer'\n")
+    shutil.copyfile(SCRIPTS / "editable_origin.py", source / "__init__.py")
     (site / "consumer.pth").write_text(str(source.parent) + "\n")
     metadata = site / DIST
     metadata.mkdir()
@@ -100,12 +101,7 @@ def _skills(directory: Path) -> Path:
         "review_graph_schema.py",
     ):
         shutil.copyfile(SCRIPTS / name, scripts / name)
-    (scripts / "capture_scope.py").write_text(
-        "import json\nfrom pathlib import Path\nimport research_repo_tools\n"
-        "from review_graph_session import runtime_command, verify_current_snapshot\n"
-        "verify_current_snapshot()\n"
-        "print(json.dumps({'marker': research_repo_tools.ORIGIN, 'command': runtime_command(Path(__file__))}))\n"
-    )
+    shutil.copyfile(SCRIPTS / "capture_fixture.py", scripts / "capture_scope.py")
     return directory
 
 
@@ -127,7 +123,6 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
         environment.update({name: str(python.parent.parent) for name in ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT_ENVIRONMENT")})
         environment.update(UV_PYTHON=str(python), UV_PROJECT=str(repository), UV_WORKING_DIR=str(repository))
         environment["PATH"] = str(python.parent) + os.pathsep + environment["PATH"]
-    query = "import json,sys,research_repo_tools; print(json.dumps([sys.executable,research_repo_tools.ORIGIN]))"
     # The old documented command really does satisfy ==0.2.3 from the editable checkout.
     old = _run(
         [
@@ -139,8 +134,8 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
             "--with",
             f"research-repo-tools=={VERSION}",
             "python",
-            "-c",
-            query,
+            CHILD,
+            "origin",
         ],
         repository,
         environment,
@@ -148,11 +143,6 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
     assert old.returncode == 0, old.stderr
     assert json.loads(old.stdout) == [str(python), "unpublished editable consumer"]
     protected = {path: path.read_bytes() for path in repository.rglob("*") if path.is_file() and "__pycache__" not in path.parts}
-    freeze = (
-        f"import sys,json; sys.path.insert(0,{str(SCRIPTS)!r}); "
-        "from pathlib import Path; from review_graph_session import freeze_runtime; "
-        f"print(json.dumps(freeze_runtime(Path({str(skills)!r}),Path({str(destination)!r}),repository=Path({str(repository)!r}),helper_version={VERSION!r})))"
-    )
     # Ambient selectors are explicit here, including values which would prevent Python startup.
     environment.update(PYTHONHOME=str(repository / "invalid-home"), UV_CONFIG_FILE=str(repository / "missing-uv.toml"), UV_NO_CACHE="1")
     env = shutil.which("env")
@@ -180,7 +170,7 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
         environment,
     )
     assert installed.returncode == 0, installed.stderr
-    result = _run([str(helper_python), "-E", "-s", "-c", freeze], repository, environment)
+    result = _run([str(helper_python), "-E", "-s", CHILD, "freeze", str(skills), str(destination), str(repository), VERSION], repository, environment)
     assert result.returncode == 0, result.stderr
     reference = json.loads(result.stdout)
     origin = json.loads((destination / ORIGIN_FILE).read_bytes())
@@ -205,7 +195,7 @@ def test_isolated_launch_selects_packaged_bytes_and_retains_environment(tmp_path
     assert switched.returncode != 0
     assert "original interpreter invocation and environment" in switched.stderr
     # Consumer validation still runs in the editable consumer environment.
-    consumer = _run([str(python), "-E", "-s", "-c", query], repository, environment)
+    consumer = _run([str(python), "-E", "-s", CHILD, "origin"], repository, environment)
     assert consumer.returncode == 0, consumer.stderr
     assert json.loads(consumer.stdout) == [str(python), "unpublished editable consumer"]
     assert {path: path.read_bytes() for path in repository.rglob("*") if path.is_file() and "__pycache__" not in path.parts} == protected
@@ -219,11 +209,7 @@ def test_editable_origin_fails_before_freezing(tmp_path: Path) -> None:
     environment = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
     python = _editable(repository, environment)
     destination = tmp_path / "runtime"
-    script = (
-        f"import sys; sys.path.insert(0,{str(SCRIPTS)!r}); from pathlib import Path; from review_graph_session import freeze_runtime; "
-        f"freeze_runtime(Path({str(SCRIPTS.parent.parent)!r}),Path({str(destination)!r}),repository=Path({str(repository)!r}))"
-    )
-    result = _run([str(python), "-E", "-s", "-c", script], repository, environment)
+    result = _run([str(python), "-E", "-s", CHILD, "freeze", str(SCRIPTS.parent.parent), str(destination), str(repository)], repository, environment)
     assert result.returncode != 0
     assert "editable research-repo-tools" in result.stderr
     assert not destination.exists()

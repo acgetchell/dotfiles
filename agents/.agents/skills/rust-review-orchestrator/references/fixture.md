@@ -27,8 +27,11 @@ documentation and justfile as part of the trial.
 
 ## What Is Measured
 
-`report.json` records the exact 14 selected skills from #84, seven explicit
-skips, each body/reference path, SHA-256, byte length, loaded/reused status,
+The harness adds Rust style review to the 14 skills selected in #84.
+It measures the embedded Rust guide and scanner as instruction inputs.
+Run the [scanner](../../rust-production-review/references/embedded-rust.md)
+separately for source evidence. `report.json` records the 15
+selected skills, six explicit skips, each path, SHA-256, byte length, reuse status,
 source fingerprint, compiler host/version, command, profile, feature set,
 validation result, and deterministic downstream probe output.
 `handoff.json` contains only source, selection, and initial validation evidence
@@ -49,8 +52,8 @@ progress at the interruption. First-load bytes count acknowledged instruction
 content once. The partial response size includes framing and is recorded
 separately.
 
-The fixture applies the source-only callback repair in a temporary copy under
-the same review scope. The delivery report checks whether evidence keyed to the
+The fixture copies [the corrected module](../scripts/fixtures/repaired/adaptive.rs)
+over `src/adaptive.rs` in a disposable copy under the same review scope. The delivery report checks whether evidence keyed to the
 original source fingerprint is still eligible. `source` and `repaired_source`
 record distinct Cargo test and callback probe results so delivery and behavioral
 verification can be checked independently.
@@ -59,17 +62,17 @@ verification can be checked independently.
 
 `scripts/fixtures/warmup/` is a reduced deterministic source fixture with four
 Rust source/test/example files, a manifest/lock, command recipe, and docs. It
-preserves the issue's specialist selection, not its original 15-file staged
-snapshot. It deliberately does not implement adaptation, RNG, target density,
-or Metropolis-Hastings; scientific review must respect that limited contract.
+models the original specialist review on a reduced input. It omits adaptation,
+RNG, target density and Metropolis-Hastings. Limit scientific claims accordingly.
 
 The source validation receipt establishes transition counts, state preservation,
 and parsed bounds. Reuse those tests for unchanged source. The separate
-`callback_probe.rs` uses a downstream proposal with a `Cell` counter: four
-warmup cases invoke 100 discarded metadata callbacks for 100 transitions,
-while the four ordinary bulk controls invoke zero. A regression test applies
-the narrow correction to a temporary copy and proves all eight counts become
-zero while the transition/boundary tests still pass. Do not "fix" the stored
+`callback_probe.rs` counts attempted transitions separately from metadata
+callbacks. All eight cases must attempt 100 transitions, even when every
+proposal is rejected. The four warmup cases invoke 100 discarded metadata
+callbacks each, while the four ordinary bulk controls invoke zero. A regression
+test applies the narrow correction to a temporary copy and verifies that all
+eight callback counts become zero with the same attempt counts. Do not "fix" the stored
 counterexample; it is deliberate review input.
 
 For a behavioral review, give independent reviewers the same source,

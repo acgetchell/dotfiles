@@ -5,8 +5,21 @@ from itertools import product
 from typing import TYPE_CHECKING
 
 import pytest
+import review_fixture
 from instruction_receipt import MAX_CHUNK_BYTES
-from review_fixture import OVERSIZED_VIEW, SCRIPT, SKILLS, library_artifact, measure_resumable_delivery, prepare_repaired_source, run, validate_source
+from review_fixture import (
+    OVERSIZED_VIEW,
+    SCRIPT,
+    SELECTED,
+    SKILLS,
+    SKIPPED,
+    instruction_paths,
+    library_artifact,
+    measure_resumable_delivery,
+    prepare_repaired_source,
+    run,
+    validate_source,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -15,9 +28,25 @@ if TYPE_CHECKING:
 def _expected_callbacks(warmup_calls: int) -> list[str]:
     """Expect each accepted/rejected, immediate/delayed, warmup/control case once."""
     return sorted(
-        f"accepted={accepted} delayed={delayed} warmup={warmup} callbacks={warmup_calls if warmup == 'true' else 0}"
+        f"accepted={accepted} delayed={delayed} warmup={warmup} attempts=100 callbacks={warmup_calls if warmup == 'true' else 0}"
         for accepted, delayed, warmup in product(("true", "false"), repeat=3)
     )
+
+
+def test_repair_copies_the_named_module_verbatim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(SCRIPT / "fixtures/warmup", fixtures / "warmup")
+    module = fixtures / "repaired/adaptive.rs"
+    module.parent.mkdir()
+    expected = (SCRIPT / "fixtures/repaired/adaptive.rs").read_bytes() + b"\r\n\n"
+    module.write_bytes(expected)
+    monkeypatch.setattr(review_fixture, "SCRIPT", tmp_path)
+
+    source = tmp_path / "source"
+    prepare_repaired_source(source)
+
+    assert (source / "src/adaptive.rs").read_bytes() == expected
+    assert (fixtures / "warmup/src/adaptive.rs").read_bytes() == (SCRIPT / "fixtures/warmup/src/adaptive.rs").read_bytes()
 
 
 def test_callback_probe_distinguishes_original_and_corrected_warmup(tmp_path: Path) -> None:
@@ -101,3 +130,11 @@ def test_callback_probe_with_explicit_cargo_target(tmp_path: Path, monkeypatch: 
 def test_library_artifact_rejects_missing_malformed_or_ambiguous_output(cargo_output: str, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         library_artifact(cargo_output)
+
+
+def test_instruction_delivery_includes_embedded_rust_check_before_synthesis() -> None:
+    assert "rust-style-hygiene" not in SKIPPED
+    assert SELECTED.index("rust-style-hygiene") < SELECTED.index("rust-production-review")
+    assert {"rust-production-review/references/embedded-rust.md", "rust-production-review/scripts/embedded_rust.py"} <= set(
+        instruction_paths("rust-style-hygiene")
+    )

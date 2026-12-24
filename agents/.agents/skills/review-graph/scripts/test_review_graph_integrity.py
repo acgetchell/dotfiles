@@ -15,6 +15,7 @@ import pytest
 import review_graph_bootstrap as bootstrap
 import review_graph_plan as plan
 import review_graph_runtime as runtime
+from graph_tool import install_tool
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from review_graph_bootstrap import _capture_command
@@ -79,13 +80,13 @@ def test_strict_accounting_parser_retains_malformed_input_rejection(content: str
 
 
 @pytest.mark.parametrize("output", [b"", b"first\r\nsecond\n\xff\x00last\r"])
-def test_shared_git_runner_preserves_child_bytes_and_literal_path_arguments(tmp_path: Path, output: bytes) -> None:
+def test_shared_git_runner_preserves_child_bytes_and_literal_path_arguments(tmp_path: Path, output: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    interpreter = tmp_path / "python ' with spaces"
+    interpreter.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(interpreter))
     git = tmp_path / "git fixture"
-    git.write_text(
-        f"#!{sys.executable}\nimport json, sys\nsys.stdout.buffer.write(json.dumps(sys.argv[1:]).encode() + b'\\n')\nsys.stdout.buffer.write({output!r})\n",
-        encoding="utf-8",
-    )
-    git.chmod(0o700)
+    git.with_suffix(".bin").write_bytes(output)
+    install_tool(git, isolated=False)
 
     result = capture_scope._run_git(str(git), tmp_path, ("probe", "--", "literal [*].py"))
 
@@ -96,8 +97,7 @@ def test_shared_git_runner_preserves_child_bytes_and_literal_path_arguments(tmp_
 
 def test_shared_git_runner_retains_nonzero_exit_and_binary_stderr_context(tmp_path: Path) -> None:
     git = tmp_path / "git fixture"
-    git.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.buffer.write(b'broken\\xff\\n')\nsys.exit(7)\n", encoding="utf-8")
-    git.chmod(0o700)
+    install_tool(git, isolated=False)
 
     with pytest.raises(RuntimeError, match=r"git probe failed \(7\): broken�"):
         capture_scope._run_git(str(git), tmp_path, ("probe",))
@@ -286,7 +286,7 @@ def test_generated_capture_and_publication_commands_keep_the_dependency_environm
     venv.EnvBuilder(with_pip=False, symlinks=True).create(environment)
     interpreter = environment / "bin" / "python"
     location = subprocess.run(  # noqa: S603 - isolated standard-library interpreter locates its own package directory.
-        [str(interpreter), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], capture_output=True, text=True, check=True, timeout=30
+        [str(interpreter), str(Path(__file__).with_name("graph_child.py")), "purelib"], capture_output=True, text=True, check=True, timeout=30
     )
     # This test owns generated interpreter commands, not uv provisioning. Copy
     # installed distribution bytes and active runtime dependencies without an
@@ -311,7 +311,7 @@ def test_generated_capture_and_publication_commands_keep_the_dependency_environm
             if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
                 pending.append(requirement.name)
     isolated = subprocess.run(  # noqa: S603 - temporary environment's Python, fixed read-only import inspection.
-        [str(interpreter), "-c", "import importlib.util; print(importlib.util.find_spec('pytest'))"], capture_output=True, check=True, timeout=30
+        [str(interpreter), str(Path(__file__).with_name("graph_child.py")), "pytest"], capture_output=True, check=True, timeout=30
     )
     assert isolated.stdout == b"None\n"
     monkeypatch.setattr(sys, "executable", str(interpreter))

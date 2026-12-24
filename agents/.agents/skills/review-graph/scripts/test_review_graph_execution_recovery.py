@@ -68,13 +68,8 @@ def _fixture(
     workspace.mkdir(exist_ok=True)
     script = workspace / "aggregate.py"
     message = PROBE_PYTEST_FAILURE if diagnostic == PROBE_TIMEOUT else diagnostic
-    fault = 'raise PermissionError(1, "Operation not permitted")' if diagnostic == DENIAL else f"print({message!r}, flush=True); raise SystemExit(101)"
-    script.write_text(
-        ('import sys\nsys.stdout.buffer.write(b"\\xff\\n")\n' if non_utf8_output else "")
-        + 'import os\nassert 1 + 1 == 2\nassert len([1, 2]) == 2\nprint("2 checks passed", flush=True)\n'
-        'if os.environ["FIXTURE_SOCKET_ACCESS"] != "permitted":\n'
-        f'    {fault}\nprint("build completed")\n'
-    )
+    script.write_bytes(Path(__file__).with_name("aggregate_fixture.py").read_bytes())
+    script.with_suffix(".json").write_text(json.dumps({"binary": non_utf8_output, "message": None if diagnostic == DENIAL else message}))
     _, repository, template, capture = _baseline_planning_inputs(tmp_path)
     planning = bootstrap_document(capture, template)
     original = planning["validation_requirements"][0]

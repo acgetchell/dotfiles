@@ -239,14 +239,8 @@ def scanner_inventory() -> ScannerIdentity:
     semgrep = binaries / ("semgrep.exe" if os.name == "nt" else "semgrep")
     selector = (project / ".python-version").read_text().strip()
     (expected,) = locked_versions(project, "semgrep")
-    probe = (
-        "import importlib.metadata as metadata, json, platform, sys\n"
-        "try: version = metadata.version('semgrep')\n"
-        "except metadata.PackageNotFoundError: version = None\n"
-        "print(json.dumps({'python_executable': sys.executable, 'python_version': platform.python_version(), 'semgrep_version': version}))\n"
-    )
     try:
-        observed = json.loads(command_output([str(python), "-I", "-c", probe]))
+        observed = json.loads(command_output([str(python), "-I", str(Path(__file__).with_name("import_probe.py")), "scanner"]))
     except ValueError:
         observed = {}
     if not isinstance(observed, dict):

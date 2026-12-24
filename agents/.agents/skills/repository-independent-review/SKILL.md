@@ -58,7 +58,23 @@ otherwise. The digest-bound `dispatch.payload_schema.completed_example` shows
 delegated validation and pending hosted checks in a schema-valid completed
 payload. Its observations are illustrative; replace them with actual evidence.
 
-Publish once through the dispatch's `publish_command` and return its receipt.
+Each finding needs severity, location, summary, evidence, impact, owner and
+remediation. Put the responsible reviewer or area in `owner` (for example
+`python.parse`) and the proposed fix in `remediation`.
+
+Before the first publication, consult the
+[typed recovery guide](../review-graph/references/typed-results.md) if needed.
+Record the dispatched copy in `nearby_contract_owners` and keep its exact read
+command in `commands_executed`. Use the read-only preflight in the execution
+instructions before publishing and before correcting. Send the proposed JSON
+on stdin. Preflight consumes no attempt.
+
+Publish through the dispatch's `publish_command` and return its receipt.
+If `retry_allowed` is true, one correction may supply missing fields from
+evidence. Preserve every valid value, including the original owner, and the
+entire command history. Record each direct-stdin preflight in order,
+including failed previews, before the one publication. Stop if more
+inspection or a changed judgment is needed.
 The compiler validates substantive evidence fields before publication, renders
 the native headings/labels, and retains the canonical payload and exact bytes.
 It cannot establish semantic correctness merely from nonblank evidence.
@@ -70,4 +86,4 @@ they are present.
 
 Do not include a finding merely to make the result non-empty.
 
-Review outcomes: [typed contract](../review-graph/references/typed-results.md); read on rejection. Missing evidence stays blocked.
+Missing evidence stays blocked.
