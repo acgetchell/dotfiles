@@ -729,8 +729,9 @@ def _consume_builder(command: Arguments, review: Review, line: int) -> bool:
     return stdin
 
 
-def _rust_command(tokens: list[str], paths: dict[str, str], review: Review, line: int) -> ProcessState | None:
+def _rust_command(tokens: list[str], state: _RustState, line: int) -> ProcessState | None:
     """Retain the builder until launch, then follow a spawned compiler reading stdin."""
+    paths, review = state.paths, state.review
     if "include" in tokens and "!" in tokens:
         review.consume(["include!", *(_value(item) for item in tokens if '"' in item)], line)
     streams = review.streams
@@ -746,7 +747,7 @@ def _rust_command(tokens: list[str], paths: dict[str, str], review: Review, line
         return _argument_array(tokens, paths, streams)
     args, launch = _command_launch(tokens, index, paths, args, streams)
     if isinstance(stream, Arguments) and stream.builder:
-        streams[tokens[0]] = args
+        state.update_builder(stream, args)
     if launch is None:
         return args
     return "child" if _consume_builder(args, review, line) and launch == "spawn" else None
@@ -815,6 +816,16 @@ class _RustState:
                 return False
         self.review.streams = merged
         return True
+
+    def update_builder(self, previous: Arguments, updated: Arguments) -> None:
+        """Rust builder methods mutate their receiver before returning a mutable reference."""
+        for name, stream in self.review.streams.items():
+            if stream is previous:
+                self.review.streams[name] = updated
+        for block in self.blocks:
+            for name, (path, source, stream) in block.items():
+                if stream is previous:
+                    block[name] = path, source, updated
 
     def declare(self, name: str, keyword: str) -> None:
         """Save an outer binding once, even when a block shadows the name twice."""
@@ -934,7 +945,7 @@ def _rust_statement(statement: list[str], path: Path, state: _RustState, line: i
     _update_array(statement, paths, streams)
     stream = streams.get(tokens[0])
     stdin = stream == "pipe" or (stream == "child" and tokens[1:3] == [".", "stdin"])
-    process = _rust_command(tokens, paths, review, line)
+    process = _rust_command(tokens, state, line)
     if name is not None:
         # Command builders have no source origin. Their alternatives live in streams.
         bindings[name] = None if isinstance(process, Arguments) and process.builder else _rust_source(line, tokens, bindings, paths, review.writes)

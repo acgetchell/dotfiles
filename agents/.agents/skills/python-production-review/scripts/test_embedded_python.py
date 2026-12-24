@@ -613,6 +613,97 @@ subprocess.run(argv)
     assert inspect_source(source.encode(), Path("driver.py")) == expected
 
 
+@pytest.mark.parametrize(("otherwise", "count"), [("print", 1), ("copy_module", 0)])
+def test_wrapper_copy_only_overwrites_the_selected_path(otherwise: str, count: int) -> None:
+    source = f"""\
+program = Path("tool.py")
+program.write_text("pass")
+def copy_module():
+    program.write_text(Path("module.py").read_text())
+    subprocess.run(["echo"])
+launch = copy_module if flag else {otherwise}
+launch()
+subprocess.run(["python", program])
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 8, "generated script", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(
+    ("content", "command", "expected"),
+    [
+        ('"pass"', '["python", target]', [Finding(2, 3, "generated script", dynamic=False)]),
+        ('"#!/usr/bin/env python3\\npass"', "[target]", [Finding(2, 3, "generated executable", dynamic=False)]),
+        ('Path("fixture.py").read_text()', '["python", target]', []),
+        ('"pass"', '["python", "other.py"]', []),
+    ],
+)
+def test_conditional_generated_target(content: str, command: str, expected: list[Finding]) -> None:
+    source = f'target = Path("a.py") if flag else Path("b.py")\ntarget.write_text({content})\nsubprocess.run({command})'
+    assert inspect_source(source.encode(), Path("driver.py")) == expected
+
+
+@pytest.mark.parametrize(("target", "count"), [("a.py", 1), ("b.py", 0)])
+def test_generated_write_selects_compatible_target_and_source(target: str, count: int) -> None:
+    source = f"""\
+if flag:
+    program = Path("a.py")
+    data = "pass"
+else:
+    program = Path("b.py")
+    data = Path("fixture.py").read_text()
+program.write_text(data)
+subprocess.run(["python", "{target}"])
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(3, 8, "generated script", dynamic=False)] * count
+
+
+def test_definition_cannot_freeze_later_global_condition() -> None:
+    source = b'enabled = False\ndef execute():\n    if enabled: exec("pass")\nenabled = True\nexecute()'
+    assert inspect_source(source, Path("driver.py")) == [Finding(3, 3, "exec", dynamic=False)]
+
+
+@pytest.mark.parametrize(("prefix", "indent"), [("enabled = False\nfor enabled in [True]:\n", "    "), ("enabled = str(0)\n", "")])
+@pytest.mark.parametrize("call", ['if enabled: subprocess.run(["python", "-c", "pass"])', 'subprocess.run(["python", "-c", "pass"] if enabled else ["echo"])'])
+def test_condition_ignores_stale_or_converted_command_values(prefix: str, indent: str, call: str) -> None:
+    source = prefix + indent + call
+    line = len(source.splitlines())
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(line, line, "python -c", dynamic=False)]
+
+
+@pytest.mark.parametrize(("first", "second", "count"), [("True", "False", 1), ("start", "finish", 1), ("False", "True", 0)])
+def test_repeated_wrapper_calls_make_independent_decisions(first: str, second: str, count: int) -> None:
+    source = f"""\
+program = Path("tool.py")
+def step(write):
+    if write:
+        program.write_text("pass")
+    else:
+        subprocess.run(["python", program])
+step({first})
+step({second})
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(4, 6, "generated script", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("second", "count"), [("False", 0), ("True", 1)])
+def test_wrapper_conditional_source_uses_current_argument(second: str, count: int) -> None:
+    source = f"""\
+def stage(inline):
+    program.write_text("pass" if inline else fixture.read_text())
+    subprocess.run(["echo"])
+stage(True)
+stage({second})
+subprocess.run(["python", program])
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 6, "generated script", dynamic=False)] * count
+
+
+def test_generated_source_budget_requires_manual_review() -> None:
+    writes = "".join(f'if flag{i}: program.write_text("value = {i}")\n' for i in range(65))
+    with pytest.raises(ValueError, match="conditional"):
+        inspect_source(f'{writes}subprocess.run(["python", program])'.encode(), Path("driver.py"))
+
+
 @pytest.mark.parametrize(("call", "expected"), [("prepare(path)", [Finding(3, 6, "generated script", dynamic=False)]), ("", [])])
 def test_only_called_wrapper_writes_reach_caller(call: str, expected: list[Finding]) -> None:
     source = f"""\

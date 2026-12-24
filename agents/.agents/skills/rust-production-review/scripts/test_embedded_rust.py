@@ -806,6 +806,26 @@ def test_branch_budget_cannot_discard_a_compiler_launch(*, compiler_first: bool)
         inspect_source(source.encode(), Path("driver.rs"))
 
 
+@pytest.mark.parametrize(
+    ("inner", "count"),
+    [
+        ('let cmd = cmd.arg("out.rs");', 1),
+        ('let cmd = cmd.arg("--verbose"); cmd.arg("out.rs");', 1),
+        ('let mut cmd = Command::new("rustc"); cmd.arg("out.rs");', 0),
+    ],
+)
+def test_shadowing_builder_only_updates_shared_command(inner: str, count: int) -> None:
+    source = f"""\
+fs::write("out.rs", "fn main() {{}}")?;
+let mut cmd = Command::new("rustc");
+{{
+    {inner}
+}}
+cmd.status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(1, 6, "rustc", dynamic=False)] * count
+
+
 def test_saved_builder_consumes_at_launch_and_keeps_its_arguments() -> None:
     source = b"""\
 let mut compiler = Command::new("rustc");
