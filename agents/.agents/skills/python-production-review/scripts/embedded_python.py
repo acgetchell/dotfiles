@@ -317,6 +317,44 @@ type Scope = tuple[dict[str, ast.expr], dict[str, Wrapper]]
 MAX_ALTERNATIVES = 64
 
 
+def _concatenate(raw: ast.BinOp, left: ast.expr, right: ast.expr, uncertain: set[ast.List]) -> ast.expr:
+    """Fold known strings and lists at assignment or after selecting a branch."""
+    if (prefix := _literal(left)) is not None and (suffix := _literal(right)) is not None:
+        return ast.copy_location(ast.Constant(prefix + suffix), raw)
+    if isinstance(left, ast.List) and isinstance(right, ast.List) and left not in uncertain and right not in uncertain:
+        return ast.copy_location(ast.List(elts=[*left.elts, *right.elts], ctx=ast.Load()), raw)
+    return ast.copy_location(ast.BinOp(left=left, op=raw.op, right=right), raw)
+
+
+@dataclass
+class _CallPath:
+    """Apply one set of branch choices to the callable and its captured arguments."""
+
+    decisions: dict[ast.expr, bool]
+    pending: list[dict[ast.expr, bool]]
+    uncertain: set[ast.List]
+
+    def select(self, value: ast.expr) -> ast.expr:
+        """Queue the other arm only when a new test is reachable on this path."""
+        while isinstance(value, ast.IfExp):
+            if value.test not in self.decisions:
+                self.pending.append(self.decisions | {value.test: False})
+                self.decisions[value.test] = True
+            value = value.body if self.decisions[value.test] else value.orelse
+        if isinstance(value, ast.List | ast.Tuple) and value not in self.uncertain:
+            return ast.copy_location(type(value)(elts=[self.select(item) for item in value.elts], ctx=value.ctx), value)
+        if isinstance(value, ast.Starred):
+            return ast.copy_location(ast.Starred(value=self.select(value.value), ctx=value.ctx), value)
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
+            return _concatenate(value, self.select(value.left), self.select(value.right), self.uncertain)
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Div):
+            return _path_join(self.select(value.left), self.select(value.right), value)
+        if isinstance(value, ast.Call) and _name(value.func) == "join" and value.args:
+            args = [self.select(value.args[0]), *value.args[1:]]
+            return ast.copy_location(ast.Call(func=value.func, args=args, keywords=value.keywords), value)
+        return value
+
+
 def _over_budget(*choices: ast.expr) -> bool:
     """Bound each set of alternatives before copying a list or joining branches."""
     remaining = MAX_ALTERNATIVES
@@ -332,14 +370,22 @@ def _over_budget(*choices: ast.expr) -> bool:
     return False
 
 
-def _replace_aliases(scope: Scope, original: ast.expr, updated: ast.expr) -> None:
+def _replace_aliases(scopes: list[Scope], original: ast.expr, updated: ast.expr) -> None:
     """Follow shared list identities through names and captured defaults in this scope."""
-    bindings, wrappers = scope
-    bindings.update({name: updated for name, bound in bindings.items() if bound is original})
-    for name, (function, owner, defaults) in wrappers.items():
-        changed = {param: updated for param, bound in defaults.items() if bound is original}
-        if changed:
-            wrappers[name] = (function, owner, defaults | changed)
+    replacements = {original: updated}
+
+    def replace(value: ast.expr) -> ast.expr:
+        if isinstance(value, ast.IfExp) and value not in replacements:
+            left, right = replace(value.body), replace(value.orelse)
+            replacements[value] = (
+                value if left is value.body and right is value.orelse else ast.copy_location(ast.IfExp(test=value.test, body=left, orelse=right), value)
+            )
+        return replacements.get(value, value)
+
+    for bindings, wrappers in scopes:
+        bindings.update({name: replace(bound) for name, bound in bindings.items()})
+        for name, (function, owner, defaults) in wrappers.items():
+            wrappers[name] = (function, owner, {param: replace(bound) for param, bound in defaults.items()})
 
 
 class Review(ast.NodeVisitor):
@@ -360,6 +406,7 @@ class Review(ast.NodeVisitor):
         self.class_parent: Scope | None = None
         self._declare_wrappers(tree.body)
         self.caller: Scope | None = None
+        self.decisions: dict[ast.expr, bool] = {}
 
     def _declare_wrappers(self, body: list[ast.stmt]) -> None:
         """Support forward calls without importing helpers from unrelated scopes."""
@@ -396,6 +443,10 @@ class Review(ast.NodeVisitor):
     def _assignment(self, raw: ast.expr) -> ast.expr:
         """Capture unpacking and concatenation before rebinding the old argv."""
         # Recurse only into the current expression. Bound sequences already captured their elements.
+        if isinstance(raw, ast.IfExp):
+            if isinstance(raw.test, ast.Constant):
+                return self._assignment(raw.body if bool(raw.test.value) else raw.orelse)
+            return ast.copy_location(ast.IfExp(test=raw.test, body=self._assignment(raw.body), orelse=self._assignment(raw.orelse)), raw)
         if isinstance(raw, ast.List | ast.Tuple):
             items: list[ast.expr] = []
             for item in raw.elts:
@@ -410,12 +461,7 @@ class Review(ast.NodeVisitor):
                     items.append(ast.copy_location(ast.Starred(value=sequence, ctx=item.ctx), item))
             return ast.copy_location(type(raw)(elts=items, ctx=raw.ctx), raw)
         if isinstance(raw, ast.BinOp) and isinstance(raw.op, ast.Add):
-            left, right = self._assignment(raw.left), self._assignment(raw.right)
-            if (prefix := _literal(left)) is not None and (suffix := _literal(right)) is not None:
-                return ast.copy_location(ast.Constant(prefix + suffix), raw)
-            if isinstance(left, ast.List) and isinstance(right, ast.List) and left not in self.uncertain and right not in self.uncertain:
-                return ast.copy_location(ast.List(elts=[*left.elts, *right.elts], ctx=ast.Load()), raw)
-            return ast.copy_location(ast.BinOp(left=left, op=raw.op, right=right), raw)
+            return _concatenate(raw, self._assignment(raw.left), self._assignment(raw.right), self.uncertain)
         if isinstance(raw, ast.Call) and _name(raw.func) == "join" and raw.args:
             args = [self._assignment(raw.args[0]), *raw.args[1:]]
             return ast.copy_location(ast.Call(func=raw.func, args=args, keywords=raw.keywords), raw)
@@ -430,9 +476,17 @@ class Review(ast.NodeVisitor):
         updated = self._changed_list(original, operation, value, index)
         if updated is original:
             return
-        _replace_aliases((self.bindings, self.wrappers), original, updated)
-        if self.caller is not None:
-            _replace_aliases(self.caller, original, updated)
+        local = self.bindings, self.wrappers
+        if self.caller is None or not self.decisions:
+            _replace_aliases([local] if self.caller is None else [local, self.caller], original, updated)
+            return
+        _replace_aliases([local], original, updated)
+        # A callable can be selected on just one path. Its caller keeps the
+        # original list on every other path, including through nested aliases.
+        for test, taken in reversed(self.decisions.items()):
+            left, right = (updated, original) if taken else (original, updated)
+            updated = ast.copy_location(ast.IfExp(test=test, body=left, orelse=right), test)
+        _replace_aliases([self.caller], original, updated)
 
     def _changed_list(self, original: ast.expr, operation: str, value: ast.expr, index: ast.expr | None) -> ast.expr:
         if isinstance(original, ast.IfExp):
@@ -595,10 +649,6 @@ class Review(ast.NodeVisitor):
         return [value]
 
     def _process(self, value: ast.expr, site: ast.Call, *, shell: bool) -> None:
-        if isinstance(value, ast.IfExp):
-            self._process(value.body, site, shell=shell)
-            self._process(value.orelse, site, shell=shell)
-            return
         argv: list[ast.expr] = self._argv(value)
         if shell and argv and _starts_with_sequence(value):
             # Windows serializes the entire sequence. POSIX passes the tail as shell parameters.
@@ -692,9 +742,21 @@ class Review(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         """Only report strings connected to execution, never parser inputs alone."""
         self.generic_visit(node)
-        name = _name(self.resolve(node.func)) if isinstance(node.func, ast.Name) else _name(node.func)
+        binding = self.resolve(node.func) if isinstance(node.func, ast.Name) else node.func
+        pending = [self.decisions.copy()]
+        for _ in range(MAX_ALTERNATIVES):
+            path = _CallPath(pending.pop(), pending, self.uncertain)
+            self._dispatch(node, _name(path.select(binding)), path)
+            if not pending:
+                return
+        msg = "Too many conditional argument alternatives"
+        raise ValueError(msg)
+
+    def _dispatch(self, node: ast.Call, name: str, path: _CallPath) -> None:
         if self.caller is None and isinstance(node.func, ast.Name) and name in self.wrappers:
+            parent, self.decisions = self.decisions, path.decisions
             self._wrapper(node, *self.wrappers[name])
+            self.decisions = parent
         if isinstance(node.func, ast.Attribute) and name in {"append", "extend", "insert", "pop", "remove", "reverse", "clear", "sort"}:
             self._list_call(node.func.value, name, node)
             return
@@ -708,10 +770,11 @@ class Review(ast.NodeVisitor):
             self.writes[ast.unparse(self.resolve(node.func.value))] = self.resolve(first)
         elif name in PROCESS:
             shell = name in {"system", "create_subprocess_shell"} or any(
-                kw.arg == "shell" and isinstance(option := self.resolve(kw.value), ast.Constant) and option.value is True for kw in node.keywords
+                kw.arg == "shell" and isinstance(option := path.select(self._assignment(kw.value)), ast.Constant) and option.value is True
+                for kw in node.keywords
             )
             command = ast.List(elts=node.args, ctx=ast.Load()) if name == "create_subprocess_exec" else first
-            self._process(self._assignment(command), node, shell=shell)
+            self._process(path.select(self._assignment(command)), node, shell=shell)
 
 
 def inspect_source(source: bytes, path: Path, *, shell_platform: ShellPlatform = "both") -> list[Finding]:

@@ -4,7 +4,7 @@ import argparse
 import ast
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, override
@@ -155,33 +155,23 @@ class Arguments:
 type ProcessState = Arguments | str
 
 
+@dataclass
 class Review:
     """Associate generated modules with subsequent compiler or workspace calls."""
 
-    def __init__(self) -> None:
-        """Start with a fresh file-local inventory."""
-        self.writes: dict[str, Source] = {}
-        self.pending_cargo: set[str] = set()
-        self.streams: dict[str, ProcessState] = {}
-        self.findings: set[Finding] = set()
+    writes: dict[str, Source] = field(default_factory=dict)
+    pending_cargo: set[str] = field(default_factory=set)
+    streams: dict[str, ProcessState] = field(default_factory=dict, compare=False)
+    findings: set[Finding] = field(default_factory=set, compare=False)
 
     def fork(self) -> Review:
         """Start another path with the file contents visible at the branch point."""
-        branch = Review()
-        branch.writes = self.writes.copy()
-        branch.pending_cargo = self.pending_cargo.copy()
-        branch.streams = self.streams.copy()
-        return branch
+        return Review(self.writes.copy(), self.pending_cargo.copy(), self.streams.copy())
 
     def merge(self, branch: Review) -> None:
         """Keep every origin that can still reach a compiler after either path."""
         self.findings.update(branch.findings)
         self.pending_cargo.update(branch.pending_cargo)
-        decision = object()
-        for name, other in branch.streams.items():
-            current = self.streams.setdefault(name, other)
-            if isinstance(current, Arguments) and isinstance(other, Arguments):
-                self.streams[name] = current.union(other, decision)
         for path, source in branch.writes.items():
             self.writes[path] = self.writes.get(path, source).with_alternative(source)
 
@@ -765,9 +755,99 @@ def _rust_command(tokens: list[str], paths: dict[str, str], review: Review, line
 type Statements = Iterator[tuple[int, list[str]]]
 
 
-def _local_statements(statements: Statements, path: Path, review: Review, paths: dict[str, str], bindings: dict[str, Source | None]) -> Statements:
+def _driver_statements(statements: Statements) -> Statements:
+    """Track only bindings that can feed a file, argument, or process operation."""
+    operations = {"write", "write_all", "include", "Command", "arg", "args", "status", "output", "spawn", "exec", "stdin"}
+    dependencies: dict[str, set[str]] = {}
+    needed: set[str] = set()
+    saved: list[tuple[int, list[str], str | None]] = []
+    for line, tokens in statements:
+        name, expression = _assignment(tokens)
+        inputs = {word for word in expression if word.isidentifier()}
+        if name is not None:
+            dependencies.setdefault(name, set()).update(inputs)
+        if tokens[1:2] == ["["] and "=" in tokens:
+            dependencies.setdefault(tokens[0], set()).update(inputs)
+        if operations & inputs:
+            needed.update(inputs)
+            name = None  # Keep the operation even if its return value is unused.
+        saved.append((line, tokens, name))
+    pending = list(needed)
+    while pending:
+        for dependency in dependencies.get(pending.pop(), ()):
+            if dependency not in needed:
+                needed.add(dependency)
+                pending.append(dependency)
+    for line, tokens, name in saved:
+        if name is None or name in needed:
+            yield line, tokens
+
+
+type Shadow = tuple[str | None, Source | None, ProcessState | None]
+
+
+@dataclass
+class _RustState:
+    """Keep paths, saved source and file contents together until they agree."""
+
+    review: Review
+    paths: dict[str, str]
+    bindings: dict[str, Source | None]
+    blocks: list[dict[str, Shadow]] = field(default_factory=list)
+
+    def fork(self) -> _RustState:
+        """Share diagnostics only. A write in one arm cannot change another."""
+        branch = self.review.fork()
+        branch.findings = self.review.findings
+        return _RustState(branch, self.paths.copy(), self.bindings.copy(), [block.copy() for block in self.blocks])
+
+    def join(self, other: _RustState) -> bool:
+        """Only argument variants carry their own branch decisions."""
+        if self != other or self.review.streams.keys() != other.review.streams.keys():
+            return False
+        decision = object()
+        merged = self.review.streams.copy()
+        for name, right in other.review.streams.items():
+            left = merged[name]
+            if isinstance(left, Arguments) and isinstance(right, Arguments) and left.builder == right.builder:
+                merged[name] = left.union(right, decision)
+            elif left != right:
+                return False
+        self.review.streams = merged
+        return True
+
+    def declare(self, name: str, keyword: str) -> None:
+        """Save an outer binding once, even when a block shadows the name twice."""
+        if self.blocks and keyword in {"let", "const", "static"}:
+            self.blocks[-1].setdefault(name, (self.paths.get(name), self.bindings.get(name), self.review.streams.get(name)))
+
+    def restore(self) -> None:
+        """Restore only declarations, leaving assignments to outer variables visible."""
+        for name, (path, source, stream) in self.blocks.pop().items():
+            if path is None:
+                self.paths.pop(name, None)
+                self.bindings.pop(name, None)
+            else:
+                self.paths[name] = path
+                self.bindings[name] = source
+            if stream is not None:
+                self.review.streams[name] = stream
+            else:
+                self.review.streams.pop(name, None)
+
+
+def _join_states(states: list[_RustState], others: list[_RustState]) -> None:
+    for branch in others:
+        if not any(state.join(branch) for state in states):
+            if len(states) >= MAX_ALTERNATIVES:
+                msg = "Unresolved compiler argument or source across too many Rust branches"
+                raise ValueError(msg)
+            states.append(branch)
+
+
+def _local_statements(statements: Statements, path: Path, states: list[_RustState]) -> Statements:
     """Analyze functions separately so arguments and writes cannot escape into a sibling."""
-    constants = [bindings.copy()]
+    constants = [states[0].bindings.copy()]
     for line, statement in statements:
         if statement == ["}"]:
             if len(constants) == 1:
@@ -778,74 +858,48 @@ def _local_statements(statements: Statements, path: Path, review: Review, paths:
         elif statement[-1] == "{":
             # A path parameter has a local identity distinct from a literal with the same spelling.
             parameters = {name: f"\0{name}" for name, separator in pairwise(statement) if separator == ":" and name.isidentifier()}
-            child = Review()
             inherited = {name: source for name, source in constants[-1].items() if name not in parameters}
-            _rust_scope(statements, path, child, paths | parameters, inherited)
-            review.findings.update(child.findings)
+            child = Review(findings=states[0].review.findings)
+            _rust_scope(statements, path, _RustState(child, states[0].paths | parameters, inherited))
             continue
         yield line, statement
-        # The caller has now bound the declaration. Nested functions can see items but cannot capture local variables.
         if statement[0] in {"const", "static"}:
             name, _ = _assignment(statement)
             if name is not None:
-                constants[-1][name] = bindings[name]
+                constants[-1][name] = states[0].bindings[name]
 
 
-def _block_statements(statements: Statements, paths: dict[str, str], bindings: dict[str, Source | None], streams: dict[str, ProcessState]) -> Statements:
-    """Restore only names declared in a block. Assignments to outer names and writes persist."""
-    blocks: list[dict[str, tuple[str | None, Source | None, ProcessState | None]]] = []
-    for line, statement in statements:
-        if statement == ["{"]:
-            blocks.append({})
-            continue
-        if statement == ["}"]:
-            for name, (path, source, stream) in blocks.pop().items():
-                if path is None:
-                    paths.pop(name, None)
-                    bindings.pop(name, None)
-                else:
-                    paths[name] = path
-                    bindings[name] = source
-                if stream is not None:
-                    streams[name] = stream
-                else:
-                    streams.pop(name, None)
-            continue
-        if blocks and statement[0] in {"let", "const", "static"}:
-            name, _ = _assignment(statement)
-            if name is not None:
-                blocks[-1].setdefault(name, (paths.get(name), bindings.get(name), streams.get(name)))
-        yield line, statement
+type Fork = tuple[list[_RustState], list[_RustState]]
 
 
-def _conditional_writes(statements: Statements, review: Review) -> Statements:
-    """Defer a Rust branch join until the following statement rules out an else arm."""
-    blocks: list[list[Review]] = []
-    pending: list[Review] = []
-    alternate: list[Review] = []
+def _conditional_writes(statements: Statements, states: list[_RustState]) -> Statements:
+    """Keep the fallthrough and completed arms separate until an else is ruled out."""
+    blocks: list[Fork | None] = []
+    pending: Fork | None = None
+    alternate: Fork | None = None
     for line, tokens in statements:
-        if pending and tokens[0] == "else":
-            # Every arm starts at the same fork. Only a final else excludes a fallthrough.
-            original = pending[0]
-            alternate = [*pending, review.fork()] if tokens[1:2] == ["if"] else [*pending[1:], review.fork()]
-            review.writes = original.writes.copy()
-            review.pending_cargo = original.pending_cargo.copy()
-            review.streams.clear()
-            review.streams.update(original.streams)
-        else:
-            for branch in pending:
-                review.merge(branch)
-        pending = []
+        if pending is not None:
+            original, finished = pending
+            if tokens[0] == "else":
+                _join_states(finished, states)
+                states[:] = original
+                alternate = ([state.fork() for state in states] if tokens[1:2] == ["if"] else [], finished)
+            else:
+                _join_states(states, original + finished)
+            pending = None
         if tokens[0] == "if":
-            alternate = [review.fork()]
+            alternate = ([state.fork() for state in states], [])
         elif tokens == ["{"]:
             blocks.append(alternate)
-            alternate = []
+            alternate = None
+            for state in states:
+                state.blocks.append({})
         elif tokens == ["}"]:
             pending = blocks.pop()
-        yield line, tokens
-    for branch in pending:
-        review.merge(branch)
+            for state in states:
+                state.restore()
+        else:
+            yield line, tokens
 
 
 def _update_array(tokens: list[str], paths: dict[str, str], streams: dict[str, ProcessState]) -> None:
@@ -862,36 +916,46 @@ def _update_array(tokens: list[str], paths: dict[str, str], streams: dict[str, P
     streams[tokens[0]] = Arguments(variants, incomplete=array.incomplete)
 
 
-def _rust_scope(statements: Statements, path: Path, review: Review, paths: dict[str, str], bindings: dict[str, Source | None]) -> None:
-    """Track writes and reads in one function, inheriting module paths and constant sources."""
+def _rust_scope(statements: Statements, path: Path, initial: _RustState) -> None:
+    """Keep branch outcomes separate when their sources or destinations differ."""
+    states = [initial]
+    local = _local_statements(statements, path, states)
+    for line, statement in _conditional_writes(local, states):
+        for state in states:
+            _rust_statement(statement, path, state, line)
+
+
+def _rust_statement(statement: list[str], path: Path, state: _RustState, line: int) -> None:
+    review, paths, bindings = state.review, state.paths, state.bindings
     streams = review.streams
-    local = _local_statements(statements, path, review, paths, bindings)
-    for line, statement in _block_statements(_conditional_writes(local, review), paths, bindings, streams):
-        _update_array(statement, paths, streams)
-        name, tokens = _assignment(statement)
-        stream = streams.get(tokens[0])
-        stdin = stream == "pipe" or (stream == "child" and tokens[1:3] == [".", "stdin"])
-        process = _rust_command(tokens, paths, review, line)
-        if name is not None:
-            bindings[name] = _rust_source(line, tokens, bindings, paths, review.writes)
-            _bind_path(name, tokens, paths)
-            streams.pop(name, None)
-            if process is not None:
-                streams[name] = process
-            elif stdin and "write_all" not in tokens:
-                streams[name] = "pipe"
-        if "write" in tokens and "," in tokens:
-            split = tokens.index(",")
-            target = _rust_path(tokens[tokens.index("write") + 2 : split], paths)
-            source = _rust_source(line, tokens[split + 1 :], bindings, paths, review.writes)
-            if target is not None:
-                review.write(target, source)
-                if source is not None and path.name == "build.rs" and _rust_module(target):
-                    review.report(source, line, "build.rs generation")
-        if stdin and "write_all" in tokens:
-            source = _rust_source(line, tokens[tokens.index("write_all") + 2 :], bindings, paths, review.writes)
-            if source:
-                review.report(source, line, "rustc stdin")
+    name, tokens = _assignment(statement)
+    if name is not None:
+        state.declare(name, statement[0])
+    _update_array(statement, paths, streams)
+    stream = streams.get(tokens[0])
+    stdin = stream == "pipe" or (stream == "child" and tokens[1:3] == [".", "stdin"])
+    process = _rust_command(tokens, paths, review, line)
+    if name is not None:
+        # Command builders have no source origin. Their alternatives live in streams.
+        bindings[name] = None if isinstance(process, Arguments) and process.builder else _rust_source(line, tokens, bindings, paths, review.writes)
+        _bind_path(name, tokens, paths)
+        streams.pop(name, None)
+        if process is not None:
+            streams[name] = process
+        elif stdin and "write_all" not in tokens:
+            streams[name] = "pipe"
+    if "write" in tokens and "," in tokens:
+        split = tokens.index(",")
+        target = _rust_path(tokens[tokens.index("write") + 2 : split], paths)
+        source = _rust_source(line, tokens[split + 1 :], bindings, paths, review.writes)
+        if target is not None:
+            review.write(target, source)
+            if source is not None and path.name == "build.rs" and _rust_module(target):
+                review.report(source, line, "build.rs generation")
+    if stdin and "write_all" in tokens:
+        source = _rust_source(line, tokens[tokens.index("write_all") + 2 :], bindings, paths, review.writes)
+        if source:
+            review.report(source, line, "rustc stdin")
 
 
 def _rust_path(tokens: list[str], paths: dict[str, str]) -> str | None:
@@ -911,7 +975,7 @@ def _unchanged_tail(tokens: list[str]) -> bool:
                 index += 1
             case [".", "expect", "(", _, ")"]:
                 index += 5
-            case [".", "as_bytes" | "into_bytes" | "as_ref" | "unwrap", "(", ")", *_]:
+            case [".", "as_bytes" | "into_bytes" | "as_ref" | "to_vec" | "unwrap", "(", ")", *_]:
                 index += 4
             case _:
                 return False
@@ -952,7 +1016,7 @@ def inspect_source(content: bytes, path: Path) -> list[Finding]:
     """Return ordered candidates without evaluating or compiling the input."""
     review = Review()
     if path.suffix == ".rs":
-        _rust_scope(_statements(content.decode("utf-8")), path, review, {}, {})
+        _rust_scope(_driver_statements(_statements(content.decode("utf-8"))), path, _RustState(review, {}, {}))
     elif path.suffix == ".py":
         tree = ast.parse(content, filename=str(path))
         PythonDriver(tree, review).visit(tree)

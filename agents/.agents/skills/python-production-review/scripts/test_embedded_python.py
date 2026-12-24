@@ -388,11 +388,78 @@ subprocess.run(argv)
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 6, "python -c", dynamic=False)] * count
 
 
+@pytest.mark.parametrize("command", ["shlex.join(argv), shell=True", 'argv + ["tail"]', '["env", *argv]', '["env"] + argv'])
+@pytest.mark.parametrize(("option", "count"), [("-c", 1), ("-m", 0)])
+def test_transformed_conditional_argv(command: str, option: str, count: int) -> None:
+    source = f'argv = ["python", "{option}", "pass"]\nif flag:\n    argv.append("extra")\nsubprocess.run({command})'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 4, "python -c", dynamic=False)] * count
+
+
 def test_conditional_argument_budget_reports_incomplete_scan() -> None:
     source = b'argv = ["python", "-m", "tool"]\n' + b"if flag: argv.append(value)\n" * 10
     with pytest.raises(ValueError, match="conditional"):
         inspect_source(source + b"subprocess.run(argv)", Path("driver.py"))
     assert inspect_source(source + b'exec("pass")', Path("driver.py")) == [Finding(12, 12, "exec", dynamic=False)]
+
+
+@pytest.mark.parametrize(("tool", "count"), [("python", 1), ("echo", 0)])
+def test_conditional_command_prefix(tool: str, count: int) -> None:
+    source = f'prefix = "{tool} " if flag else "echo "\nsubprocess.run(prefix + "-c pass", shell=True)'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 2, "python -c", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("condition", "count"), [("False", 0), ("flag", 1)])
+def test_shell_keeps_only_reachable_arms(condition: str, count: int) -> None:
+    source = f'subprocess.run(["python", "-m", "app"], input="pass", shell=True if {condition} else False)'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 1, "python stdin", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("option", "count"), [("-m", 0), ("-c", 1)])
+def test_wrapper_inherits_callable_branch(option: str, count: int) -> None:
+    source = f"""\
+def invoke(argv):
+    subprocess.run(argv)
+if flag:
+    launch = invoke
+    args = ["python", "{option}", "app"]
+else:
+    launch = print
+    args = ["python", "-c", "pass"]
+launch(args)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(5, 2, "python -c", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("alternative", "count"), [("print", 1), ("invoke", 0)])
+def test_conditional_wrapper_mutation_is_local_to_its_call(alternative: str, count: int) -> None:
+    source = f"""\
+def invoke(argv):
+    argv[1] = "-m"
+    subprocess.run(["echo"])
+
+args = ["python", "-c", "pass"]
+chosen = args if other else ["echo"]
+if flag:
+    launch = invoke
+else:
+    launch = {alternative}
+launch(args)
+subprocess.run(chosen)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(5, 12, "python -c", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("alias", "count"), [("args", 1), ("[*args]", 0)])
+def test_conditional_list_alias_sees_item_assignment(alias: str, count: int) -> None:
+    source = f'args = ["python", "-m", "app"]\nchosen = {alias} if flag else ["echo"]\nargs[1] = "-c"\nsubprocess.run(chosen)'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 4, "python -c", dynamic=False)] * count
+
+
+def test_independent_conditional_arguments_share_one_budget() -> None:
+    source = "".join(f'if enabled{i}: a{i} = ["x"]\nelse: a{i} = []\n' for i in range(7))
+    args = ", ".join(f"*a{i}" for i in range(7))
+    with pytest.raises(ValueError, match="conditional"):
+        inspect_source(f'{source}subprocess.run(["python", {args}])'.encode(), Path("driver.py"))
 
 
 def test_list_mutation_preserves_copied_arguments() -> None:
@@ -462,6 +529,11 @@ subprocess.run(unpacked)
     ("source", "expected"),
     [
         pytest.param(b"from app import main as run\nsubprocess.run", [Finding(2, 2, "python -c", dynamic=True)], id="qualified-run"),
+        pytest.param(
+            b"if flag:\n    from subprocess import run as launch\nelse:\n    from subprocess import check_call as launch\nlaunch",
+            [Finding(5, 5, "python -c", dynamic=True)],
+            id="conditional-import",
+        ),
         pytest.param(b"from subprocess import run as launch\nclient.launch", [], id="unrelated-method"),
         pytest.param(b"def local():\n    from subprocess import run as launch\nlaunch", [], id="local-import"),
         pytest.param(b"class Local:\n    from subprocess import run as launch\nlaunch", [], id="class-import"),
@@ -504,6 +576,20 @@ subprocess.run(unpacked)
 )
 def test_import_aliases_apply_only_to_visible_names(source: bytes, expected: list[Finding]) -> None:
     assert inspect_source(source + b'([sys.executable, "-c", code])', Path("driver.py")) == expected
+
+
+@pytest.mark.parametrize(("option", "count"), [("-c", 1), ("-m", 0)])
+def test_conditional_process_uses_its_own_arguments(option: str, count: int) -> None:
+    source = f"""\
+if flag:
+    from asyncio import create_subprocess_exec as launch
+    args = ["python", "{option}", "app"]
+else:
+    launch = print
+    args = ["python", "-c", "pass"]
+launch(*args)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(3, 7, "python -c", dynamic=False)] * count
 
 
 @pytest.mark.parametrize(

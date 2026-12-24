@@ -629,6 +629,51 @@ def test_compiler_sees_all_possible_file_origins(driver: str, overwrite: str) ->
 
 
 @pytest.mark.parametrize(
+    ("branch", "expected"),
+    [
+        ('fs::write("out.rs", b"fn main() {}")?;', [Finding(1, 9, "rustc", dynamic=False)]),
+        ('data = fs::read("out.rs")?;', []),
+        ('data = fs::read("out.rs")?; fs::write("out.rs", b"fn main() {}")?;', []),
+        ("data = build_program();", [Finding(4, 9, "rustc", dynamic=True)]),
+    ],
+)
+def test_saved_rust_source_keeps_origins_from_each_arm(branch: str, expected: list[Finding]) -> None:
+    source = f"""\
+let mut data = b"fn main() {{}}".to_vec();
+fs::write("out.rs", include_bytes!("fixture.rs"))?;
+if flag {{
+    {branch}
+}} else {{
+    data = fs::read("out.rs")?;
+}}
+fs::write("copy.rs", data)?;
+Command::new("rustc").arg("copy.rs").status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == expected
+
+
+@pytest.mark.parametrize(("destination", "count"), [("unused.rs", 0), ("copy.rs", 1), ("independent", 1)])
+def test_saved_rust_source_uses_reachable_destination(destination: str, count: int) -> None:
+    separate = 'if other { output = "copy.rs"; }' if destination == "independent" else ""
+    source = f"""\
+let mut data = include_str!("fixture.rs");
+let mut output = "unused.rs";
+fs::write("copy.rs", include_str!("fixture.rs"))?;
+if flag {{
+    data = "fn main() {{}}";
+    output = "{destination}";
+}} else {{
+    data = include_str!("fixture.rs");
+    output = "copy.rs";
+}}
+{separate}
+fs::write(output, data)?;
+Command::new("rustc").arg("copy.rs").status()?;
+"""
+    assert inspect_source(source.encode(), Path("driver.rs")) == [Finding(5, 13, "rustc", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(
     ("initial", "updated", "use", "compiled"),
     [("demo.rs", "other.rs", "args", False), ("demo.rs", "other.rs", "copy", True), ("other.rs", "demo.rs", "args", True)],
 )
@@ -738,6 +783,16 @@ if flag {{
 cmd.args(args).status()?;
 """
     assert inspect_source(source.encode(), Path("driver.rs")) == ([Finding(1, 8, "cargo check", dynamic=True)] if independent else [])
+
+
+@pytest.mark.parametrize("compile_source", [False, True])
+def test_irrelevant_assignments_leave_branch_budget_for_compiler(*, compile_source: bool) -> None:
+    initial = "".join(f"let mut value{i} = 0;\n" for i in range(7))
+    updates = "".join(f"if flag{i} {{ value{i} = 1; }}\n" for i in range(7))
+    source = initial + updates + 'println!("{value0}");\n'
+    if compile_source:
+        source += 'fs::write("main.rs", source)?;\nCommand::new("rustc").arg("main.rs").status()?;'
+    assert inspect_source(source.encode(), Path("driver.rs")) == ([Finding(16, 17, "rustc", dynamic=True)] if compile_source else [])
 
 
 @pytest.mark.parametrize("compiler_first", [False, True])
