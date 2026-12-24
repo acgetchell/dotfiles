@@ -10,6 +10,34 @@ from embedded_rust import Finding, inspect_source
 CHECK = Path(__file__).with_name("embedded_rust.py")
 
 
+@pytest.mark.parametrize("driver", ["driver.py", "driver.rs"])
+@pytest.mark.parametrize(("target", "count"), [("generated.rs", 1), ("./generated.rs", 1), ("sub/../generated.rs", 0), ("other.rs", 0)])
+def test_compiler_matches_equivalent_literal_paths(driver: str, target: str, count: int) -> None:
+    if driver.endswith(".py"):
+        source = f'Path("./generated.rs").write_text(code)\nsubprocess.run(["rustc", "{target}"])'
+    else:
+        source = f'fs::write("./generated.rs", code)?;\nCommand::new("rustc").arg("{target}").status()?;'
+    assert inspect_source(source.encode(), Path(driver)) == [Finding(1, 2, "rustc", dynamic=True)] * count
+
+
+def test_equivalent_include_and_read_paths_keep_the_source_origin() -> None:
+    source = b"""\
+fs::write("./src/./generated.rs", code)?;
+fs::write("copy.rs", fs::read("src/generated.rs")?)?;
+include!("src/generated.rs");
+Command::new("rustc").arg("./copy.rs").status()?;
+"""
+    assert inspect_source(source, Path("driver.rs")) == [Finding(1, 3, "include!", dynamic=True), Finding(1, 4, "rustc", dynamic=True)]
+
+
+@pytest.mark.parametrize(
+    ("command", "count"), [('["rustc", path]', 1), ('["rustc"] + ["generated.rs"]', 1), ('("rustc",) + (path,)', 1), ('["echo"] + [path]', 0)]
+)
+def test_concatenated_compiler_arguments(command: str, count: int) -> None:
+    source = f'path = Path("generated.rs")\npath.write_text(code)\nsubprocess.run({command})'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 3, "rustc", dynamic=True)] * count
+
+
 @pytest.mark.parametrize("assignment", ['argv = ["rustc", path]', 'argv: tuple = ("rustc", str(path))'])
 def test_saved_argv_keeps_generated_input_after_path_rebinding(assignment: str) -> None:
     source = f"""\

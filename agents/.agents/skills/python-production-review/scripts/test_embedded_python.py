@@ -271,6 +271,79 @@ launch(argv=[sys.executable, "-c", source])
     assert inspect_source(data, Path("driver.py")) == [Finding(7, 4, "python -c", dynamic=True)]
 
 
+@pytest.mark.parametrize(("option", "count"), [("-c", 1), ("-m", 0)])
+@pytest.mark.parametrize("other", ['subprocess.run(["echo"])', "pass"])
+def test_nested_wrappers_forward_arguments(option: str, count: int, other: str) -> None:
+    source = f"""\
+import subprocess
+
+def inner(argv):
+    subprocess.run(argv)
+
+def outer(argv):
+    inner(argv)
+    {other}
+
+outer(["python", "{option}", "pass"])
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(10, 4, "python -c", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("argument", "count"), [("argv", 1), ("[*argv]", 0)])
+def test_nested_wrapper_returns_mutations_to_caller(argument: str, count: int) -> None:
+    source = f"""\
+def inner(command):
+    command.append("-c")
+    subprocess.run(["echo"])
+def outer(argv):
+    argv.append("python")
+    inner({argument})
+    argv.append("pass")
+    subprocess.run(["echo"])
+args = []
+outer(args)
+subprocess.run(args)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(7, 11, "python -c", dynamic=False)] * count
+
+
+def test_wrapper_cycle_preserves_reachable_sink() -> None:
+    source = b"""\
+def inner(argv):
+    if retry: outer(argv)
+    subprocess.run(argv)
+def outer(argv):
+    inner(argv)
+    subprocess.run(["echo"])
+outer(["python", "-c", "pass"])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(7, 3, "python -c", dynamic=False)]
+
+
+@pytest.mark.parametrize(("global_call", "local_call", "count"), [("subprocess.run", "print", 1), ("print", "subprocess.run", 0)])
+def test_forwarder_resolves_wrappers_where_defined(global_call: str, local_call: str, count: int) -> None:
+    source = f"""\
+def invoke(argv):
+    {global_call}(argv)
+def launch(argv):
+    invoke(argv)
+def caller():
+    def invoke(argv):
+        {local_call}(argv)
+    launch(["python", "-c", "pass"])
+caller()
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(8, 2, "python -c", dynamic=False)] * count
+
+
+def test_nested_wrapper_budget_is_per_top_level_call() -> None:
+    inner = b"def inner(args): subprocess.run(args)\n"
+    call = b'inner(["echo"])\n'
+    assert inspect_source(inner + call * 65, Path("driver.py")) == []
+    with pytest.raises(ValueError, match="nested process wrapper"):
+        inspect_source(inner + b"def outer():\n" + (b"    " + call) * 65 + b"outer()", Path("driver.py"))
+
+
 def test_async_wrapper_receives_awaited_calls() -> None:
     source = b"""\
 async def launch(argv):
@@ -447,6 +520,12 @@ launch(args)
 subprocess.run(chosen)
 """
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(5, 12, "python -c", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(("binding", "initial", "replacement", "expected"), [("argv", "-m", "-c", 1), ("[*argv]", "-m", "-c", 0), ("argv", "-c", "-m", 1)])
+def test_mutating_conditional_alias_updates_only_selected_list(binding: str, initial: str, replacement: str, expected: int) -> None:
+    source = f'argv = ["python", "{initial}", "pass"]\nselected = {binding} if flag else ["echo", "ready"]\nselected[1] = "{replacement}"\nsubprocess.run(argv)'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 4, "python -c", dynamic=False)] * expected
 
 
 @pytest.mark.parametrize(("alias", "count"), [("args", 1), ("[*args]", 0)])

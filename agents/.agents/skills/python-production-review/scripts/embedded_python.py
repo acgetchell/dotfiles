@@ -313,7 +313,7 @@ def _command_words(line: str) -> list[str]:
 
 type ShellPlatform = Literal["posix", "windows", "both"]
 type Function = ast.FunctionDef | ast.AsyncFunctionDef
-type Wrapper = tuple[Function, dict[str, ast.expr], dict[str, ast.expr]]
+type Wrapper = tuple[Function, Scope, dict[str, ast.expr]]
 type Scope = tuple[dict[str, ast.expr], dict[str, Wrapper]]
 MAX_ALTERNATIVES = 64
 
@@ -362,6 +362,23 @@ def _guarded(decisions: dict[ast.expr, bool], updated: ast.expr, original: ast.e
         left, right = (updated, original) if taken else (original, updated)
         updated = ast.copy_location(ast.IfExp(test=test, body=left, orelse=right), test)
     return updated
+
+
+def _list_changes(original: ast.expr, updated: ast.expr) -> dict[ast.expr, ast.expr]:
+    """Update each aliased list only on the paths that selected that object."""
+    changes = {original: updated}
+    pending: list[tuple[ast.expr, ast.expr, dict[ast.expr, bool]]] = [(original, updated, {})]
+    while pending:
+        before, after, decisions = pending.pop()
+        if not isinstance(before, ast.IfExp) or not isinstance(after, ast.IfExp):
+            continue
+        for taken, old, new in ((True, before.body, after.body), (False, before.orelse, after.orelse)):
+            if old is new or decisions.get(before.test, taken) != taken:
+                continue
+            branch = decisions | {before.test: taken}
+            changes[old] = _guarded(branch, new, changes.get(old, old))
+            pending.append((old, new, branch))
+    return changes
 
 
 def _over_budget(*choices: ast.expr) -> bool:
@@ -416,22 +433,30 @@ class Review(ast.NodeVisitor):
         }
         self.wrappers: dict[str, Wrapper] = {}
         self.class_parent: Scope | None = None
-        self._declare_wrappers(tree.body)
+        self.declare_wrappers(tree.body)
         self.shared: dict[str, ast.expr] | None = None
         self.mutated: set[str] = set()
         self.decisions: dict[ast.expr, bool] = {}
         self.literal_arguments: dict[str, ast.Constant] = {}
+        self.active: frozenset[int] = frozenset()
+        self.remaining_calls = MAX_ALTERNATIVES
 
-    def _declare_wrappers(self, body: list[ast.stmt]) -> None:
+    def declare_wrappers(self, body: list[ast.stmt]) -> None:
         """Support forward calls without importing helpers from unrelated scopes."""
-        for node in body:
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                self.wrappers.pop(node.name, None)
-                defaults = [*node.args.defaults, *node.args.kw_defaults]
-                if any(value is not None and _name(value) in self.candidates for value in defaults) or any(
-                    isinstance(call, ast.Call) and _name(call.func) in self.candidates for call in ast.walk(node)
-                ):
-                    self.wrappers[node.name] = (node, self.bindings, {})
+        functions = {node.name: node for node in body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)}
+        callers: dict[str, set[str]] = {}
+        for name, node in functions.items():
+            self.wrappers.pop(name, None)
+            defaults = [*node.args.defaults, *node.args.kw_defaults]
+            calls = [call.func for call in ast.walk(node) if isinstance(call, ast.Call)]
+            for target in [*defaults, *calls]:
+                if target is not None and (isinstance(target, ast.Name) or _name(target) in self.candidates):
+                    callers.setdefault(_name(target), set()).add(name)
+        pending = list(self.candidates | self.wrappers.keys())
+        while pending:
+            for name in callers.pop(pending.pop(), ()):
+                self.wrappers[name] = (functions[name], (self.bindings, self.wrappers), {})
+                pending.append(name)
 
     def resolve(self, node: ast.expr) -> ast.expr:
         """Unwrap conversions and retrieve the value captured at assignment."""
@@ -499,11 +524,14 @@ class Review(ast.NodeVisitor):
         updated = self._changed_list(original, operation, value, index)
         if updated is original:
             return
+        self._publish(_list_changes(original, updated))
+
+    def _publish(self, changes: dict[ast.expr, ast.expr]) -> None:
         # Keep nested aliases synchronized but guard only directly mutated
         # objects at return. Guarding every alias would split their identities.
         if self.shared is not None:
-            self.mutated.update(name for name, bound in self.shared.items() if bound is original)
-        _replace_aliases((self.bindings, self.wrappers), {original: updated}, self.shared)
+            self.mutated.update(name for name, bound in self.shared.items() if bound in changes)
+        _replace_aliases((self.bindings, self.wrappers), changes, self.shared)
 
     def _changed_list(self, original: ast.expr, operation: str, value: ast.expr, index: ast.expr | None) -> ast.expr:
         if isinstance(original, ast.IfExp):
@@ -610,7 +638,7 @@ class Review(ast.NodeVisitor):
         self.class_parent = parent or (outer, wrappers)
         bindings, inherited = self.class_parent
         self.bindings, self.wrappers = bindings.copy(), inherited.copy()
-        self._declare_wrappers(node.body)
+        self.declare_wrappers(node.body)
         self.generic_visit(node)
         self.bindings, self.wrappers, self.class_parent = outer, wrappers, parent
         self.bindings.pop(node.name, None)
@@ -631,7 +659,7 @@ class Review(ast.NodeVisitor):
             pairs = zip(reversed(positional), reversed(args.defaults), strict=False)
             defaults = {param.arg: self._assignment(value) for param, value in pairs}
             defaults.update({param.arg: self._assignment(value) for param, value in zip(args.kwonlyargs, args.kw_defaults, strict=True) if value is not None})
-            self.wrappers[node.name] = (wrapper[0], bindings, defaults)
+            self.wrappers[node.name] = (wrapper[0], (bindings, inherited), defaults)
         self.bindings.pop(node.name, None)
         writes, shared = self.writes, self.shared
         self.bindings, self.wrappers, self.class_parent = bindings.copy(), inherited.copy(), None
@@ -640,7 +668,7 @@ class Review(ast.NodeVisitor):
         for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
             self.bindings.pop(arg.arg, None)
             self.wrappers.pop(arg.arg, None)
-        self._declare_wrappers(node.body)
+        self.declare_wrappers(node.body)
         for statement in node.body:
             self.visit(statement)
         self.writes, self.shared = writes, shared
@@ -736,8 +764,12 @@ class Review(ast.NodeVisitor):
         elif source := self.writes.get(ast.unparse(script)):
             self._record(path.select(source), site, "generated script")
 
-    def _wrapper(self, call: ast.Call, function: Function, scope: dict[str, ast.expr], defaults: dict[str, ast.expr]) -> None:
-        outer = self.bindings, self.wrappers
+    def _wrapper(self, call: ast.Call, path: _CallPath, function: Function, scope: Scope, defaults: dict[str, ast.expr]) -> None:
+        if function.lineno in self.active:
+            return
+        if not self.remaining_calls:
+            msg = "Too many nested process wrapper calls"
+            raise ValueError(msg)
         params = [*function.args.posonlyargs, *function.args.args]
         arguments = {param.arg: arg for param, arg in zip(params, call.args, strict=False)}
         if function.args.vararg:
@@ -746,24 +778,30 @@ class Review(ast.NodeVisitor):
         arguments.update({kw.arg: kw.value for kw in call.keywords if kw.arg is not None})
         values = {name: self._assignment(arg) for name, arg in arguments.items()}
         rebound = {node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del)}
-        self.literal_arguments = {name: arg for name, arg in arguments.items() if isinstance(arg, ast.Constant) and name not in rebound}
-        # Unlike the speculative definition walk, a call shares file writes and list objects.
-        self.bindings, self.wrappers = scope | defaults | values, self.wrappers.copy()
+        # Share writes, findings and uncertain lists. Each call owns its lexical
+        # bindings, branch decisions and list mutations until it returns.
+        child = copy.copy(self)
+        child.active = self.active | {function.lineno}
+        child.remaining_calls = self.remaining_calls - 1
+        child.decisions = path.decisions
+        child.literal_arguments = {name: arg for name, arg in arguments.items() if isinstance(arg, ast.Constant) and name not in rebound}
+        bindings, wrappers = scope
+        child.bindings = bindings | defaults | values
+        child.wrappers = {name: wrapper for name, wrapper in wrappers.items() if name not in defaults and name not in values}
+        child.mutated = set()
         # Track entry objects independently of local rebinding. Publish mutations
         # once after all branches, restricted to paths that called this wrapper.
-        entry: dict[str, ast.expr] = {name: bound for name, bound in self.bindings.items() if isinstance(bound, ast.List | ast.IfExp)}
-        shared = entry.copy()
-        self.shared = shared
+        entry: dict[str, ast.expr] = {name: bound for name, bound in child.bindings.items() if isinstance(bound, ast.List | ast.IfExp)}
+        child.shared = entry.copy()
         # Decisions use AST identity. Each invocation has fresh tests while
         # captured arguments and writes retain their original choices.
-        for statement in copy.deepcopy(function.body):
-            self.visit(statement)
-        self.literal_arguments.clear()
-        changes = {old: _guarded(self.decisions, shared[name], old) for name, old in entry.items() if name in self.mutated}
-        self.mutated.clear()
-        _replace_aliases(outer, changes)
-        self.shared = None
-        self.bindings, self.wrappers = outer
+        body = copy.deepcopy(function.body)
+        child.declare_wrappers(body)
+        for statement in body:
+            child.visit(statement)
+        if self.active:
+            self.remaining_calls = child.remaining_calls
+        self._publish({old: _guarded(path.decisions, child.shared[name], old) for name, old in entry.items() if name in child.mutated})
 
     def _list_call(self, target: ast.expr, operation: str, node: ast.Call) -> None:
         """Capture method arguments before editing the shared list."""
@@ -790,10 +828,9 @@ class Review(ast.NodeVisitor):
         raise ValueError(msg)
 
     def _dispatch(self, node: ast.Call, name: str, path: _CallPath) -> None:
-        if self.shared is None and isinstance(node.func, ast.Name) and name in self.wrappers:
-            parent, self.decisions = self.decisions, path.decisions
-            self._wrapper(node, *self.wrappers[name])
-            self.decisions = parent
+        if isinstance(node.func, ast.Name) and name in self.wrappers:
+            self._wrapper(node, path, *self.wrappers[name])
+            return
         if isinstance(node.func, ast.Attribute) and name in {"append", "extend", "insert", "pop", "remove", "reverse", "clear", "sort"}:
             self._list_call(node.func.value, name, node)
             return

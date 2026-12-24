@@ -155,6 +155,11 @@ class Arguments:
 type ProcessState = Arguments | str
 
 
+def _file_key(path: str) -> str:
+    """Normalize redundant separators and dot components only after option parsing."""
+    return str(PurePosixPath(path)) if "/" in path else path
+
+
 @dataclass
 class Review:
     """Associate generated modules with subsequent compiler or workspace calls."""
@@ -182,6 +187,7 @@ class Review:
 
     def write(self, path: str, source: Source | None) -> None:
         """A named fixture copy supersedes any earlier generated content at the same path."""
+        path = _file_key(path)
         if source is None:
             self.writes.pop(path, None)
             self.pending_cargo.discard(path)
@@ -200,12 +206,12 @@ class Review:
                 if stdin:
                     self.report(stdin, line, "rustc stdin")
                 return True
-            if source is not None and source in self.writes:
-                self.report(self.writes[source], line, executable)
+            if source is not None and (written := self.writes.get(_file_key(source))) is not None:
+                self.report(written, line, executable)
         if executable == "include!":
             for name in args[1:]:
-                if name in self.writes:
-                    self.report(self.writes[name], line, executable)
+                if (written := self.writes.get(_file_key(name))) is not None:
+                    self.report(written, line, executable)
         if executable == "cargo" and (action := next((item for item in args[1:] if item in CARGO_ACTIONS), None)) is not None:
             for path in self.pending_cargo:
                 self.report(self.writes[path], line, f"cargo {action}")
@@ -279,7 +285,10 @@ def _selected(node: ast.expr, decisions: dict[ast.expr, bool]) -> ast.expr:
     if isinstance(node, ast.IfExp):
         return _selected(node.body if decisions[node.test] else node.orelse, decisions)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div | ast.Add):
-        return ast.copy_location(ast.BinOp(left=_selected(node.left, decisions), op=node.op, right=_selected(node.right, decisions)), node)
+        left, right = _selected(node.left, decisions), _selected(node.right, decisions)
+        if isinstance(node.op, ast.Add) and isinstance(left, ast.List | ast.Tuple) and isinstance(right, type(left)):
+            return ast.copy_location(type(left)(elts=left.elts + right.elts, ctx=ast.Load()), node)
+        return ast.copy_location(ast.BinOp(left=left, op=node.op, right=right), node)
     if isinstance(node, ast.List | ast.Tuple):
         return ast.copy_location(type(node)(elts=[_selected(item, decisions) for item in node.elts], ctx=node.ctx), node)
     return node
@@ -345,6 +354,8 @@ class PythonDriver(ast.NodeVisitor):
 
     def _binding(self, node: ast.expr) -> ast.expr:
         """Capture elements when a sequence is built. An alias already has its original elements."""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return ast.copy_location(ast.BinOp(left=self._binding(node.left), op=node.op, right=self._binding(node.right)), node)
         if isinstance(node, ast.List | ast.Tuple):
             items = [self.resolve(item) for item in node.elts]
             return ast.copy_location(type(node)(elts=items, ctx=node.ctx), node)
@@ -469,7 +480,7 @@ class PythonDriver(ast.NodeVisitor):
         """A saved read observes only writes that can precede this call."""
         origin = None
         for path in _choices(self.resolve(value)):
-            if (written := self.review.writes.get(_argument_text(path))) is not None:
+            if (written := self.review.writes.get(_file_key(_argument_text(path)))) is not None:
                 origin = written if origin is None else origin.with_alternative(written)
         return origin
 
@@ -477,7 +488,7 @@ class PythonDriver(ast.NodeVisitor):
         """A write to one of several destinations cannot replace all of them."""
         if data is None:
             return
-        paths = {_argument_text(path) for path in _choices(self.resolve(value))}
+        paths = {_file_key(_argument_text(path)) for path in _choices(self.resolve(value))}
         prior = self.review.fork() if len(paths) > 1 else None
         source = self.source(data)
         for target in paths:
@@ -1019,7 +1030,7 @@ def _rust_source(line: int, tokens: list[str], bindings: dict[str, Source | None
         if operation in {"include_str!", "include_bytes!"}:
             return None
         path = _rust_path(argument, paths)
-        return writes.get(path) if path is not None else None
+        return writes.get(_file_key(path)) if path is not None else None
     return Source(line, '"' not in expr[0] or not _unchanged_tail(expr[1:]))
 
 

@@ -33,18 +33,62 @@ def _matches(comparison: ast.Compare, names: set[str], removed: list[str]) -> bo
     return False
 
 
-def _local_nodes(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
-    """Attribute nested doubles to their own definitions."""
-    result: list[ast.AST] = []
-    pending: list[ast.AST] = list(reversed(function.body))
-    while pending:
-        part = pending.pop()
+def _targets(target: ast.expr) -> set[str]:
+    return {part.id for part in ast.walk(target) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)}
+
+
+def _bind(bound: set[str], iterable: ast.expr, names: set[str]) -> set[str]:
+    """The iterator is evaluated before its target shadows any outer names."""
+    return names | bound if _argument(iterable, names) else names - bound
+
+
+class _Selectors:
+    """Visit statements in order. Only regular loops bind their targets in the enclosing scope."""
+
+    def __init__(self, removed: list[str]) -> None:
+        self.removed = removed
+        self.hits: set[ast.Compare] = set()
+
+    def comprehension(self, part: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp, names: set[str]) -> None:
+        for generator in part.generators:
+            self.visit(generator.iter, names)
+            names = _bind(_targets(generator.target), generator.iter, names)
+            for condition in generator.ifs:
+                self.visit(condition, names)
+        results = [part.key, part.value] if isinstance(part, ast.DictComp) else [part.elt]
+        for result in results:
+            if result is not None:
+                self.visit(result, names)
+
+    def loop(self, part: ast.For | ast.AsyncFor, names: set[str]) -> None:
+        """Carry new names between iterations, rebinding the loop target on entry."""
+        self.visit(part.iter, names)
+        targets = _targets(part.target)
+        initial = _bind(targets, part.iter, names)
+        while True:
+            body = initial | (names - targets)
+            for statement in part.body:
+                self.visit(statement, body)
+            gained = body - names
+            # A zero-iteration loop preserves the incoming bindings, including in else.
+            names.update(gained)
+            if not gained - targets:
+                break
+        for statement in part.orelse:
+            self.visit(statement, names)
+
+    def visit(self, part: ast.AST, names: set[str]) -> None:
         if isinstance(part, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            continue
-        result.append(part)
-        # The first generator can supply names to each following iterator.
-        pending.extend(reversed(list(ast.iter_child_nodes(part))))
-    return result
+            return
+        if isinstance(part, ast.Compare) and _matches(part, names, self.removed):
+            self.hits.add(part)
+        if isinstance(part, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
+            self.comprehension(part, names)
+        elif isinstance(part, ast.For | ast.AsyncFor):
+            self.loop(part, names)
+        else:
+            for child in ast.iter_child_nodes(part):
+                self.visit(child, names)
 
 
 def selectors(path: Path, removed: list[str]) -> list[tuple[str, int]]:
@@ -52,14 +96,12 @@ def selectors(path: Path, removed: list[str]) -> list[tuple[str, int]]:
     tree = ast.parse(path.read_bytes(), filename=str(path))
     hits = []
     for function in ast.walk(tree):
-        if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        names = ARGUMENT_NAMES.copy()
-        nodes = _local_nodes(function)
-        for part in nodes:
-            if isinstance(part, ast.comprehension | ast.For | ast.AsyncFor) and _argument(part.iter, names):
-                names.update(target.id for target in ast.walk(part.target) if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store))
-        hits.extend((function.name, part.lineno) for part in nodes if isinstance(part, ast.Compare) and _matches(part, names, removed))
+        if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+            visitor = _Selectors(removed)
+            names = ARGUMENT_NAMES.copy()
+            for statement in function.body:
+                visitor.visit(statement, names)
+            hits.extend((function.name, comparison.lineno) for comparison in visitor.hits)
     return sorted(hits, key=lambda hit: hit[1])
 
 
