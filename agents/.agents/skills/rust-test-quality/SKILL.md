@@ -14,8 +14,8 @@ Strengthen tests that miss behavior, invariant, compatibility or safety failures
 - Follow repository-local frameworks, fixture placement, feature policy, commands, and diagnostic tooling.
 - Default to changed tests plus the production risk they claim to cover.
 - Keep public documentation completeness under `rust-api-docs`, source build-matrix correctness under `rust-build-portability`, and test/CI wiring under `project-tooling-review`.
-- Do not require one doctest per public function. Require runnable examples for non-trivial public workflows and semver-relevant contracts where copied usage provides real evidence.
-- Do not add a property, fuzz, compile-fail, Miri, Loom, or sanitizer framework merely for ceremony; use established tooling or add it only when the uncovered risk justifies the maintenance cost.
+- Require runnable examples for nontrivial workflows and semver-sensitive usage. Avoid per-function doctest quotas.
+- Use established tooling. Add frameworks only when uncovered risks justify maintenance.
 - Do not mutate git state without explicit authorization.
 
 For direct invocation without a parent receipt, read
@@ -64,8 +64,8 @@ Prefer:
 
 - direct equality or structured field assertions
 - exact error variants plus relevant context
-- `std::assert_matches!` for patterns with meaningful fields or guards when the
-  actual `Debug` value helps diagnose failure
+- `std::assert_matches!` when the MSRV is 1.96+ and `Debug` output helps diagnose
+  a failed pattern or guard. For older compilers, compare fields or variants.
 - analytical values, exact arithmetic, trusted independent implementations, or metamorphic properties
 - canonical snapshots only when representation stability is part of the contract
 - multiple nonfatal assertions when independent postconditions should all be reported
@@ -91,9 +91,10 @@ For scientific or numerical behavior, cover supported dimensions/features and ad
 Apply the [embedded Rust check](../rust-production-review/references/embedded-rust.md)
 to fixtures and their drivers. Preserve real compiler outcomes and diagnostics.
 
-When the project requires Cargo 1.101+, set `trim-paths = "all"` in
-`[profile.test]`. Run path-sensitive tests. Locate fixtures independently
-of `file!()` and diagnostics. Verify failures and source locations.
+If tests require path sanitization and the minimum Cargo version is 1.101+,
+exercise `trim-paths = "all"` in the active profile (`test` by default).
+Check `--profile` and `--release`. Verify remapped failure locations and keep
+local editor paths usable. Locate fixtures independently of `file!()` and diagnostics.
 
 When public generics, macros, features, cfg-selected APIs, targets, MSRV, or downstream usage changes, check:
 
