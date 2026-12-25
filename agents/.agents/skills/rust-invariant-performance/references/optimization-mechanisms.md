@@ -32,6 +32,17 @@ Flag:
 
 Look for heap traffic and copies that matter at scale.
 
+When a completed buffer becomes a fixed-length result, check
+`Vec::into_boxed_slice()`. Rust 1.101 guarantees an in-place conversion when
+`len() == capacity()`. Check the actual capacity at conversion. A reservation
+can leave spare capacity, and shrinking first can move the allocation. Preserve
+reusable scratch buffers when later iterations benefit from their capacity.
+
+For repeated collection construction, compare `clear()` and refill against
+replacement. Measure peak retained capacity after an unusually large input
+as well as steady-state allocations. Clippy's `new_instead_of_clear` can
+identify candidates. Preserve deliberate memory release.
+
 Check:
 
 - repeated `Vec`, `HashMap`, `BTreeMap`, `String`, `Box`, or `collect`
@@ -51,6 +62,33 @@ Flag:
 - repeated construction of identical lookup tables, masks, neighborhoods,
   proposal distributions, sorted keys, or validation workspaces
 - data layout that fights the dominant traversal order
+
+## Code generation
+
+For a hot `async fn`, `#[inline]` also applies to the generated `poll`.
+Inspect the polling caller and measure repeated polling and code size.
+Timing future construction alone misses that work.
+
+For a small SIMD helper with measured call overhead, assess combining
+`#[inline(always)]` with `#[target_feature]`. Check the generated code in a
+caller with compatible target features. Preserve runtime feature detection,
+the portable fallback and numerical results. Compare throughput and code
+size with ordinary inlining.
+
+For large, infrequent helpers competing with hot code for instruction cache,
+assess `#[optimize(size)]` separately from `#[cold]`. The first expresses a
+size preference. The second describes call frequency. Measure fallback latency
+as well as the hot caller before combining hints.
+
+For frequent, hard-to-predict branches selecting between cheap values, assess
+`core::hint::select_unpredictable` against an ordinary branch. Both arguments
+are evaluated. Keep expensive, fallible or effectful work conditional. Measure
+representative input distributions and inspect the generated instructions.
+
+For shifts across adjacent unsigned words, assess `funnel_shl` and
+`funnel_shr` before combining shifts manually. Check operand order and
+test counts of zero, width minus one, width and width plus one. Handle
+whole-word shifts separately to avoid dependence on overflow checks.
 
 ## Complexity and Algorithmic Shape
 

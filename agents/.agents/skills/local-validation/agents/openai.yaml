@@ -1,0 +1,4 @@
+interface:
+  display_name: "Local Validation"
+  short_description: "Fix issues and repeat local review, security and full CI"
+  default_prompt: "Use $local-validation to fix and validate my changes without staging or pushing."

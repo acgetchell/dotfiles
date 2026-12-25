@@ -56,8 +56,12 @@ For every stable Rust boundary:
 1. Read the final Rust, Cargo, Clippy, rustfmt, and rustdoc notes.
 2. Align `Cargo.toml` `rust-version`, `rust-toolchain.toml`, `clippy.toml`, CI,
    contributor docs, and release docs.
-3. Audit applicable language/library/tooling changes per repository rather than
-   adopting new APIs speculatively.
+3. Compare actual call sites, helpers, dependencies and lint exceptions with
+   the full stable toolchain, including capabilities missed in prior releases.
+   Check new default diagnostics and opt-in Clippy lints separately. Identify
+   obsolete workarounds and gaps in shared review guidance. For each proposed
+   adoption, name the concrete benefit and the evidence needed to preserve
+   behavior, including numerical and performance contracts.
 4. Update direct and transitive dependencies intentionally; inspect feature and
    MSRV changes and regenerate locks through normal Cargo commands.
 5. Publish in dependency order and update downstream manifests only after the

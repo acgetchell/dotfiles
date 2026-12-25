@@ -16,24 +16,34 @@ If the review artifact cannot be saved, its reference is null and publication
 is blocked. The read-only review command still returns full details without
 writing, and Python publication receipts include full details plus the reference.
 
-Pass the submitted bytes directly to the generated publication operation.
+Use noninteractive stdin. An interactive terminal can truncate long JSON lines,
+losing findings or command history. Run the execution view's read-only
+`review_command` first. Send the same complete bytes to `publish_command`
+only after preflight succeeds. Audit and independent reviewers may instead
+use a registered external file for both commands.
+If `retry_allowed` is false, stop and report the rejection with its receipt.
+Resending a complete document cannot restore missing evidence.
+
 For file-backed submissions, record each file in `publication_inputs` in
 operation order. Use an absolute external path. Leave this array empty or
 omit it for direct stdin. When invoking a dispatched command with direct stdin,
 record exactly `shlex.join(argv)` in `commands_executed`. Keep all inspection commands there too.
-For file-backed publish, append the exact dispatched argument vector joined
+For each file-backed operation, record the exact dispatched argument vector joined
 with `shlex.join(argv)`, then ` < ` and `shlex.quote(path)`. A single literal
 pathname in ordinary quotes also works. Expansions and additional shell operations
-remain ineligible. For example, if the
-worker view gives `["/env/bin/python", "/graph/review_graph_runtime.py", "publish-worker-payload", "--input", "/proof/a.worker-payload-contract.json"]`,
-include these fields in the completed payload saved as `/proof/submission.json`
-and run the final entry verbatim.
+remain ineligible. For example, a submission saved as `/proof/submission.json`
+could include the following fields. Use your own dispatched commands and run
+the last two entries in order.
 
 ```json
 {
-  "publication_inputs": [{"operation": "publish", "path": "/proof/submission.json"}],
+  "publication_inputs": [
+    {"operation": "review", "path": "/proof/submission.json"},
+    {"operation": "publish", "path": "/proof/submission.json"}
+  ],
   "commands_executed": [
     "cat src/example.rs",
+    "/env/bin/python /graph/review_graph_runtime.py review-worker-payload-write --input /proof/a.worker-payload-contract.json < /proof/submission.json",
     "/env/bin/python /graph/review_graph_runtime.py publish-worker-payload --input /proof/a.worker-payload-contract.json < /proof/submission.json"
   ]
 }

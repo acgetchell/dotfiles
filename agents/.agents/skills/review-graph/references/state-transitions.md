@@ -140,7 +140,11 @@ For an executor permission denial or the bound macOS Taplo sandbox panic
 Its [input example](runtime-operation-examples-v1.json#/recover-validation-execution)
 requires `checks_started: true`, `failure_kind: executor-permission`, a concrete
 causal `reason`, `remedy`, replacement `environment`, non-`none` `permission_change`,
-and `executor_permissions` (`use_default` or `require_escalated`). Explain why
+and `executor_permissions` (`use_default` or `require_escalated`) different from
+the failed executor's mode. The replacement unit must retain that mode change
+when the plan is restored. Changing the environment description alone cannot
+qualify. Plan the [private caches and bound log](validation-preflight.md#general-planning-example)
+before launching an ordinary validator. Explain why
 the failure comes from the execution environment; an ordinary assertion failure,
 short run, or desire to rerun is insufficient. Permission text never grants
 approval; use the actual execution tool's permission mechanism.

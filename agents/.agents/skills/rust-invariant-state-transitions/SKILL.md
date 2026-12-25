@@ -57,11 +57,27 @@ Prefer the smallest correct shape:
 - mutate through one owner method that updates every coupled field
 - use a scoped guard when rollback or deferred commit is genuinely required
 
+For a fallible ordered removal, assess `Vec::try_remove`. It returns `None`
+for an out-of-bounds index. On success, later elements shift left. Validate
+owner and generation first and update affected handles and reverse maps in
+the same transition. Test a stale in-bounds index as well as a missing one
+when callers can retain handles.
+
+Trace early exits from `extract_if`. Unvisited entries remain in the
+collection and predicate mutations can persist even on retained entries.
+Test partial consumption before assuming a batch edit is atomic.
+
 Do not mutate one field and rely on later validation to repair related state. If only a basic guarantee is possible, document the exact post-failure state and prove it remains usable or safely destructible.
 
 ### 4. Audit rollback and transaction guards
 
 When rollback is required, check that the guard begins at the highest owner of all affected state and restores canonical storage plus indexes, caches, hints, identities, counters, generations, and diagnostic state.
+
+For a single synchronous cleanup, assess `core::mem::DropGuard`. Keep a named
+binding alive through the fallible work and call `DropGuard::dismiss` only
+after success. Discarding a fresh guard with `let _ =` or `_ =` triggers
+immediate cleanup and the `let_underscore_drop_guard` lint. Keep a domain
+guard when commit needs its own checks or rollback can report errors.
 
 Check:
 

@@ -341,6 +341,24 @@ outer(["python", "-c", "pass"], {skip})
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(5, 4, "python -c", dynamic=False)] * count
 
 
+def test_dispatcher_does_not_consume_wrapper_budget() -> None:
+    source = "def dispatch(cmd):\n" + "".join(f"    if cmd == {i}: return {i}\n" for i in range(65)) + "    return None\n"
+    payload = source.encode("utf-8")
+    assert inspect_source(payload, Path("demo.py")) == []
+    launch = b'subprocess.run(["python", "-c", "print(1)"])\n'
+    assert inspect_source(payload + launch, Path("demo.py")) == [Finding(68, 68, "python -c", dynamic=False)]
+
+
+def test_wrapper_limit_diagnostic_excludes_source_and_arguments(tmp_path: Path) -> None:
+    path = tmp_path / "demo.py"
+    guards = "".join(f"    if private_flag == {i}: return {i}\n" for i in range(65))
+    path.write_text(f'def launch():\n{guards}    subprocess.run(["python", "-c", "private_argument"])\n')
+    run = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert run.returncode == 2
+    assert not run.stdout
+    assert run.stderr.strip() == f"{path}:65: incomplete review (conditional returns in process wrapper, limit 64)"
+
+
 def test_return_budget_counts_reachable_paths_across_sibling_branches() -> None:
     branches = b"    if enabled:\n        if done: return\n" * 7
     source = b"def launch(argv):\n" + branches + b"    subprocess.run(argv)\n"

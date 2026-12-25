@@ -66,6 +66,12 @@ Prefer:
 
 Use `From` only for genuinely infallible conversion. Use `Option` for absence, not unexplained rejection. Use a typed `Result` when callers need the reason.
 
+For a canonical text grammar, assess `FromStr` when the result owns its data.
+Keep a lifetime-aware parser or `TryFrom<&'a str>` for values borrowing input.
+For delimited byte slices, use `split_once` or `rsplit_once` to express which
+separator matters. Test missing, leading, trailing and repeated separators.
+An empty field and an absent separator can have different meanings.
+
 Public fields are appropriate for passive data. They are not a valid domain boundary when arbitrary construction or later assignment can violate behavior-critical relationships.
 
 ### 4. Construct valid values only

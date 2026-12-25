@@ -7,9 +7,8 @@ description: "Review Cargo declarations for dependency, feature, MSRV, lint, and
 
 Rust-orchestrator passes use the shared [execution-v1 contract](../rust-review-orchestrator/references/execution-v1.md).
 
-Audit `Cargo.toml`, feature flags, MSRV, lint configuration, and other crate-level settings for clarity, semver discipline, and release readiness.
-
-Manifest mistakes break downstream builds quietly: an unintended `default-features = true`, a missing dev-only dependency move, or a slipping MSRV often only surfaces on a user's machine. Treat the manifest as part of the public API.
+Treat the manifest as public API. Audit dependency scopes, default features,
+MSRV, lint policy, semver and release readiness.
 
 This skill owns declaration and release hygiene. Route source-level `cfg` agreement, feature/target matrix compilation, build scripts, generated code, cross-compilation, `no_std`, WASM, FFI/linking, and external-consumer proof to `rust-build-portability`; route workflow mechanics to `project-tooling-review`.
 
@@ -58,11 +57,18 @@ Check:
 
 - runtime, build, and dev dependencies live in the right tables
 - version specifiers are realistic: avoid `*`, avoid pinning to exact patch versions for libraries
-- `default-features = false` is set for dependencies that pull in unwanted features by default
-- features requested per dependency match what the code actually uses
-- optional dependencies are gated through the crate's own feature flags
-- workspace inheritance (`workspace = true`) is used consistently to avoid drift between workspace members
-- `path` and `git` dependencies are intentional for a published crate (usually replaced by version requirements before release)
+- With Cargo 1.99 or later, edition 2024 members can override inherited
+  `default-features`. Check the resolved feature graph for other edges
+  re-enabling unwanted defaults.
+- requested features match actual use
+- optional dependencies have explicit feature gates
+- shared dependencies use workspace inheritance consistently
+- published crates pair intentional `path` or `git` sources with registry versions
+
+Use the Git CLI by default for Cargo Git fetches. Check that Git is on the
+selected PATH and that managed commands and CI inherit the intended transport.
+For source changes, verify the locked revision against the intended upstream
+even when Git rewrites the URL. Keep offline validation offline.
 
 Flag:
 
@@ -71,6 +77,9 @@ Flag:
 - duplicated dependencies between root and workspace members at different versions
 - transitive features enabled implicitly that change behavior
 - direct dependencies on yanked or deprecated versions
+
+Use `cargo::unused_dependencies` as evidence for selected packages.
+Review dev-dependencies separately and verify feature-only uses before removal.
 
 ### 3. Feature flag design
 
@@ -117,6 +126,10 @@ Flag:
 - unsafe-policy crates that lack `forbid(unsafe_code)` enforcement
 - per-file `#[allow(...)]` for lints that should be allowed crate-wide (or vice versa)
 - workspace members that override workspace lint settings without justification
+
+For temporary exceptions, assess `#[expect(lint, reason = "...")]`. Keep
+`unfulfilled_lint_expectations` visible. Check which features and targets
+actually trigger the lint before replacing conditional allowances.
 
 ### 6. Workspace and publishing
 

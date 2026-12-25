@@ -203,7 +203,7 @@ from review_graph_plan import (
     validation_operation,
     validation_requirements_from_document,
 )
-from review_graph_preflight import inspect_executor_executables
+from review_graph_preflight import inspect_executor_executables, unclaimed_caches, validation_warnings
 from review_graph_provenance import INSPECTED_PATHS_POINTER, independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
 from review_graph_read_provenance import (
     MissingReadProvenanceError,
@@ -3491,6 +3491,33 @@ def _reused_review_identity(raw: dict[str, Any]) -> ReusedReviewEvidencePlan:
     )
 
 
+def _require_execution_remedy(request: dict[str, Any], previous_features: tuple[str, ...]) -> None:
+    """Compare effective executor modes, including an implicit default, before saving or restoring a retry."""
+    declared = _required_text(request, "permission_change").strip().casefold() != "none"
+    previous = executor_permissions(previous_features)
+    changed = request.get("executor_permissions", previous) != previous
+    if changed and not declared:
+        msg = "changed executor permissions require an explicit permission remedy"
+        raise ValueError(msg)
+    # A proven prelaunch denial may instead be remedied by changing the environment.
+    executed_denial = request["checks_started"] and request["failure_kind"] == "executor-permission"
+    if not changed and (declared or executed_denial):
+        msg = "permission recovery requires an explicit permission remedy and changed executor identity (different executor_permissions)"
+        raise ValueError(msg)
+
+
+def _validate_recovery_executors(plan: GraphPlan) -> None:
+    """Do not let a restored unit drop the permission change while retaining the recovery record."""
+    required = {
+        (item["node_id"], tuple(item["source_state"])): item["executor_permissions"] for item in plan.validation_recoveries if "executor_permissions" in item
+    }
+    for unit in plan.coalesced_validation_units:
+        mode = required.get((unit.node_id, unit.source_state))
+        if mode is not None and executor_permissions(unit.features) != mode:
+            msg = f"{unit.node_id} must use the recorded executor permissions for recovery: {mode}"
+            raise ValueError(msg)
+
+
 def _validation_recovery_record(raw: dict[str, Any]) -> ValidationRecovery:
     """Restore a recovery under its original request contract and bind the prior attempt and its saved evidence."""
     started = _required_bool(raw, "checks_started")
@@ -3509,7 +3536,8 @@ def _validation_recovery_record(raw: dict[str, Any]) -> ValidationRecovery:
     if ("previous_features" in raw) != ("executor_permissions" in raw):
         msg = "recovery must retain the previous features for an executor permission change"
         raise ValueError(msg)
-    _string_tuple(raw, "previous_features")
+    previous_features = _string_tuple(raw, "previous_features")
+    _require_execution_remedy(request, previous_features)
     identity = digest_json({key: value for key, value in raw.items() if key not in {"attempt_id", "preserved_files"}})[7:23]
     if _required_text(raw, "attempt_id") != f"validation-recovery:{identity}":
         msg = "validation recovery attempt_id does not match its recorded request"
@@ -3708,6 +3736,7 @@ def _graph_plan(raw: dict[str, Any]) -> GraphPlan:
         inventory = restore_path_inventory(raw["captured_path_inventory"], _audit_ownership(plan), dispatch_allowed=plan.dispatch_allowed)
         plan = replace(plan, captured_path_inventory=inventory)
     validate_validation_barrier(plan)
+    _validate_recovery_executors(plan)
     _validation_binding_map(plan)
     return plan
 
@@ -4823,10 +4852,12 @@ def _worker_prompt(contract: str, dispatch: dict[str, Any]) -> str:
         msg = "worker dispatch lacks its runtime-owned payload persistence contract"
         raise ValueError(msg)
     _text_list(persistence, "publish_command", required=True)
+    _text_list(persistence, "review_command", required=True)
     receipt = "its receipt and any after-workspace next_action" if contract == "compact-validation" else "its receipt"
     persistence_text = (
-        " Serialize result bytes once. Stream them to dispatch.worker_payload_persistence.publish_command; "
-        "it validates, reviews, and atomically publishes the identical bytes. "
+        " Serialize once. Use noninteractive stdin to avoid terminal truncation. "
+        "Run read-only dispatch.worker_payload_persistence.review_command first, then send identical bytes to "
+        "dispatch.worker_payload_persistence.publish_command for atomic publication. "
         f"Return only {receipt}. Keep the payload bytes for any approved retry with --approval-identity; "
         "do not rewrite evidence to obtain approval. "
         "For payload publication, only the bound worker_payload_path is a write target; paths within evidence are read provenance."
@@ -4834,8 +4865,8 @@ def _worker_prompt(contract: str, dispatch: dict[str, Any]) -> str:
     persistence_text += (
         " Source captures and other graph proof artifacts still belong under the workflow's authorized external temporary store; "
         "this payload restriction does not prohibit those writes."
-        " Missing inputs/evidence remain blocked, never empty success. On rejection, follow the typed recovery prerequisite and existing attempt limit; "
-        "retry only the affected evaluation after correction. Preserve findings and failed checks."
+        " Missing inputs/evidence remain blocked, never empty success. If retry_allowed is false, stop and report the rejection. "
+        "Follow the typed recovery prerequisite and attempt limit. Preserve findings and failed checks."
     )
     provenance_text = (
         " dispatch.provenance_examples contains illustrative fragments, not performed work: merge only actual reads/commands, "
@@ -10049,7 +10080,7 @@ def _verify_ready_probes(document: dict[str, Any], plan: GraphPlan, dispatches: 
         if dispatches is None:
             original = parse_json_object(_probe_snapshot(recovery, "dispatches.json"))
             (dispatch,) = (item["dispatch"] for item in original["dispatches"] if item["node_id"] == recovery["node_id"])
-            _verify_probe_replacement(plan, recovery, _probe_snapshot(recovery, "lifecycle.json"))
+            _verify_recovery_plan(plan, recovery, _probe_snapshot(recovery, "lifecycle.json"))
         else:
             dispatch = dispatches[recovery["node_id"]]["dispatch"]
         _verify_probe_workspace(dispatch, parse_json_object(_probe_snapshot(recovery, "after-workspace.json"))["records"])
@@ -11107,8 +11138,8 @@ def _verify_validation_recoveries(plan: GraphPlan) -> None:
         for artifact in recovery["preserved_files"]:
             path = Path(_required_text(artifact, "path"))
             content = _recovery_bytes(path, _required_text(artifact, "digest"))
-            if path.name == "lifecycle.json" and recovery["failure_kind"] == "tool-probe-timeout":
-                _verify_probe_replacement(plan, recovery, content)
+            if path.name == "lifecycle.json":
+                _verify_recovery_plan(plan, recovery, content)
     for replacement in (*plan.audit_replacements, *plan.audit_continuations):
         for artifact in _records(replacement, "preserved_files"):
             if digest_bytes(_read_regular_file_no_follow(Path(artifact["path"]))) != artifact["digest"]:
@@ -11116,17 +11147,26 @@ def _verify_validation_recoveries(plan: GraphPlan) -> None:
                 raise ValueError(msg)
 
 
-def _verify_probe_replacement(plan: GraphPlan, recovery: ValidationRecovery, original: bytes) -> None:
-    """The authorized environment change cannot substitute a different command, scope or executor."""
+def _verify_recovery_plan(plan: GraphPlan, recovery: ValidationRecovery, original: bytes) -> None:
+    """Verify the failed executor against the preserved plan before trusting the requested remedy."""
     prior = parse_json_object(original)["plan"]
     node_id = recovery["node_id"]
     original_unit = next((item for item in _records(prior, "coalesced_validation_units") if item["node_id"] == node_id), None)
-    if original_unit is None or original_unit["source_state"] != recovery["source_state"]:
-        msg = "tool probe recovery requires the recorded validation node and source state"
+    if original_unit is None or original_unit["source_state"] != recovery["source_state"] or digest_json(prior) != recovery["previous_plan_digest"]:
+        msg = "validation recovery requires the recorded validation node, plan and source state"
+        raise ValueError(msg)
+    if "previous_features" in recovery and recovery["previous_features"] != original_unit["features"]:
+        msg = "recorded previous features must match the failed executor"
         raise ValueError(msg)
     expected = replace(_validation_unit(original_unit), environment=recovery["environment"])
     for unit in plan.coalesced_validation_units:
-        if unit.node_id == node_id and unit.source_state == expected.source_state and _planned_validation_digest(unit) != _planned_validation_digest(expected):
+        if unit.node_id != node_id or unit.source_state != expected.source_state:
+            continue
+        # An environment-only launch retry has no explicit replacement mode. Its authority stays with the retained executor.
+        if "executor_permissions" not in recovery and executor_permissions(unit.features) != executor_permissions(expected.features):
+            msg = f"{node_id} must keep the recorded executor permissions for environment-only recovery"
+            raise ValueError(msg)
+        if recovery["failure_kind"] == "tool-probe-timeout" and _planned_validation_digest(unit) != _planned_validation_digest(expected):
             msg = "tool probe recovery requires the original command, target, source and executor permissions"
             raise ValueError(msg)
 
@@ -11221,25 +11261,8 @@ def _retained_doi_nodes(plan: GraphPlan, continuation: dict[str, str], repositor
     return retained
 
 
-def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
-    """Inspect launch prerequisites without running recipes or changing the plan."""
-    require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "preflight-validation")
-    plan = _graph_plan(document["plan"])
-    repository_root = Path(_required_text(document, "repository_root"))
-    if not repository_root.is_absolute() or not repository_root.is_dir():
-        msg = "preflight repository_root must be an existing absolute directory"
-        raise ValueError(msg)
-    repository_root = repository_root.resolve()
-    policy = {item["command"]: item for item in _records(document, "command_policy")}
-    if len(policy) != len(document["command_policy"]):
-        msg = "preflight command policy contains duplicate commands"
-        raise ValueError(msg)
-    prerequisites = {item["node_id"]: item for item in _records(document, "execution_prerequisites")}
-    if len(prerequisites) != len(document.get("execution_prerequisites", [])) or set(prerequisites) - {
-        unit.node_id for unit in plan.coalesced_validation_units
-    }:
-        msg = "execution_prerequisites must name unique planned validation nodes"
-        raise ValueError(msg)
+def _inspect_cache_paths(document: dict[str, Any], repository_root: Path) -> list[dict[str, Any]]:
+    """Observe host access independently of the validator's narrower write grants."""
     cache_checks: list[dict[str, Any]] = []
     for raw in _text_list(document, "cache_paths"):
         path = _workspace_path(raw, repository_root)
@@ -11256,6 +11279,30 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C
         except OSError as error:
             accessible, reason = False, str(error)
         cache_checks.append({"path": str(path), "accessible": accessible, "evidence": reason})
+    return cache_checks
+
+
+def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:
+    """Inspect launch prerequisites without running recipes or changing the plan."""
+    require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "preflight-validation")
+    plan = _graph_plan(document["plan"])
+    _verify_validation_recoveries(plan)
+    repository_root = Path(_required_text(document, "repository_root"))
+    if not repository_root.is_absolute() or not repository_root.is_dir():
+        msg = "preflight repository_root must be an existing absolute directory"
+        raise ValueError(msg)
+    repository_root = repository_root.resolve()
+    policy = {item["command"]: item for item in _records(document, "command_policy")}
+    if len(policy) != len(document["command_policy"]):
+        msg = "preflight command policy contains duplicate commands"
+        raise ValueError(msg)
+    prerequisites = {item["node_id"]: item for item in _records(document, "execution_prerequisites")}
+    if len(prerequisites) != len(document.get("execution_prerequisites", [])) or set(prerequisites) - {
+        unit.node_id for unit in plan.coalesced_validation_units
+    }:
+        msg = "execution_prerequisites must name unique planned validation nodes"
+        raise ValueError(msg)
+    cache_checks = _inspect_cache_paths(document, repository_root)
     units: list[dict[str, Any]] = []
     planned = {unit.node_id: unit for unit in plan.coalesced_validation_units}
     # A canonical recheck consumes the sealed original. It cannot recreate it.
@@ -11267,6 +11314,7 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C
     if "continuation" in document:
         originals.update(_retained_doi_nodes(plan, document["continuation"], repository_root))
     ownership = plan_validation_outputs(planned, repository_root, fresh=planned.keys() - originals, retained=plan.retained_review_paths)
+    cache_paths = unclaimed_caches(cache_checks, ownership.grants)
     for unit in plan.coalesced_validation_units:
         blockers = [unit.planning_blocker] if unit.planning_blocker is not None else []
         if not unit.execution_ids:
@@ -11291,6 +11339,7 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C
                 "status": "blocked" if blockers or output_blockers else "ready",
                 "expected_outputs": [artifact.path for artifact in unit.allowed_artifacts],
                 "output_observations": outputs,
+                "warnings": validation_warnings(unit, grants, prerequisites.get(unit.node_id), cache_paths),
                 "executor_observations": executor_observations,
                 "executor_requirements": {"sandbox_permissions": executor_permissions(unit.features)},
                 "configuration_errors": output_blockers,
@@ -11618,21 +11667,14 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
         msg = "permission recovery requires explicit executor_permissions for the replacement dispatch"
         raise ValueError(msg)
     features = remedied_features(unit.features, document["executor_permissions"]) if "executor_permissions" in document else unit.features
-    if permission_change.strip().casefold() == "none" and executor_permissions(features) != executor_permissions(unit.features):
-        msg = "changed executor permissions require an explicit permission remedy"
-        raise ValueError(msg)
+    if not checks_started or probe_timeout:
+        _require_execution_remedy(document, unit.features)
     if probe_timeout:
         features = unit.features
         if environment.strip() == unit.environment.strip():
             msg = "tool probe recovery requires a changed environment for the authorized remedy"
             raise ValueError(msg)
-    elif checks_started and (
-        permission_change.strip().casefold() == "none"
-        or (environment == unit.environment and executor_permissions(features) == executor_permissions(unit.features))
-    ):
-        msg = "execution recovery requires an explicit permission remedy and changed executor identity"
-        raise ValueError(msg)
-    if environment == unit.environment and permission_change == "none":
+    elif not checks_started and environment.strip() == unit.environment.strip() and permission_change.strip().casefold() == "none":
         msg = "recovery requires a recorded environment or permission change"
         raise ValueError(msg)
     journal_evidence = _accepted_journal_sources(plan, source_state, events, entries, include_blocked=True)
@@ -11668,6 +11710,7 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
             if probe_timeout:
                 _verify_probe_source(capture_bytes, entries[node_id]["dispatch"]["repository_root"], document)
             execution_snapshots, reservation = _execution_failure_snapshots(document, entries[node_id], metadata, bound_source, marker)
+            _require_execution_remedy(document, bound_source.expectation.validation_unit.features)
         except (OSError, ValueError) as error:
             if not (hint := _reservation_hint(marker)):
                 raise
@@ -13891,7 +13934,10 @@ def _handoff_diagnostics(error: Exception, document: object) -> dict[str, Any]:
             return {}
         attempt = document.get("handoff_attempt", 1) if isinstance(document, dict) else 1
         allowed = isinstance(attempt, int) and not isinstance(attempt, bool) and attempt == 1 and getattr(error, "retry_allowed", True)
-    return {"handoff_attempt": attempt, "maximum_handoff_attempts": 2, "retry_allowed": allowed}
+    diagnostics = {"handoff_attempt": attempt, "maximum_handoff_attempts": 2, "retry_allowed": allowed}
+    if not allowed and isinstance(document, dict) and document.get("mode") in ("audit", "independent-review"):
+        diagnostics["next_action"] = "Stop. Preserve the rejected bytes and receipt. Report the blocker to the coordinator without resubmitting."
+    return diagnostics
 
 
 def main(argv: Sequence[str] | None = None) -> int:

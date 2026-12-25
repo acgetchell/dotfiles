@@ -7,15 +7,15 @@ description: "Review Rust tests and fixtures for meaningful failure detection, i
 
 Rust-orchestrator passes use the shared [execution-v1 contract](../rust-review-orchestrator/references/execution-v1.md).
 
-Review Rust tests as executable evidence for behavior, invariants, compatibility, and safety. Strengthen tests that can pass while the target behavior is wrong.
+Strengthen tests that miss behavior, invariant, compatibility or safety failures.
 
 ## Ground Rules
 
 - Follow repository-local frameworks, fixture placement, feature policy, commands, and diagnostic tooling.
 - Default to changed tests plus the production risk they claim to cover.
 - Keep public documentation completeness under `rust-api-docs`, source build-matrix correctness under `rust-build-portability`, and test/CI wiring under `project-tooling-review`.
-- Do not require one doctest per public function. Require runnable examples for non-trivial public workflows and semver-relevant contracts where copied usage provides real evidence.
-- Do not add a property, fuzz, compile-fail, Miri, Loom, or sanitizer framework merely for ceremony; use established tooling or add it only when the uncovered risk justifies the maintenance cost.
+- Require runnable examples for nontrivial workflows and semver-sensitive usage. Avoid per-function doctest quotas.
+- Use established tooling. Add frameworks only when uncovered risks justify maintenance.
 - Do not mutate git state without explicit authorization.
 
 For direct invocation without a parent receipt, read
@@ -42,7 +42,7 @@ Use:
 - model checking such as Loom for concurrency interleavings when established and warranted
 - benchmarks only as performance evidence after correctness is asserted outside measured work
 
-Avoid using an expensive or brittle layer when a focused deterministic regression proves the same risk.
+Prefer focused deterministic regressions for equivalent coverage.
 
 ### 3. Cover success, rejection, and failure atomicity
 
@@ -56,7 +56,7 @@ Check:
 - operation sequences, inverse behavior, retry, drop rollback, and cache/index consistency
 - a regression test exists for each fixed defect
 
-Use panic tests only when panic is the deliberate public or internal contract. Do not normalize recoverable public panic behavior by testing it as success.
+Reserve panic tests for deliberate panic contracts. Assert typed recovery otherwise.
 
 ### 4. Make assertions independent and diagnostic
 
@@ -64,6 +64,8 @@ Prefer:
 
 - direct equality or structured field assertions
 - exact error variants plus relevant context
+- `std::assert_matches!` when the MSRV is 1.96+ and `Debug` output helps diagnose
+  a failed pattern or guard. For older compilers, compare fields or variants.
 - analytical values, exact arithmetic, trusted independent implementations, or metamorphic properties
 - canonical snapshots only when representation stability is part of the contract
 - multiple nonfatal assertions when independent postconditions should all be reported
@@ -88,6 +90,11 @@ For scientific or numerical behavior, cover supported dimensions/features and ad
 
 Apply the [embedded Rust check](../rust-production-review/references/embedded-rust.md)
 to fixtures and their drivers. Preserve real compiler outcomes and diagnostics.
+
+If tests require path sanitization and the minimum Cargo version is 1.101+,
+exercise `trim-paths = "all"` in the active profile (`test` by default).
+Check `--profile` and `--release`. Verify remapped failure locations and keep
+local editor paths usable. Locate fixtures independently of `file!()` and diagnostics.
 
 When public generics, macros, features, cfg-selected APIs, targets, MSRV, or downstream usage changes, check:
 

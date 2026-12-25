@@ -71,6 +71,23 @@ Use this flow for `uv tool` and `cargo install` managed CLIs:
 
 ## Consistency Checks
 
+For managed Cargo installs, check that `--profile release` selects the intended
+profile independently of `install.profile` and `CARGO_INSTALL_PROFILE`. For
+builds and tests, trace explicit flags, `build.profile`, `CARGO_BUILD_PROFILE`
+and profile overrides through wrappers and CI exports. A receipt or benchmark
+fingerprint must distinguish builds whose profile inputs differ.
+
+For workspace builds and tests, check whether `resolver.lockfile-path` or
+`CARGO_RESOLVER_LOCKFILE_PATH` overrides the workspace `Cargo.lock`. Bind
+evidence to the contents of the selected lockfile.
+
+The [resolver settings](https://doc.rust-lang.org/cargo/reference/config.html#resolver)
+do not apply to `cargo install`. For a registry install, verify the
+[packaged lockfile](https://doc.rust-lang.org/cargo/commands/cargo-install.html#dealing-with-the-lockfile)
+before claiming reproducibility. Cargo 1.100 and later use it by default.
+Pass `--locked` on older versions. If the lockfile is missing,
+`cargo install --locked` warns and still resolves dependencies.
+
 - Local and CI tool versions should agree when reproducibility matters.
 - Docs should not tell maintainers to install a different version than workflows or lockfiles use.
 - Recipes should invoke tools through the intended manager (`uv run`, `cargo`, Homebrew path, project-local script) rather than relying on accidental PATH order.

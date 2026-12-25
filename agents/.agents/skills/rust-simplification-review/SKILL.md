@@ -67,6 +67,19 @@ classify it as `Delete`, `Simplify`, `Keep`, or `Split` and explain the invarian
 behavior, and cost that justify that choice. Implement authorized high-confidence
 changes and run validation that can detect a changed contract.
 
+Compare scoped helpers and single-purpose dependencies with the full stable
+standard library. Look for a contract that the existing code still protects.
+Check callers, supported targets, error detail, resource lifetime and measured
+cost before recommending removal.
+
+- When code inserts and then looks up the same element, assess `Vec::push_mut`
+  or `insert_mut`. Check bounds and any need to borrow the collection again.
+- When manual `Debug` implementations allocate strings or define formatting
+  wrappers, assess `field_with` or `entry_with`. Preserve escaping, redaction
+  and alternate formatting. Reserve lossy `CStr::display()` for human output.
+- For nested conditional bindings with the same fallback, assess a Rust 2024
+  let chain. Preserve short-circuit order, temporary lifetimes and drop timing.
+
 When a deletion affects a benchmark, check whether its distinct purpose survives.
 Apply the [benchmark retirement rule](../scientific-benchmarking/SKILL.md#retiring-benchmarks-after-simplification)
 to the affected cases and active inventory.

@@ -65,15 +65,23 @@ standalone or non-graph orchestration within its authorized scope.
 
 ### 1. Reconcile dependencies and integration
 
-Check that dependency APIs and enabled features match resolved versions, public dependency exposure is intentional, migrations account for semantic behavior, and removals eliminate transitive assumptions. Route manifest/publishing policy to `rust-cargo-hygiene` and workflow mechanics to `project-tooling-review`.
+Check resolved APIs, enabled features, public exposure and stale transitive
+assumptions after removals. Route manifest and publishing policy to
+`rust-cargo-hygiene` and workflow mechanics to `project-tooling-review`.
 
-Separate migration behavior, API, feature, MSRV and target effects. Validate one dependency boundary at a time where practical.
+Validate one dependency migration at a time where practical. Separate
+behavioral, API, feature, MSRV and target effects.
 
 ### 2. Reconcile unsafe and trust boundaries
 
 Identify `unsafe`, FFI, raw-pointer, unchecked-index, uninitialized-memory, layout, and external-invariant boundaries not already covered. Require a local safety argument, minimal unsafe scope, documented caller obligations, and evidence that safe code cannot violate the assumptions.
 
-Do not introduce unsafe for performance without representative measurement and a proof burden proportionate to the new trusted surface. When a project forbids unsafe, verify enforcement rather than performing a speculative unsafe audit.
+For raw pointers and `NonNull`, assess `try_cast_aligned` for alignment and
+`cast_slice` for element counts. Before forming references, separately prove
+bounds, provenance, initialization, validity, aliasing and lifetimes.
+
+Require representative measurements and proportionate safety proofs for
+unsafe optimizations. Where unsafe is forbidden, verify enforcement.
 
 Standalone reviews run [scripts/embedded_rust.py](scripts/embedded_rust.py)
 on scoped Rust and Python drivers. Apply the [embedded Rust check](references/embedded-rust.md)
@@ -83,7 +91,9 @@ and coverage. Report missing evidence as blocked without rerunning the check.
 
 ### 3. Review residual performance and simplification
 
-Check for accidental complexity, hot-path allocation or cloning, stale caches, needless public surface, redundant helpers/tests, and custom machinery superseded by an established facility. Reuse `rust-invariant-performance` and `rust-simplification-review` evidence when selected; do not repeat them.
+Reuse `rust-invariant-performance` and `rust-simplification-review` evidence.
+Check residual complexity, hot-path copies and allocations, stale caches,
+redundant APIs, helpers, tests and superseded custom machinery.
 
 Require measurement for non-obvious performance changes and proof before deletion. Preserve behavior, invariants, errors, feature coverage, diagnostics, and regression value.
 

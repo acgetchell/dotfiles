@@ -45,6 +45,12 @@ Check:
 
 Treat source-level feature semantics as this skill's responsibility even when `Cargo.toml` itself did not change.
 
+Check that removing a `#[cfg]`-gated expression leaves valid syntax even
+when the predicate is always true on the current target. For alternative
+expressions, assess `core::cfg_select!`. The first true arm wins. Test
+overlapping predicates and the no-match case so selection order cannot
+hide an unsupported combination.
+
 ### 3. Audit MSRV and compiler behavior
 
 Check that syntax, standard-library APIs, Cargo features, proc-macro expansions, dependencies, and generated code compile under the declared MSRV. A current stable build does not prove MSRV support.
@@ -77,6 +83,25 @@ Check:
 
 Do not add platform branches before minimizing the actual language, dependency, linker, or environment difference.
 
+Keep `OUT_DIR` at build time. Cargo 1.77 through 1.100 could leak it to
+`cargo run`. Cargo 1.101 removed that behavior.
+Embed generated resources at compile time or define how the installed
+binary locates runtime data. Exercise the binary outside the checkout with
+`OUT_DIR` unset to catch dependencies on the build tree.
+
+For distributed binaries and libraries, prefer `trim-paths = "all"` in the
+workspace `[profile.release]` when the project's minimum supported Cargo
+version is 1.101 or later. Only `"all"` also remaps rustc metadata
+and diagnostic paths, including JSON spans. Verify tools can locate sources
+from those spans. Reserve `"object"` for a demonstrated need for local
+diagnostic paths and document the metadata exposure.
+
+Check inherited profiles, including `bench`. Test symbolication, profiling
+and coverage where used. Compare builds from different checkout paths and
+inspect shipped artifacts for local paths. Remapping is best effort.
+Check linker output, macOS dSYM bundles and Windows PDBs separately.
+Keep `*.trim-paths.json` files private because they record local paths.
+
 ### 5. Audit constrained environments and consumers
 
 When relevant, verify:
@@ -85,6 +110,9 @@ When relevant, verify:
 - panic, allocator, threading, time, randomness, filesystem, and networking assumptions match the target
 - WASM APIs distinguish browser, WASI, and host-JavaScript contracts
 - FFI types, calling conventions, panic containment, ownership, and native link requirements are explicit
+- ABI compatibility between `"C"` and `"C-unwind"` is distinguished from
+  permission to unwind across each call boundary
+- zero-sized `repr(C)` types and arrays have ABI evidence beyond equal size
 - installed or published crates build from an external consumer without workspace-only features, paths, generated files, or dev dependencies
 
 Use a public consumer or packaged-source build when workspace context could hide missing requirements.

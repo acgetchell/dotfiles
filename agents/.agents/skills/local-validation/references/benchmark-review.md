@@ -1,6 +1,6 @@
 # Verified benchmark payload review
 
-Use the consumer's pinned RRT and its [large payload procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload).
+Use the consumer's pinned RRT and its [large payload procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload).
 Confirm the pre-acquisition consumer policy covers this run. Run the documented
 offline candidate preflight against the clean preparation commit, original
 owner handoff, and independently trusted acquisition and publication digests.
@@ -82,7 +82,7 @@ mkdir -p "$evidence_dir"
 run_dir=$(mktemp -d "$evidence_dir/review.XXXXXXXX")
 receipt="$run_dir/receipt.json"
 review_log="$run_dir/review.log"
-PATH="${tooling_python%/*}:$PATH" "$tooling_python" -I "$SKILLS_ROOT/pr-push-gate/scripts/benchmark_review.py" \
+PATH="${tooling_python%/*}:$PATH" "$tooling_python" -I "$SKILLS_ROOT/local-validation/scripts/benchmark_review.py" \
   --checkout "$checkout" --preparation "$preparation_commit" --owner "$owner" \
   --acquisition-sha256 "$acquisition_sha256" --publication-sha256 "$publication_sha256" \
   --review-tree "$review_tree" --base "$base_ref" --base-tip "$base_tip" \

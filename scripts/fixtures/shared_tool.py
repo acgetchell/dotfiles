@@ -58,7 +58,7 @@ match config["mode"]:
                 shutil.copy(tool.with_name("repaired"), tool.with_name("cargo-install-update"))
     case "migration":
         record([name, *args])
-        if name == "uvx":
+        if name == "uvx" or "--adopt-supplier" in args:
             sys.exit(config["adopt_exit"])
         if args[:5] == ["run", "--no-project", "python", "scripts/rrt_release.py", "version"]:
             os.execv(sys.executable, [sys.executable, *args[3:]])  # noqa: S606 - fixed fixture interpreter and arguments

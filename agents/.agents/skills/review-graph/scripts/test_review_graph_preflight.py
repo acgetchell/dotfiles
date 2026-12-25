@@ -1,10 +1,12 @@
-"""Effective uv prerequisite regressions without executing recipes or interpreters."""
+"""Read-only preflight diagnostics and a confined execution of the general planning example."""
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,9 +14,15 @@ from typing import Any
 import pytest
 import review_graph_preflight as preflight
 import review_graph_runtime as runtime
+from capture_scope import _scope_data
 from graph_tool import install_tool
+from review_graph_bootstrap import main as bootstrap_main
+from review_graph_receipts import stage_receipt
 from review_graph_schema import SchemaValidationError
+from review_graph_starter import starter_template
+from test_support_review_graph import _run_fixture_launch
 from test_support_review_graph_scheduling import _preflight_request
+from test_support_review_graph_sessions import _fixture
 
 
 def _executable(path: Path) -> None:
@@ -82,6 +90,7 @@ def test_locked_uv_template_resolves_environment_without_ambient_python_or_mutat
     assert project["executables"][0]["resolved_path"] == str(Path(sys.executable).resolve())
     assert all(item["available"] for item in project["executables"])
     assert not report["cache_checks"]
+    assert any("Multi-command" in warning for warning in report["units"][0]["warnings"])
 
 
 def test_uv_console_tool_requires_environment_interpreter_even_when_not_listed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,6 +282,7 @@ def test_hosted_obligation_remains_blocked_without_inspecting_local_uv(tmp_path:
     report = runtime.preflight_validation(request)
     assert report["status"] == "blocked"
     unit = report["units"][0]
+    assert not unit["warnings"]
     assert unit["execution_blockers"] == ["no local command; retain the hosted or unexecutable obligation as blocked"]
     assert unit["executor_observations"] == {"host_executables": [], "uv_projects": []}
 
@@ -308,3 +318,220 @@ def test_published_uv_template_requires_only_environment_path_and_tool_names(tmp
     (tmp_path / "configured-env").rename(tmp_path / ".venv")
     request["execution_prerequisites"] = [example]
     assert runtime.preflight_validation(request)["status"] == "ready"
+
+
+def test_general_preflight_warns_before_confined_just_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    request = _uv_request(tmp_path, monkeypatch)
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(commands=["just check"], working_directories=[str(tmp_path)], environment="UV_CACHE_DIR=.uv-cache")
+    request["command_policy"] = [{"command": "just check", "disposition": "allowed", "reason": "inspected uv lock --check"}]
+    request["cache_paths"] = [".uv-cache"]
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / ".uv-cache"))
+    before, tree = deepcopy(request), _tree_snapshot(tmp_path)
+    report = runtime.preflight_validation(request)
+    assert report["status"] == "ready"
+    assert report["cache_checks"][0]["accessible"]
+    assert request == before
+    assert _tree_snapshot(tmp_path) == tree
+    observed = report["units"][0]
+    assert not observed["blockers"]
+    assert not observed["repository_findings"]
+    warnings = observed["warnings"]
+    assert any("UV_CACHE_DIR" in note and "XDG_CACHE_HOME" in note for note in warnings)
+    assert any(str(tmp_path / ".uv-cache") in note and "write grants" in note for note in warnings)
+    assert any("bound recovery log" in note and "artifact_paths" in note for note in warnings)
+    saved = tmp_path / "preflight.json"
+    saved.write_text(json.dumps(report))
+    assert stage_receipt("preflight-validation", saved, report)["validation_warnings"] == {unit["node_id"]: warnings}
+
+
+@pytest.mark.parametrize("defect", ["none", "quoted", "uv", "xdg", "missing-xdg", "redirect", "report", "directory", "no-redirect", "stdout-only"])
+def test_cache_and_log_warnings_use_exact_unit_grants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    request = _uv_request(repo, monkeypatch)
+    root = tmp_path / ("private > outputs" if defect == "quoted" else "private ' outputs")
+    root.mkdir()
+    uv, xdg, log = root / "uv", root / "xdg", root / "ci.log"
+    if defect == "directory":
+        log.mkdir()
+    overrides = [f"UV_CACHE_DIR={root / 'uv-other' if defect == 'uv' else uv / 'nested'}", f"XDG_CACHE_HOME={log if defect == 'xdg' else xdg}"]
+    if defect == "missing-xdg":
+        overrides.pop()
+    target = root / "other.log" if defect == "redirect" else log
+    command = shlex.join(["env", *overrides, "just", "check"])
+    if defect != "no-redirect":
+        command += f" > {shlex.quote(str(target))}"
+        if defect != "stdout-only":
+            command += " 2>&1"
+    artifacts = [(uv, "cache"), (xdg, "cache"), (log, "report" if defect == "report" else "log")]
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(
+        commands=[command],
+        working_directories=[str(repo)],
+        isolation_root=str(root),
+        allowed_artifacts=[
+            {"path": str(path), "kind": kind, "repository_status": "outside-repository", "status_source": "isolated-output-directory"}
+            for path, kind in artifacts
+        ],
+    )
+    request["cache_paths"] = [str(uv), str(xdg)]
+    request["command_policy"] = [{"command": command, "disposition": "allowed", "reason": "inspected fixture"}]
+    before = _tree_snapshot(tmp_path)
+    report = runtime.preflight_validation(request)
+    assert _tree_snapshot(tmp_path) == before
+    assert report["status"] == "ready"
+    warnings = report["units"][0]["warnings"]
+    if defect in {"none", "quoted"}:
+        assert not warnings
+    else:
+        expected = {"uv": "UV_CACHE_DIR", "xdg": "XDG_CACHE_HOME", "missing-xdg": "XDG_CACHE_HOME"}.get(defect, "bound recovery log")
+        assert len(warnings) == 1
+        assert expected in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "uv lock --check --cache-dir other/uv",
+        "uv.exe --cache-dir other/uv run pytest",
+        "env.exe UV_CACHE_DIR=own C:/tools/UVX.EXE --cache-dir other/uv tool",
+        "env UV_CACHE_DIR=other/uv uv run python demo.py --cache-dir own",
+        "UV_CACHE_DIR=own uv run --python 3.14 --cache-dir other/uv pytest",
+        "env UV_CACHE_DIR=own uv run --project . --cache-dir other/uv python demo.py",
+        "env UV_CACHE_DIR=own uv run --locked --group dev --cache-dir=other/uv python -V",
+        "env UV_CACHE_DIR=own uv run --trusted-host localhost --cache-dir other/uv python",
+        "env UV_CACHE_DIR=own uvx --constraint pins.txt --cache-dir other/uv tool",
+        "uv --directory other --cache-dir uv lock --check",
+        "env UV_CACHE_DIR=uv uv run --directory=other python --directory own",
+        "env UV_WORKING_DIR=other UV_CACHE_DIR=uv uv lock --check",
+        "env UV_CACHE_DIR=own uvx --from package --cache-dir other/uv tool",
+        "env UV_CACHE_DIR=other/uv uv run --python 3.14 python demo.py --cache-dir own",
+    ],
+)
+def test_direct_uv_cannot_borrow_another_units_cache_grant(tmp_path: Path, command: str) -> None:
+    request = _preflight_request(tmp_path)
+    raw = request["plan"]["coalesced_validation_units"][0]
+    raw.update(commands=[f"{command} > ci.log 2>&1"])
+    unit = runtime._validation_unit(raw)
+    grants = {str(tmp_path / "ci.log"): "log", str(tmp_path / "own"): "directory"}
+    sibling = str(tmp_path / "other")
+    checks = [{"path": sibling}, {"path": str(tmp_path / "own")}]
+    assert not preflight.unclaimed_caches(checks, {unit.node_id: grants, "sibling": {sibling: "directory"}})
+    (warning,) = preflight.validation_warnings(unit, grants)
+    assert str(tmp_path / "other/uv") in warning
+    assert "write grants" in warning
+
+
+@pytest.mark.parametrize(
+    ("command", "executables", "variable"), [("env.exe UV_CACHE_DIR=own just.exe check", [], "XDG_CACHE_HOME"), ("check", [r"C:\tools\uv.exe"], "UV_CACHE_DIR")]
+)
+def test_windows_cache_warnings(tmp_path: Path, command: str, executables: list[str], variable: str) -> None:
+    raw = _preflight_request(tmp_path)["plan"]["coalesced_validation_units"][0]
+    raw["commands"] = [f"{command} > ci.log 2>&1"]
+    grants = {str(tmp_path / "ci.log"): "log", str(tmp_path / "own"): "directory"}
+    (warning,) = preflight.validation_warnings(runtime._validation_unit(raw), grants, {"executables": executables})
+    assert variable in warning
+
+
+def test_uv_directory_keeps_absolute_caches_and_shell_redirects_at_their_original_paths(tmp_path: Path) -> None:
+    raw = _preflight_request(tmp_path)["plan"]["coalesced_validation_units"][0]
+    cache = tmp_path / "private cache"
+    raw["commands"] = [f"uv --directory other --cache-dir {shlex.quote(str(cache))} lock --check > ci.log 2>&1"]
+    grants = {str(tmp_path / "ci.log"): "log", str(cache): "directory"}
+    assert not preflight.validation_warnings(runtime._validation_unit(raw), grants)
+
+
+@pytest.mark.parametrize("reset", ["-i", "--ignore-environment", "--unset=XDG_CACHE_HOME", "-u XDG_CACHE_HOME", "-uXDG_CACHE_HOME"])
+def test_env_reset_clears_only_inherited_cache_settings(tmp_path: Path, reset: str) -> None:
+    raw = _preflight_request(tmp_path)["plan"]["coalesced_validation_units"][0]
+    raw["commands"] = [f"UV_CACHE_DIR=own XDG_CACHE_HOME=own env {reset} UV_CACHE_DIR=own just check > ci.log 2>&1"]
+    grants = {str(tmp_path / "ci.log"): "log", str(tmp_path / "own"): "directory"}
+    (warning,) = preflight.validation_warnings(runtime._validation_unit(raw), grants)
+    assert "XDG_CACHE_HOME" in warning
+
+
+def _general_gate(tmp_path: Path, mode: str) -> tuple[dict[str, Any], dict[str, str]]:
+    """Give uv a real locked project and ungranted, disposable ambient caches."""
+    capture, choices = _fixture(tmp_path)
+    repo = Path(capture["repository_root"])
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.14"\n')
+    (repo / "justfile").write_text('check:\n    @echo "$XDG_CACHE_HOME"\n    uv lock --check\n')
+    uv = shutil.which("uv")
+    assert uv is not None
+    env = {key: value for key, value in os.environ.items() if not key.startswith("UV_")}
+    env.update(UV_PYTHON=sys.executable, UV_PYTHON_DOWNLOADS="never", UV_OFFLINE="1", XDG_CACHE_HOME=str(tmp_path / "ambient-xdg"))
+    subprocess.run([uv, "lock"], cwd=repo, env={**env, "UV_CACHE_DIR": str(tmp_path / "setup")}, check=True, capture_output=True, timeout=30)  # noqa: S603
+    env["UV_CACHE_DIR"] = str(tmp_path / "ambient-uv")
+    capture = _scope_data("git", repo, "branch", capture["merge_base"], capture["requested_paths"])
+    template = starter_template(capture, choices)
+    reference = Path(runtime.__file__).parents[1] / "references"
+    example = (reference / "validation-preflight.md").read_text().split("### General Planning Example")[1].split("```json")[1].split("```")[0]
+    policy = json.loads((reference / "runtime-operation-examples-v1.json").read_bytes())["preflight-validation"]["command_policy"][0]
+    documented = json.loads(example)["validation_requirements"][0]
+    assert documented["commands"] == [policy["command"]]
+    placeholder = documented["isolation_root"]
+    root = tmp_path / "validation"
+    root.mkdir()
+    template.update(json.loads(example.replace(placeholder, json.dumps(str(root))[1:-1])))
+    requirement = template["validation_requirements"][0]
+    if mode != "ambient":
+        # Quote literal operands when the fixture's temporary parent contains shell metacharacters.
+        command, log = policy["command"].removesuffix(" 2>&1").split(" > ")
+        argv = [word.replace(placeholder, str(root)) for word in shlex.split(command)]
+        if mode == "denied":
+            argv[1] = f"UV_CACHE_DIR={env['UV_CACHE_DIR']}"
+        requirement["commands"] = [f"{shlex.join(argv)} > {shlex.quote(log.replace(placeholder, str(root)))} 2>&1"]
+    else:
+        requirement.update(commands=["just check"], allowed_artifacts=[], expected_evidence="exit status and timing receipt")
+    source, inputs, output = (tmp_path / name for name in ("capture.json", "general.json", "bundle.json"))
+    source.write_text(json.dumps(capture))
+    inputs.write_text(json.dumps(template))
+    assert bootstrap_main(["--capture", str(source), "--input", str(inputs), "--output", str(output)]) == 0
+    bundle = json.loads(output.read_bytes())
+    assert bundle["plan"]["coalesced_validation_units"][0]["commands"] == requirement["commands"]
+    return bundle, env
+
+
+@pytest.mark.parametrize("mode", ["ambient", "private", "denied"])
+def test_general_bootstrap_early_gate_diagnostics(tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str) -> None:
+    bundle, env = _general_gate(tmp_path, mode)
+    root = tmp_path / "validation"
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["validation_warnings"] == bundle["validation_warnings"]
+    (node,) = bundle["plan"]["pre_review_validation_nodes"]
+    (unit,) = bundle["plan"]["coalesced_validation_units"]
+    request = {
+        "plan": bundle["plan"],
+        "repository_root": bundle["materialization_input"]["repository_root"],
+        "cache_paths": [item["path"] for item in unit["allowed_artifacts"] if item["kind"] == "cache"],
+        "command_policy": [{"command": unit["commands"][0], "disposition": "allowed", "reason": "offline lock check in disposable project"}],
+        "execution_prerequisites": [{"node_id": node, "executables": ["env", "just", "uv"], "native_available": True, "reason": "native check"}],
+    }
+    report = runtime.preflight_validation(request)
+    assert report["status"] == "ready", report["units"][0]["blockers"]
+    assert report["units"][0]["warnings"] == receipt["validation_warnings"].get(node, [])
+    assert not list(root.iterdir())
+    entries = runtime.materialize_dispatches(bundle["materialization_input"])["dispatches"]
+    entry = next(item for item in entries if item["node_id"] == node)
+    run, _elapsed = _run_fixture_launch(entry, 0, env=env)
+    assert not Path(env["UV_CACHE_DIR"]).exists()
+    assert not Path(env["XDG_CACHE_HOME"]).exists()
+    log = root / "ci.log"
+    if mode == "private":
+        assert not receipt["validation_warnings"]
+        assert run.returncode == 0, (run.stderr, log.read_bytes())
+        assert (root / "uv-cache/CACHEDIR.TAG").is_file()
+        assert log.read_text().splitlines()[0] == str(root / "xdg-cache")
+    else:
+        assert any("UV_CACHE_DIR" in message for message in receipt["validation_warnings"][node])
+        assert run.returncode == 2
+        if mode == "ambient":
+            assert any("bound recovery log" in message for message in receipt["validation_warnings"][node])
+            assert not log.exists()
+            diagnostic = run.stderr.decode()
+        else:
+            diagnostic = log.read_text()
+            assert "uv lock --check" in diagnostic
+        assert env["UV_CACHE_DIR"] in diagnostic
+        assert "Operation not permitted" in diagnostic or "Permission denied" in diagnostic

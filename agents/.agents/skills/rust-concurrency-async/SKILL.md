@@ -50,6 +50,11 @@ Check:
 
 Prefer structured concurrency (`scope`, task groups, join sets, owned cancellation) over hand-rolled detached spawning when supported by the repository.
 
+For futures polled in one scope, assess `std::pin::pin!` before `Box::pin`.
+Check that the borrow ends locally and that the enclosing future stays a
+reasonable size. Retain owned pinning for escaping futures or APIs that
+require it.
+
 ### 3. Remove blocking from async execution
 
 Check for synchronous file/network/database calls, CPU-heavy loops, blocking locks, sleeps, and `block_on` inside async contexts. Use async APIs, dedicated threads, or blocking pools according to runtime guidance.
@@ -80,11 +85,29 @@ Check:
 - send/receive, join, close, and lag errors are handled
 - shutdown closes producers/consumers in an order that cannot strand work
 
-One-time initialization should use established once-cell primitives rather than ad hoc locked options when appropriate.
+When a writer must read back exactly what it published, assess
+`RwLockWriteGuard::downgrade`. Dropping the write guard and reacquiring
+a read guard allows another writer to intervene.
+
+For one-time initialization, compare `LazyLock` with `OnceLock::get_or_init`.
+A panicking initializer poisons the former and leaves the latter uninitialized
+for retry. Storing a `Result` caches an ordinary error too. Verify the intended
+retry policy and check for reentrant initialization.
+
+If a lock exists only to make an enclosing type `Sync`, assess
+`std::sync::SyncView<T>` for a non-`Sync` field such as a receiver. Verify that
+shared callers need only other fields and that every use of the wrapped value
+has exclusive access or ownership. Check `Send` separately. Retain synchronization
+when concurrent callers need the field or rely on the lock for ordering.
 
 ### 6. Audit atomics and lock-free state
 
 Require a written invariant for each atomic relationship. Check producer/consumer pairing, compare-exchange retry, spurious failure, ABA risk, and interaction with non-atomic state.
+
+For a single atomic value, assess `update` or `try_update` before writing a
+compare-exchange loop. Both can rerun the closure under contention. Keep
+logging, random draws and other once-only effects outside it. Check the
+success and failure orderings and what declining an update means.
 
 Require a demonstrated happens-before argument for the chosen ordering. Conservative `SeqCst` is acceptable; recommend weakening it only when a measured cost or a concrete design need justifies the extra proof burden. Flag insufficient relaxed/acquire/release relationships as correctness defects.
 

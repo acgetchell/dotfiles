@@ -47,6 +47,13 @@ Check the decisions that can change behavior or cost:
 - Intermediate collections, repeated clones, and repeated computations need a
   concrete purpose. Preserve snapshot semantics, borrowing constraints, and
   reuse when removing them; prefer streaming only when those contracts permit it.
+- Use `String::into_chars()` for an iterator that must own the string. A
+  temporary `Vec<char>` is unnecessary for a single pass. Keep `chars()` for
+  a borrow, `char_indices()` for character byte offsets and `bytes()` for
+  individual UTF-8 bytes.
+- For fixed widths, assess `array_windows::<N>()` for overlapping neighborhoods
+  and `as_chunks::<N>()` for disjoint blocks. Both require nonzero widths.
+  Check short inputs and handle the remainder explicitly for complete coverage.
 - Iterator laziness must not suppress intended effects. Error collection and
   `try_fold` short-circuit; preserve required cleanup and failure order.
 - `zip` truncates to the shorter input. Where equal lengths are a domain invariant,

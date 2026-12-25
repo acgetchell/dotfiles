@@ -318,6 +318,15 @@ type Scope = tuple[dict[str, ast.expr], dict[str, Wrapper]]
 MAX_ALTERNATIVES = 64
 
 
+class _AnalysisLimitError(ValueError):
+    """Report only a scanner-defined limit and its location, never the inspected expression."""
+
+    def __init__(self, limit: str, line: int) -> None:
+        """Attach the one-based line of the operation that exhausted the budget."""
+        self.line = line
+        super().__init__(f"{limit}, limit {MAX_ALTERNATIVES}")
+
+
 def _concatenate(raw: ast.BinOp, left: ast.expr, right: ast.expr, uncertain: set[ast.List]) -> ast.expr:
     """Fold known strings and lists at assignment or after selecting a branch."""
     if (prefix := _literal(left)) is not None and (suffix := _literal(right)) is not None:
@@ -525,8 +534,8 @@ class Review(ast.NodeVisitor):
         """Update aliases together while keeping earlier copies and shlex.join snapshots intact."""
         original = self.resolve(target)
         if _over_budget(original):
-            msg = "Too many conditional argument alternatives"
-            raise ValueError(msg)
+            msg = "conditional argument alternatives"
+            raise _AnalysisLimitError(msg, target.lineno)
         updated = self._changed_list(original, operation, value, index)
         if updated is original:
             return
@@ -601,8 +610,8 @@ class Review(ast.NodeVisitor):
         if rest:
             self.return_paths += 1
             if self.return_paths > MAX_ALTERNATIVES:
-                msg = "Too many conditional returns in process wrapper"
-                raise ValueError(msg)
+                msg = "conditional returns in process wrapper"
+                raise _AnalysisLimitError(msg, node.lineno)
         # A shared list and its local aliases must receive the same merged node.
         scopes = [self.bindings] if self.shared is None else [self.bindings, self.shared]
         before = [scope.copy() for scope in scopes]
@@ -700,6 +709,10 @@ class Review(ast.NodeVisitor):
             defaults.update({param.arg: self._assignment(value) for param, value in zip(args.kwonlyargs, args.kw_defaults, strict=True) if value is not None})
             self.wrappers[node.name] = (wrapper[0], (bindings, inherited), defaults)
         self.bindings.pop(node.name, None)
+        # Only calls can reach a sink. Skip path splitting in call-free bodies
+        # after processing the definition and its defaults in the outer scope.
+        if not any(isinstance(part, ast.Call) for statement in node.body for part in ast.walk(statement)):
+            return
         writes, shared = self.writes, self.shared
         self.bindings, self.wrappers, self.class_parent = bindings.copy(), inherited.copy(), None
         self.writes = writes.copy()
@@ -808,8 +821,8 @@ class Review(ast.NodeVisitor):
         if function.lineno in self.active:
             return
         if not self.remaining_calls:
-            msg = "Too many nested process wrapper calls"
-            raise ValueError(msg)
+            msg = "nested process wrapper calls"
+            raise _AnalysisLimitError(msg, call.lineno)
         params = [*function.args.posonlyargs, *function.args.args]
         arguments = {param.arg: arg for param, arg in zip(params, call.args, strict=False)}
         if function.args.vararg:
@@ -864,8 +877,8 @@ class Review(ast.NodeVisitor):
             self._dispatch(node, _name(path.select(binding)), path)
             if not pending:
                 return
-        msg = "Too many conditional argument alternatives"
-        raise ValueError(msg)
+        msg = "conditional argument alternatives"
+        raise _AnalysisLimitError(msg, node.lineno)
 
     def _dispatch(self, node: ast.Call, name: str, path: _CallPath) -> None:
         if isinstance(node.func, ast.Name) and name in self.wrappers:
@@ -916,6 +929,9 @@ def main() -> int:
             for finding in inspect_source(path.read_bytes(), path, shell_platform=args.shell_platform):
                 print(finding.diagnostic(path))
                 status = max(status, 1)
+        except _AnalysisLimitError as error:
+            print(f"{path}:{error.line}: incomplete review ({error})", file=sys.stderr)
+            status = 2
         except (OSError, SyntaxError, ValueError, RecursionError) as error:
             print(f"{path}: incomplete review ({type(error).__name__})", file=sys.stderr)
             status = 2

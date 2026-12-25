@@ -61,7 +61,7 @@ def test_shared_baseline_checks_dotfiles_mirrors_without_repair(tmp_path: Path, 
 
 
 @pytest.mark.parametrize(("recipe", "mode"), [("shared-python-plan", "--dry-run"), ("shared-python-update", "--apply")])
-@pytest.mark.parametrize(("target", "adopt_exit"), [(None, 0), ("0.1.7", 0), (None, 23), ("0.1.7", 23), ("0.3.*", 0)])
+@pytest.mark.parametrize(("target", "adopt_exit"), [(None, 0), ("0.1.7", 0), (None, 23), ("0.1.7", 23), ("0.3.*", 0), ("0.3.8", 0)])
 def test_migration_bootstraps_target_release_outside_old_environment(tmp_path: Path, recipe: str, mode: str, target: str | None, adopt_exit: int) -> None:
     checkout = tmp_path / "consumer"
     checkout.mkdir()
@@ -70,8 +70,9 @@ def test_migration_bootstraps_target_release_outside_old_environment(tmp_path: P
     shutil.copy2(REPOSITORY / "dependency-sources.toml", checkout)
     (checkout / "scripts").mkdir()
     shutil.copy2(REPOSITORY / "scripts" / "rrt_release.py", checkout / "scripts")
-    canonical = tomllib.loads((checkout / "dependency-sources.toml").read_text(encoding="utf-8"))["sources"]["tooling"]["version"]
-    # A future migration must start even with an obsolete selector and no lock/venv.
+    plan = ["a" * 64] if mode == "--apply" and target in {None, "0.3.8"} else []
+    arguments = [target or "auto", *plan] if target is not None or plan else []
+    # Only the explicit target bootstraps without a lock or venv. For auto, the stand-in records the locked invocation.
     (checkout / ".python-version").write_text("3.13\n", encoding="utf-8")
     log = tmp_path / "calls.jsonl"
     for name in ("uv", "uvx"):
@@ -79,7 +80,7 @@ def test_migration_bootstraps_target_release_outside_old_environment(tmp_path: P
     just = shutil.which("just")
     assert just is not None
     result = subprocess.run(  # noqa: S603 - real recipe with an isolated noninstalling bootstrap stand-in.
-        [just, recipe, *([target] if target is not None else [])],
+        [just, recipe, *arguments],
         cwd=checkout,
         env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
         capture_output=True,
@@ -97,19 +98,13 @@ def test_migration_bootstraps_target_release_outside_old_environment(tmp_path: P
     assert (result.returncode == 0) == (adopt_exit == 0), result.stderr
     if adopt_exit:
         assert "exit code 23" in result.stderr
-    adoption = [
-        "uvx",
-        "--no-config",
-        "--isolated",
-        "--managed-python",
-        "--from",
-        f"research-repo-tools=={target or canonical}",
-        "research-repo-tools",
-        "toolchain",
-        "adopt",
-        mode,
-    ]
-    expected = [lookup, adoption]
+    flags = ["--apply-plan", *plan] if plan else [mode]
+    if target is not None:
+        runner = ["uvx", "--no-config", "--isolated", "--managed-python", "--from", f"research-repo-tools=={target}"]
+        expected = [lookup, [*runner, "research-repo-tools", "toolchain", "adopt", *flags]]
+    else:
+        runner = ["uv", "run", "--locked", "--no-config", "--isolated", "--only-group", "tooling"]
+        expected = [[*runner, "research-repo-tools", "deps", "update-python", "--adopt-supplier", "tooling", *flags]]
     if mode == "--apply" and adopt_exit == 0:
         sync = ["uv", "run", "--locked", "--only-group", "tooling", "--inexact", "python", "scripts/rrt_release.py", "sync"]
         expected.append([*sync, *(["--version", target] if target is not None else [])])

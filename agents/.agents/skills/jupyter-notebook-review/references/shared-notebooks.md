@@ -4,7 +4,7 @@ Use the consumer's named Just recipes when present. The shared
 `research-repo-tools` package supplies inspection, advice, validation, native lint,
 cleanup, and execution. For read-only inventory, use `notebooks inspect` from
 the CLI or through `research_repo_tools.cli.main`. For policy, lint, launch, and
-reset, consult the [Python workflow API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/notebooks-api.md#python-notebook-policy-and-workflow-api).
+reset, consult the [Python workflow API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/notebooks-api.md#python-notebook-policy-and-workflow-api).
 
 For a regression that exercises checked-in cells, use the context manager
 `research_repo_tools.notebook_testing.isolated_project` with the selected input
@@ -13,7 +13,7 @@ files and the consumer's synchronized notebook environment. It yields a
 check the returned `NotebookExecution` object's `returncode`, `report`, or
 artifacts against the consumer's expected behavior. Use the factory and public attributes. Internal
 loaders, private attributes, and direct construction of result objects are
-outside the [integration-test API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/notebooks-api.md#python-notebook-integration-test-api).
+outside the [integration-test API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/notebooks-api.md#python-notebook-integration-test-api).
 
 In a graph dispatch, run the before capture and use the generated
 `artifact_read_command` with `notebook-inspect -- <owned-path.ipynb>` once per
@@ -46,16 +46,16 @@ report. See the [fixture builder and consumer test](https://github.com/acgetchel
 
 Match the notebook dependency group's `research-repo-tools[notebooks]` version
 to the consumer's exact tooling pin and use the API for that release. For a
-consumer adopting the default, declare `research-repo-tools[notebooks]==0.3.7`
+consumer adopting the default, declare `research-repo-tools[notebooks]==0.3.8`
 and keep analysis dependencies in the notebook group. The `notebooks` extra
 supplies the kernel dependencies. Native notebook lint requires supported
 versions of Ruff and ty in the interpreter running the command. See the
-[native lint requirements](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/RUNNING_NOTEBOOKS.md#python-linting).
+[native lint requirements](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/RUNNING_NOTEBOOKS.md#python-linting).
 
-Consumers can declare `research-repo-tools[notebooks,python-tools]==0.3.7`
+Consumers can declare `research-repo-tools[notebooks,python-tools]==0.3.8`
 to install the notebook dependencies with the release's exact Ruff and ty pins.
 Consumers that pin their own checkers can use the notebook extra with their
-locked versions. See the [extra definitions](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/pyproject.toml).
+locked versions. See the [extra definitions](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/pyproject.toml).
 
 The default group name is `notebook`; substitute the consumer's configured group
 where it differs. Run from the consumer root. These examples include `dev`
@@ -73,7 +73,7 @@ uv run --locked --group notebook --group dev research-repo-tools notebooks lint 
 types, IDs, line/output/execution counts, and short source previews without
 printing stored outputs or metadata, executing cells, generating IDs, or writing
 source files. Previews expose source text; use `--no-preview` to omit it. Use
-`--json` for the [versioned inventory schema](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/notebooks-api.md#notebook-inspection-schema).
+`--json` for the [versioned inventory schema](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/notebooks-api.md#notebook-inspection-schema).
 
 Inspection tolerates older nbformat 4 notebooks and missing, invalid, or duplicate
 IDs, reporting repair problems while returning zero for a complete inventory.
@@ -88,7 +88,7 @@ If the consumer has not adopted the shared package, an isolated inspection can
 use the published base package without changing its manifest or environment:
 
 ```sh
-uv run --no-project --python 3.15 --with research-repo-tools==0.3.7 research-repo-tools --root "$PWD" notebooks inspect notebooks/example.ipynb
+uv run --no-project --python 3.15 --with research-repo-tools==0.3.8 research-repo-tools --root "$PWD" notebooks inspect notebooks/example.ipynb
 ```
 
 For isolated advice, include the notebook and Python tooling extras to supply
@@ -96,7 +96,7 @@ the kernel dependencies and pinned Ruff. This reads policy from
 the consumer root; without configured policy, only descriptive-ID advice applies:
 
 ```sh
-uv run --no-project --python 3.15 --with 'research-repo-tools[notebooks,python-tools]==0.3.7' research-repo-tools --root "$PWD" notebooks advise notebooks/example.ipynb
+uv run --no-project --python 3.15 --with 'research-repo-tools[notebooks,python-tools]==0.3.8' research-repo-tools --root "$PWD" notebooks advise notebooks/example.ipynb
 ```
 
 These commands may download dependencies into uv's cache. Use the consumer's
@@ -140,7 +140,7 @@ runtime bounds, and `Popen` wait/communicate/termination lifecycles manually.
 Descriptive-ID warnings are heuristics. Keep stable descriptive IDs, and manually
 review positional `section-N` and `step-N` IDs in addition to the generated and
 positional patterns detected upstream. Never rename valid IDs automatically.
-See the [advisory contract and limits](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/RUNNING_NOTEBOOKS.md#review-advisories).
+See the [advisory contract and limits](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/RUNNING_NOTEBOOKS.md#review-advisories).
 
 ## Cleanup And Execution
 
@@ -156,7 +156,7 @@ metadata. There is no local cleanup implementation.
 
 Execution additionally requires the consumer's declared Python/uv toolchain and
 locked notebook environment. Follow its setup recipe and the
-[upstream environment contract](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/RUNNING_NOTEBOOKS.md).
+[upstream environment contract](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/RUNNING_NOTEBOOKS.md).
 Synchronize that environment before deliberate execution:
 
 ```sh
@@ -174,5 +174,5 @@ inspect its effects and cost before running it.
 Dotfiles retains integration checks for the published CLI and this skill's actual
 policy template. Generic inspection, ID heuristics, parser failures, native
 syntax, checker failures, and advisory regression coverage belong to upstream
-[`tests/notebooks`](https://github.com/acgetchell/research-repo-tools/tree/v0.3.7/tests/notebooks),
+[`tests/notebooks`](https://github.com/acgetchell/research-repo-tools/tree/v0.3.8/tests/notebooks),
 including the installed-consumer contracts in `public_notebook_consumer.py`.

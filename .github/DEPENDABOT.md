@@ -4,7 +4,15 @@ The [approval job](workflows/dependabot-auto-merge.yml) pins the shared workflow
 to the commit for the RRT release selected in [dependency-sources.toml](../dependency-sources.toml).
 The initial rollout included shared-tools PR #54; its prerequisite pilot
 [PR #52](https://github.com/acgetchell/research-repo-tools/pull/52) merged on
-September 26, 2026. The shared Python updater resolves the workflow commit from the selected release tag.
+September 26, 2026.
+
+The `supplier-workflows` entry in [pyproject.toml](../pyproject.toml) assigns
+this job to RRT. Verify the current pin with `just shared-python-workflows-check`.
+If routine maintenance encounters a workflow change, review
+`just shared-python-plan` and the upstream workflow, then run
+`just shared-python-update auto PLAN_ID` with the printed ID. See the
+[upgrade guide](../docs/shared-tooling.md#python-authority-and-upgrades)
+for exact-version adoption.
 
 ## Contract
 

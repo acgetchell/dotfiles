@@ -6,6 +6,13 @@ Load this reference when positive counts, bounded integers, dimensions, finite f
 
 Prefer standard `NonZero*` types when the complete invariant is simply nonzero and storing the proof removes later checks. `Option<NonZero*>` can also encode absence without a zero sentinel.
 
+For integer batches, assess `TryFrom` from `&[T]` to `&[NonZero<T>]` to check
+once and borrow the original storage. The same conversion supports a single
+`&T` and owned arrays `[T; N]` with the corresponding result shapes. Replace
+manual casts and temporary collections where these conversions suffice.
+Preserve indexed errors by locating the zero on failure when callers need its
+position. Check non-emptiness separately. Signed nonzero values can be negative.
+
 Use a domain newtype when the contract is stronger or contextual, such as:
 
 - at least three
