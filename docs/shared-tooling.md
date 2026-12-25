@@ -247,8 +247,9 @@ unapproved action and reusable-call mutations with file/line diagnostics,
 committed policy authority, and recipe/CI wiring. The shared Dependabot workflow uses the same release as the Python package.
 
 RRT supplies the external version-comment and GitHub Script interpolation
-rules and their fixtures. Keep the checkout credential rule local because
-RRT 0.3.8 misses quoted checkout references. Local rules also cover bootstrap,
+rules and their fixtures. RRT 0.3.8 misses quoted action references, so
+dotfiles checks quoted `actions/github-script` references separately and
+keeps the checkout credential rule local. Local rules also cover bootstrap,
 portability, skill YAML loading, Python runtime settings and review graphs.
 One locked-command rule now covers both `uv run` and
 `uv sync`, replacing the duplicate workflow-only sync rule. Ruff and ty own

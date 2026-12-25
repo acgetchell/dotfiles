@@ -91,9 +91,9 @@ For scientific or numerical behavior, cover supported dimensions/features and ad
 Apply the [embedded Rust check](../rust-production-review/references/embedded-rust.md)
 to fixtures and their drivers. Preserve real compiler outcomes and diagnostics.
 
-Run path-sensitive tests. On Cargo 1.101+, set `trim-paths = "all"` in
-`[profile.test]`. Locate fixtures independently of `file!()` and diagnostics.
-Verify failures and source locations.
+When the project requires Cargo 1.101+, set `trim-paths = "all"` in
+`[profile.test]`. Run path-sensitive tests. Locate fixtures independently
+of `file!()` and diagnostics. Verify failures and source locations.
 
 When public generics, macros, features, cfg-selected APIs, targets, MSRV, or downstream usage changes, check:
 

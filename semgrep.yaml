@@ -57,6 +57,39 @@ rules:
           )*
           (?=\n[ \t]*-(?:[ \t]+[A-Za-z_-]+:|[ \t]*(?:\#.*)?$)|\z)
 
+  # RRT 0.3.8 matches only unquoted actions/github-script references.
+  - id: dotfiles.github-actions.quoted-github-script-interpolation
+    languages: [yaml]
+    severity: WARNING
+    message: "Pass GitHub expressions to actions/github-script through env."
+    metadata:
+      category: security
+      rationale: "Direct interpolation can turn workflow context values into JavaScript."
+    paths:
+      include:
+        - "/.github/workflows/**/*.yml"
+        - "/.github/workflows/**/*.yaml"
+        - "/tests/semgrep/.github/workflows/**/*.yml"
+        - "/tests/semgrep/.github/workflows/**/*.yaml"
+    patterns:
+      - pattern: |
+          ...
+          uses: $ACTION
+          ...
+          with:
+            ...
+            script: $SCRIPT
+            ...
+          ...
+      - metavariable-regex:
+          metavariable: $ACTION
+          regex: |-
+            ^["']actions/github-script@.+["']$
+      - metavariable-regex:
+          metavariable: $SCRIPT
+          regex: '(?s).*\$\{\{'
+      - focus-metavariable: $SCRIPT
+
   - id: dotfiles.tooling.uv-run-locked
     languages:
       - regex

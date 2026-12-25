@@ -394,6 +394,8 @@ def test_cache_and_log_warnings_use_exact_unit_grants(tmp_path: Path, monkeypatc
     "command",
     [
         "uv lock --check --cache-dir other/uv",
+        "uv.exe --cache-dir other/uv run pytest",
+        "env.exe UV_CACHE_DIR=own C:/tools/UVX.EXE --cache-dir other/uv tool",
         "env UV_CACHE_DIR=other/uv uv run python demo.py --cache-dir own",
         "UV_CACHE_DIR=own uv run --python 3.14 --cache-dir other/uv pytest",
         "env UV_CACHE_DIR=own uv run --project . --cache-dir other/uv python demo.py",
@@ -419,6 +421,17 @@ def test_direct_uv_cannot_borrow_another_units_cache_grant(tmp_path: Path, comma
     (warning,) = preflight.validation_warnings(unit, grants)
     assert str(tmp_path / "other/uv") in warning
     assert "write grants" in warning
+
+
+@pytest.mark.parametrize(
+    ("command", "executables", "variable"), [("env.exe UV_CACHE_DIR=own just.exe check", [], "XDG_CACHE_HOME"), ("check", [r"C:\tools\uv.exe"], "UV_CACHE_DIR")]
+)
+def test_windows_cache_warnings(tmp_path: Path, command: str, executables: list[str], variable: str) -> None:
+    raw = _preflight_request(tmp_path)["plan"]["coalesced_validation_units"][0]
+    raw["commands"] = [f"{command} > ci.log 2>&1"]
+    grants = {str(tmp_path / "ci.log"): "log", str(tmp_path / "own"): "directory"}
+    (warning,) = preflight.validation_warnings(runtime._validation_unit(raw), grants, {"executables": executables})
+    assert variable in warning
 
 
 def test_uv_directory_keeps_absolute_caches_and_shell_redirects_at_their_original_paths(tmp_path: Path) -> None:

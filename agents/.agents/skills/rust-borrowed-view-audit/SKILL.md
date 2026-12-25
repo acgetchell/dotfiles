@@ -75,8 +75,9 @@ This skill owns lifetime, aliasing, canonical-owner, snapshot/view, handle-prove
      and can panic on duplicate keys. Resolve duplicates and missing entries
      before writing. Account for the quadratic overlap check on large batches.
    - For offsets into the owner, assess `subslice_range` or `substr_range`
-     before pointer arithmetic. Check containment, exclude zero-sized slice
-     elements and avoid treating a range as durable proof of owner identity.
+     before pointer arithmetic. Exclude zero-sized elements. Verify ownership
+     separately. An empty slice in an adjacent allocation can match a boundary
+     of the owner and produce a false positive.
      Both methods return `Option<std::range::Range<usize>>`. Check consumers
      expecting `std::ops::Range` before changing a public signature.
 

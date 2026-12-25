@@ -83,7 +83,8 @@ Check:
 
 Do not add platform branches before minimizing the actual language, dependency, linker, or environment difference.
 
-Keep `OUT_DIR` at build time. Cargo no longer supplies it to `cargo run`.
+Keep `OUT_DIR` at build time. Cargo 1.77 through 1.100 could leak it to
+`cargo run`. Cargo 1.101 removed that behavior.
 Embed generated resources at compile time or define how the installed
 binary locates runtime data. Exercise the binary outside the checkout with
 `OUT_DIR` unset to catch dependencies on the build tree.

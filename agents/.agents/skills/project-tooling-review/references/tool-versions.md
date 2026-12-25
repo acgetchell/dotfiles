@@ -84,8 +84,9 @@ evidence to the contents of the selected lockfile.
 The [resolver settings](https://doc.rust-lang.org/cargo/reference/config.html#resolver)
 do not apply to `cargo install`. For a registry install, verify the
 [packaged lockfile](https://doc.rust-lang.org/cargo/commands/cargo-install.html#dealing-with-the-lockfile)
-before claiming reproducibility. Cargo uses it when available. If it is
-missing, `cargo install --locked` warns and still resolves dependencies.
+before claiming reproducibility. Cargo 1.100 and later use it by default.
+Pass `--locked` on older versions. If the lockfile is missing,
+`cargo install --locked` warns and still resolves dependencies.
 
 - Local and CI tool versions should agree when reproducibility matters.
 - Docs should not tell maintainers to install a different version than workflows or lockfiles use.

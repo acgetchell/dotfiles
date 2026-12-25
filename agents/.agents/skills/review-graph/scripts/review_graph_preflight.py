@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 import tomllib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from review_graph_handoffs import literal_command_words
@@ -178,6 +178,11 @@ _UV_VALUE_OPTIONS = frozenset(
 )
 
 
+def _tool_name(executable: str) -> str:
+    """Classify a literal POSIX or Windows executable without changing the launch command."""
+    return PureWindowsPath(executable).name.casefold().removesuffix(".exe")
+
+
 def _cache_settings(words: list[str]) -> tuple[str, dict[str, str], str]:
     """Inspect leading assignments and direct uv options without running the recipe."""
     settings: dict[str, str] = {}
@@ -195,8 +200,8 @@ def _cache_settings(words: list[str]) -> tuple[str, dict[str, str], str]:
             settings.clear()
         elif word == "--unset":
             settings.pop(next(arguments, ""), None)
-        elif Path(word).name != "env" and word != "--":
-            tool = Path(word).name
+        elif word != "--" and (executable := _tool_name(word)) != "env":
+            tool = executable
             break
     working_dir = settings.pop("UV_WORKING_DIR", "")
     if tool not in {"uv", "uvx"}:
@@ -249,7 +254,7 @@ def validation_warnings(
     # Explicit command destinations always use this unit's grants, even when a sibling owns the path.
     caches = {Path(path): "cache_paths" for path in cache_paths}
     inspected_uv = prerequisite is not None and (
-        prerequisite.get("uv_projects") or any(Path(name).name in {"uv", "uvx"} for name in prerequisite["executables"])
+        prerequisite.get("uv_projects") or any(_tool_name(name) in {"uv", "uvx"} for name in prerequisite["executables"])
     )
     if len(unit.commands) > 1:
         warnings.append("Execution recovery requires one failed command. Multi-command units cannot replay earlier checks.")
