@@ -1875,6 +1875,9 @@ def _assert_materialized_worker_persistence(entry: dict[str, Any]) -> None:
     contract = json.loads(Path(entry["worker_payload_contract_path"]).read_text(encoding="utf-8"))
     assert persistence["review_command"] == [command[0], command[1], "review-worker-payload-write", "--input", entry["worker_payload_contract_path"]]
     assert persistence["publish_command"] == [command[0], command[1], "publish-worker-payload", "--input", entry["worker_payload_contract_path"]]
+    view = json.loads(Path(entry["worker_execution_path"]).read_bytes())
+    assert view["review_command"] == persistence["review_command"]
+    assert "worker_payload_persistence.review_command" in entry["worker_prompt"]
     assert "worker_payload_persistence.publish_command" in entry["worker_prompt"]
 
 

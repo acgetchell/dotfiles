@@ -124,6 +124,36 @@ def independent_publication_guidance(dispatch: dict[str, Any]) -> str:
     )
 
 
+def _publication_instructions(mode: str) -> str:
+    """Describe safe byte transport and only the file bindings the worker can record."""
+    guidance = (
+        " Use noninteractive stdin. Pasting JSON into an interactive terminal can truncate long lines. "
+        "Run the read-only review_command before publish_command with identical bytes. Preflight consumes no attempt. "
+        "If retry_allowed is false, stop and report the rejection. Preserve the original bytes and receipt."
+    )
+    if mode in {"audit", "independent-review"}:
+        guidance += (
+            " Record shlex.join(argv) for direct stdin without publication_inputs. Alternatively use a registered external file. "
+            "List review and publish in publication_inputs with the same absolute path and append ' < ' plus shlex.quote(path) to each command. "
+            "Keep rejected files, commands_executed and valid findings. Only if retry_allowed is true, correct diagnosed fields "
+            "and append the new operations in order."
+        )
+    return guidance
+
+
+def _view_commands(entry: dict[str, Any]) -> dict[str, list[str]]:
+    """Replay the command layout bound by the canonical input, independently of the sidecar."""
+    persistence = entry["dispatch"]["worker_payload_persistence"]
+    commands: dict[str, list[str]] = {"publish_command": persistence["publish_command"]}
+    version = entry.get("execution_view_version", 1 if "execution_view_instructions" in entry else 2)
+    if version == 2:
+        commands["review_command"] = persistence["review_command"]
+    elif version != 1:
+        msg = "unsupported execution view version"
+        raise ValueError(msg)
+    return commands
+
+
 def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> bytes:
     """Preserve semantic tasks and commands without duplicating compiler identities."""
     dispatch = entry["dispatch"]
@@ -141,19 +171,16 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "worker_input_path": entry["worker_input_path"],
             "policy": "Use these exact paths; if missing, ask the coordinator to resend this node's ready_dispatches entry. Never infer schedule paths.",
         },
-        "publish_command": dispatch["worker_payload_persistence"]["publish_command"],
+        **_view_commands(entry),
         "instructions": (
             "Read skill/instructions and conditional references, then perform only this dispatched contract. Read the payload schema before publication. "
             "Follow instruction_context.reload_policy after compaction or fresh-worker continuation; disk identities never attest a completed read. "
-            "Publish semantic JSON through publish_command (stdin); the runtime assembles provenance, canonical evidence and receipts. "
+            "Publish semantic JSON through publish_command. The runtime assembles provenance, canonical evidence and receipts. "
             "Record exact text for each actual shell execution in commands_executed, including newlines; prose is not command provenance. "
             "Independent bounded cat/sed/rg reads run together may occupy one newline-separated entry; never split or infer past executions. "
             "Exact generated instruction, capture and discovery operations may share newline-separated entries with bounded reads. "
-            "Record shlex.join(argv) for direct stdin with no publication_inputs. For a file, register it and append ' < ' plus shlex.quote(absolute_path). "
             "On own protocol inputs, jq accepts keys, '.dispatch | keys' or up to 16 comma-separated literal field paths "
             "of at most eight components each. Limit the whole query to 1,024 characters. "
-            "Keep the rejected file, commands_executed and valid finding content. "
-            "Correct only diagnosed fields. Append the new file operations and commands in order, optional review before publish. "
             "Inspect publication reuse_eligibility diagnostics before acceptance; unknown commands and unbound external reads prevent reuse. "
             "Record truthful limitations. Command policy is authoritative; delegate validator-owned checks. "
             "Use handoff_destinations to choose an exact catalog_id for handoffs. "
@@ -181,6 +208,7 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "source-discovery permits only a plain local git diff with optional HEAD; fixed-base branch comparisons use head. "
             "Replace origin/main with the captured base."
         )
+    view["instructions"] += _publication_instructions(mode)
     if mode == "audit":
         if dispatch.get("fresh_context"):
             view["instructions"] += " " + ISOLATION_INSTRUCTIONS
@@ -249,7 +277,7 @@ type ExecutionRenderer = Callable[[dict[str, Any], bytes], bytes]
 
 def bind_execution_instructions(entry: dict[str, Any], *, renderer: ExecutionRenderer | None = None) -> None:
     """Bind new guidance before hashing the canonical input, without a digest cycle."""
-    candidate = {key: value for key, value in entry.items() if key != "execution_view_instructions"}
+    candidate = {key: value for key, value in entry.items() if key not in {"execution_view_instructions", "execution_view_version"}}
     canonical_bytes = (json.dumps(candidate, indent=2, sort_keys=True) + "\n").encode()
     if renderer is None:
         renderer = materialization_renderer(entry["dispatch"].get("runtime_snapshot"))
@@ -259,6 +287,10 @@ def bind_execution_instructions(entry: dict[str, Any], *, renderer: ExecutionRen
         msg = "execution renderer did not produce nonempty instruction text"
         raise ValueError(msg)
     entry["execution_view_instructions"] = instructions
+    if "review_command" in view:
+        entry["execution_view_version"] = 2
+    else:
+        entry.pop("execution_view_version", None)
 
 
 @lru_cache(maxsize=128)

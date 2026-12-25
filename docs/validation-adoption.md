@@ -37,6 +37,7 @@ ci -> check
     markdown-check -> _ensure-rumdl, _ensure-uv
     github-actions-check
       action-lint -> _ensure-actionlint
+      actions-check -> _ensure-uv
       workflow-allowlist-check -> _ensure-uv
       zizmor -> _ensure-uv
     check-skills -> _ensure-uv
@@ -117,8 +118,8 @@ the selected source inventory, policy and consumer assertions.
 | Online workflow security and SARIF | `zizmor-check`, shared scanner | `GitHub Actions Security Analysis`; findings gate remains distinct from report production |
 | Linux installation, repeatability and installed environment | `bin/linux-review.sh`, `scripts/linux_review.py` | `Linux portable review`, before CI |
 | Native executor shells/timing | `test-validation-timing`, `review-validator/scripts/test_run_timed.py` | Linux and Windows timing jobs; also covered by the platform-applicable CI tests |
-| Native Windows scanner | `scripts/semgrep_smoke.py`, root dev lock | Windows timing job; requires one expected finding and no scanner errors |
-| Native Windows portability | `agents/.agents/skills/python-build-portability/scripts/test_windows_boundaries.py` | Windows timing job, after the scanner smoke test |
+| Native Windows scanner | RRT `semgrep check-fixtures`, root dev lock | Windows timing job checks packaged and local findings and rejects scanner errors |
+| Native Windows portability | `agents/.agents/skills/python-build-portability/scripts/test_windows_boundaries.py` | Windows timing job, after the scanner fixtures |
 | Graph publication/final proof | `review-graph/scripts/review_graph_smoke.py` | Linux smoke after CI; `review-environment-smoke` is the local entry point |
 
 `python-ci` runs Python checks and tests. `python-baseline-check`, `python-typecheck`,

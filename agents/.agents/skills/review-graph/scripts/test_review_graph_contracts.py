@@ -102,9 +102,10 @@ def test_python_production_handoffs_match_the_invoking_coordinator() -> None:
 
 def test_rename_and_deletion_triage_inspects_the_reviewed_tree_after_head_moves(tmp_path: Path) -> None:
     """dotfiles#327 documented a binary that had moved to a benchmark in the reviewed commit."""
-    gate = (SKILL_ROOT / "pr-push-gate/SKILL.md").read_text(encoding="utf-8")
+    for workflow in ("local-validation", "pr-through-merge"):
+        gate = (SKILL_ROOT / workflow / "SKILL.md").read_text(encoding="utf-8")
+        assert "../review-graph/references/pr-feedback.md#findings-on-renamed-or-deleted-paths" in gate
     triage = (SKILL_ROOT / "review-graph/references/pr-feedback.md").read_text(encoding="utf-8")
-    assert "../review-graph/references/pr-feedback.md#findings-on-renamed-or-deleted-paths" in gate
     rule = triage.split("## Findings on renamed or deleted paths\n", 1)[1].split("\n## ", 1)[0]
 
     repo = tmp_path / "fixture"
@@ -139,9 +140,43 @@ def test_rename_and_deletion_triage_inspects_the_reviewed_tree_after_head_moves(
     assert inspect("ls-tree", reviewed_path=f":(literal){new}") == ""
 
 
+def test_local_validation_repeats_on_final_content_without_publishing() -> None:
+    policy = (SKILL_ROOT.parent / "AGENTS.md").read_text(encoding="utf-8")
+    local = " ".join((SKILL_ROOT / "local-validation/SKILL.md").read_text(encoding="utf-8").split())
+    for name in ("local-validation", "pr-through-merge"):
+        assert f"[`${name}`](skills/{name}/SKILL.md)" in policy
+    assert "Do not stage, commit, push, open a PR or change merge settings" in local
+    checks, repeat = local.split("## Complete all three local gates", 1)[1].split("## Fix and repeat", 1)
+    assert checks.index("`just review`") < checks.index("`just security`") < checks.index("`just ci`")
+    assert "just review-uncommitted` only when it covers the entire requested change" in checks
+    assert "repeat all three gates" in repeat
+    assert "same content" in repeat
+    assert "## Preserve paid-review consent" in repeat
+    assert "Stop on `action_required` or `awaiting_confirmation`" in repeat
+    assert "../../AGENTS.md#coderabbit-paid-review-consent" in repeat
+    assert "## Report the result" in repeat
+    assert "**blocked**" in repeat
+
+
+def test_pr_delivery_returns_to_local_validation_after_hosted_or_queue_fixes() -> None:
+    delivery = " ".join((SKILL_ROOT / "pr-through-merge/SKILL.md").read_text(encoding="utf-8").split())
+    publish, rest = delivery.split("## Validate and publish each batch", 1)[1].split("## Manage requested auto-merge", 1)
+    assert publish.index("Before every initial or corrective push") < publish.index("../local-validation/SKILL.md") < publish.index("Push the validated batch")
+    assert "same base tip, scope and content" in publish
+    assert "requires fresh validation" in publish
+    assert "refresh all hosted results and threads" in publish
+    hosted, completion = rest.split("## Reconcile each hosted head", 1)[1].split("## Follow the PR through merge", 1)
+    assert "Wait for all CI and security reports and in-progress reviews" in hosted
+    assert "../codecov-test-gaps/SKILL.md" in hosted
+    assert "current head SHA, including when its status is green or informational" in hosted
+    assert "partial branches" in hosted
+    for correction in (hosted, completion):
+        assert "(#validate-and-publish-each-batch)" in correction
+
+
 def test_hosted_review_gate_requires_head_evidence_after_a_capacity_skip() -> None:
     """In dotfiles#328 a green status skipped review. In dotfiles#44 a completed review left an earlier changes request open."""
-    gate = (SKILL_ROOT / "pr-push-gate/SKILL.md").read_text(encoding="utf-8")
+    gate = (SKILL_ROOT / "pr-through-merge/SKILL.md").read_text(encoding="utf-8")
     hosted = gate.split("## Reconcile each hosted head\n", 1)[1].split("\n## ", 1)[0]
     evidence, skipped = " ".join(hosted.split()).split("`Review rate limited`", 1)
     for requirement in (
@@ -158,16 +193,34 @@ def test_hosted_review_gate_requires_head_evidence_after_a_capacity_skip() -> No
     assert "`success`" in evidence
     assert "Hold merge and queue submission" in skipped
     assert skipped.index("@coderabbitai rate limit") < skipped.index("@coderabbitai review")
-    assert "#preserve-paid-review-consent" in skipped
+    assert "../local-validation/SKILL.md#preserve-paid-review-consent" in skipped
+
+
+def test_ready_pr_defaults_to_auto_merge_and_draft_stops_after_publication() -> None:
+    shared = " ".join((SKILL_ROOT.parent / "AGENTS.md").read_text(encoding="utf-8").split())
+    delivery = " ".join((SKILL_ROOT / "pr-through-merge/SKILL.md").read_text(encoding="utf-8").split())
+    assert "ready PR, enable auto-merge by default" in shared
+    assert "For a draft PR, keep it in draft" in shared
+    scope, policy = delivery.split("## Manage requested auto-merge", 1)
+    assert "Default to auto-merge for a ready PR" in scope
+    assert "Preserve an existing draft" in scope
+    assert scope.index("../local-validation/SKILL.md") < scope.index("`gh pr create --draft`") < scope.index("verify `isDraft` is true")
+    assert "For a draft or open-only request" in scope
+    assert "then stop" in scope
+    assert policy.index("`isDraft`") < policy.index("`enablePullRequestAutoMerge`")
 
 
 def test_requested_auto_merge_tracks_protected_heads_and_respects_cancellation() -> None:
     """dotfiles#411 arose when a blocking review and pending builds delayed the auto-merge request itself."""
-    gate = (SKILL_ROOT / "pr-push-gate/SKILL.md").read_text(encoding="utf-8")
+    gate = (SKILL_ROOT / "pr-through-merge/SKILL.md").read_text(encoding="utf-8")
     policy, hosted = gate.split("## Manage requested auto-merge", 1)[1].split("## Reconcile each hosted head", 1)
-    rows = (line.split("|") for line in policy.splitlines() if line.startswith("|"))
+    header, separator, *rows = (line.split("|") for line in policy.splitlines() if line.startswith("|"))
+    assert header[1].strip() == "Situation"
+    assert separator[1].strip() == "---"
     decisions = {row[1].strip(): row[2].strip() for row in rows}
-    assert decisions["Open only"] == "Leave unchanged"
+    assert decisions["Draft"] == decisions["Open only"] == "Leave unchanged"
+    assert decisions["Auto-merge excluded"] == "Do not enable"
+    assert list(decisions)[:3] == ["Draft", "Open only", "Auto-merge excluded"]
     assert decisions["Required checks pending or a blocking `CHANGES_REQUESTED` review"] == "Enable now"
     assert decisions["Already active, including after a corrective push"] == "Preserve"
     assert decisions["Confirmed automatic reset or resolved safety hold"] == "Re-enable"
@@ -186,12 +239,9 @@ def test_requested_auto_merge_tracks_protected_heads_and_respects_cancellation()
 
 
 def test_auto_merge_keeps_direct_merge_and_queue_safeguards_separate() -> None:
-    gate = " ".join((SKILL_ROOT / "pr-push-gate/SKILL.md").read_text(encoding="utf-8").split())
+    gate = " ".join((SKILL_ROOT / "pr-through-merge/SKILL.md").read_text(encoding="utf-8").split())
     assert "does not authorize a direct merge" in gate
     assert "wait for the checks and use a SHA-conditional merge" not in gate
-    local = gate.split("## Complete all three local gates", 1)[1].split("## Preserve paid-review consent", 1)[0]
-    for command in ("`just review`", "`just security`", "`just ci`"):
-        assert command in local
     completion = gate.split("## Follow the PR through merge", 1)[1]
     assert "`--match-head-commit`" in completion
     assert "`enqueuePullRequest`" in completion
@@ -493,7 +543,8 @@ def test_rust_specialists_project_their_own_candidates(mode: str) -> None:
 
 def test_skill_review_incident_requires_documentation_and_pytest_decisions() -> None:
     docs = [
-        "agents/.agents/skills/pr-push-gate/SKILL.md",
+        "agents/.agents/skills/local-validation/SKILL.md",
+        "agents/.agents/skills/pr-through-merge/SKILL.md",
         "agents/.agents/skills/project-tooling-review/references/github-actions.md",
         "agents/.agents/skills/review-graph/references/pr-feedback.md",
     ]

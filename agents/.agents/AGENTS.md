@@ -87,25 +87,34 @@ substituting a generic review or claiming that portability was checked.
 - Use focused regression tests during active development.
 - Use `just check` for broader development validation once a batch
   of changes is ready for review.
-- Reserve `just ci` and `just security` for the required pre-push
-  gates on a stable outgoing diff, unless explicitly requested.
-- Do not run full CI after each edit or correction.
+- Reserve `just ci` and `just security` for stable changes before a PR push
+  or an explicit request, including `$local-validation`. Do not run full CI
+  after each edit or correction.
 - Use equivalent lightweight checks in repositories without
   `just check`.
 
 ## Required PR Push Gates
 
-Before an initial or corrective PR push, load and apply
-[pr-push-gate](skills/pr-push-gate/SKILL.md). Do not push until the outgoing
-changes have passed `just security` and `just ci`, and a local CodeRabbit CLI
-review has completed. This includes CI fixes, test-only changes, documentation,
-and small follow-ups. Focused checks, an earlier source state, pending runs,
-or hosted PR reviews do not satisfy these gates.
+Use [`$local-validation`](skills/local-validation/SKILL.md) for a complete
+local pass and before every initial or corrective PR push. Fix valid findings
+in batches and repeat until local CodeRabbit CLI review completes and both
+`just security` and `just ci` pass on the same final changes. This includes
+CI fixes, tests, documentation and small follow-ups. Focused checks, older
+content, pending runs and hosted reviews cannot satisfy these gates.
 
-This policy authorizes the included local review needed for an otherwise
-authorized PR task; it does not authorize paid reviews or Git mutations.
-If any gate is unavailable, failed, incomplete, or awaiting paid consent,
-hold the push and report the blocker. Preserve the paid-review rules below.
+An explicit local validation request or an authorized PR task permits the
+included local review. Local validation leaves staging and publication to
+the caller. If any gate is unavailable, failed, incomplete or awaiting paid
+consent, hold the push and report the blocker.
+
+Use [`$pr-through-merge`](skills/pr-through-merge/SKILL.md) for PR delivery.
+Apply the local gates above before each push. For authorized delivery of a
+ready PR, enable auto-merge by default and follow it through merge. Reconcile
+hosted checks, CodeRabbit, coverage and review threads on each head.
+For a draft PR, keep it in draft, report the link and checks, and stop.
+Respect narrower requests and manual cancellation. Git operations still
+require user authorization. Auto-merge does not authorize direct merges or
+paid reviews.
 
 ## CodeRabbit Paid Review Consent
 

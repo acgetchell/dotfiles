@@ -66,6 +66,8 @@ def test_truncated_first_submission_cannot_start_over(tmp_path: Path, monkeypatc
     rejected = _rejection(entry, first, monkeypatch, capsys)
     assert rejected["handoff_attempt"] == 1
     assert rejected["retry_allowed"] is False
+    assert "Expecting value" in rejected["message"]
+    assert "Stop" in rejected["next_action"]
     (receipt,) = runtime.stdin_rejections(contract)
     assert json.loads(receipt.read_bytes())["payload_digest"] == runtime.digest_bytes(first)
     payload = _compact_audit_payload(entry) if mode == "audit" else _compact_independent_payload(entry["dispatch"])
@@ -76,6 +78,45 @@ def test_truncated_first_submission_cannot_start_over(tmp_path: Path, monkeypatc
     assert runtime.stdin_rejections(contract) == [receipt]
     assert _rejection(entry, valid, monkeypatch, capsys)["retry_allowed"] is False
     assert not Path(entry["worker_payload_path"]).exists()
+
+
+@pytest.mark.parametrize(("mode", "transport"), [("audit", "pipe"), ("independent-review", "file")])
+def test_long_worker_ledger_survives_preflight_and_publication(tmp_path: Path, mode: str, transport: str) -> None:
+    entry = _entry(tmp_path, mode)
+    dispatch = entry["dispatch"]
+    view = json.loads(Path(entry["worker_execution_path"]).read_bytes())
+    assert "interactive terminal" in view["instructions"]
+    assert "truncat" in view["instructions"]
+    assert "noninteractive" in view["instructions"]
+    assert "registered external file" in view["instructions"]
+    assert "retry_allowed is false" in view["instructions"]
+    assert view["review_command"] == dispatch["worker_payload_persistence"]["review_command"]
+    payload = _compact_audit_payload(entry) if mode == "audit" else _compact_independent_payload(dispatch)
+    path = tmp_path / "external input.json"
+    redirect = ""
+    if transport == "file":
+        payload["publication_inputs"] = [{"operation": action, "path": str(path)} for action in ("review", "publish")]
+        redirect = " < " + shlex.quote(str(path))
+    commands = [view["review_command"], view["publish_command"]]
+    payload["commands_executed"] = [f"cat {STATE_FIXTURE}"] * 512 + [shlex.join(command) + redirect for command in commands]
+    content = json.dumps(payload).encode()
+    assert len(content) > 4096
+    assert b"\n" not in content
+    if transport == "file":
+        path.write_bytes(content)
+    for command in commands:
+        if transport == "file":
+            with path.open("rb") as source:
+                run = subprocess.run(command, stdin=source, capture_output=True, check=False, timeout=30)  # noqa: S603
+        else:
+            run = subprocess.run(command, input=content, capture_output=True, check=False, timeout=30)  # noqa: S603
+        assert run.returncode == 0, run.stderr
+        if command == view["review_command"]:
+            assert not Path(entry["worker_payload_path"]).exists()
+        else:
+            assert json.loads(run.stdout)["worker_payload_digest"] == runtime.digest_bytes(content)
+    assert not runtime.stdin_rejections(dispatch)
+    assert Path(entry["worker_payload_path"]).read_bytes() == content
 
 
 @pytest.mark.parametrize("mode", ["audit", "independent-review"])
@@ -784,6 +825,50 @@ def test_missing_judgment_fields_can_be_supplied(
     assert rejected["retry_allowed"] is True
     owner[missing] = "Observed" if missing == "evidence" else value
     _publish_correction(finding_submission)
+
+
+def test_malformed_mode_keeps_the_schema_rejection(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "invalid.json"
+    path.write_text('{"mode": [], "handoff_attempt": 2}')
+    assert runtime.main(["preflight-validation", "--input", str(path), "--output", str(tmp_path / "report.json")]) == 2
+    report = json.loads(capsys.readouterr().err)
+    assert report["diagnostics"]
+    assert report["retry_allowed"] is False
+
+
+@pytest.mark.parametrize("mode", ["audit"])
+def test_audit_correction_retains_failed_preview(finding_submission: FindingSubmission) -> None:
+    entry, payload, publish = finding_submission
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    review = shlex.join(entry["dispatch"]["worker_payload_persistence"]["review_command"])
+    with pytest.raises(runtime.SchemaValidationError, match="unknown_field"):
+        runtime.publish_worker_payload_bytes(contract, json.dumps({**payload, "unknown_field": True}).encode())
+    (receipt,) = runtime.stdin_rejections(contract)
+    original = receipt.read_bytes()
+    payload["commands_executed"].extend([review, publish])
+    with pytest.raises(runtime.SchemaValidationError, match="unknown_field"):
+        runtime.review_worker_payload_write(contract, json.dumps({**payload, "unknown_field": True}).encode())
+    payload["commands_executed"].insert(-1, review)
+    corrected = json.dumps(payload).encode()
+    runtime.review_worker_payload_write(contract, corrected)
+    assert runtime.publish_worker_payload_bytes(contract, corrected)["status"] == "published"
+    assert Path(entry["worker_payload_path"]).read_bytes() == corrected
+    assert runtime.stdin_rejections(contract) == [receipt]
+    assert receipt.read_bytes() == original
+
+
+def test_bound_execution_view_replays_the_original_command_layout(tmp_path: Path) -> None:
+    entry = _entry(tmp_path, "audit")
+    current = json.loads(Path(entry["worker_execution_path"]).read_bytes())
+    assert current["review_command"] == entry["dispatch"]["worker_payload_persistence"]["review_command"]
+    # Older canonical inputs bound the guidance, but exposed only publish_command at the top level.
+    entry.pop("execution_view_version", None)
+    entry["execution_view_instructions"] = "Retained original guidance."
+    canonical = json.dumps(entry, sort_keys=True).encode()
+    expected = {key: value for key, value in current.items() if key != "review_command"}
+    expected["instructions"] = entry["execution_view_instructions"]
+    expected["canonical_input"]["digest"] = runtime.digest_bytes(canonical)
+    assert runtime.execution_view_bytes(entry, canonical) == (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode()
 
 
 def test_audit_explains_evidence_constraints_before_publication(tmp_path: Path) -> None:

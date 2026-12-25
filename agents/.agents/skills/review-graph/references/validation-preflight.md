@@ -104,29 +104,85 @@ materialization. Effect paths may contain spaces; prose must not replace paths.
 
 ## Private Caches
 
-Inspect nested commands too. An online zizmor audit can need
-`$XDG_CACHE_HOME/zizmor/tmp` even when uv has a writable cache.
-For a general `just check` requirement, adapt this fragment to a private
-external `isolation_root` and include any additional recipe outputs.
+General bootstrap (`--input`) and the compact `preflight-validation` receipt
+show `validation_warnings` by node. The full preflight report lists each
+unit's `warnings` alongside its blockers. Check these even when status is
+`ready`. A cache accessible to the coordinator can still be outside the
+validator's directory grants. Neither `cache_paths` nor the `environment`
+description grants access or configures the process.
+
+The check recognizes literal assignments, direct uv cache options and the
+combined redirect below. It cannot establish what a wrapper writes. Inspect
+nested recipes, overrides and program-managed logs separately. For example,
+online zizmor can need `$XDG_CACHE_HOME/zizmor/tmp` independently of uv.
+For a new plan, use fresh private outputs. Never grant the user's cache or home directory.
+
+### General Planning Example
+
+For a branch whose baseline is a single early `just check` running
+`uv lock --check`, merge these fields into the general routing template.
+Replace `/tmp/review` everywhere with an existing, private, absolute directory
+outside the checkout. Use shell quoting for each complete assignment and log
+path if needed, as in the [bootstrap starter](bootstrap-starter.md).
+Declare additional ignored outputs only if the inspected recipe needs them.
 
 ```json
 {
-  "commands": ["env UV_CACHE_DIR=/tmp/review/uv-cache XDG_CACHE_HOME=/tmp/review/xdg-cache just check"],
-  "environment": "native host, UV_CACHE_DIR=/tmp/review/uv-cache, XDG_CACHE_HOME=/tmp/review/xdg-cache",
-  "isolation_root": "/tmp/review",
-  "allowed_artifacts": [
-    {"path": "/tmp/review/uv-cache", "kind": "cache", "repository_status": "outside-repository"},
-    {"path": "/tmp/review/xdg-cache", "kind": "cache", "repository_status": "outside-repository"}
-  ]
+  "pre_review_validation_requirement_ids": ["repository-check"],
+  "validation_requirements": [{
+    "requirement_id": "repository-check",
+    "baseline": true,
+    "requested_scope": "branch",
+    "request": "Check the captured branch against the locked project",
+    "authority": "operator-selected repository baseline",
+    "selection_reason": "Run the required lock check before review",
+    "canonical_recipe": "just check",
+    "commands": ["env UV_CACHE_DIR=/tmp/review/uv-cache XDG_CACHE_HOME=/tmp/review/xdg-cache just check > /tmp/review/ci.log 2>&1"],
+    "working_directories": ["."],
+    "environment": "native host, UV_CACHE_DIR=/tmp/review/uv-cache, XDG_CACHE_HOME=/tmp/review/xdg-cache",
+    "toolchain": "just and uv",
+    "platform": "POSIX",
+    "features": [],
+    "artifact_owner": "repository-check",
+    "mutation_lock": "serial repository check",
+    "mutation_classification": "private caches and log only",
+    "expected_evidence": "just check exit status, elapsed time and combined output in /tmp/review/ci.log",
+    "elapsed_time_budget": "300s",
+    "dependency_policy": "stop-on-failure",
+    "execution_strategy": "sequential",
+    "independence_basis": "one repository gate",
+    "meaningful_skips": [],
+    "isolation_root": "/tmp/review",
+    "requires_isolation": false,
+    "allowed_artifacts": [
+      {"path": "/tmp/review/uv-cache", "kind": "cache", "repository_status": "outside-repository"},
+      {"path": "/tmp/review/xdg-cache", "kind": "cache", "repository_status": "outside-repository"},
+      {"path": "/tmp/review/ci.log", "kind": "log", "repository_status": "outside-repository"}
+    ]
+  }]
 }
 ```
 
-Use the exact quoted launch command in `command_policy` and both absolute
-paths in `cache_paths`. Only the command sets the variables and only the
-artifact declarations grant writes. Check for overrides inside the recipe.
-Keep home and shared caches outside the grants. An undeclared write may still
-fail after a ready preflight. Preserve the first error and report unstarted
-commands under stop-on-failure.
+Run preflight with the saved plan, the resulting node ID, both absolute
+cache directories in `cache_paths` and the exact redirected command in
+`command_policy`. The [policy example](runtime-operation-examples-v1.json#/preflight-validation)
+starts blocked. Mark it `allowed` only after checking the recipe and authorization.
+List `env`, `just` and `uv` as host executables. Omit `uv_projects` for a lock
+check that uses no project environment. The redirect preserves the recipe
+exit status. Include the exact declared log path in the execution's
+`artifact_paths` so the runtime can bind the content hash to that command.
+Keep the verbatim diagnostic in the execution evidence. Under stop-on-failure,
+report any unstarted commands.
+
+For an executed permission denial, preserve the original log, captures,
+workspace snapshots, timing receipt, compiled evidence and journal. A receipt
+or copied error cannot replace a missing bound log. Keep the early gate held.
+[Execution recovery](state-transitions.md) requires a single failed command
+and an authorized change in executor permission mode. Changing only the
+cache path or environment description cannot qualify. Never retrofit evidence
+or retry a started check through launch recovery.
+
+### Existing Outputs
 
 For local commands, preflight checks the planned output paths with the same
 read-only inspection used at launch. A hard-linked file in an existing build

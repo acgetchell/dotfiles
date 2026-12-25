@@ -91,6 +91,15 @@ Check:
 - `for<'a>` bounds are used only when the code truly works for all lifetimes
 - constraints on iterators, closures, and borrowed views match how values are consumed
 
+For returned `impl Trait`, check whether capturing an unrelated lifetime
+prevents a caller from reborrowing or mutating an input. Assess a precise
+`use<…>` bound and compile the intended caller. Preserve every real borrow
+and include required type and const parameters.
+
+For callbacks, safe `extern` functions can satisfy `Fn` bounds directly.
+Check whether a forwarding closure still adapts arguments, results or safety
+obligations before suggesting its removal.
+
 Flag:
 
 - adding `'static` to satisfy the compiler when a narrower lifetime would work

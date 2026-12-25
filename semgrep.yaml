@@ -27,27 +27,7 @@ rules:
       - pattern-regex: '(?ms)^\s*(?:@echo\s+"?\s*)?just\s+python-fix\b[^\n]*(?:\n\s*(?:#[^\n]*)?)*?\n\s*(?:@echo\s+"?\s*)?just\s+python-check\b'
       - pattern-regex: '(?ms)^\s*(?:@echo\s+"?\s*)?just\s+yaml-fix\b[^\n]*(?:\n\s*(?:#[^\n]*)?)*?\n\s*(?:@echo\s+"?\s*)?just\s+yaml-check\b'
 
-  - id: dotfiles.github-actions.external-action-version-comment
-    languages:
-      - regex
-    severity: WARNING
-    message: "Keep a readable version comment next to external GitHub Action SHA pins."
-    metadata:
-      category: maintainability
-      rationale: "Version comments make action updates and human review manageable."
-    paths:
-      include:
-        - "/.github/workflows/**/*.yml"
-        - "/.github/workflows/**/*.yaml"
-        - "/tests/semgrep/.github/workflows/**/*.yml"
-        - "/tests/semgrep/.github/workflows/**/*.yaml"
-    patterns:
-      - pattern-regex: |-
-          (?mx)^[ \t]*(?:-[ \t]+)?uses:[ \t]*["']?
-          (?!\./)(?!docker://)
-          [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*
-          @[a-fA-F0-9]{40}["']?[ \t]*$
-
+  # RRT 0.3.8 misses quoted checkout references with persisted credentials.
   - id: dotfiles.github-actions.checkout-persist-credentials-false
     languages:
       - regex
@@ -76,25 +56,6 @@ rules:
             [^\n]*
           )*
           (?=\n[ \t]*-(?:[ \t]+[A-Za-z_-]+:|[ \t]*(?:\#.*)?$)|\z)
-
-  - id: dotfiles.github-actions.github-script-no-expression-interpolation
-    languages:
-      - regex
-    severity: WARNING
-    message: "Pass GitHub expression values to actions/github-script through env instead of interpolating inside script blocks."
-    metadata:
-      category: security
-      rationale: >-
-        Interpolating ${{ ... }} directly into JavaScript can turn workflow
-        context strings into executable code.
-    paths:
-      include:
-        - "/.github/workflows/**/*.yml"
-        - "/.github/workflows/**/*.yaml"
-        - "/tests/semgrep/.github/workflows/**/*.yml"
-        - "/tests/semgrep/.github/workflows/**/*.yaml"
-    patterns:
-      - pattern-regex: '(?ms)^\s*script:\s*\|\n(?:(?!^\s*-\s+(?:name|uses):).)*\$\{\{'
 
   - id: dotfiles.tooling.uv-run-locked
     languages:

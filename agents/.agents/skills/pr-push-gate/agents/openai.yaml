@@ -1,4 +1,0 @@
-interface:
-  display_name: "PR Push and Completion"
-  short_description: "Run local PR gates and optionally follow the PR through merge"
-  default_prompt: "Use $pr-push-gate to open a PR."

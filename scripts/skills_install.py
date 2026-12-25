@@ -122,27 +122,20 @@ def uv_pin(path: Path, name: str) -> str:
 
 def locked_versions(project: Path, *names: str) -> tuple[str, ...]:
     """Read one unambiguous version per distribution in request order, using normalized package names."""
-    packages = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8")).get("package")
-    if not isinstance(packages, list):
-        msg = "uv.lock must contain a package list"
-        raise ValueError(msg)  # noqa: TRY004 - malformed lockfile data
+    from research_repo_tools.dependency_sources import exact_version, locked_packages, package_name  # noqa: PLC0415 - cloud startup precedes installation.
 
-    def pinned_version(name: str) -> str:
-        """Require one unambiguous, path-safe version for each helper dependency."""
-        versions: set[str] = set()
-        normalized = re.sub(r"[-_.]+", "-", name).lower()
-        for package in packages:
-            package_name = package.get("name") if isinstance(package, dict) else None
-            if isinstance(package_name, str) and re.sub(r"[-_.]+", "-", package_name).lower() == normalized:
-                value = package.get("version")
-                if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.!+_-]*", value):
-                    raise ValueError(f"uv.lock must pin a valid version of {name}")
-                versions.add(value)
-        if len(versions) != 1:
+    packages = locked_packages(project / "uv.lock")
+    versions = []
+    for name in names:
+        key = package_name("python", name)
+        try:
+            pins = {exact_version("python", item.get("version"), local=True) for item in packages if package_name("python", item["name"]) == key}
+        except ValueError as error:
+            raise ValueError(f"uv.lock must pin a valid version of {name}") from error
+        if len(pins) != 1:
             raise ValueError(f"uv.lock must pin exactly one version of {name}")
-        return versions.pop()
-
-    return tuple(pinned_version(name) for name in names)
+        versions.append(pins.pop())
+    return tuple(versions)
 
 
 def locked_helper_versions() -> tuple[str, str]:

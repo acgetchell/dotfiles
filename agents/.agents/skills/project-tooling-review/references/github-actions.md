@@ -32,7 +32,7 @@ Treat third-party review surfaces as separate evidence:
 
 - inspect the provider's status description and require evidence of a completed
   review on the current head. A successful CodeRabbit status can report a
-  skipped review. Follow the [hosted review gate](../../pr-push-gate/SKILL.md#reconcile-each-hosted-head)
+  skipped review. Follow the [hosted review gate](../../pr-through-merge/SKILL.md#reconcile-each-hosted-head)
   for included capacity and incremental review requests
 - the latest review decision may remain `CHANGES_REQUESTED` while an
   incremental review finds no new issues

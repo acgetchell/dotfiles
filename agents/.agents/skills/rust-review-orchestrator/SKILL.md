@@ -23,6 +23,11 @@ edits and safe checks, but do not imply Git mutations or publication.
 - Do not stage, commit, push, tag, checkout, reset, or stash unless explicitly authorized for that operation and scope.
 - Use read-only git commands to discover scope.
 - Respect repository-local instructions and documented MSRV, edition, feature, target, safety, and validation policy.
+- When `inherit-rust = true`, check the Rust baseline of the pinned
+  `research-repo-tools` release. Version 0.3.8 requires Rust 1.101 or newer
+  for inherited Cargo profiles. Assess the full stable toolchain in the
+  selected passes. Flag conflicting pins and obsolete workarounds.
+  Avoid compatibility branches below the project's supported minimum.
 - Prefer changed-file review. Use whole-repository baseline mode only when explicitly requested.
 - Outside graph-routing mode, honor any parent file list or diff instead of
   rediscovering a narrower scope.

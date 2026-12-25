@@ -4,23 +4,37 @@ import json
 import os
 import shutil
 import subprocess
-from collections import Counter
 from pathlib import Path
 
 import pytest
 import yaml
-from research_repo_tools.process import run_command_bytes
-from research_repo_tools.semgrep_findings import parse_results
+from research_repo_tools import config, semgrep
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
-def _path_fixtures(tmp_path: Path, *, selected: tuple[str, ...] | None = None) -> tuple[list[str], dict[str, list[int]]]:
-    """Share literal rule/path expectations across native scanning and the harness."""
-    config = yaml.safe_load((REPOSITORY / "semgrep.yaml").read_text())
-    retirement_rule_id = "dotfiles.github-actions.no-retired-coderabbit-token"
-    rules = [rule for rule in config["rules"] if rule["id"].startswith("dotfiles.review-graph.") or rule["id"] == retirement_rule_id]
-    (tmp_path / "semgrep.yaml").write_text(yaml.safe_dump({"rules": rules}))
+def test_windows_ci_runs_the_native_engine_fixtures() -> None:
+    workflow = yaml.safe_load((REPOSITORY / ".github/workflows/ci.yml").read_text())
+    steps = workflow["jobs"]["validation-timing"]["steps"]
+    windows_commands = [step.get("run", "") for step in steps if step.get("if") == "runner.os == 'Windows'"]
+    assert "uv run --locked --group dev research-repo-tools semgrep check-fixtures" in windows_commands
+
+
+def _check_paths(root: Path, ids: list[str], expected: dict[str, list[int]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the shared count checker with the fixture tree as the production root."""
+    for name in ("pyproject.toml", "uv.lock", ".python-version"):
+        shutil.copyfile(REPOSITORY / name, root / name)
+    rules = semgrep.rules(REPOSITORY / "semgrep.yaml")
+    (root / "semgrep.yaml").write_text(yaml.safe_dump({"rules": [rules[name] for name in ids]}))
+    counts = {(root / "inputs" / path).resolve(): dict(zip(ids, row, strict=True)) for path, row in expected.items()}
+    policy = config.SemgrepSettings(config="semgrep.yaml", fixtures="inputs", cwd="inputs", namespace="dotfiles.", counts=counts)
+    if "SSL_CERT_FILE" not in os.environ and Path("/etc/ssl/cert.pem").is_file():
+        monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/cert.pem")
+    assert semgrep.check(config.Config(root=root, semgrep=policy)) == 0
+
+
+def test_production_path_filters_cover_every_owned_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise real review-graph paths and the retired workflow token policy."""
     source = """def compile_review():
     return {"record_type": "review"}
 
@@ -45,92 +59,16 @@ def parse(value, items):
         "dotfiles.review-graph.compiler-uses-canonical-normalizer",
         "dotfiles.review-graph.recovery-publication-must-be-atomic",
         "dotfiles.review-graph.boolean-membership-is-not-type-check",
-        retirement_rule_id,
+        "dotfiles.github-actions.no-retired-coderabbit-token",
     ]
-    if selected is not None:
-        expected = {path: expected[path] for path in selected}
-    # A fixture root containing only source inputs allows the shared harness to
-    # retain their real repository-relative paths without reading config as input.
     for fixture in expected:
         path = tmp_path / "inputs" / fixture
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source if path.suffix == ".py" else "env:\n  GH_TOKEN: ${{ secrets.CODERABBIT_REVIEW_TOKEN }}\n")
-    return ids, expected
+    _check_paths(tmp_path, ids, expected, monkeypatch)
 
 
-def _scanner_environment(tmp_path: Path) -> dict[str, str]:
-    """Configure the fixture scanner environment with telemetry disabled."""
-    environment = {
-        **os.environ,
-        "SEMGREP_SEND_METRICS": "off",
-        "OTEL_SDK_DISABLED": "true",
-        "SEMGREP_SETTINGS_FILE": str(tmp_path / "settings.yml"),
-        "SEMGREP_VERSION_CACHE_PATH": str(tmp_path / "version-cache"),
-        "SEMGREP_LOG_FILE": str(tmp_path / "semgrep.log"),
-    }
-    if Path("/etc/ssl/cert.pem").is_file():
-        environment["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
-    return environment
-
-
-def test_production_path_filters_cover_every_owned_rule(tmp_path: Path) -> None:
-    """Batch the complete path matrix while retaining the native scanner filters."""
-    ids, expected = _path_fixtures(tmp_path)
-    executable = shutil.which("semgrep")
-    assert executable is not None
-    result = run_command_bytes(
-        executable,
-        (
-            "scan",
-            "--disable-version-check",
-            "--metrics",
-            "off",
-            "--json",
-            "--quiet",
-            "--strict",
-            "--no-rewrite-rule-ids",
-            "--config",
-            str(tmp_path / "semgrep.yaml"),
-            *expected,
-        ),
-        cwd=tmp_path / "inputs",
-        env=_scanner_environment(tmp_path),
-        timeout=120,
-    )
-    findings = parse_results(result.stdout.decode()).results
-    actual = Counter((finding.path, finding.check_id) for finding in findings)
-    required = Counter({(Path(path), rule): count for path, counts in expected.items() for rule, count in zip(ids, counts, strict=True) if count})
-    assert actual == required
-
-
-def test_production_paths_with_shared_count_fixtures(tmp_path: Path) -> None:
-    """The shared harness enforces positive counts and a production-path exclusion."""
-    owned = "agents/.agents/skills/review-graph/scripts"
-    ids, expected = _path_fixtures(tmp_path, selected=(f"{owned}/review_graph_runtime.py", f"{owned}/test_runtime.py"))
-    # Verify the real locked tool environment while keeping scan settings local
-    # to these fixtures, independently of the repository's configured counts.
-    for filename in ("pyproject.toml", "uv.lock", ".python-version"):
-        shutil.copyfile(REPOSITORY / filename, tmp_path / filename)
-    configuration = '[semgrep]\nconfig = "semgrep.yaml"\nfixtures = "inputs"\ncwd = "inputs"\nnamespace = "dotfiles.review-graph."\n'
-    for fixture, counts in expected.items():
-        configuration += f'\n[semgrep.counts."inputs/{fixture}"]\n'
-        configuration += "".join(f'"{rule}" = {count}\n' for rule, count in zip(ids, counts, strict=True))
-    configuration_path = tmp_path / "research-repo-tools.toml"
-    configuration_path.write_text(configuration)
-    executable = shutil.which("research-repo-tools")
-    assert executable is not None
-    result = subprocess.run(  # noqa: S603
-        [executable, "--root", str(tmp_path), "--config", str(configuration_path), "semgrep", "check-fixtures"],
-        capture_output=True,
-        text=True,
-        env=_scanner_environment(tmp_path),
-        check=False,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_python315_policy_and_consolidated_lock_rule_cover_production_paths(tmp_path: Path) -> None:
+def test_python315_policy_and_consolidated_lock_rule_cover_production_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise aliases, owned paths, exclusions, and both uv subcommands."""
     ids = [
         "dotfiles.python315.no-global-lazy-imports",
@@ -138,12 +76,7 @@ def test_python315_policy_and_consolidated_lock_rule_cover_production_paths(tmp_
         "dotfiles.python315.no-global-jit-default",
         "dotfiles.tooling.uv-run-locked",
     ]
-    config = yaml.safe_load((REPOSITORY / "semgrep.yaml").read_text())
-    rules = [rule for rule in config["rules"] if rule["id"] in ids]
-    assert len(rules) == len(ids)
-    assert "dotfiles.github-actions.uv-sync-locked-in-workflows" not in {rule["id"] for rule in config["rules"]}
-    config_path = tmp_path / "semgrep.yaml"
-    config_path.write_text(yaml.safe_dump({"rules": rules}))
+    assert "dotfiles.github-actions.uv-sync-locked-in-workflows" not in semgrep.rules(REPOSITORY / "semgrep.yaml")
     python = """import sys as runtime
 import yaml as parser
 from yaml import FullLoader
@@ -175,33 +108,10 @@ UV_CACHE_DIR="cache" uv run --locked pytest
         "docs/example.sh": [0, 0, 0, 0],
     }
     for name in expected:
-        path = tmp_path / name
+        path = tmp_path / "inputs" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(python if path.suffix == ".py" else commands)
-    executable = shutil.which("semgrep")
-    assert executable is not None
-    result = run_command_bytes(
-        executable,
-        (
-            "scan",
-            "--disable-version-check",
-            "--metrics",
-            "off",
-            "--json",
-            "--quiet",
-            "--strict",
-            "--no-rewrite-rule-ids",
-            "--config",
-            str(config_path),
-            *expected,
-        ),
-        cwd=tmp_path,
-        env=_scanner_environment(tmp_path),
-        timeout=120,
-    )
-    actual = Counter((finding.path, finding.check_id) for finding in parse_results(result.stdout.decode()).results)
-    required = Counter({(Path(path), rule): count for path, counts in expected.items() for rule, count in zip(ids, counts, strict=True) if count})
-    assert actual == required
+    _check_paths(tmp_path, ids, expected, monkeypatch)
 
 
 def _zizmor_finding_ids(path: Path) -> set[str]:

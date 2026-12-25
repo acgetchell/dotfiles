@@ -17,17 +17,22 @@ override-dependencies = [
   "jsonschema==4.26.0",
   "mcp==1.30.0",
   "tomli==2.5.0",
-  # Match upstream's fix for GHSA-5fhc-4v76-7q52 ahead of the next tooling release.
   "wcmatch==13.0.2",
 ]
 
 [tool.research-repo-tools.toolchain]
 inherit-python = true
+inherit-python-tools = true
 inherit-rust = true
+
+[[tool.research-repo-tools.toolchain.supplier-workflows]]
+path = ".github/workflows/dependabot-auto-merge.yml"
+job = "approve-and-enable-auto-merge"
+reusable = "dependabot-approve.yml"
 
 [tool.research-repo-tools.toolchain.binaries]
 gitleaks = "8.30.1"
-osv-scanner = "2.8.0"
+osv-scanner = "2.8.1"
 
 [tool.research-repo-tools.zizmor]
 persona = "regular"
@@ -36,25 +41,25 @@ timeout = 300
 [tool.research-repo-tools.deps.tools]
 cargo_update_version = "cargo-update"
 dprint_version = "dprint"
-just_version = "just"
 rumdl_version = "rumdl"
 
 [tool.research-repo-tools.semgrep]
 config = "semgrep.yaml"
 fixtures = "tests/semgrep"
 namespace = "dotfiles."
+inline-suppressions = true
+target-timeout = 120
+shared-rules = [
+  "rrt.github-actions.external-action-version-comment",
+  "rrt.github-actions.github-script-no-expression-interpolation",
+]
 
 # Count assertions retain production path filters, unlike annotation-only tests.
 [tool.research-repo-tools.semgrep.counts."tests/semgrep/.github/workflows/action_policy.yml"]
-"dotfiles.github-actions.external-action-version-comment" = 3
 "dotfiles.github-actions.checkout-persist-credentials-false" = 7
-"dotfiles.github-actions.github-script-no-expression-interpolation" = 1
 "dotfiles.tooling.uv-run-locked" = 6
 "dotfiles.github-actions.automerge-head-safe-squash" = 2
 "dotfiles.github-actions.no-retired-coderabbit-token" = 1
-
-[tool.research-repo-tools.semgrep.counts."tests/semgrep/.github/workflows/reusable.yml"]
-"dotfiles.github-actions.external-action-version-comment" = 1
 
 [tool.research-repo-tools.semgrep.counts."tests/semgrep/.github/workflows/dependabot-auto-merge.yml"]
 "dotfiles.github-actions.no-retired-coderabbit-token" = 1
@@ -253,16 +258,14 @@ dev = [
   "nbformat==5.11.1",
   "PyYAML>=6.0",
   "pytest-xdist==3.9.0",
-  "research-repo-tools[semgrep]==0.3.7",
-  "ruff==0.17.8",
-  "ty==1.5.0",
+  "research-repo-tools[python-tools,semgrep]==0.3.8",
   "yamllint==1.38.0",
   "zizmor==1.33.1",
 ]
-test = ["pytest==9.2.0"]
+test = ["pytest"]
 tooling = [
-    "markdown-it-py==4.4.0",
-    "research-repo-tools==0.3.7",
+  "markdown-it-py==4.4.0",
+  "research-repo-tools[python-tools]==0.3.8",
 ]
 
 [tool.uv.dependency-groups]

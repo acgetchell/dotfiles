@@ -2,7 +2,6 @@
 
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -38,10 +37,10 @@ def test_fixture_launcher_preserves_spaced_virtualenv(tmp_path: Path, monkeypatc
 def test_native_scan_uses_the_configured_root_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     scanner = tmp_path / "root environment"
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(scanner))
-    commands = dry_run(REPOSITORY_ROOT, "semgrep").stderr.splitlines()
-    scan = shlex.split(next(line for line in commands if "research-repo-tools files run" in line))
+    commands = dry_run(REPOSITORY_ROOT, "semgrep").stderr
     binary = scanner / ("Scripts/semgrep.exe" if os.name == "nt" else "bin/semgrep")
-    assert Path(scan[scan.index("--") + 1]) == binary
+    assert str(binary) in commands
+    assert "uv run --locked --group dev research-repo-tools semgrep scan" in commands
 
 
 def test_ci_requires_full_python_inventory_and_shared_baseline() -> None:
@@ -225,7 +224,7 @@ def test_offline_helper_cache_is_independent_of_satisfied_project(tmp_path: Path
 )
 def test_shared_python_gate_checks_excluded_consumer_fixtures(tmp_path: Path, content: str, diagnostic: str) -> None:
     """The published command catches each failure even under native tool exclusions."""
-    for name in ("pyproject.toml", ".python-version"):
+    for name in ("pyproject.toml", ".python-version", "uv.lock"):
         shutil.copy2(REPOSITORY_ROOT / name, tmp_path)
     manifest = tmp_path / "pyproject.toml"
     manifest.write_text(manifest.read_text().replace("[tool.ruff]\n", '[tool.ruff]\nexclude = ["tests/semgrep"]\n'), encoding="utf-8")

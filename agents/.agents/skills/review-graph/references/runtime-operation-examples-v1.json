@@ -57,7 +57,7 @@
     ],
     "command_policy": [
       {
-        "command": "env UV_CACHE_DIR=/tmp/review/uv-cache XDG_CACHE_HOME=/tmp/review/xdg-cache just ci",
+        "command": "env UV_CACHE_DIR=/tmp/review/uv-cache XDG_CACHE_HOME=/tmp/review/xdg-cache just check > /tmp/review/ci.log 2>&1",
         "disposition": "blocked",
         "reason": "nested test fixtures mutate Git, which this task forbids"
       }

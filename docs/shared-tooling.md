@@ -24,7 +24,7 @@ files. The cloud startup launcher also fingerprints source while restoring a
 missing project environment. It runs on the base interpreter, so the shared
 Linux and cloud fingerprint implementation uses the standard library. It binds
 the parent index's gitlinks and the contents of checked-out submodules. The
-[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/files-api.md#native-path-observations)
+[RRT path API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/files-api.md#native-path-observations)
 requires an installed package and leaves Git and submodule selection to the caller.
 The review graph's native Git-object identities and
 reuse policy remain its own protocol contract.
@@ -35,14 +35,14 @@ reuse policy remain its own protocol contract.
 | --- | --- |
 | Python baseline | `inherit-python = true`; shared `python check` validates the mirrors as part of CI; `python-baseline-check` remains available separately |
 | Rust compiler | `inherit-rust = true` syncs the channel in the root `rust-toolchain.toml`. macOS bootstrap and Linux provisioning read that file. |
-| Python migration | `shared-python-plan VERSION` and `shared-python-update VERSION` run the target release through isolated uvx |
+| Python migration | `shared-python-plan` previews the compatible release. An explicit version runs the target through isolated uvx. |
 | File selection | Shared inventory and bounded batches for Python, Markdown, YAML, actionlint, and Semgrep |
 | Python lint/type policy | Complete configured Ruff and ty checks over tracked/nonignored `.py` and `.pyi`, including fixtures; fixers retain the narrower safe scope |
 | Workflow auditing | One locked Python zizmor pin and explicit persona; SHA pinning, offline local gate, required-online hosted audit, guarded SARIF upload; shared Actions allowlist and offline pin consistency checks |
 | Dependency/secret scanning | Managed OSV/Gitleaks scan the lock, history and current files in CI. `security-findings` summarizes reports and `security-check-exceptions` compares policies. |
 | Scanner lifecycle | `tools-sync`, `tools-check`, `update-security-tools`, and preview-first `clean`; package-owned cache store |
 | Dependency/tool updates | Shared `deps update-python --all-projects --adopt-supplier tooling` for the root environment, Homebrew uv pin reconciliation and machine-owned Cargo tools |
-| Semgrep fixtures | Shared assertion runner over repository rules, syntax mutation pairs, and count expectations that retain path filters; integration tests exercise real review-graph source/test paths |
+| Semgrep | Shared scanner, rules, and fixture runner with local path and count expectations. The scanner verifies coverage and writes JSON and SARIF. |
 | Notebooks | Published inspection/advice/lint/cleanup/execution in the Jupyter skill; its consumer template prohibits dependency installs inside cells |
 | Reviews | Shared opt-in CodeRabbit wrapper defaults to verified `origin/main`; no review is sent merely by running CI |
 | Review-graph helpers | Public exact-byte hashing, subprocess, and index-preserving status/diff APIs; graph serialization and immutable publication retain their protocol contracts |
@@ -76,21 +76,31 @@ The installed release supplies its Python requirement and development minor.
 Ruff and ty have no duplicated Python target pins. CI reads the selector; the
 host's unversioned Homebrew Python is independent of the uv project environment.
 
-To upgrade RRT, change `[sources.tooling].version` in
-[dependency-sources.toml](../dependency-sources.toml), then run:
+Run `just shared-python-workflows-check` to verify the current Dependabot
+caller against PyPI and GitHub. RRT verifies the release, resolves the tag to
+a commit, checks its package version and confirms the reusable workflow
+declares `workflow_call`. The ordinary `just check` compares local pins offline.
 
-```sh
-just shared-python-plan
-just shared-python-update
-just ci
-just security
-```
+On macOS, `just update` checks for a newer compatible RRT release. If the
+approval workflow would change, RRT stops before publishing that update.
+Preview the change and review the workflow diff and upstream commit before
+using the printed plan ID.
 
-Preview resolves the selected release in an isolated environment. Apply updates
-the dependency pins, lockfile, Python and Rust toolchains, standalone skill
-helper, versioned documentation links and Dependabot workflow commit. Both
-recipes also accept an explicit version. A successful explicit update records
-that version in the supplier policy.
+| Selection | Preview | Apply after review |
+| --- | --- | --- |
+| Latest compatible release | `just shared-python-plan` | `just shared-python-update auto PLAN_ID` |
+| Exact release | `just shared-python-plan VERSION` | `just shared-python-update VERSION PLAN_ID` |
+
+Use a fresh preview if the inputs or proposed release change. An explicit
+release can also use `just shared-python-update VERSION` when no workflow edit
+is needed. Use this path if the locked updater cannot run the migration.
+The exact-version bootstrap runs outside the current environment.
+
+RRT owns workflow changes. After adoption, `scripts/rrt_release.py` updates
+the standalone skill helper, current documentation links and the bootstrap
+Just version. It also records an explicit version in
+[dependency-sources.toml](../dependency-sources.toml). Rerun `just update`
+on macOS to finish any interrupted maintenance.
 
 The v0.1.9 adoption sets Python 3.15 as the floor. `just python-check` uses
 the published `python check` pipeline: one complete inventory, then format,
@@ -98,18 +108,18 @@ lint, and strict ty checks with the first failing batch stopping the command.
 `python-typecheck` uses the same shared owner. `python-fix` retains its narrower
 scope to preserve deliberately invalid Semgrep fixtures.
 
-Native scan recipes and the shared fixture runner use the root Python 3.15
-environment. The root dev group requests `research-repo-tools[semgrep]`
-and carries the published overrides for jsonschema, MCP, and tomli.
-The wcmatch 13.0.2 pin follows the upstream fix for
+Both the tooling and dev groups use RRT's `python-tools` extra. With
+`inherit-python-tools = true`, RRT supplies the exact Ruff, ty and pytest
+versions. The timing job can still install only the locked test group.
+`just tools-python-check` verifies the declarations, lock and executables.
+RRT also pins `rust-just`. The checkout mirrors its locked version in
+`just_version` so bootstrap and CI can install Just before Python setup.
+Cargo updates to the host's copy leave that mirror alone.
+
+The dev group adds the `semgrep` extra and uses the published overrides for
+jsonschema, MCP, tomli and wcmatch. Semgrep requires a wheel for its native
+engine. The wcmatch 13.0.2 pin includes the fix for
 [GHSA-5fhc-4v76-7q52](https://github.com/facelessuser/wcmatch/security/advisories/GHSA-5fhc-4v76-7q52).
-Toolchain adoption rejects conflicting pins. Use a supplier release that
-includes this fix when refreshing the shared overrides.
-Semgrep supplies its own Windows pywin32 and OpenTelemetry requirements.
-The tooling-only group keeps the base package. The scanner requires a wheel
-because the source distribution lacks the native engine. The shared package pins
-`rust-just` to the version in `just_version`. A consumer test checks both
-the installed distribution and the executable.
 
 `just update-python-dependencies` provisions the currently declared tools before
 supplier discovery, so the updater can start with the committed compiler on a
@@ -126,24 +136,15 @@ are already current. Review the compiler change alongside the dependency diff.
 Linux `just update` provisions the committed compiler after pulling these changes.
 Dotfiles owns the Rust profile and any requested components or targets.
 
-If the locked updater calls an API removed by a new release, run adoption
-through the target release. For example, the 0.3.6 updater calls
-`semgrep_tool.setup`, which 0.3.7 removed. On macOS, preview the migration
-with `just shared-python-plan 0.3.7`, apply it with `just shared-python-update 0.3.7`,
-then rerun `just update`.
-
-The same dependency update advances the Ruff, ty and pytest versions declared
-in the root development group.
 New managed review helpers use the locked versions in a fresh directory. Notebook skill
 assets are consumer templates and are never synchronized as projects.
 `just python-sync` restores the locked environment. Native scan recipes and shared
 fixture checks select its absolute scanner entry point. Linux provisioning
 uses `DOTFILES_REVIEW_PREFIX/venv`, selected through `UV_PROJECT_ENVIRONMENT`.
-The Windows engine smoke selects the root dev group and requires one
-expected finding from a local rule and fixture, with no scanner errors. This
-configured check passed on the adoption and documentation-follow-up commits;
-the [native evidence record](validation-adoption.md#native-ci-measurements)
-identifies both runs and preserves the scope of the Windows checks.
+Windows CI runs `semgrep check-fixtures` with the locked dev environment.
+The shared runner verifies the native scanner and checks the findings against
+the packaged and local fixtures. The [earlier native measurements](validation-adoption.md#native-ci-measurements)
+used the previous single-fixture smoke test.
 `just security-osv` scans the root lock.
 The obsolete override-detection preflight has been removed. Each successful
 project update remains applied if a later project fails; inspect the diff and
@@ -245,9 +246,11 @@ Dotfiles retains installed-package consumer tests for its actual workflows,
 unapproved action and reusable-call mutations with file/line diagnostics,
 committed policy authority, and recipe/CI wiring. The shared Dependabot workflow uses the same release as the Python package.
 
-Semgrep retains version-comment, locked-command, explicit checkout, bootstrap,
-portability, safe skill YAML loading, selective Python runtime settings, and
-review-graph policies. One locked-command rule now covers both `uv run` and
+RRT supplies the external version-comment and GitHub Script interpolation
+rules and their fixtures. Keep the checkout credential rule local because
+RRT 0.3.8 misses quoted checkout references. Local rules also cover bootstrap,
+portability, skill YAML loading, Python runtime settings and review graphs.
+One locked-command rule now covers both `uv run` and
 `uv sync`, replacing the duplicate workflow-only sync rule. Ruff and ty own
 general Python syntax, lint, and type checks; zizmor owns SHA pinning and
 dangerous workflow triggers. The retired
@@ -264,11 +267,12 @@ validators, coverage summaries, benchmark-publication tooling, changelog
 generation, and release metadata commands have no corresponding consumer
 workflow here. Skill review benchmarks retain their domain-specific runners.
 
-The shared Semgrep `files run` and fixture runner are used in the normal gate.
-The shared `semgrep scan` command is not substituted: its complete scan-coverage
-contract differs from this repository's mixed-language and path-specific rules.
-The existing native scan retains reviewed inline suppressions. Dotfiles retains only scan policy and temporary
-cache/TLS setup, not a second file inventory or fixture implementation.
+The `semgrep` recipe selects the production paths covered by the local and
+shared rules. Keep those globs aligned with rule changes. RRT checks every
+selected input, honors reviewed inline suppressions and publishes paired
+reports in `target/security/semgrep`. `just semgrep-test` also runs the
+packaged fixtures. Pytest uses the same count checker to verify path filters
+against the actual source and test directory layouts.
 
 Full shared `setup` also installs user-wide Just and edits shell PATH. Dotfiles
 already owns that machine provisioning through bootstrap/Homebrew/Cargo, so

@@ -69,6 +69,16 @@ This skill owns lifetime, aliasing, canonical-owner, snapshot/view, handle-prove
      identifiers, not as proof by themselves that topology still exists.
    - Keep generation/identity checks for detached handles, cross-owner inputs,
      serialization boundaries, or manually constructed test fixtures.
+   - For several simultaneous mutable borrows, assess `get_disjoint_mut`
+     before cloning or splitting storage manually. Slices return an error for
+     overlapping or out-of-bounds indices. `HashMap` returns an option per key
+     and can panic on duplicate keys. Resolve duplicates and missing entries
+     before writing. Account for the quadratic overlap check on large batches.
+   - For offsets into the owner, assess `subslice_range` or `substr_range`
+     before pointer arithmetic. Check containment, exclude zero-sized slice
+     elements and avoid treating a range as durable proof of owner identity.
+     Both methods return `Option<std::range::Range<usize>>`. Check consumers
+     expecting `std::ops::Range` before changing a public signature.
 
 5. Check mutation boundaries.
    - Ensure mutators validate or parse before storing invalid state.

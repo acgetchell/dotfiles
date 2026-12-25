@@ -93,15 +93,25 @@ After setup, open a fresh shell and run the check for your installation.
 
 ## Development workflow
 
-Run these commands from the checkout. Run both pre-push checks on the final
-changes, then complete the local review for a PR push.
+Run these commands from the checkout. Validate one stable batch at a time.
 
 | When | Command | Purpose |
 | --- | --- | --- |
 | During iteration | `just check` | Run static checks and early review guards. |
-| Before pushing | `just security` | Check the lockfile for known vulnerabilities and scan Git history and current files for secrets. |
-| Before pushing | `just ci` | Run the iteration checks, the Semgrep scan and fixtures, and the remaining Python tests. |
 | Before a PR push | `just review` | Review outgoing changes and local edits with CodeRabbit. |
+| Before a PR push | `just security` | Check the lockfile for known vulnerabilities and scan Git history and current files for secrets. |
+| Before a PR push | `just ci` | Run the iteration checks, the Semgrep scan and fixtures, and the remaining Python tests. |
+
+Choose the scope when asking an agent to help.
+
+- [`$local-validation`](agents/.agents/skills/local-validation/SKILL.md) fixes
+  valid findings and repeats all three checks on the final changes. It leaves
+  staging, commits and pushes to you.
+- [`$pr-through-merge`](agents/.agents/skills/pr-through-merge/SKILL.md) uses
+  local validation before every push. By default it enables auto-merge,
+  checks hosted reviews, coverage and CI on each new head, fixes problems
+  and verifies the merge. Ask for a draft PR to stop after publishing the
+  draft and reporting its checks.
 
 The Brewfile installs the [CodeRabbit CLI](https://docs.coderabbit.ai/cli) on
 macOS. Install it separately on Linux and authenticate before running
@@ -147,9 +157,10 @@ Use `brew bundle dump --file=Brewfile.local --force --describe` for an ignored
 snapshot to review.
 
 `just update macos` updates Homebrew, uv, the Python environment, Cargo tools,
-and managed security scanners. `just update linux-cloud` restores the
-checked-in versions. See [tooling upgrades](docs/shared-tooling.md#python-authority-and-upgrades)
-for dependency updates and Python migrations.
+and managed security scanners. If RRT needs to change the Dependabot workflow,
+review `just shared-python-plan` and use the printed plan ID as described in
+[tooling upgrades](docs/shared-tooling.md#python-authority-and-upgrades).
+`just update linux-cloud` restores the checked-in versions.
 
 [research-repo-tools](https://pypi.org/project/research-repo-tools/) supplies the
 Python baseline, dependency updates, file selection, workflow and security

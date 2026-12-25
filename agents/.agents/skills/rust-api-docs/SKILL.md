@@ -57,6 +57,16 @@ Check that doc comments:
 - mention complexity when it is non-obvious or part of the contract
 - describe the unit, range, or shape of inputs and outputs
 
+Explain the consequence of discarding an unapplied builder with
+`#[must_use = "..."]`. Avoid redundant warnings. Verify deprecation
+`since` against release history and give migration advice in `note`.
+Clippy's `must_use_without_reason`, `deprecated_attributes_without_since`
+and `deprecated_attributes_without_note` locate omissions.
+
+Document generated items directly and verify rendered docs. Rustdoc
+ignores docs on macro invocations and rustc rejects nonliteral
+`#[doc = ...]` expressions there.
+
 Flag:
 
 - summaries that only restate the item name

@@ -129,8 +129,10 @@ def _coverage_receipt(output: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _validation_reconciliation_receipt(output: dict[str, Any]) -> dict[str, Any]:
-    """Expose source rebinding without copying full execution and capture documents."""
+def _validation_receipt(operation: str, output: dict[str, Any]) -> dict[str, Any]:
+    """Expose preflight warnings or source rebinding without copying full validation documents."""
+    if operation == "preflight-validation":
+        return {"validation_warnings": {unit["node_id"]: unit["warnings"] for unit in output["units"] if unit["warnings"]}}
     if reconciliation := output.get("validation_reconciliation"):
         return {
             "validation_reconciliation": {
@@ -180,6 +182,7 @@ def stage_receipt(operation: str, output_path: Path, output: dict[str, Any]) -> 
         "recheck_reason_counts",
         "audit_reuse_counts",
         "validation_log_archives",
+        "validation_warnings",
         "validation_recovery",
         "phase_accounting",
         "review_lifecycle",
@@ -223,7 +226,7 @@ def stage_receipt(operation: str, output_path: Path, output: dict[str, Any]) -> 
                 "change_target": output["planning_input"].get("change_target"),
                 "path_count": len(independent["review_surface"]),
             }
-    receipt.update(_validation_reconciliation_receipt(output))
+    receipt.update(_validation_receipt(operation, output))
     if plan:
         receipt["dispatch_allowed"] = plan["dispatch_allowed"]
         receipt["blockers"] = plan.get("blockers", [])

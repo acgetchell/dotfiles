@@ -1,0 +1,4 @@
+interface:
+  display_name: "PR Through Merge"
+  short_description: "Publish a PR and follow reviews and checks through merge"
+  default_prompt: "Use $pr-through-merge to open a PR, enable auto-merge and follow it through merge."

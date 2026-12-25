@@ -108,12 +108,41 @@ complexity, caches, or diagnostics. Read
 candidate needs deeper review. Preserve the root's invariant and scientific
 contracts for every candidate; moving detail does not relax them.
 
+Assess `#[optimize(speed)]` for each hot path in scope. Identify the function,
+its callers and the effective Cargo profile, including any package overrides.
+Explain what faster code generation could change. A compute-heavy kernel in a
+size-optimized build is a stronger candidate than a path dominated by I/O or
+allocation. Rust 1.101 ignores the hint at `opt-level = 0`. A speed-oriented
+build may already generate the same code.
+
+For a plausible candidate, compare the unannotated function with the same
+function annotated under the intended optimized profile. Include work done by
+closures defined inside it. Hold inputs and build settings fixed, verify the
+same results, and check the representative caller for regressions. Keep the
+hint only for a repeatable benefit that justifies any code-size cost. In a
+review, report the evidence or the smallest missing comparison. Explain why
+you ruled out the hint when it would leave the observed cost unchanged.
+
+Assess `core::hint::cold_path()` inside an unlikely branch and `#[cold]` on a
+helper that is rarely called across its callers. Check branch frequency on
+representative and fallback-heavy inputs before recommending either hint.
+An exact fallback can dominate degenerate inputs. Measure the common path
+and the fallback separately, and preserve the same checks and diagnostics.
+
 ### 3. Benchmark Accountability
 
 Require the smallest representative benchmark, smoke proxy, allocation check, or
 complexity evidence before and after an implementation. Use the same command,
 inputs, features, toolchain, and environment; keep fixture construction,
 validation, logging, and parsing outside measured work.
+
+Check the effective `bench` profile, including inherited release settings.
+On Cargo 1.101 or later, exercise benchmark discovery, correctness checks
+and measurement with `trim-paths = "all"`. On older stable versions, keep
+the normal `bench` profile and report the trimming check as unavailable.
+Use the executable reported by Cargo for the selected
+package and target. Keep fixture lookup independent of `file!()` and remapped
+diagnostics. Record trimming and the selected lockfile in the build evidence.
 
 For separate source exports, establish executable provenance before discovery,
 preflight or sampling: isolate compiler build roots unless a verified build

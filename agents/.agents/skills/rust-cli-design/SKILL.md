@@ -60,6 +60,14 @@ writeln!(handle, "...")?;
 
 Use stdout for machine-readable telemetry and requested artifacts. Use stderr for process-level errors.
 
+For buffered stdin, use `stdin().lock()` directly as a `BufRead` source.
+Check whether a second reader could consume input needed by a later stage.
+
+When launching Windows children, assess `CommandExt::inherit_handles(false)`
+if no inherited handles are needed. Verify redirected streams, EOF and
+required handles on Windows. For native exit-code forwarding, check
+`ExitCodeExt::from_raw` before narrowing a Windows status to eight bits.
+
 ## README Guidance
 
 Keep the main README Quickstart aligned with the crate's primary audience.

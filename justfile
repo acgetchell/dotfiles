@@ -17,9 +17,10 @@ actions_inputs := quote(".github/workflows")
 supplier_update := "tooling"
 cargo_update_version := "22.1.7"
 cargo_version_pattern := '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
-dprint_version := "0.67.1"
+dprint_version := "0.67.2"
+# Bootstrap mirror of the rust-just release selected by RRT in uv.lock.
 just_version := "1.59.0"
-rumdl_version := "0.4.2"
+rumdl_version := "0.4.4"
 # Bootstrap without Python; pyproject.toml is the single uv pin authority.
 uv_version := `sed -nE 's/^required-version = "==([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' pyproject.toml`
 
@@ -224,36 +225,53 @@ review-uncommitted: _ensure-uv
 rust-review-fixture: _ensure-uv
     uv run --locked python agents/.agents/skills/rust-review-orchestrator/scripts/review_fixture.py
 
-# Shared inventory and fixture semantics; retain local TLS and reviewed suppressions.
+# Include every production path matched by semgrep.yaml and the shared workflow rules.
 semgrep: _ensure-uv _ensure-semgrep
     #!/usr/bin/env bash
     set -euo pipefail
-    scan_cache="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-semgrep.XXXXXX")"
-    trap 'rm -rf "$scan_cache"' EXIT
-    export SEMGREP_VERSION_CACHE_PATH="$scan_cache/version-cache"
-    export SEMGREP_LOG_FILE="$scan_cache/semgrep.log"
-    export SEMGREP_SETTINGS_FILE="$scan_cache/settings.yml"
-    export SEMGREP_SEND_METRICS=off OTEL_SDK_DISABLED=true
-    if [[ -f /etc/ssl/cert.pem ]]; then export SSL_CERT_FILE=/etc/ssl/cert.pem; fi
-    uv run --locked --group dev research-repo-tools files run --exclude 'tests/semgrep/**' --timeout 600 -- {{ quote(semgrep_bin / (if os() == "windows" { "semgrep.exe" } else { "semgrep" })) }} --disable-version-check --metrics off --error --strict --timeout 120 --config semgrep.yaml
+    if [[ -f /etc/ssl/cert.pem ]]; then export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"; fi
+    uv run --locked --group dev research-repo-tools semgrep scan \
+        --include '*.md' --include '*.mdx' --include '*.sh' --include '*.toml' \
+        --include '*.txt' --include '*.yaml' --include '*.yml' --include justfile --include Brewfile \
+        --include ':(glob)scripts/**/*.py' --include ':(glob)agents/.agents/skills/**/scripts/**/*.py' \
+        --exclude 'scripts/test_*.py' --exclude 'agents/.agents/skills/**/scripts/test_*.py' --exclude 'tests/semgrep/**'
 
 semgrep-test: _ensure-uv _ensure-semgrep
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ -f /etc/ssl/cert.pem ]]; then export SSL_CERT_FILE=/etc/ssl/cert.pem; fi
+    if [[ -f /etc/ssl/cert.pem ]]; then export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"; fi
     uv run --locked --group dev research-repo-tools semgrep check-fixtures
 
-# Preview the canonical or requested release outside the old project environment.
-shared-python-plan version="": (_shared-python-adopt "--dry-run" version)
+# Preview a compatible supplier release, or bootstrap an exact version outside the old environment.
+shared-python-plan version="auto": (_shared-python-adopt version "--dry-run" "")
 
-# Apply the migration before projecting the adopted release to its consumers.
-shared-python-update version="": (_shared-python-adopt "--apply" version)
-    uv run --locked --only-group tooling --inexact python scripts/rrt_release.py sync {{ if version == "" { "" } else { "--version " + quote(version) } }}
+# Review the workflow diff before passing its plan ID. Exact adoption without workflow edits also accepts VERSION alone.
+shared-python-update version plan_id="": (_shared-python-adopt version "--apply" plan_id)
+    uv run --locked --only-group tooling --inexact python scripts/rrt_release.py sync {{ if version == "auto" { "" } else { "--version " + quote(version) } }}
 
 [positional-arguments]
-_shared-python-adopt mode version:
-    target="$(uv run --no-project python scripts/rrt_release.py version "$2")" && \
-        uvx --no-config --isolated --managed-python --from "research-repo-tools==$target" research-repo-tools toolchain adopt "$1"
+_shared-python-adopt version mode plan_id:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    options=("$2")
+    if [[ -n "$3" ]]; then options=(--apply-plan "$3"); fi
+    if [[ "$1" == auto ]]; then
+        if [[ "$2" == --apply && -z "$3" ]]; then
+            echo "Pass the plan ID from just shared-python-plan." >&2
+            exit 2
+        fi
+        exec uv run --locked --no-config --isolated --only-group tooling research-repo-tools deps update-python \
+            --adopt-supplier {{ quote(supplier_update) }} "${options[@]}"
+    fi
+    target="$(uv run --no-project python scripts/rrt_release.py version "$1")"
+    exec uvx --no-config --isolated --managed-python --from "research-repo-tools==$target" research-repo-tools toolchain adopt "${options[@]}"
+
+# Check the reusable workflow against the published package and release tag without writing files.
+shared-python-workflows-check:
+    uv run --locked --isolated --only-group tooling research-repo-tools toolchain supplier-workflows-check
+
+tools-python-check: _ensure-uv
+    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain python-tools-check
 
 # Repository-owned managed tools; no user-wide shell or Just installation.
 tools-sync: _ensure-uv

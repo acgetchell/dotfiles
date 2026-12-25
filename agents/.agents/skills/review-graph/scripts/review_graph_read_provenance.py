@@ -425,7 +425,7 @@ def _matches_publication(command: str, dispatch: dict[str, Any], publication: Pu
 
 def _matches_correction(commands: list[str], dispatch: dict[str, Any], rows: tuple[PublicationFile, ...]) -> bool:
     operations = _publication_commands(dispatch, rows)
-    if not rows and dispatch["mode"] == "independent-review" and operations == (PublicationOperation.REVIEW, PublicationOperation.PUBLISH):
+    if not rows and dispatch["mode"] in {"audit", "independent-review"} and operations == (PublicationOperation.REVIEW, PublicationOperation.PUBLISH):
         # A failed preview consumes no attempt. Retain each direct-stdin preview before the one real submission.
         return (
             bool(commands)

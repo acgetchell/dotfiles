@@ -12,7 +12,7 @@ import pytest
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document
 from review_graph_executor import executor_permissions
-from review_graph_integrity import digest_bytes
+from review_graph_integrity import digest_bytes, digest_json
 from review_graph_plan import plan_from_document
 from review_graph_runtime import (
     JournalEventRequest,
@@ -529,12 +529,15 @@ def test_taplo_recovery_requires_bound_signature_and_executor_context(tmp_path: 
     [
         ("ordinary-failure", "permission-denial diagnostic"),
         ("log-tamper", "log differs"),
+        ("missing-log", "log_path"),
+        ("unbound-log", "exact recorded log artifact"),
         ("snapshot-tamper", "artifact identities"),
         ("before-tamper", "original workspace audit"),
         ("source-change", "unchanged source"),
         ("no-remedy", "explicit permission remedy"),
         ("successful-node", "one failed command"),
         ("unchanged-executor", "changed executor identity"),
+        ("environment-only", "different executor_permissions"),
         ("unrecorded-diagnostic", "log differs"),
     ],
 )
@@ -542,6 +545,12 @@ def test_execution_recovery_rejects_unproven_or_ineligible_attempt_without_write
     request, args, _failed, successful = _fixture(tmp_path)
     if defect == "ordinary-failure":
         request["failure_evidence"]["diagnostic"] = "AssertionError: wrong value"
+    elif defect == "missing-log":
+        del request["failure_evidence"]["log_path"]
+    elif defect == "unbound-log":
+        copy = tmp_path / "diagnostic.log"
+        copy.write_bytes(Path(request["failure_evidence"]["log_path"]).read_bytes())
+        request["failure_evidence"]["log_path"] = str(copy)
     elif defect == "log-tamper":
         Path(request["failure_evidence"]["log_path"]).write_text(DENIAL)
     elif defect in {"snapshot-tamper", "before-tamper"}:
@@ -560,8 +569,8 @@ def test_execution_recovery_rejects_unproven_or_ineligible_attempt_without_write
         args.current_capture.write_text(json.dumps(capture))
     elif defect == "no-remedy":
         request["permission_change"] = "none"
-    elif defect == "unchanged-executor":
-        request.update(environment="current host", executor_permissions="use_default")
+    elif defect in {"unchanged-executor", "environment-only"}:
+        request.update(environment="current host" if defect == "unchanged-executor" else "private UV_CACHE_DIR", executor_permissions="use_default")
     elif defect == "unrecorded-diagnostic":
         request["failure_evidence"]["diagnostic"] = "EACCES"
     else:
@@ -660,11 +669,30 @@ def test_ordinary_launch_recovery_requires_the_original_denial_without_a_receipt
     assert entry["node_id"] in _ready(*_continuation(result))["ready_node_ids"]
 
 
+def test_prelaunch_denial_can_change_environment_without_changing_permissions(tmp_path: Path) -> None:
+    request, args, _failed = _recovery_fixture(tmp_path)
+    request["failure_kind"] = "executor-permission"
+    assert request["permission_change"] == "none"
+    lifecycle, retry_args = _continuation(recover_validation_launch(request, args))
+    retry = next(entry for entry in _ready(lifecycle, retry_args)["ready_dispatches"] if entry["node_id"] == request["node_id"])
+    assert retry["dispatch"]["validation_unit"]["environment"] == request["environment"]
+    assert retry["dispatch"]["executor_requirements"] == {"sandbox_permissions": "use_default"}
+    preflight = _recovery_preflight(lifecycle)
+    unit = next(item for item in preflight_validation(preflight)["units"] if item["node_id"] == request["node_id"])
+    assert unit["executor_requirements"] == {"sandbox_permissions": "use_default"}
+    replacement = next(item for item in lifecycle["plan"]["coalesced_validation_units"] if item["node_id"] == request["node_id"])
+    replacement["features"] = ["executor-permissions=require_escalated"]
+    with pytest.raises(ValueError, match="recorded executor permissions"):
+        preflight_validation(preflight)
+
+
 def test_launch_permission_remedy_binds_the_replacement_executor(tmp_path: Path) -> None:
     request, args, _failed = _recovery_fixture(tmp_path)
     request.update(environment="current host", permission_change="Permit native socket access")
     with pytest.raises(ValueError, match="requires explicit executor_permissions"):
         recover_validation_launch(request, args)
+    with pytest.raises(ValueError, match="different executor_permissions"):
+        recover_validation_launch({**request, "executor_permissions": "use_default"}, args)
     assert not Path(request["artifact_store"]).exists()
     request["executor_permissions"] = "require_escalated"
     recovered = recover_validation_launch(request, args)
@@ -673,12 +701,15 @@ def test_launch_permission_remedy_binds_the_replacement_executor(tmp_path: Path)
     retry = next(entry for entry in ready["ready_dispatches"] if entry["node_id"] == request["node_id"])
     assert retry["dispatch"]["executor_requirements"] == {"sandbox_permissions": "require_escalated"}
     assert not recovered["validation_reconciliation"]["blockers"]
+    plan = lifecycle["plan"]
+    replacement = next(unit for unit in plan["coalesced_validation_units"] if unit["node_id"] == request["node_id"])
+    replacement["features"] = plan["validation_recoveries"][0]["previous_features"]
+    with pytest.raises(ValueError, match="recorded executor permissions"):
+        _graph_plan(plan)
 
 
-def test_permissions_are_explicit_and_preflight_cannot_drop_them(tmp_path: Path) -> None:
-    request, args, _failed, _successful = _fixture(tmp_path)
-    lifecycle, _retry_args = _continuation(recover_validation_execution(request, args))
-    preflight = {
+def _recovery_preflight(lifecycle: dict[str, Any]) -> dict[str, Any]:
+    return {
         "plan": lifecycle["plan"],
         "repository_root": str(SKILL_ROOT.parents[2]),
         "cache_paths": [],
@@ -692,6 +723,12 @@ def test_permissions_are_explicit_and_preflight_cannot_drop_them(tmp_path: Path)
             for unit in lifecycle["plan"]["coalesced_validation_units"]
         ],
     }
+
+
+def test_permissions_are_explicit_and_preflight_cannot_drop_them(tmp_path: Path) -> None:
+    request, args, _failed, _successful = _fixture(tmp_path)
+    lifecycle, _retry_args = _continuation(recover_validation_execution(request, args))
+    preflight = _recovery_preflight(lifecycle)
     report = preflight_validation(preflight)
     unit = next(item for item in report["units"] if item["node_id"] == request["node_id"])
     assert any("permission requirement not selected" in blocker for blocker in unit["blockers"])
@@ -699,6 +736,19 @@ def test_permissions_are_explicit_and_preflight_cannot_drop_them(tmp_path: Path)
     prerequisite["sandbox_permissions"] = "require_escalated"
     unit = next(item for item in preflight_validation(preflight)["units"] if item["node_id"] == request["node_id"])
     assert not unit["blockers"]
+    replacement = next(item for item in preflight["plan"]["coalesced_validation_units"] if item["node_id"] == request["node_id"])
+    replacement["features"] = preflight["plan"]["validation_recoveries"][0]["previous_features"]
+    prerequisite["sandbox_permissions"] = "use_default"
+    with pytest.raises(ValueError, match="recorded executor permissions"):
+        preflight_validation(preflight)
+
+    # A self-consistent request ID cannot override the actual failed executor.
+    saved = preflight["plan"]["validation_recoveries"][0]
+    saved.update(previous_features=["executor-permissions=require_escalated"], executor_permissions="use_default")
+    identity = digest_json({key: value for key, value in saved.items() if key not in {"attempt_id", "preserved_files"}})
+    saved["attempt_id"] = f"validation-recovery:{identity[7:23]}"
+    with pytest.raises(ValueError, match="failed executor"):
+        preflight_validation(preflight)
 
 
 @pytest.mark.parametrize("features", [["executor-permissions=unknown"], ["executor-permissions=use_default", "executor-permissions=require_escalated"]])
@@ -715,6 +765,7 @@ def test_restored_recovery_requires_a_bound_attempt_of_the_recorded_kind(tmp_pat
         ({"checks_started": "false"}, "checks_started"),
         ({"failure_kind": "unsupported"}, "failure_kind"),
         ({"failure_evidence": {}}, "failure_evidence"),
+        ({"executor_permissions": "use_default"}, "different executor_permissions"),
         ({"attempt_id": "validation-recovery:other"}, "attempt_id"),
         ({"preserved_files": []}, "retained lifecycle"),
     ):
