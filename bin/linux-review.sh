@@ -39,6 +39,7 @@ export PATH="$DOTFILES_REVIEW_PREFIX/bin:$PATH"
 export UV_CACHE_DIR="$DOTFILES_REVIEW_CACHE/uv"
 export UV_PROJECT_ENVIRONMENT="$DOTFILES_REVIEW_PREFIX/venv"
 export UV_PYTHON_INSTALL_DIR="$DOTFILES_REVIEW_PREFIX/python"
+export RESEARCH_REPO_TOOLS_HOME="${RESEARCH_REPO_TOOLS_HOME:-$DOTFILES_REVIEW_PREFIX/research-repo-tools}"
 export TMPDIR="$DOTFILES_REVIEW_TMP"
 export XDG_CACHE_HOME="$DOTFILES_REVIEW_CACHE"
 # Never create Python shims in ~/.local/bin; site/module Python remains selectable.
@@ -72,7 +73,7 @@ install_release() {
   if command -v "$tool" >/dev/null; then installed="$(tool_version "$tool" "$tool" || true)"; fi
   [[ "$installed" != "$version" ]] || return 0
   [[ "$mode" == setup ]] || fail "'$tool' missing or wrong version (expected $version). Run bin/linux-review.sh setup on a connected provisioning host."
-  for prerequisite in curl tar unzip sha256sum; do
+  for prerequisite in curl tar sha256sum; do
     command -v "$prerequisite" >/dev/null || fail "Provisioning requires '$prerequisite'; load a site tool/module."
   done
   stage="$(mktemp -d "$DOTFILES_REVIEW_TMP/install.XXXXXX")"
@@ -91,13 +92,9 @@ install_release() {
     rm -rf "$stage"
     fail "Release checksum mismatch or missing checksum for $tool."
   fi
-  if [[ "$asset" == *.zip ]]; then
-    unzip -p "$stage/$asset" "$member" > "$stage/executable"
-  else
-    archive_member="$(tar -tzf "$stage/$asset" | awk -v member="$member" '$0 == member || $0 ~ "/" member "$" {print}')"
-    [[ -n "$archive_member" && "$archive_member" != *$'\n'* ]] || fail "Ambiguous executable in $tool archive."
-    tar -xOzf "$stage/$asset" "$archive_member" > "$stage/executable"
-  fi
+  archive_member="$(tar -tzf "$stage/$asset" | awk -v member="$member" '$0 == member || $0 ~ "/" member "$" {print}')"
+  [[ -n "$archive_member" && "$archive_member" != *$'\n'* ]] || fail "Ambiguous executable in $tool archive."
+  tar -xOzf "$stage/$asset" "$archive_member" > "$stage/executable"
   # Temporary storage may be noexec; validate and rename on the prefix filesystem.
   pending="$(mktemp -d "$DOTFILES_REVIEW_PREFIX/bin/.$tool.XXXXXX")"
   cp "$stage/executable" "$pending/executable"
@@ -127,15 +124,11 @@ export RUSTUP_AUTO_INSTALL=0
 just_version="$(bash bin/resolve-just-version.sh justfile)"
 install_release just "$just_version" "https://github.com/casey/just/releases/download/$just_version" \
   "just-$just_version-$architecture-unknown-linux-musl.tar.gz" SHA256SUMS
-version="$(just --evaluate dprint_version)"
-install_release dprint "$version" "https://github.com/dprint/dprint/releases/download/$version" \
-  "dprint-$architecture-unknown-linux-gnu.zip" SHASUMS256.txt
-version="$(just --evaluate rumdl_version)"
-asset="rumdl-v$version-$architecture-unknown-linux-gnu.tar.gz"
-install_release rumdl "$version" "https://github.com/rvben/rumdl/releases/download/v$version" "$asset" "$asset.sha256"
+formatters=(--tool dprint --tool rumdl)
 
 if [[ "$mode" == setup ]]; then
   just python-sync
+  just tools-sync "${formatters[@]}"
   # The setup report includes the pinned plugin check for disconnected validation.
   uv run --locked --no-sync python scripts/linux_review.py setup
   echo "linux-review: setup complete. Run bin/linux-review.sh check in the same site/module environment."
@@ -145,6 +138,9 @@ export UV_OFFLINE=1 UV_NO_SYNC=1 UV_PYTHON_DOWNLOADS=never
 uv sync --locked --group dev --offline --no-python-downloads --check \
   || fail "Locked Python environment is unavailable or out of date. Rerun setup on a connected provisioning host."
 case "$mode" in
-  exec) [[ $# -gt 0 ]] || fail "exec requires a command."; exec "$@" ;;
+  exec)
+    [[ $# -gt 0 ]] || fail "exec requires a command."
+    exec "$UV_PROJECT_ENVIRONMENT/bin/research-repo-tools" toolchain run "${formatters[@]}" -- "$@"
+    ;;
   *) exec uv run --locked --no-sync --no-python-downloads python scripts/linux_review.py "$mode" "$@" ;;
 esac

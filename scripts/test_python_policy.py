@@ -11,7 +11,9 @@ from xml.etree import ElementTree as ET
 
 import pytest
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
+from research_repo_tools.process import run_command
 
+from test_support_git import isolated_git
 from test_support_tools import FIXTURES, executable
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -138,6 +140,18 @@ def _record_uv(tmp_path: Path, mode: str, **settings: object) -> Path:
     return log
 
 
+@pytest.mark.parametrize("options", [[], ["--dry-run"], ["--keep-root", "other checkout"], ["--apply", "--keep-root", "other checkout"]])
+def test_cleanup_forwards_retention_and_requires_explicit_apply(tmp_path: Path, policy_just: str, options: list[str]) -> None:
+    """Record the real Just invocation without ever launching a destructive operation."""
+    log = _record_uv(tmp_path, "record")
+    run_command(policy_just, ["clean", *options], cwd=REPOSITORY_ROOT, timeout=10)
+    mode = [] if "--apply" in options or "--dry-run" in options else ["--dry-run"]
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        ["--version"],
+        ["run", "--no-cache", "--locked", "--no-sync", "--no-python-downloads", "research-repo-tools", "clean", *mode, *options],
+    ]
+
+
 def test_python_sync_selects_one_environment_for_tooling_and_scanner(tmp_path: Path, policy_just: str) -> None:
     """Execute the real recipe and preserve the caller's shared environment."""
     log = _record_uv(tmp_path, "environment")
@@ -244,23 +258,35 @@ def test_shared_python_gate_checks_excluded_consumer_fixtures(tmp_path: Path, co
     assert fixture.read_text() == content
 
 
-def test_python_fixture_lint_uses_the_complete_ruff_configuration() -> None:
-    """Fixture linting must not narrow the configured Ruff rule selection."""
-    recipe = inspect_justfile(REPOSITORY_ROOT).recipes["python-fixture-lint"]
-    command = recipe["body"][0]
+def test_python_fix_and_fixture_lint_use_disjoint_rrt_inventories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the real fixer and fixture lint without rewriting negative scanner inputs."""
+    git = isolated_git(monkeypatch)
+    run_command(git, ["init", "-q"], cwd=tmp_path, timeout=10)
+    for name in ("justfile", "pyproject.toml", "uv.lock", ".python-version"):
+        shutil.copy2(REPOSITORY_ROOT / name, tmp_path)
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", sys.prefix)
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("UV_NO_SYNC", "1")
+    inputs = [tmp_path / name for name in ("conftest.py", "agents/.agents/skills/a skill/scripts/sample.py", "scripts/nested/test_example.py")]
+    for path in inputs:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('"""Example."""\n\nimport os\n\nvalue=1\n', encoding="utf-8")
+    run_command(git, ["add", "--", "conftest.py"], cwd=tmp_path, timeout=10)
+    fixture = tmp_path / "tests/semgrep/negative/example.py"
+    fixture.parent.mkdir(parents=True)
+    original = b'"""Example."""\n\nimport os\n\nvalue=missing_name\n'
+    fixture.write_bytes(original)
 
-    assert "ruff check tests/semgrep" in dry_run(REPOSITORY_ROOT, "python-fixture-lint").stderr
-    assert command == ["uv run --locked ruff check ", [["variable", "python_fixture_paths"]]]
+    run_command("just", ["python-fix"], cwd=tmp_path, timeout=30)
+    for path in inputs:
+        assert path.read_text(encoding="utf-8") == '"""Example."""\n\nvalue = 1\n'
+    assert fixture.read_bytes() == original
 
-
-def test_python_fix_excludes_deliberately_invalid_semgrep_fixtures() -> None:
-    """The fixer must not rewrite deliberate negative-analysis fixtures."""
-    commands = inspect_justfile(REPOSITORY_ROOT).recipes["python-fix"]["body"]
-
-    assert commands == [
-        ["uv run --locked ruff check ", [["variable", "python_primary_paths"]], " --fix"],
-        ["uv run --locked ruff format ", [["variable", "python_primary_paths"]]],
-    ]
+    result = run_command("just", ["python-fixture-lint"], cwd=tmp_path, check=False, timeout=30)
+    assert result.returncode != 0
+    assert "F821" in result.stdout
+    assert "F401" in result.stdout
+    assert fixture.read_bytes() == original
 
 
 def test_ci_runs_disjoint_prompt_and_remaining_test_phases_once(request: pytest.FixtureRequest) -> None:

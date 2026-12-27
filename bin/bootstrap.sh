@@ -6,6 +6,8 @@
 set -euo pipefail
 
 [[ "$(uname -s)" == Darwin ]] || { echo "macOS bootstrap requires Darwin; use the linux-cloud profile or bin/linux-review.sh." >&2; exit 2; }
+source "$(dirname "${BASH_SOURCE[0]}")/platform-profile.sh"
+select_profile macos >/dev/null
 DOTFILES_DIR="${DOTFILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 
 if [[ ! -d "$DOTFILES_DIR" ]]; then
@@ -97,19 +99,12 @@ if command -v cargo >/dev/null 2>&1; then
   }
 
   install_cargo_tool just "$JUST_VERSION"
-  for tool in cargo-update dprint rumdl; do
-    pin_name="${tool//-/_}_version"
-    version="$(just --justfile "$DOTFILES_DIR/justfile" --evaluate "$pin_name")"
-    if [[ ! "$version" =~ ^${cargo_version_pattern}$ ]]; then
-      echo "==> Invalid $pin_name in $DOTFILES_DIR/justfile: $version" >&2
-      exit 1
-    fi
-    executable="$tool"
-    if [[ "$tool" == cargo-update ]]; then
-      executable=cargo-install-update
-    fi
-    install_cargo_tool "$tool" "$version" "$executable"
-  done
+  version="$(just --justfile "$DOTFILES_DIR/justfile" --evaluate cargo_update_version)"
+  if [[ ! "$version" =~ ^${cargo_version_pattern}$ ]]; then
+    echo "==> Invalid cargo_update_version in $DOTFILES_DIR/justfile: $version" >&2
+    exit 1
+  fi
+  install_cargo_tool cargo-update "$version" cargo-install-update
 else
   echo "==> Skipping cargo-installed tools: cargo not on PATH" >&2
 fi

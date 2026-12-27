@@ -13,8 +13,11 @@ in `github-actions-check`. The current `just check` runs the early guards and
 static checks; `just ci` adds the Semgrep and Python execution lanes. Current
 `just python-sync` also installs the locked tooling group in a fresh environment
 to populate the selected `UV_CACHE_DIR`, even with a satisfied development
-environment. Linux setup prepares those wheels for disconnected validation. The graph
-and measurements below record the v0.2.7 configuration.
+environment. Linux setup prepares those wheels for disconnected validation.
+With RRT 0.3.8, the macOS and timing jobs use the locked `rust-just`. The
+macOS job installs the four pinned binaries with `just tools-sync-binaries`
+and selects Cargo separately for fixture builds. Linux setup selects dprint
+and rumdl. The graph and measurements below record the v0.2.7 configuration.
 
 ## Command and dependency graph
 

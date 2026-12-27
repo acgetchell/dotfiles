@@ -1,4 +1,4 @@
-"""Package self-contained POSIX stand-ins from checked-in Python and JSON data."""
+"""Support isolated POSIX tool and filesystem fixtures."""
 
 import hashlib
 import io
@@ -10,6 +10,17 @@ import zipfile
 from pathlib import Path
 
 FIXTURES = Path(__file__).with_name("fixtures")
+
+
+def link_snapshot(link: Path) -> tuple[str, tuple[int, int] | None]:
+    """Record literal link text and the identity of the target, if present."""
+    assert link.is_symlink()
+    spelling = os.readlink(link)  # noqa: PTH115 - Path.readlink normalizes the observed target.
+    try:
+        target = link.stat()
+    except FileNotFoundError:
+        return spelling, None
+    return spelling, (target.st_dev, target.st_ino)
 
 
 def tool_bytes(fixture: str = "response", **settings: object) -> bytes:

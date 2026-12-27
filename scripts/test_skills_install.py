@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import skills_install
+from test_support_tools import link_snapshot
 
 
 def test_locked_versions_resolves_equivalent_names_and_rejects_conflicting_pins(tmp_path: Path) -> None:
@@ -46,32 +47,41 @@ def test_repeat_install_preserves_unrelated_content_and_complete_resources(tmp_p
     assert (unrelated / "SKILL.md").read_text() == "local skill"
 
 
-@pytest.mark.parametrize("collision", ["directory", "file", "broken-link", "other-link", "stale-link"])
+@pytest.mark.parametrize("collision", ["directory", "file", "broken-link", "other-link", "relative-link", "stale-link"])
 def test_preflight_rejects_every_collision_before_adding_any_link(tmp_path: Path, collision: str) -> None:
     root = sources(tmp_path)
     destination = tmp_path / "destination"
     destination.mkdir()
     conflict = destination / ("obsolete" if collision == "stale-link" else "second")
+    target = root / "removed" if collision == "stale-link" else tmp_path / "other"
     if collision == "directory":
         conflict.mkdir()
         (conflict / "keep").write_text("preserve")
     elif collision == "file":
         conflict.write_text("preserve")
-    elif collision == "stale-link":
-        conflict.symlink_to(root / "removed", target_is_directory=True)
     else:
-        target = tmp_path / "other"
-        if collision == "other-link":
+        if collision in {"other-link", "relative-link"}:
             target.mkdir()
-        conflict.symlink_to(target, target_is_directory=True)
+            (target / "keep").write_bytes(b"preserve")
+        conflict.symlink_to(Path("../other") if collision == "relative-link" else target, target_is_directory=True)
+    target_before = link_snapshot(conflict) if collision not in {"directory", "file"} else None
     with pytest.raises(ValueError, match=r"collision|Stale"):
         skills_install.link_skills(root, destination)
     assert not (destination / "first").exists()
+    assert not (destination / "first").is_symlink()
     assert conflict.exists() or conflict.is_symlink()
     if collision == "directory":
         assert (conflict / "keep").read_text() == "preserve"
     if collision == "file":
         assert conflict.read_text() == "preserve"
+    if target_before is not None:
+        assert link_snapshot(conflict) == target_before
+        if collision in {"other-link", "relative-link"}:
+            assert conflict.samefile(target)
+            assert (target / "keep").read_bytes() == b"preserve"
+        else:
+            assert not conflict.exists()
+            assert not target.is_symlink()
 
 
 def test_source_as_destination_is_rejected_without_self_links(tmp_path: Path) -> None:
@@ -122,17 +132,21 @@ def test_link_collision_after_preflight_rolls_back_and_preserves_the_other_link(
     nearby.mkdir()
     collision = destination / "second"
     original = Path.symlink_to
+    target_before = None
 
     def link_with_race(path: Path, target: Path, target_is_directory: bool = False) -> None:
+        nonlocal target_before
         original(path, target, target_is_directory=target_is_directory)
         if path == destination / "first":
             original(collision, nearby, target_is_directory=True)
+            target_before = link_snapshot(collision)
 
     monkeypatch.setattr(Path, "symlink_to", link_with_race)
     with pytest.raises(ValueError, match="Skill collision"):
         skills_install.link_skills(root, destination)
     assert set(destination.iterdir()) == {collision}
     assert collision.is_symlink()
+    assert link_snapshot(collision) == target_before
     assert collision.samefile(nearby)
 
 

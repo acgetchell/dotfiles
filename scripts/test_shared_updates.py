@@ -39,7 +39,7 @@ def test_shared_updater_reconciles_dotfiles_mapping(tmp_path: Path, monkeypatch:
         f"markdown-it-py=={version('markdown-it-py')}",
         f"research-repo-tools[python-tools]=={version('research-repo-tools')}",
     ]
-    assert "just_version" not in mapping
+    assert mapping == {"cargo_update_version": "cargo-update"}
     sources = tomllib.loads((REPOSITORY / "dependency-sources.toml").read_text())
     assert sources["sources"]["tooling"]["version"] == version("research-repo-tools")
     assert {"include-group": "tooling"} in configuration["dependency-groups"]["dev"]
@@ -67,6 +67,8 @@ def _update_stage(call: list[str]) -> str:
         return "release-sync"
     if "deps" in call:
         return call[call.index("deps") + 1]
+    if call[-3:] == ["security", "osv", "uv.lock"]:
+        return "osv"
     if "research-repo-tools" in call:
         return call[-1]
     return "brew" if call[0] == "brew" else call[1]
@@ -74,7 +76,7 @@ def _update_stage(call: list[str]) -> str:
 
 @pytest.mark.parametrize(
     ("overrides", "failure"),
-    [(False, None), (True, None), (True, "check-uv"), (True, "sync"), (True, "update-python"), (True, "release-sync"), (True, "install-update")],
+    [(False, None), (True, None), (True, "check-uv"), (True, "sync"), (True, "update-python"), (True, "release-sync"), (True, "osv"), (True, "install-update")],
 )
 def test_update_orders_managers_and_stops_after_failures(tmp_path: Path, *, overrides: bool, failure: str | None) -> None:
     checkout = tmp_path / "checkout"
@@ -105,7 +107,7 @@ def test_update_orders_managers_and_stops_after_failures(tmp_path: Path, *, over
     assert log.is_file(), result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     stages = [_update_stage(call) for call in calls]
-    expected = ["check-uv", "brew", "update-uv", "check-uv", "sync", "update-python", "release-sync", "install-update", "update-tools", "upgrade"]
+    expected = ["check-uv", "brew", "update-uv", "check-uv", "sync", "update-python", "release-sync", "osv", "install-update", "update-tools", "upgrade"]
     if failure is not None:
         expected = expected[: expected.index(failure) + 1]
     assert (result.returncode == 0) == (failure is None), result.stderr

@@ -1,5 +1,6 @@
 """Keep untracked private files out of disposable build contexts."""
 
+import os
 import shutil
 import subprocess
 import venv
@@ -60,6 +61,41 @@ def test_snapshot_rejects_a_replaced_tracked_directory(tmp_path: Path, monkeypat
     with pytest.raises(ValueError, match="crosses a linked directory"):
         docker_rebuild.snapshot(context)
     assert not context.exists()
+
+
+def test_snapshot_ignores_an_ambient_index_with_private_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "public").write_text("tracked")
+    git = commit_fixture(checkout, "public", monkeypatch)
+    monkeypatch.setattr(docker_rebuild, "ROOT", checkout)
+    baseline = docker_rebuild.snapshot(tmp_path / "baseline")
+    (checkout / ".env").write_text("private fixture")
+    alternate = tmp_path / "alternate-index"
+    shutil.copyfile(checkout / ".git/index", alternate)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(alternate))
+    subprocess.run([git, "add", "-f", "--", ".env"], cwd=checkout, check=True, timeout=10)  # noqa: S603 - disposable alternate index only.
+    original = alternate.read_bytes()
+    context = tmp_path / "context"
+    assert docker_rebuild.snapshot(context) == baseline
+    assert {path.name for path in context.iterdir()} == {"public"}
+    assert alternate.read_bytes() == original
+
+
+def test_snapshot_preserves_literal_symlink_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "regular").write_text("contents")
+    link = checkout / "link"
+    link.symlink_to("regular")
+    commit_fixture(checkout, ".", monkeypatch)
+    monkeypatch.setattr(docker_rebuild, "ROOT", checkout)
+    before = docker_rebuild.snapshot(tmp_path / "before")
+    link.unlink()
+    link.symlink_to("regular/")
+    after = docker_rebuild.snapshot(tmp_path / "after")
+    assert after["content_digest"] != before["content_digest"]
+    assert os.readlink(tmp_path / "after/link") == "regular/"  # noqa: PTH115 - test the literal link value.
 
 
 def test_snapshot_rejects_transient_content_copied_between_matching_source_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -26,7 +26,7 @@ def update() -> None:
     """Exercise version changes using the consumer's actual manifest."""
     manifest = Path(config["manifest"])
     if name == "uname":
-        print({"-s": "Darwin", "-m": "x86_64"}[args[0]])
+        print({"-s": "Darwin", "-m": "arm64"}[args[0]])
     elif name == "uv" and args == ["--version"]:
         print("uv", tomllib.loads(manifest.read_text())["tool"]["uv"]["required-version"].removeprefix("=="))
     elif name == "cargo-install-update" and args == ["--version"]:

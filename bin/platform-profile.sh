@@ -11,7 +11,8 @@ select_profile() {
     case "$system" in Darwin) requested=macos ;; Linux) requested=linux-cloud ;; *) profile_fail "Unsupported OS: $system"; return 2 ;; esac
   fi
   case "$requested:$system:$architecture" in
-    macos:Darwin:arm64|macos:Darwin:x86_64) ;;
+    macos:Darwin:arm64) ;;
+    macos:Darwin:*) profile_fail "macOS bootstrap requires Darwin/arm64 for the locked Semgrep wheel. Detected Darwin/$architecture. Use a native Apple Silicon shell."; return 2 ;;
     linux-cloud:Linux:x86_64)
       [[ -r /etc/os-release ]] || { profile_fail "Missing /etc/os-release"; return 2; }
       # Read the standard OS identity without executing its contents.

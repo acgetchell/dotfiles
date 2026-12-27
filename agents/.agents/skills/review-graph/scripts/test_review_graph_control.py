@@ -294,6 +294,76 @@ def test_extension_preserves_history_and_an_older_generation_can_stop_the_run(tm
     assert runtime._review_stop_reason(extended["lifecycle_input"]) == "user-stop: Stop all generations"
 
 
+def _interrupt_stop(request: dict[str, Any], args: Namespace, monkeypatch: pytest.MonkeyPatch, phase: str) -> bytes | None:
+    """Interrupt the shared marker write, retaining any output owned by an earlier attempt."""
+    binding = lifecycle_from_document(request["plan"]["review_lifecycle"]).run_control
+    assert binding is not None
+    marker = control_marker_paths(binding)[0]
+    root = Path(request["artifact_store"])
+    publish = runtime._write_bytes_atomically_once
+    sync = runtime._fsync_directory
+    interruption = KeyboardInterrupt()
+    previous: bytes | None = None
+
+    def interrupt_marker(path: Path, content: bytes, *, mode: int) -> bool:
+        nonlocal previous
+        if path == args.output and phase == "prior-output":
+            # An identical output owned by a previous attempt is reused, never rolled back.
+            publish(path, content, mode=mode)
+            previous = path.read_bytes()
+        if path == marker:
+            if phase == "after":
+                publish(path, content, mode=mode)
+            raise interruption
+        return publish(path, content, mode=mode)
+
+    def fail_rollback_sync(path: Path) -> None:
+        if path == root and not any(root.iterdir()):
+            msg = "cleanup sync failed"
+            raise OSError(msg)
+        sync(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_write_bytes_atomically_once", interrupt_marker)
+        if phase == "cleanup":
+            patch.setattr(runtime, "_fsync_directory", fail_rollback_sync)
+        with pytest.raises(KeyboardInterrupt) as failure:
+            runtime.review_control(request, args, operation_output_path=args.output)
+    assert failure.value is interruption
+    if phase == "cleanup":
+        assert any("cleanup sync failed" in note for note in interruption.__notes__)
+    return previous
+
+
+@pytest.mark.parametrize("phase", ["before", "after", "cleanup", "prior-output"])
+def test_interrupted_stop_matches_shared_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
+    """Only the shared marker commits a stop, even if publishing its receipt is interrupted."""
+    request, args, _repository = _control_fixture(tmp_path)
+    journal = args.journal.read_bytes()
+    previous = _interrupt_stop(request, args, monkeypatch, phase)
+    assert args.journal.read_bytes() == journal
+    saved = None
+    if phase == "after":
+        assert runtime._review_stop_reason(request) == "user-stop: Stop now"
+        saved = args.output.read_bytes()
+        assert Path(json.loads(saved)["control_result_path"]).is_file()
+    else:
+        assert runtime._review_stop_reason(request) is None
+        assert not tuple(Path(request["artifact_store"]).glob("control-*"))
+        if phase == "prior-output":
+            assert previous is not None
+            assert args.output.read_bytes() == previous
+        else:
+            assert not args.output.exists()
+    retried = runtime.review_control(request, args, operation_output_path=args.output)
+    assert retried["status"] == "stopped"
+    assert retried["cancel_node_ids"]
+    assert runtime._review_stop_reason(request) == "user-stop: Stop now"
+    assert args.output.read_bytes() == (json.dumps(retried, indent=2, sort_keys=True) + "\n").encode()
+    if phase == "after":
+        assert args.output.read_bytes() == saved
+
+
 def test_journal_marker_failure_keeps_shared_stop_and_replay_receipt(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

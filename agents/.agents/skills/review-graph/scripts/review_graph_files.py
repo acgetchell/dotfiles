@@ -90,6 +90,15 @@ def sync_artifact_tree(directory: Path) -> None:
 
 
 @contextmanager
+def note_cleanup_failure(error: BaseException, operation: str) -> Generator[None]:
+    """Preserve the original failure and allow independent rollback steps to continue."""
+    try:
+        yield
+    except OSError as cleanup:
+        error.add_note(f"{operation}: {cleanup}")
+
+
+@contextmanager
 def publish_bytes_once(path: Path, content: bytes | Callable[[BinaryIO], None], *, mode: int, before_link: Callable[[], None] | None = None) -> Generator[bool]:
     """Link complete bytes at an absent path and roll back a new link if the caller fails.
 
@@ -114,7 +123,9 @@ def publish_bytes_once(path: Path, content: bytes | Callable[[BinaryIO], None], 
         try:
             with os.fdopen(descriptor, "wb") as stream:
                 if isinstance(content, bytes):
-                    stream.write(content)
+                    if stream.write(content) != len(content):
+                        msg = f"short write publishing immutable artifact: {path}"
+                        raise OSError(msg)
                 else:
                     content(stream)
                 stream.flush()
@@ -130,11 +141,13 @@ def publish_bytes_once(path: Path, content: bytes | Callable[[BinaryIO], None], 
             # Finish the private-name cleanup before the caller commits the link.
             temporary.unlink()
             yield created
-        except BaseException:
+        except BaseException as error:
             # A signal can arrive between link(2) succeeding and setting created.
-            if created or (temporary.exists() and path.exists() and not path.is_symlink() and temporary.samefile(path)):
-                path.unlink(missing_ok=True)
-            temporary.unlink(missing_ok=True)
+            with note_cleanup_failure(error, f"Could not undo publication of {path}"):
+                if created or (temporary.exists() and path.exists() and not path.is_symlink() and temporary.samefile(path)):
+                    path.unlink(missing_ok=True)
+            with note_cleanup_failure(error, f"Could not remove temporary file {temporary}"):
+                temporary.unlink(missing_ok=True)
             raise
     finally:
         os.close(directory)

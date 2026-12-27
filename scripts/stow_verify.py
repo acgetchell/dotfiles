@@ -63,11 +63,11 @@ def check_stowed_file(home_file: Path, source: Path, dotfiles_dir: Path, report:
 
 
 def check_package_files(home: Path, dotfiles_dir: Path) -> Report:
-    """Check stowed links for every file present in the file-level packages.
+    """Check file-level packages and the required shared agent instructions.
 
-    Expected links are derived from the package contents, so gitignored
-    machine-local files such as zsh/.zshrc.local are only required when the
-    package copy exists on this machine.
+    Machine-local files such as zsh/.zshrc.local are required only when the
+    package copy exists. Stow may link AGENTS.md directly or fold its parent
+    directory into a single link.
     """
     report = Report()
     for package in FILE_PACKAGES:
@@ -79,6 +79,14 @@ def check_package_files(home: Path, dotfiles_dir: Path) -> Report:
             if source.name == ".DS_Store":
                 continue
             check_stowed_file(home / source.name, source, dotfiles_dir, report)
+    instructions = Path(".agents/AGENTS.md")
+    source = dotfiles_dir / "agents" / instructions
+    installed = home / instructions
+    # Stow can fold the entire .agents directory, leaving a regular file at the leaf.
+    if installed.is_file() and source.is_file() and source.resolve().is_relative_to(dotfiles_dir.resolve()) and installed.resolve() == source.resolve():
+        report.ok(f"{installed} -> {source}")
+    else:
+        report.fail(f"{installed} must resolve to the shared instructions at {source} (run: just stow-apply agents)")
     return report
 
 

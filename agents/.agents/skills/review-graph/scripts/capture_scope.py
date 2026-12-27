@@ -178,29 +178,27 @@ def _with_paths(arguments: Sequence[str], pathspecs: Sequence[str]) -> tuple[str
 
 
 def _normalize_pathspecs(repo: Path, requested_repo: Path, requested: Sequence[str]) -> list[str]:
-    """Normalize paths through the requested repository alias without following final symlinks."""
+    """Translate paths relative to --repo into literal selections at the Git root."""
+    start = requested_repo.resolve()
     normalized: set[str] = set()
     for raw_path in requested:
         if not raw_path:
             message = "requested path must not be empty; use '.' for the repository root"
             raise RuntimeError(message)
         candidate = Path(raw_path)
-        absolute = Path(os.path.abspath(candidate if candidate.is_absolute() else requested_repo / candidate))  # noqa: PTH100
-        relative: Path | None = None
-        for boundary in (requested_repo, repo):
-            try:
-                relative = absolute.relative_to(boundary)
-                break
-            except ValueError:
-                continue
-        if relative is None:
-            resolved = absolute.resolve(strict=False)
-            try:
-                relative = resolved.relative_to(repo)
-            except ValueError as error:
-                message = f"requested path is outside the repository: {raw_path}"
-                raise RuntimeError(message) from error
-        normalized.add(relative.as_posix() if relative.parts else ".")
+        if candidate.is_absolute() and candidate.is_relative_to(requested_repo):
+            candidate = candidate.relative_to(requested_repo)
+        absolute = Path(os.path.abspath(start / candidate))  # noqa: PTH100 - collapse .. without dereferencing a selected link.
+        if not absolute.is_relative_to(repo):
+            # Another spelling of the checkout may alias its parent directories.
+            # The last component is the Git entry itself, even for a broken link.
+            absolute = absolute.parent.resolve() / absolute.name
+        try:
+            relative = absolute.relative_to(repo)
+        except ValueError as error:
+            message = f"requested path is outside the repository: {raw_path}"
+            raise RuntimeError(message) from error
+        normalized.add(relative.as_posix())
     return sorted(normalized)
 
 
@@ -298,7 +296,8 @@ def _update_worktree_path(digest: _Digest, git: str, repo: Path, relative: str, 
 
     if stat.S_ISLNK(metadata.st_mode):
         _update_part(digest, "mode", b"120000")
-        identity = GitPathIdentity(algorithm, "120000", git_object_id("blob", os.fsencode(path.readlink()), algorithm)).serialize()
+        target = os.readlink(path)  # noqa: PTH115 - Git stores literal link bytes, including ./ and trailing slashes.
+        identity = GitPathIdentity(algorithm, "120000", git_object_id("blob", os.fsencode(target), algorithm)).serialize()
         _update_part(digest, "git-object", identity.encode())
         return identity
     if stat.S_ISREG(metadata.st_mode):
@@ -831,7 +830,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=tuple(CaptureMode), default=CaptureMode.BRANCH, help="Review scope to fingerprint")
     parser.add_argument("--base", help="Comparison base for a branch review or an optional delivery comparison within a baseline")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--path", action="append", default=[], help="Repository-relative or absolute path boundary; repeat for multiple paths")
+    selection.add_argument("--path", action="append", default=[], help="Path relative to --repo or absolute path boundary. Repeat for multiple paths.")
     selection.add_argument("--paths-from-capture", type=Path, help="Original capture containing a retained list of requested paths")
     parser.add_argument("--paths-digest", help="Required SHA-256 identity of the retained path selection")
     parser.add_argument("--output", type=Path, help="Atomically save the complete capture outside the repository and print a compact receipt")

@@ -40,7 +40,7 @@ reuse policy remain its own protocol contract.
 | Python lint/type policy | Complete configured Ruff and ty checks over tracked/nonignored `.py` and `.pyi`, including fixtures; fixers retain the narrower safe scope |
 | Workflow auditing | One locked Python zizmor pin and explicit persona; SHA pinning, offline local gate, required-online hosted audit, guarded SARIF upload; shared Actions allowlist and offline pin consistency checks |
 | Dependency/secret scanning | Managed OSV/Gitleaks scan the lock, history and current files in CI. `security-findings` summarizes reports and `security-check-exceptions` compares policies. |
-| Scanner lifecycle | `tools-sync`, `tools-check`, `update-security-tools`, and preview-first `clean`; package-owned cache store |
+| Managed tools | RRT selects dprint, rumdl, OSV-Scanner and Gitleaks from `toolchain.binaries`. Use [the managed tool recipes](#managed-tools-and-cleanup) for provisioning, checks, upgrades and cleanup. |
 | Dependency/tool updates | Shared `deps update-python --all-projects --adopt-supplier tooling` for the root environment, Homebrew uv pin reconciliation and machine-owned Cargo tools |
 | Semgrep | Shared scanner, rules, and fixture runner with local path and count expectations. The scanner verifies coverage and writes JSON and SARIF. |
 | Notebooks | Published inspection/advice/lint/cleanup/execution in the Jupyter skill; its consumer template prohibits dependency installs inside cells |
@@ -97,24 +97,28 @@ is needed. Use this path if the locked updater cannot run the migration.
 The exact-version bootstrap runs outside the current environment.
 
 RRT owns workflow changes. After adoption, `scripts/rrt_release.py` updates
-the standalone skill helper, current documentation links and the bootstrap
-Just version. It also records an explicit version in
+the standalone skill helper, the guide's locked Markdown parser, current
+documentation links and the bootstrap Just version. It also records an explicit version in
 [dependency-sources.toml](../dependency-sources.toml). Rerun `just update`
 on macOS to finish any interrupted maintenance.
 
 The v0.1.9 adoption sets Python 3.15 as the floor. `just python-check` uses
 the published `python check` pipeline: one complete inventory, then format,
 lint, and strict ty checks with the first failing batch stopping the command.
-`python-typecheck` uses the same shared owner. `python-fix` retains its narrower
-scope to preserve deliberately invalid Semgrep fixtures.
+`python-typecheck` uses the same shared owner. RRT's `python fix` rewrites
+every Python input, including negative Semgrep fixtures. `just python-fix`
+therefore uses RRT's `files run` to apply Ruff fixes and formatting to
+`scripts/`, the skills tree and `conftest.py`. `just python-fixture-lint`
+uses the same inventory mechanism with fixes disabled.
 
 Both the tooling and dev groups use RRT's `python-tools` extra. With
 `inherit-python-tools = true`, RRT supplies the exact Ruff, ty and pytest
 versions. The timing job can still install only the locked test group.
 `just tools-python-check` verifies the declarations, lock and executables.
-RRT also pins `rust-just`. The checkout mirrors its locked version in
-`just_version` so bootstrap and CI can install Just before Python setup.
-Cargo updates to the host's copy leave that mirror alone.
+RRT also pins `rust-just`. The macOS and Linux host installers use the
+`just_version` mirror to bootstrap Just before Python setup. Cargo updates to
+the host's copy leave that mirror alone. CI gets Just from the lock through
+the development environment or an isolated tooling group for timing tests.
 
 The dev group adds the `semgrep` extra and uses the published overrides for
 jsonschema, MCP, tomli and wcmatch. Semgrep requires a wheel for its native
@@ -145,10 +149,9 @@ Windows CI runs `semgrep check-fixtures` with the locked dev environment.
 The shared runner verifies the native scanner and checks the findings against
 the packaged and local fixtures. The [earlier native measurements](validation-adoption.md#native-ci-measurements)
 used the previous single-fixture smoke test.
-`just security-osv` scans the root lock.
-The obsolete override-detection preflight has been removed. Each successful
-project update remains applied if a later project fails; inspect the diff and
-retry the same recipe after resolving the failure.
+`just update-dependencies` runs `just audit` on the resulting root lock.
+If this OSV scan fails, the updated files remain available for repair and
+the macOS update stops before upgrading the remaining tools.
 
 The updater skips the generated `.uv-cache/` and
 `.research-repo-tools/` directories during supplier adoption. Ordinary
@@ -174,8 +177,8 @@ follows strings to execution sites. Run it from the checkout root, including
 new files in the working tree.
 
 ```sh
-git ls-files --cached --others --exclude-standard -z -- '*.py' '*.pyi' |
-  xargs -0 uv run --locked python -I agents/.agents/skills/python-production-review/scripts/embedded_python.py --
+just files run --include '*.py' --include '*.pyi' -- \
+  python -I agents/.agents/skills/python-production-review/scripts/embedded_python.py --
 ```
 
 Interpreter probes, frozen rendering, timed children, Just and bootstrap
@@ -199,8 +202,8 @@ traces Rust literals through drivers to the compiler. Include Python fixtures
 in the scan because they can write modules or patch an existing crate.
 
 ```sh
-git ls-files --cached --others --exclude-standard -z -- '*.rs' '*.py' |
-  xargs -0 uv run --locked python -I agents/.agents/skills/rust-production-review/scripts/embedded_rust.py --
+just files run --include '*.rs' --include '*.py' -- \
+  python -I agents/.agents/skills/rust-production-review/scripts/embedded_rust.py --
 ```
 
 The [header fixture](../agents/.agents/skills/rust-style-hygiene/scripts/fixtures/new_module.rs)
@@ -226,8 +229,9 @@ allowlist command covers reusable-workflow calls independently of zizmor's
 `forbidden-uses` audit.
 
 `just actions-check` invokes the installed checker with no environment sync,
-Python download, or network access. `.github/action-updates.toml` requires the
-`astral-sh/setup-uv` full SHAs and version comments in CI and zizmor to match.
+Python download, or network access. `.github/action-updates.toml` requires
+matching full SHAs and version comments for repeated uses of `actions/checkout`,
+`actions/setup-python` and `astral-sh/setup-uv`.
 Both shared Actions checks scan `actions_inputs = .github/workflows`, matching
 Dependabot's workflow-only update inventory. There are no local composites.
 Dependabot owns the coupled workflow bumps; the policy's empty `[actions]` table
@@ -271,19 +275,56 @@ workflow here. Skill review benchmarks retain their domain-specific runners.
 The `semgrep` recipe selects the production paths covered by the local and
 shared rules. Keep those globs aligned with rule changes. RRT checks every
 selected input, honors reviewed inline suppressions and publishes paired
-reports in `target/security/semgrep`. `just semgrep-test` also runs the
-packaged fixtures. Pytest uses the same count checker to verify path filters
-against the actual source and test directory layouts.
+reports in `target/security/semgrep`. The optional `just semgrep-validate`
+downloads lint rules from semgrep.dev to check the combined rules. Use
+`just semgrep-check-reports` to verify the report bytes from a completed
+scan. `just semgrep-test` also runs the packaged
+fixtures. Pytest verifies the production path filters with the shared count
+checker. For slow scanner startup, RRT accepts `RRT_SEMGREP_PROBE_TIMEOUT_SECONDS`
+from 1 through 300 (default 30), independently of the scan timeout.
 
-Full shared `setup` also installs user-wide Just and edits shell PATH. Dotfiles
-already owns that machine provisioning through bootstrap/Homebrew/Cargo, so
-`just setup` composes it with shared `toolchain sync` rather than introducing a
-second owner. Managed scanner binaries and cleanup use the package's standard
-`~/.cache/research-repo-tools` store. Supply `clean --keep-root PATH` for other
-consumers sharing it. To use a custom store, set `RESEARCH_REPO_TOOLS_HOME` to an
-absolute path. The store may be inside or outside the checkout.
-Shared cleanup still rejects relative paths returned by uv's Python inventory;
-this can occur even when the custom store path is absolute.
+## Managed tools and cleanup
+
+Run `just python-sync` before the tool recipes. Dotfiles handles host setup,
+including the shell and bootstrap Just. RRT manages repository binaries in
+`~/.cache/research-repo-tools` or the absolute `RESEARCH_REPO_TOOLS_HOME` you
+select. The [Linux launcher](linux-review-environment.md) defaults to a store
+inside its installation prefix.
+
+| Task | Recipe |
+| --- | --- |
+| Install the declared toolchain and check its versions | `just tools-sync`, then `just tools-check` |
+| Verify or repair only the four release binaries | `just tools-sync-binaries` |
+| Install or inspect just the formatters | `just tools-sync --tool dprint --tool rumdl` or `just tools-check --tool dprint --tool rumdl --json` |
+| Run with a verified executable | `just tools-run --tool rumdl -- rumdl --version` |
+| Export a verified toolchain to GitHub Actions | `just tools-export --tool cargo` (use `--file PATH` locally) |
+| Preview or apply managed upgrades | `just update-managed-tools --dry-run`, then `just update-managed-tools` |
+
+The YAML and Markdown recipes use the managed executables even when another
+version is on PATH. On macOS CI, only `tools-sync-binaries` receives the GitHub
+token for release metadata. Python synchronization and Rust provisioning run
+in separate steps.
+
+**Cleanup defaults differ.** Bare `research-repo-tools clean` deletes files.
+Dotfiles keeps `just clean` and `just clean --dry-run` as previews. Stop all
+writers and repeat each `--keep-root PATH` for other consumers whose tool pins
+must survive. For example, after reviewing the preview, use the same roots
+when applying cleanup.
+
+```sh
+just clean --dry-run --keep-root ../other-project
+just clean --apply --keep-root ../other-project
+```
+
+The aggregate removes obsolete managed installations, retained coverage and
+stale finished reviews registered in RRT's store. It then runs `uv cache prune`
+on the selected cache, which defaults to `.uv-cache` here. Pruning can affect
+every project using that cache, including its cached environments. Only uv
+can select those entries at execution time. The launcher uses `--no-cache`
+to avoid holding the prune lock. Earlier deletions survive a later failure.
+Use `just clean-tools` and `just clean-tools --apply` for installations alone.
+
+## Security scans
 
 The Gitleaks policy keeps all default detectors. Two rule-specific exceptions
 match only the exact `Validation/Test` routing label in the two review-routing

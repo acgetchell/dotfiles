@@ -4,7 +4,7 @@ set -euo pipefail
 repository="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "$repository/bin/platform-profile.sh"
 select_profile linux-cloud >/dev/null
-packages=(bash build-essential ca-certificates curl gh git jq pkg-config stow tar unzip xz-utils zsh)
+packages=(bash build-essential ca-certificates curl gh git jq pkg-config stow tar xz-utils zsh)
 case "${1:-plan}" in
   plan) printf 'apt-get install --no-install-recommends'; printf ' %s' "${packages[@]}"; printf '\n' ;;
   install)

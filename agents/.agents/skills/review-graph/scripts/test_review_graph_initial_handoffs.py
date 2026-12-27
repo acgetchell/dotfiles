@@ -354,8 +354,10 @@ def test_legacy_link_archives_exact_spelling_only_for_revalidation(tmp_path: Pat
     repository.mkdir()
     link = repository / "log"
     link.symlink_to("./ci.log")
-    _, digest, mode = runtime._workspace_content_digest(link)
-    artifact = runtime.ArtifactIdentity(link.name, digest, mode, "log", "ignored")
+    # Historic non-log snapshots discarded "./". Keep the old artifact independent
+    # of how the current workspace implementation records the link.
+    digest = runtime.digest_bytes(b"symlink:ci.log")
+    artifact = runtime.ArtifactIdentity(link.name, digest, "symlink-target-v1", "log", "ignored")
     with pytest.raises(ValueError, match="log changed before archival"):
         runtime._archive_validation_log(tmp_path / "proof", repository, artifact, ("validator", "current"))
     archive = runtime._archive_validation_log(tmp_path / "proof", repository, artifact, ("validator", "old"), allow_legacy=True)

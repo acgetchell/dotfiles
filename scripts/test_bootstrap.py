@@ -42,11 +42,11 @@ def write_bootstrap_justfile(repository: Path, checkout: Path, just: str) -> Non
     (checkout / "justfile").write_text(pinned, encoding="utf-8")
 
 
-@pytest.mark.parametrize("system", ["Linux", "FreeBSD"])
+@pytest.mark.parametrize("system", ["Linux", "FreeBSD", "Darwin"])
 def test_bootstrap_rejects_other_hosts_before_setup(tmp_path: Path, system: str) -> None:
     binaries = tmp_path / "bin"
     binaries.mkdir()
-    executable(binaries / "uname", system=system)
+    executable(binaries / "uname", system=system, machine="x86_64")
     repository = Path(__file__).resolve().parents[1]
     environment = {"PATH": f"{binaries}:/usr/bin:/bin", "HOME": str(tmp_path), "DOTFILES_DIR": str(tmp_path / "absent checkout")}
     # Rosetta can create its own HOME/.cache before Bash executes any script.
@@ -61,17 +61,28 @@ def test_bootstrap_rejects_other_hosts_before_setup(tmp_path: Path, system: str)
     assert set(tmp_path.rglob("*")) == before
 
 
-def _macos_tools(binaries: Path, checkout: Path, just: str, installed_version: str | None) -> None:
+def test_macos_profile_rejects_unsupported_architecture_before_setup(tmp_path: Path) -> None:
+    executable(tmp_path / "uname", system="Darwin", machine="x86_64")
+    script = Path(__file__).resolve().parents[1] / "bin/setup-profile.sh"
+    result = subprocess.run(  # noqa: S603 - run the actual read-only profile selector.
+        ["/bin/bash", str(script), "macos", "invalid-mode"],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2
+    assert "Darwin/x86_64" in result.stderr
+    assert "Unknown operation" not in result.stderr
+
+
+def _macos_tools(binaries: Path, installed_version: str | None) -> None:
     """Model macOS host tools and capture their calls for the parent test."""
-    executable(binaries / "uname", system="Darwin")
+    executable(binaries / "uname", system="Darwin", machine="arm64")
     executable(binaries / "updated", output="cargo-install-update 22.1.1")
     for name in ("git", "brew", "cargo"):
         executable(binaries / name, "bootstrap_tool")
-    for tool in ("dprint", "rumdl"):
-        version = subprocess.run(  # noqa: S603 - resolved Just executable and fixed pin queries.
-            [just, "--justfile", str(checkout / "justfile"), "--evaluate", f"{tool}_version"], check=True, capture_output=True, text=True
-        ).stdout.strip()
-        executable(binaries / tool, output=f"{tool} {version}")
     if installed_version is not None:
         executable(binaries / "cargo-install-update", output=f"cargo-install-update {installed_version}")
 
@@ -111,7 +122,7 @@ def test_bootstrap_installs_updater_by_package_and_checks_its_executable(tmp_pat
     install_log = tmp_path / "installs"
     omz = prepare_omz(tmp_path, omz_state)
 
-    _macos_tools(binaries, checkout, just, installed_version)
+    _macos_tools(binaries, installed_version)
     environment = {
         **os.environ,
         "PATH": f"{binaries}:/usr/bin:/bin",

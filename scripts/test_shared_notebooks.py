@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 lazy import subprocess
 
+from research_repo_tools.changelog import template
+from research_repo_tools.just_inspect import dry_run
 from research_repo_tools.process import run_command
 
 POLICY = Path(__file__).resolve().parents[1] / "agents/.agents/skills/jupyter-notebook-review/assets/pyproject.toml"
@@ -16,6 +18,15 @@ def test_entry_defers_the_default_release_to_the_shared_workflow() -> None:
     entry = (POLICY.parents[1] / "SKILL.md").read_text(encoding="utf-8")
     assert "(references/shared-notebooks.md)" in entry
     assert not re.search(r"\bv?\d+\.\d+\.\d+\b", entry, re.IGNORECASE)
+
+
+def test_guide_uses_the_installed_isolated_notebook_sync(tmp_path: Path) -> None:
+    """The launcher must survive replacement of the consumer environment."""
+    (tmp_path / "justfile").write_text(template("justfile"), encoding="utf-8", newline="\n")
+    command = dry_run(tmp_path, "notebook-sync").stderr.strip()
+    assert "--isolated" in command
+    guide = (POLICY.parents[1] / "references/shared-notebooks.md").read_text(encoding="utf-8")
+    assert [line for line in guide.splitlines() if "research-repo-tools notebooks sync" in line] == [f"{command} &&"]
 
 
 def code(source: str, cell_id: str = "calculate-value") -> dict[str, Any]:
@@ -141,6 +152,6 @@ def test_skill_blocks_dependency_installation_without_executing_cells(tmp_path: 
     notebook, original = consumer(tmp_path, [code("%pip install pandas", "install-dependency")])
     result = run_shared(tmp_path, "lint")
     assert result.returncode == 1, result.stderr
-    assert "install" in result.stderr.lower()
+    assert "dependency-install: move dependency changes to the locked project environment" in result.stderr
     assert "cell 1 (install-dependency)" in result.stderr
     assert notebook.read_bytes() == original

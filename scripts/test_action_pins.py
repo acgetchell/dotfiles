@@ -87,11 +87,11 @@ def test_pin_gate_reaches_ci_and_matches_dependabot_scope() -> None:
     assert not list((REPOSITORY / ".github/actions").rglob("action.y*ml"))
     policy = tomllib.loads((REPOSITORY / ".github/action-updates.toml").read_text())
     assert policy["actions"] == {}
-    assert "astral-sh/setup-uv" in policy["consistency"]["actions"]
+    assert {"actions/checkout", "actions/setup-python", "astral-sh/setup-uv"} <= set(policy["consistency"]["actions"])
     dependabot = yaml.safe_load((REPOSITORY / ".github/dependabot.yml").read_text())
     updates = [update for update in dependabot["updates"] if update["package-ecosystem"] == "github-actions"]
     assert len(updates) == 1
     assert updates[0]["directory"] == "/"
     assert "ignore" not in updates[0]
     ci = yaml.safe_load((REPOSITORY / ".github/workflows/ci.yml").read_text())
-    assert any(step.get("run") == "just ci" for step in ci["jobs"]["verify"]["steps"])
+    assert any(step.get("run") == ".venv/bin/just ci" for step in ci["jobs"]["verify"]["steps"])

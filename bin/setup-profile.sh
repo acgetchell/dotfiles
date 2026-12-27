@@ -11,12 +11,12 @@ if [[ "$profile" == macos ]]; then
   case "$mode" in
     setup) DOTFILES_DIR="$repository" bash bin/bootstrap.sh; just python-sync; just tools-sync ;;
     update) just update-macos ;;
-    doctor) DOTFILES_DIR="$repository" bash bin/verify.sh ;;
+    doctor) DOTFILES_DIR="$repository" bash bin/verify.sh; just tools-check ;;
   esac
   exit 0
 fi
 [[ "$EUID" -ne 0 ]] || { profile_fail "Run user-space setup as your ordinary user; only linux-host.sh install runs as root."; exit 2; }
-for tool in bash git zsh stow curl tar unzip sha256sum gh cc; do
+for tool in bash git zsh stow curl tar sha256sum gh cc; do
   command -v "$tool" >/dev/null || { profile_fail "Missing $tool; first run the documented bin/linux-host.sh provisioning step."; exit 2; }
 done
 export DOTFILES_REVIEW_PREFIX="${DOTFILES_REVIEW_PREFIX:-$HOME/.local/share/dotfiles-review}"

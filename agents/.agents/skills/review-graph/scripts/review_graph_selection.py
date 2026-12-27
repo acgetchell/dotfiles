@@ -75,14 +75,15 @@ def branch_sides_command(base: str, paths: Sequence[str], selection: CaptureSele
     return shlex.join(runtime_command(Path(__file__), "--branch-sides", base, *tail))
 
 
-def _show_branch_sides(git: str, base: str, paths: Sequence[str]) -> int:
+def _show_branch_sides(git: str, base: str, paths: Sequence[str], environment: dict[str, str]) -> int:
     """Show each Git side over literal paths, preserving the first failing exit code."""
     if not GIT_OBJECT_ID_RE.fullmatch(base):
         msg = "branch comparison requires an immutable merge base"
         raise ValueError(msg)
     for label, revisions in (("Committed", [base, "HEAD"]), ("Staged", ["--cached", "HEAD"]), ("Worktree", [])):
         print(label, flush=True)
-        result = subprocess.run([git, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", *revisions, "--", *paths], check=False)  # noqa: S603 - fixed local Git comparison, literal path operands.
+        command = [git, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", *revisions, "--", *paths]
+        result = subprocess.run(command, env=environment, check=False)  # noqa: S603 - fixed local Git comparison, literal path operands.
         if result.returncode:
             return result.returncode
     return 0
@@ -90,6 +91,7 @@ def _show_branch_sides(git: str, base: str, paths: Sequence[str]) -> int:
 
 def main() -> int:
     """Stream the selected Git comparisons over the original literal path selection."""
+    from capture_scope import capture_git_environment  # noqa: PLC0415 - capture_scope imports CaptureSelection.
     from review_graph_git import literal_diff_base  # noqa: PLC0415 - review_graph_git imports CaptureSelection.
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -116,13 +118,15 @@ def main() -> int:
         if git is None:
             msg = "git is unavailable"
             raise ValueError(msg)
+        environment = capture_git_environment()
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
         if args.branch_sides is not None:
-            return _show_branch_sides(git, args.branch_sides, paths)
+            return _show_branch_sides(git, args.branch_sides, paths, environment)
         prefix = shlex.split(args.git_diff)
         if literal_diff_base(prefix, staged=bool({"--cached", "--staged"}.intersection(prefix))) is None:
             msg = "selection requires a literal diff against an immutable Git base"
             raise ValueError(msg)
-        os.execv(git, [git, *prefix[1:], "--", *paths])  # noqa: S606 - resolved Git executable, validated flags and literal operands.
+        os.execve(git, [git, *prefix[1:], "--", *paths], environment)  # noqa: S606 - resolved Git executable, validated flags and literal operands.
     except (OSError, ValueError) as error:
         print(f"review_graph_selection: {error}", file=sys.stderr)
         return 2

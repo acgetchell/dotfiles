@@ -311,6 +311,24 @@ def test_interruption_preserves_source_and_releases_environment_lock(checkout: P
         assert "status" not in report
 
 
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_interruption_survives_failed_source_verification(checkout: Path, monkeypatch: pytest.MonkeyPatch, *, unreadable: bool) -> None:
+    def interrupt(*args: object, **kwargs: object) -> None:
+        if unreadable:
+            (checkout / ".git/index").write_bytes(b"corrupt fixture index")
+        else:
+            (checkout / "new-file").write_text("changed during command")
+        raise SystemExit(143)
+
+    monkeypatch.setattr(cloud_profile, "execute", interrupt)
+    report: dict[str, object] = {}
+    with pytest.raises(SystemExit) as stopped:
+        cloud_profile.run_repository(cloud_profile.RepositoryProfile("fixture", checkout), "startup", report)
+    assert stopped.value.code == 143
+    assert report["source_verification"] == ("unavailable" if unreadable else "changed")
+    assert "status" not in report
+
+
 @pytest.mark.parametrize("metadata", ['tool="bad"', '[tool]\nuv="bad"', "[tool.uv]\nrequired-version=12"])
 def test_invalid_uv_pin_is_a_boundary_error(project: Path, tmp_path: Path, metadata: str) -> None:
     (project / "pyproject.toml").write_text(metadata)
@@ -323,7 +341,7 @@ def test_cloud_launcher_ignores_ambient_python_home(tmp_path: Path) -> None:
     binaries = tmp_path / "bin"
     binaries.mkdir()
     # Isolate platform selection so every review host exercises Python isolation.
-    executable(binaries / "uname", system="Darwin")
+    executable(binaries / "uname", system="Darwin", machine="arm64")
     executable(binaries / "uv", output=sys.executable)
     bash = shutil.which("bash")
     assert bash is not None

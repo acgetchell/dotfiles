@@ -8,8 +8,8 @@ semgrep_environment := env_var_or_default("UV_PROJECT_ENVIRONMENT", justfile_dir
 semgrep_bin := semgrep_environment / (if os() == "windows" { "Scripts" } else { "bin" })
 export PATH := semgrep_bin + (if os() == "windows" { ";" } else { ":" }) + env_var("PATH")
 
-python_fixture_paths := "tests/semgrep"
-python_primary_paths := "agents/.agents/skills scripts conftest.py"
+# RRT python fix includes negative scanner fixtures. Only fix production and test sources here.
+python_fix_inputs := "--include 'agents/.agents/skills/*.py' --include 'agents/.agents/skills/*.pyi' --include 'scripts/*.py' --include 'scripts/*.pyi' --include conftest.py"
 review_contract_tests := "agents/.agents/skills/review-graph/scripts/test_review_graph_contracts.py"
 # Match Dependabot's workflow-only inventory; no local composite actions exist.
 actions_inputs := quote(".github/workflows")
@@ -17,36 +17,23 @@ actions_inputs := quote(".github/workflows")
 supplier_update := "tooling"
 cargo_update_version := "22.1.7"
 cargo_version_pattern := '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
-dprint_version := "0.67.2"
 # Bootstrap mirror of the rust-just release selected by RRT in uv.lock.
 just_version := "1.59.0"
-rumdl_version := "0.4.4"
 # Bootstrap without Python; pyproject.toml is the single uv pin authority.
 uv_version := `sed -nE 's/^required-version = "==([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' pyproject.toml`
 
-_ensure-actionlint:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    command -v uv >/dev/null || { echo "'uv' not found. See https://github.com/astral-sh/uv"; exit 1; }
-    uv run --locked actionlint -version >/dev/null
+[default]
+[private]
+default: help
+
+# List available recipes without starting a validation or installation.
+help:
+    @just --justfile {{ quote(justfile()) }} --list
 
 _ensure-brew:
     #!/usr/bin/env bash
     set -euo pipefail
     command -v brew >/dev/null || { echo "'brew' not found. See https://brew.sh"; exit 1; }
-
-_ensure-dprint:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    installed_version=""
-    if command -v dprint >/dev/null; then
-        installed_version="$(dprint --version 2>/dev/null | grep -oE '{{ cargo_version_pattern }}' | head -1 || true)"
-    fi
-    if [[ "$installed_version" != "{{ dprint_version }}" ]]; then
-        echo "'dprint' {{ dprint_version }} not found. Run bin/bootstrap.sh or install:"
-        echo "   cargo install --locked dprint --version {{ dprint_version }}"
-        exit 1
-    fi
 
 _ensure-just:
     #!/usr/bin/env bash
@@ -56,17 +43,6 @@ _ensure-just:
     if [[ "$actual" != "{{ just_version }}" ]]; then
         echo "'just' resolves to '${resolved:-missing}' at version '${actual:-missing}', expected '{{ just_version }}'." >&2
         echo "   Install with: cargo install --locked just --version {{ just_version }}" >&2
-        exit 1
-    fi
-
-_ensure-rumdl:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    resolved="$(command -v rumdl 2>/dev/null || true)"
-    actual="$(rumdl --version 2>/dev/null | grep -oE '{{ cargo_version_pattern }}' | head -1 || true)"
-    if [[ "$actual" != "{{ rumdl_version }}" ]]; then
-        echo "'rumdl' resolves to '${resolved:-missing}' at version '${actual:-missing}', expected '{{ rumdl_version }}'." >&2
-        echo "   Install with: cargo install --locked rumdl --version {{ rumdl_version }}" >&2
         exit 1
     fi
 
@@ -85,7 +61,7 @@ _ensure-semgrep:
     @test -x {{ quote(semgrep_bin / (if os() == "windows" { "semgrep.exe" } else { "semgrep" })) }} || { echo "Run just python-sync to restore the locked Semgrep environment." >&2; exit 1; }
     @uv sync --locked --group dev --check || { echo "Run just python-sync to restore the locked Semgrep environment." >&2; exit 1; }
 
-action-lint: _ensure-actionlint
+action-lint: _ensure-uv
     uv run --locked --group dev research-repo-tools files run --include '.github/workflows/*.yml' --include '.github/workflows/*.yaml' -- actionlint
 
 # Read-only pin consistency in the provisioned environment, without network or sync.
@@ -160,11 +136,11 @@ justfile-fmt: _ensure-just
 justfile-fmt-check: _ensure-just
     just --fmt --check
 
-markdown-check: _ensure-rumdl _ensure-uv
-    uv run --locked --group dev research-repo-tools files run --include '*.md' -- rumdl check --deny-config-warnings --
+markdown-check:
+    just tools-run --tool rumdl -- research-repo-tools files run --include '*.md' -- rumdl check --deny-config-warnings --
 
-markdown-fix: _ensure-rumdl _ensure-uv
-    uv run --locked --group dev research-repo-tools files run --include '*.md' -- rumdl check --fix --deny-config-warnings --
+markdown-fix:
+    just tools-run --tool rumdl -- research-repo-tools files run --include '*.md' -- rumdl check --fix --deny-config-warnings --
 
 [confirm("Apply captured macOS defaults (Dock, Finder, keyboard, trackpad) while leaving native window tiling unchanged, then restart Dock/Finder?")]
 macos-defaults:
@@ -185,11 +161,11 @@ python-ci: python-check test-python
     @echo "Python checks complete!"
 
 python-fix: _ensure-uv
-    uv run --locked ruff check {{ python_primary_paths }} --fix
-    uv run --locked ruff format {{ python_primary_paths }}
+    uv run --locked --group dev research-repo-tools files run {{ python_fix_inputs }} -- ruff check --fix --no-fix-only --
+    uv run --locked --group dev research-repo-tools files run {{ python_fix_inputs }} -- ruff format --
 
 python-fixture-lint: _ensure-uv
-    uv run --locked ruff check {{ python_fixture_paths }}
+    uv run --locked --group dev research-repo-tools files run --include 'tests/semgrep/*.py' --include 'tests/semgrep/*.pyi' -- ruff check --no-fix --no-fix-only --
 
 python-sync: _ensure-uv
     uv sync --locked --group dev
@@ -242,6 +218,17 @@ semgrep-test: _ensure-uv _ensure-semgrep
     if [[ -f /etc/ssl/cert.pem ]]; then export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"; fi
     uv run --locked --group dev research-repo-tools semgrep check-fixtures
 
+# Validate the combined rules. Semgrep downloads its lint rules from semgrep.dev.
+semgrep-validate: _ensure-uv _ensure-semgrep
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -f /etc/ssl/cert.pem ]]; then export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"; fi
+    uv run --locked --no-sync --no-python-downloads research-repo-tools semgrep validate
+
+# Check the retained JSON and SARIF against the completed scan.
+semgrep-check-reports: _ensure-uv
+    uv run --locked --no-sync --no-python-downloads research-repo-tools semgrep check-reports
+
 # Preview a compatible supplier release, or bootstrap an exact version outside the old environment.
 shared-python-plan version="auto": (_shared-python-adopt version "--dry-run" "")
 
@@ -273,12 +260,29 @@ shared-python-workflows-check:
 tools-python-check: _ensure-uv
     uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain python-tools-check
 
-# Repository-owned managed tools; no user-wide shell or Just installation.
-tools-sync: _ensure-uv
-    uv run --locked --group dev research-repo-tools toolchain sync
+# Install declared tools or a repeatable --tool selection after python-sync.
+[positional-arguments]
+tools-sync *args: _ensure-uv
+    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain sync "$@"
 
-tools-check: _ensure-uv
-    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain check
+# Install release binaries without syncing packages or building dependencies.
+tools-sync-binaries: _ensure-uv
+    uv run --locked --no-sync --no-python-downloads python -I -X utf8 -m research_repo_tools toolchain sync-binaries
+
+# Inspect managed tools without installing them. Accepts --json and repeated --tool.
+[positional-arguments]
+tools-check *args: _ensure-uv
+    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain check "$@"
+
+# Append verified tool paths to GITHUB_ENV or --file PATH.
+[positional-arguments]
+tools-export *args: _ensure-uv
+    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain export "$@"
+
+# Run a command with verified managed tools, e.g. --tool dprint -- dprint --version.
+[positional-arguments]
+tools-run +args: _ensure-uv
+    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain run "$@"
 
 # Inject a 1Password reference for one command; OP_ACCOUNT can select an account.
 [positional-arguments]
@@ -308,16 +312,33 @@ review-routing-experiment *args: _ensure-uv
 review-usage *args: _ensure-uv
     uv run --locked python agents/.agents/skills/review-graph/scripts/review_graph_usage.py "$@"
 
+# Preview obsolete tools, retained coverage, stale reviews and uv cache pruning. Stop writers before --apply.
 [positional-arguments]
 clean *args: _ensure-uv
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # RRT defaults to deletion. Keep the dotfiles preview default even with --keep-root.
+    mode=--dry-run
+    for option in "$@"; do
+        if [[ "$option" == --apply || "$option" == --dry-run ]]; then mode=; fi
+    done
+    exec uv run --no-cache --locked --no-sync --no-python-downloads research-repo-tools clean ${mode:+"$mode"} "$@"
+
+# Limit cleanup to managed installations. Preview unless --apply is explicit.
+[positional-arguments]
+clean-tools *args: _ensure-uv
     uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain clean "$@"
 
 [positional-arguments]
 files +args: _ensure-uv
     uv run --locked --group dev research-repo-tools files "$@"
 
-security-osv: _ensure-uv
-    uv run --locked --group dev research-repo-tools security osv uv.lock
+# Audit the repository's complete managed lockfile inventory.
+audit: security-osv
+
+[positional-arguments]
+security-osv lockfile="uv.lock" *args: _ensure-uv
+    uv run --locked --group dev research-repo-tools security osv "$@"
 
 [positional-arguments]
 security-secrets *args: _ensure-uv
@@ -334,7 +355,7 @@ security-check-exceptions candidate *args: _ensure-uv
     uv run --locked --group dev research-repo-tools security check-exceptions "$@"
 
 # Scan dependency vulnerabilities and secrets with the pinned OSV/Gitleaks tools.
-security: security-osv security-secrets
+security: audit security-secrets
 
 # Rebuild source-only Python dependencies and authenticate their native wheels.
 release-dependency-builds: python-sync
@@ -426,7 +447,7 @@ _shared-deps action: _ensure-brew
 # Update Homebrew, Python pins/environment, and all installed Cargo tools.
 update-macos: update-dependencies update-cargo-tools
     # Re-evaluate the uv pin after Homebrew and the shared updater reconcile it.
-    just update-security-tools
+    just update-managed-tools
     @echo "Repository dependencies and tools updated."
 
 # Update all installed Cargo CLI tools and reconcile repository-owned pins.
@@ -448,19 +469,22 @@ update-cargo-tools: _preflight-stable-uv
     cargo install-update -a --locked
     just _shared-deps update-tools
 
-# Upgrade Brewfile dependencies and the complete uv development environment.
+# Upgrade Brewfile dependencies and the uv environment, then audit the resulting lock.
 update-dependencies: _preflight-stable-uv
     brew bundle upgrade --file="$PWD/Brewfile"
     just update-uv
     just update-python-dependencies
+    just audit
 
 # Shared updater uses uv's installation owner and reconciles pyproject.toml.
-update-uv:
-    uv run --locked --no-config --no-sync --no-python-downloads research-repo-tools deps update-uv
+[positional-arguments]
+update-uv *args:
+    uv run --locked --no-config --no-sync --no-python-downloads research-repo-tools deps update-uv "$@"
 
-# Update declared scanner binaries without changing user-wide installations.
-update-security-tools: _ensure-uv
-    uv run --locked --group dev research-repo-tools toolchain upgrade
+# Upgrade managed formatters and scanners together, or preview with --dry-run.
+[positional-arguments]
+update-managed-tools *args: _ensure-uv
+    uv run --locked --only-group tooling --inexact research-repo-tools toolchain upgrade "$@"
 
 # Preserve project overrides, refresh the full lock, and synchronize dev.
 update-python-dependencies: _preflight-stable-uv
@@ -572,11 +596,11 @@ toml-check: _ensure-uv
 
 yaml-check: yaml-fmt-check yaml-lint
 
-yaml-fix: _ensure-dprint _ensure-uv
-    uv run --locked --group dev research-repo-tools files run --include '*.yml' --include '*.yaml' --include 'CITATION.cff' -- dprint fmt --incremental=false
+yaml-fix:
+    just tools-run --tool dprint -- research-repo-tools files run --include '*.yml' --include '*.yaml' --include 'CITATION.cff' -- dprint fmt --incremental=false
 
-yaml-fmt-check: _ensure-dprint _ensure-uv
-    uv run --locked --group dev research-repo-tools files run --include '*.yml' --include '*.yaml' --include 'CITATION.cff' -- dprint check --incremental=false
+yaml-fmt-check:
+    just tools-run --tool dprint -- research-repo-tools files run --include '*.yml' --include '*.yaml' --include 'CITATION.cff' -- dprint check --incremental=false
 
 yaml-lint: _ensure-uv
     uv run --locked --group dev research-repo-tools files run --include '*.yml' --include '*.yaml' --include 'CITATION.cff' -- yamllint --strict -c .yamllint

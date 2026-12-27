@@ -1,6 +1,10 @@
 # Portable shell environment shared by Bash and Zsh.
 # User overrides are sourced by each shell after this file.
 DOTFILES_REVIEW_PREFIX="${DOTFILES_REVIEW_PREFIX:-$HOME/.local/share/dotfiles-review}"
+# Use the store provisioned by linux-review.sh without overriding a custom RRT home.
+if [ -z "${RESEARCH_REPO_TOOLS_HOME:-}" ] && [ -d "$DOTFILES_REVIEW_PREFIX/research-repo-tools" ] && [ "$(uname -s)" = Linux ]; then
+  export RESEARCH_REPO_TOOLS_HOME="$DOTFILES_REVIEW_PREFIX/research-repo-tools"
+fi
 for dotfiles_bin in "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin" "$DOTFILES_REVIEW_PREFIX/bin"; do
   if [ -d "$dotfiles_bin" ]; then
     case ":$PATH:" in *":$dotfiles_bin:"*) ;; *) PATH="$dotfiles_bin:$PATH" ;; esac

@@ -224,10 +224,10 @@ rules:
     languages:
       - regex
     severity: WARNING
-    message: "Install cargo-update, dprint, just, and rumdl through Cargo; zizmor belongs to the locked Python environment."
+    message: "Use bootstrap for cargo-update and Just, RRT for dprint and rumdl, and the locked Python environment for zizmor."
     metadata:
       category: maintainability
-      rationale: "Cargo owns cargo-update, dprint, just, and rumdl; pyproject.toml and uv.lock own zizmor. Avoid competing Homebrew installations."
+      rationale: "Competing Homebrew installations can shadow the repository's selected tools."
     paths:
       include:
         - "/Brewfile"
