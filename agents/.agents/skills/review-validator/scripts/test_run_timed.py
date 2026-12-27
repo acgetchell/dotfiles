@@ -396,9 +396,19 @@ def test_setup_failure_preserves_new_output_and_original_diagnostic(tmp_path: Pa
     assert output.read_bytes() == b"concurrent output"
 
 
-@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Graph write isolation runs on Linux and macOS")
-def test_interruption_during_handoff_reaps_the_confined_child(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
-    launch = run_timed.Launch((sys.executable, CHILD, "sleep"), str(timing.root), ())
+@pytest.mark.parametrize(
+    "write_paths",
+    [
+        pytest.param(None, id="standalone"),
+        pytest.param(
+            (), id="confined", marks=pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Graph write isolation runs on Linux and macOS")
+        ),
+    ],
+)
+def test_interruption_during_handoff_reaps_the_child(
+    timing: TimingRun, monkeypatch: pytest.MonkeyPatch, write_paths: tuple[tuple[str, str], ...] | None
+) -> None:
+    launch = run_timed.Launch((sys.executable, CHILD, "sleep"), str(timing.root), write_paths)
     children: list[subprocess.Popen[bytes]] = []
     spawn = run_timed._spawn
 
@@ -411,7 +421,12 @@ def test_interruption_during_handoff_reaps_the_confined_child(timing: TimingRun,
         with timing.receipt.open("x", encoding="utf-8") as stream:
             assert run_timed.execute(launch, stream) == 130
         assert children[0].returncode is not None
-        assert timing.events()[-1]["status"] == "interrupted"
+        assert children[0].returncode != 0
+        started, finished = timing.events()
+        assert started["event"] == "attempt-started"
+        assert finished["status"] == "interrupted"
+        assert finished["command_started"] is None
+        assert finished["exit_code"] is None
     finally:
         for child in children:
             if child.poll() is None:

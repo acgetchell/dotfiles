@@ -2540,7 +2540,7 @@ def _independent_review_evidence(
     *, status: str = "completed", finding_ids: tuple[str, ...] = ("independent-1", "independent-2"), handoff_ids: tuple[str, ...] = ()
 ) -> tuple[ReviewEvidenceExpectation, ReviewEvidence]:
     """Build independent review evidence with the requested routing handoffs."""
-    expectation, evidence = _review_evidence()
+    expectation, evidence = _review_evidence(execution_location="worker")
     expectation = replace(
         expectation,
         node_id="independent-001",
@@ -2614,7 +2614,7 @@ def test_review_evidence_cannot_be_reused_after_source_state_changes() -> None:
 
 
 def test_completed_independent_review_envelope_requires_a_finding() -> None:
-    expectation, evidence = _review_evidence()
+    expectation, evidence = _review_evidence(execution_location="worker")
     expectation = replace(
         expectation,
         skill_id="repository-independent-review",
@@ -2637,6 +2637,16 @@ def test_completed_independent_review_envelope_requires_a_finding() -> None:
     assert no_findings.satisfies_requirements
     assert blocked.feasible
     assert not blocked.satisfies_requirements
+
+
+@pytest.mark.parametrize("location", ["coordinator", "worker"])
+def test_independent_review_rejects_evidence_without_a_fresh_worker(location: str) -> None:
+    expectation, evidence = _independent_review_evidence()
+    stale = replace(evidence, execution_location=location, worker_created=location == "worker", fresh_context=False)
+    result = assess_review_evidence(expectation, stale)
+    assert not result.feasible
+    assert not result.satisfies_requirements
+    assert "independent review requires a fresh worker" in result.blockers
 
 
 def test_independent_native_result_accepts_reconciled_completed_no_findings_and_blocked_sections() -> None:
@@ -3668,10 +3678,11 @@ def _verified_binding(expectation: RepositoryReviewProofExpectation) -> _Evidenc
     evidence_by_node = dict(proof.planned_node_evidence)
     validation_units = {unit.node_id: unit for unit in expectation.plan.coalesced_validation_units}
     isolated = execution_profile in {"isolated", "isolated-only"}
-    execution_location = "worker" if isolated else "coordinator"
     review_records: list[tuple[ReviewEvidenceExpectation, ReviewEvidence]] = []
     validation_records: list[tuple[ValidationEvidenceExpectation, ValidationEvidence]] = []
     for node in expectation.planned_evidence_nodes:
+        worker = isolated or node.mode == "independent-review"
+        execution_location = "worker" if worker else "coordinator"
         evidence_id = evidence_by_node[node.node_id]
         if node.mode == "validation":
             unit = validation_units[node.node_id]
@@ -3741,8 +3752,8 @@ def _verified_binding(expectation: RepositoryReviewProofExpectation) -> _Evidenc
                     fingerprints=FingerprintEvidence(expected=expectation.source_state, before=expectation.source_state, after=expectation.source_state),
                     execution_profile=execution_profile,
                     execution_location=execution_location,
-                    worker_created=isolated,
-                    fresh_context=isolated,
+                    worker_created=worker,
+                    fresh_context=worker,
                     status="no-findings",
                     finding_ids=(),
                     validation_requirement_ids=(),
@@ -3754,6 +3765,7 @@ def _verified_binding(expectation: RepositoryReviewProofExpectation) -> _Evidenc
             )
         )
     for ordinal, reuse in enumerate(expectation.reused_review_identities, start=1):
+        worker = isolated or reuse.mode == "independent-review"
         requirement_ids = tuple(requirement_id for requirement_id, evidence_id in expectation.exact_reused_review_evidence if evidence_id == reuse.evidence_id)
         reference_digests = reuse.reference_digests
         review_expectation = ReviewEvidenceExpectation(
@@ -3787,9 +3799,9 @@ def _verified_binding(expectation: RepositoryReviewProofExpectation) -> _Evidenc
                     reference_digests=reference_digests,
                     fingerprints=FingerprintEvidence(expected=expectation.source_state, before=expectation.source_state, after=expectation.source_state),
                     execution_profile=execution_profile,
-                    execution_location=execution_location,
-                    worker_created=isolated,
-                    fresh_context=isolated,
+                    execution_location="worker" if worker else "coordinator",
+                    worker_created=worker,
+                    fresh_context=worker,
                     status="no-findings",
                     finding_ids=(),
                     validation_requirement_ids=(),

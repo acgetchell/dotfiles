@@ -2400,14 +2400,20 @@ def _pre_review_validation_nodes(units: Sequence[ValidationUnit], requirement_id
     return tuple(selected)
 
 
-def _schedule_with_validation_barrier(nodes: Sequence[WorkerNode], early: tuple[str, ...]) -> tuple[WorkerNode, ...]:
-    """Order the barrier without making source judgments depend on validation results."""
-    ordered = _schedule_nodes(
-        tuple(
-            replace(node, predecessors=tuple(dict.fromkeys((*node.predecessors, *(early[: early.index(node.node_id)] if node.node_id in early else early)))))
-            for node in nodes
-        )
-    )
+def _scheduling_nodes(nodes: Sequence[WorkerNode], early: tuple[str, ...], *, independent_review_after_audits: bool) -> tuple[WorkerNode, ...]:
+    """Add temporary scheduling constraints for epoch planning and wave projections only."""
+    audits = tuple(node.node_id for node in nodes if node.mode == "audit") if independent_review_after_audits else ()
+    scheduling = []
+    for node in nodes:
+        validation = early[: early.index(node.node_id)] if node.node_id in early else early
+        source = audits if node.mode == "independent-review" else ()
+        scheduling.append(replace(node, predecessors=tuple(dict.fromkeys((*node.predecessors, *validation, *source)))))
+    return tuple(scheduling)
+
+
+def _schedule_with_barriers(nodes: Sequence[WorkerNode], early: tuple[str, ...], *, independent_review_after_audits: bool) -> tuple[WorkerNode, ...]:
+    """Order epochs without exposing validation results or audit conclusions to reviewers."""
+    ordered = _schedule_nodes(_scheduling_nodes(nodes, early, independent_review_after_audits=independent_review_after_audits))
     original = {node.node_id: node for node in nodes}
     return tuple(original[node.node_id] for node in ordered)
 
@@ -2675,7 +2681,7 @@ def plan_graph(  # noqa: PLR0913
         msg = "exactly reused evidence identities overlap executable nodes: " + ", ".join(evidence_overlap)
         raise ValueError(msg)
     validate_worker_dag(all_nodes)
-    scheduled = _schedule_with_validation_barrier(all_nodes, early)
+    scheduled = _schedule_with_barriers(all_nodes, early, independent_review_after_audits=independent_review_after_audits)
     epochs = _partition_execution_epochs(scheduled, budget) if execution_profile in {"isolated", "isolated-only", "mixed"} else ()
     current_epoch_ids = epochs[0].node_ids if epochs else ()
     selected_node_ids = {node.node_id for node in scheduled}
@@ -4269,10 +4275,11 @@ def assess_review_evidence(expectation: ReviewEvidenceExpectation, evidence: Rev
         blockers.append("worker execution lacks exact worker-creation evidence")
     elif evidence.execution_location == "coordinator" and evidence.worker_created is not False:
         blockers.append("coordinator execution cannot claim worker creation")
-    if expectation.execution_profile in {"isolated", "isolated-only"} and (
-        evidence.execution_location != "worker" or evidence.worker_created is not True or evidence.fresh_context is not True
-    ):
+    fresh_worker = evidence.execution_location == "worker" and evidence.worker_created is True and evidence.fresh_context is True
+    if expectation.execution_profile in {"isolated", "isolated-only"} and not fresh_worker:
         blockers.append("isolated review evidence requires a fresh worker execution")
+    if expectation.mode == "independent-review" and not fresh_worker:
+        blockers.append("independent review requires a fresh worker")
     if not isinstance(evidence.fresh_context, bool):
         blockers.append("fresh-context evidence must be a boolean")
     if not isinstance(evidence.source_mutated, bool) or not isinstance(evidence.git_mutated, bool):

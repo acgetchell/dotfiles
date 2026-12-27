@@ -63,8 +63,13 @@ applicable specialist/scientific coverage and the existing bounded repair
 budget. In review-and-fix work, complete initial specialists, batch authorized
 required and requested optional fixes, then verify changed contracts and retain
 proved unchanged judgments. Run one fresh conclusion-blind independent review
-of the finished change. Repeat it only when subsequent source/dependency changes
-affect its judgment. Do not launch it on intermediate source just to satisfy
+of the finished change. Repeat it when subsequent source or dependency changes
+affect its judgment. If staging restarts a source audit under the scheduling
+barrier, recheck the independent review after that audit finishes. Replacing an
+invalidated audit or continuing a partial audit also assigns a fresh independent
+review under that barrier. Preserve an otherwise valid independent review when
+staging leaves all audits intact.
+Do not launch it on intermediate source just to satisfy
 bookkeeping. Routine review-and-fix bootstrap plans hold independent scheduling
 until source audits finish, using a scheduling barrier without semantic
 predecessor edges. At that boundary, perform authorized repair batches before
@@ -87,6 +92,12 @@ pending nodes, validation dispositions and readiness. It always records
 `RepositoryReviewProof`. A partial report does not waive unfinished semantic,
 scientific or validation obligations. Continue authorized affected verification
 when feasible and disclose anything that remains blocked.
+
+After a repair, `source_history` links an earlier synthesis without requirement
+IDs to the unique planned synthesis for the same specialist. A missing, blocked
+or ambiguous replacement leaves its findings awaiting verification. A
+`rechecked` entry identifies the current evidence. It does not establish that
+the findings were fixed. Review `remaining_findings` and readiness separately.
 
 For a completed DOI check with disputed dates, split family names, or missing
 standards metadata, follow [scholarly DOI reconciliation](scholarly-doi-reconciliation.md#routine-delivery).

@@ -345,6 +345,34 @@ def test_general_preflight_warns_before_confined_just_check(tmp_path: Path, monk
     assert stage_receipt("preflight-validation", saved, report)["validation_warnings"] == {unit["node_id"]: warnings}
 
 
+@pytest.mark.parametrize(
+    ("command", "destination"),
+    [
+        ("env CARGO_TARGET_DIR=elsewhere uv run --locked --group dev research-repo-tools semgrep scan --include '*.py'", "target/security/semgrep"),
+        ("research-repo-tools semgrep scan --include '*.py' --output 'private tree/reports'", "private tree/reports"),
+        ("uv --directory sub run -- research-repo-tools semgrep scan --output=out/current --include '*.py'", "sub/out/current"),
+        ("research-repo-tools --root sub semgrep scan --include '*.py'", "sub/target/security/semgrep"),
+    ],
+)
+def test_semgrep_scan_needs_its_sibling_writes(tmp_path: Path, command: str, destination: str) -> None:
+    raw = _preflight_request(tmp_path)["plan"]["coalesced_validation_units"][0]
+    raw["commands"] = [f"{command} > scan.log 2>&1"]
+    unit = runtime._validation_unit(raw)
+    output = tmp_path / destination
+    marker = output.with_name(output.name + ".attempt.json")
+    output.mkdir(parents=True)
+    marker.write_bytes(b"previous attempt")
+    before = _tree_snapshot(tmp_path)
+    grants = {str(output): "directory", str(marker): "file", str(tmp_path / "scan.log"): "log"}
+    original = grants.copy()
+    warnings = preflight.validation_warnings(unit, grants)
+    assert any(str(marker) in note and "temporary" in note and str(output.parent) in note for note in warnings)
+    assert grants == original
+    covered = preflight.validation_warnings(unit, {str(output.parent): "directory", str(tmp_path / "scan.log"): "log"})
+    assert not any("Semgrep" in note for note in covered)
+    assert _tree_snapshot(tmp_path) == before
+
+
 @pytest.mark.parametrize("defect", ["none", "quoted", "uv", "xdg", "missing-xdg", "redirect", "report", "directory", "no-redirect", "stdout-only"])
 def test_cache_and_log_warnings_use_exact_unit_grants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
     repo = tmp_path / "repo"
@@ -499,6 +527,8 @@ def test_general_bootstrap_early_gate_diagnostics(tmp_path: Path, capsys: pytest
     root = tmp_path / "validation"
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["validation_warnings"] == bundle["validation_warnings"]
+    assert "Semgrep" in receipt["validation_guidance"]
+    assert "aggregate" in receipt["validation_guidance"]
     (node,) = bundle["plan"]["pre_review_validation_nodes"]
     (unit,) = bundle["plan"]["coalesced_validation_units"]
     request = {
@@ -510,6 +540,7 @@ def test_general_bootstrap_early_gate_diagnostics(tmp_path: Path, capsys: pytest
     }
     report = runtime.preflight_validation(request)
     assert report["status"] == "ready", report["units"][0]["blockers"]
+    assert report["validation_guidance"] == receipt["validation_guidance"]
     assert report["units"][0]["warnings"] == receipt["validation_warnings"].get(node, [])
     assert not list(root.iterdir())
     entries = runtime.materialize_dispatches(bundle["materialization_input"])["dispatches"]

@@ -259,18 +259,20 @@ when capacity is uncertain or a creation race occurred.
 Then record attempts and apply profile fallback/resume. Never probe with
 throwaway workers, replay accepted work, or claim execution without a worker.
 
-For grouped audits, `schedule-ready` accepts an optional `creation_failure` with
+For grouped audits and independent reviews, `schedule-ready` accepts an optional `creation_failure` with
 the exact unstarted worker `node_id`, `failure_kind` (`capacity` or `unexpected`),
 `attempts` (1 or 2), observed `reason`, and `worker_created: false`. It preserves
 the diagnostic in its immutable continuation. A first capacity failure with
 uncertain or available slots returns `bounded-retry` and `retry_after_seconds: 30`;
 wait for progress up to that bound before the unchanged dispatch's sole retry.
 Known exhaustion, a second capacity failure, or an unexpected error selects
-`coordinator-fallback` without a capacity wait. Execute only returned selected
-dispatches: when the coordinator lane is occupied, retain the failure for the
+`coordinator-fallback` for eligible audits. Independent reviews and other
+worker-only nodes return `fresh-worker-blocked` and retain the failure for
+[explicit recovery](grouped-scheduling.md). Execute only returned selected
+dispatches. When the coordinator lane is occupied, retain the failure for the
 next request. Other node failures use the existing profile fallback/resume path.
 
-For unstarted adaptive nodes, `fallback-to-coordinator` takes lifecycle input plus
+For eligible unstarted adaptive nodes, `fallback-to-coordinator` takes lifecycle input plus
 `node_id`, `worker_created: false`, `reason`, `artifact_store`, and flags
 `--dispatches`, `--journal`, `--current-capture`. Follow returned paths; other
 dispatches/artifacts remain unchanged. Never rematerialize for one executor.

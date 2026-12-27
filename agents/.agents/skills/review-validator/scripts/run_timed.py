@@ -178,7 +178,9 @@ class _Interrupted:
 def _spawn(launch: Launch, resources: contextlib.ExitStack) -> subprocess.Popen[bytes]:
     """Apply graph grants in a fresh child, keeping the timing process and receipt outside them."""
     if launch.write_paths is None:
-        return subprocess.Popen(launch.argv, cwd=launch.working_directory)  # noqa: S603 -- standalone native argv
+        child = subprocess.Popen(launch.argv, cwd=launch.working_directory)  # noqa: S603 -- standalone native argv
+        resources.callback(_stop, child)
+        return child
     if os.name != "posix":
         msg = "graph command isolation requires macOS or Linux"
         raise OSError(msg)

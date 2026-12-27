@@ -4,10 +4,10 @@ This documents the compiled native review artifact. Runtime workers return the c
 `runtime-contract.md`; `review_graph_runtime.py` renders and verifies the native
 artifact below. Workers do not read this file.
 
-Use this contract for every `review-graph` node. Adaptive grouped execution may
-run a node in a subagent or the coordinator; isolated execution requires a
-fresh worker. Both locations return the same native result and evidence
-envelope.
+Use this contract for every `review-graph` node. Independent review always
+requires a fresh worker, as does every node in isolated execution. Adaptive
+grouped execution may run other eligible nodes on a worker or the coordinator.
+Both locations return the same native result and evidence envelope.
 
 Use the mode-specific contract below for every worker dispatch. Keep scope and
 output fields stable so the coordinator can compare, gate, and synthesize
@@ -76,9 +76,8 @@ coordinator conclusions.
 Do not dispatch a worker to measure worker capacity and do not pass node reports,
 findings, validation results, predecessor evidence, or coordinator conclusions
 to a capacity mechanism. Apply `execution-feasibility.md` only for explicit
-isolation. Adaptive grouped execution does not inspect capacity before routing;
-it may attempt a useful worker and fall back to coordinator execution for the
-same node.
+isolation. Adaptive grouped execution checks worker capacity after routing.
+Coordinator fallback applies only to nodes eligible for that lane.
 
 A node that remains blocked before either worker or coordinator execution has no
 Review Node Result or Validation Result. Record its planned skill and commands,
@@ -92,8 +91,8 @@ later produce a separate accepted execution record for the same node.
 
 Create every worker in every profile with `fork_turns: "none"` and never dispatch
 a later node through a follow-up to a completed worker. In adaptive execution,
-use fresh independent workers when possible; if creation fails before accepted
-evidence, record the attempt and execute that same node in the coordinator.
+record failed creation attempts and follow the
+[grouped scheduling rules](grouped-scheduling.md) for retry or fallback.
 Capacity-only failures first permit the single bounded unchanged-dispatch retry
 in `runtime-contract.md`. Reserve locally before creation; journal `in-flight`
 only after successful creation, not when selecting the next ready node.
@@ -446,9 +445,11 @@ or synthesis node for diagnosis.
 Use `repository-independent-review` only for a concrete repository-change
 target, including code, documentation, tooling, or configuration changes such
 as `routing-handoff.md`, `migration-acceptance.md`, and `report-contract.md`.
-The worker must receive no specialist findings, coordinator diagnosis,
-predecessor reports, or expected answer. Dependencies determine when it runs,
-not what conclusions it sees.
+Use a fresh worker in every profile. Keep specialist findings, coordinator
+diagnosis, predecessor reports and expected answers out of its input. When
+`independent_review_after_audits` is set, wait for all source audits to be
+accepted. This ordering adds no predecessor evidence to the dispatch. If no
+worker is available, retain the dispatch and report the capacity blocker.
 
 Use this prompt shell:
 

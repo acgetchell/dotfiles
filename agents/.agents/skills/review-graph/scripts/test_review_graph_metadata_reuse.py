@@ -33,9 +33,12 @@ def _git_payload(entry: dict[str, Any], kind: str) -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("reviewed", [False, True])
 @pytest.mark.parametrize("kind", ["index", "source-discovery"])
-def test_staging_after_whole_audit_reuse_completes_with_current_evidence(tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_staging_after_whole_audit_reuse_completes_with_current_evidence(tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch, *, reviewed: bool) -> None:
     request, original_entry, original_source = _mutation_with_audit_source(tmp_path)
+    if reviewed:
+        request["plan"]["delivery_profile"] = "routine"
     content, metadata = compile_review(
         {
             "dispatch": {**original_entry["dispatch"], "before_state": request["source_state"], "after_state": request["source_state"]},
@@ -48,6 +51,12 @@ def test_staging_after_whole_audit_reuse_completes_with_current_evidence(tmp_pat
     advanced = advance_after_mutation(request)
     old_id = original_entry["dispatch"]["evidence_id"]
     assert advanced["reused_evidence_ids"] == [old_id]
+    finished = {}
+    if reviewed:
+        assert advanced["lifecycle_input"]["plan"]["independent_review_after_audits"]
+        for entry in advanced["dispatch_set"]["dispatches"]:
+            if entry["dispatch"]["mode"] in {"audit", "independent-review"}:
+                finished[entry["node_id"]] = _compile_repair_fixture_entry(entry, advanced["lifecycle_input"], Path(advanced["journal_path"]))
     git = shutil.which("git")
     assert git is not None
     repository = Path(request["new_capture"]["repository_root"])
@@ -74,18 +83,27 @@ def test_staging_after_whole_audit_reuse_completes_with_current_evidence(tmp_pat
     else:
         assert not replacement
 
+    _verify_resumed_evidence(resumed, finished, replacement, old_id, kind)
+    for key, path in original_source.items():
+        assert Path(path).read_bytes() == original_bytes[key]
+
+
+def _verify_resumed_evidence(resumed: dict[str, Any], finished: dict[str, dict[str, str]], replacement: list[dict[str, Any]], old_id: str, kind: str) -> None:
+    """Complete the continuation and verify both the replacement order and the accepted evidence."""
     lifecycle = {**json.loads(Path(resumed["lifecycle_input_path"]).read_text()), "current_source_state": resumed["current_source_state"]}
     plan = _graph_plan(lifecycle["plan"])
     _prepare_all_fixture_timing(resumed["dispatch_set"])
-    sources = []
+    sources = [finished[node] for node in resumed["preserved_node_ids"]]
     executed = []
     journal = Path(resumed["journal_path"])
     for _ in range(plan.complete_node_count + 1):
-        events, _states, _head = read_execution_journal(journal, plan=plan, source_state=tuple(lifecycle["source_state"]))
+        events, states, _head = read_execution_journal(journal, plan=plan, source_state=tuple(lifecycle["source_state"]))
         ready = next_ready_nodes(lifecycle, journal_events=events, dispatch_set=resumed["dispatch_set"])
         if ready["complete"]:
             break
         assert ready["ready_dispatches"], ready
+        if plan.independent_review_after_audits and replacement and states.get(replacement[0]["node_id"]) != "accepted":
+            assert all(entry["dispatch"]["mode"] != "independent-review" for entry in ready["ready_dispatches"])
         for entry in ready["ready_dispatches"]:
             sources.append(_compile_repair_fixture_entry(entry, lifecycle, journal))
             executed.append(entry["node_id"])
@@ -93,6 +111,16 @@ def test_staging_after_whole_audit_reuse_completes_with_current_evidence(tmp_pat
         pytest.fail("metadata continuation did not complete within its node bound")
     proof = finalize_proof({**lifecycle, "sources": sources})
     assert proof["graph_proof_status"] == "complete", proof["blockers"]
+    if plan.independent_review_after_audits:
+        (independent,) = (node for node in plan.actual_worker_nodes if node.mode == "independent-review")
+        assert independent.node_id in finished
+        assert not independent.predecessors
+        if kind == "index":
+            assert executed.index(replacement[0]["node_id"]) < executed.index(independent.node_id)
+            assert executed.count(independent.node_id) == 1
+        else:
+            assert independent.node_id in resumed["preserved_node_ids"]
+            assert independent.node_id not in executed
     accepted = proof["proof"]["accepted_review_evidence_ids"]
     if kind == "index":
         assert old_id not in accepted
@@ -101,8 +129,6 @@ def test_staging_after_whole_audit_reuse_completes_with_current_evidence(tmp_pat
     else:
         assert old_id in accepted
         assert old_id in ready["reused_evidence_ids"]
-    for key, path in original_source.items():
-        assert Path(path).read_bytes() == original_bytes[key]
 
 
 @pytest.mark.parametrize(("kind", "fresh"), [("index", False), ("source-discovery", False), ("index", True)])

@@ -17,7 +17,7 @@ from review_graph_git import compact_branch_target, generated_change_comparison
 from review_graph_handoffs import SCOPE_MODES, capture_arguments, capture_request, literal_command_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_json
 from review_graph_plan import DEFAULT_ROUTING_CATALOG, DEFAULT_SKILL_ROOT, PLANNING_SCHEMA, GraphPlan, plan_from_document
-from review_graph_preflight import validation_warnings
+from review_graph_preflight import recipe_guidance, shared_cache_warnings, validation_warnings
 from review_graph_receipts import artifact_reference, stage_receipt
 from review_graph_results import EvaluationRejection, read_json_object
 from review_graph_schema import SchemaValidationError, require_schema, require_schema_definition
@@ -237,7 +237,8 @@ def _planning_warnings(plan: GraphPlan, root: Path) -> dict[str, list[str]]:
     """Surface static diagnostics before general bootstrap hands off to materialization."""
     units = {unit.node_id: unit for unit in plan.coalesced_validation_units}
     grants = plan_validation_outputs(units, root).grants
-    return {node: notes for node, unit in units.items() if (notes := validation_warnings(unit, grants.get(node, {})))}
+    shared = shared_cache_warnings(units.values(), root, grants)
+    return {node: notes for node, unit in units.items() if (notes := validation_warnings(unit, grants.get(node, {})) + shared.get(node, []))}
 
 
 def _starter_preflight(output: dict[str, Any], choices: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
@@ -327,6 +328,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "schema_version": 1,
             "delivery_profile": args.delivery_profile,
             "validation_reuse_prerequisite": validation_reuse_prerequisite(root),
+            **recipe_guidance(plan.coalesced_validation_units),
             **({"validation_warnings": _planning_warnings(plan, root)} if choices is None else {}),
         }
         if (reference := verify_current_snapshot()) is not None:

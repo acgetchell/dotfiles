@@ -47,7 +47,12 @@ def _preflight_blocked_nodes(document: dict[str, Any], modes: dict[str, str], re
     if set(held_ids) & set(document.get("reserved_node_ids", [])):
         msg = "preflight-blocked validators must not occupy reserved_node_ids"
         raise ValueError(msg)
-    return holds
+    # Persist newly unsafe outputs in the continuation just like operator-supplied holds.
+    return holds + [
+        {"node_id": item["node_id"], "reason": item["preflight_blocker"]}
+        for item in ready.get("waiting", [])
+        if "preflight_blocker" in item and item["node_id"] not in held_ids
+    ]
 
 
 def _worker_requirements(document: dict[str, Any], entries: dict[str, dict[str, Any]]) -> list[dict[str, str]]:
@@ -89,8 +94,12 @@ def select_execution_lanes(  # noqa: C901, PLR0912, PLR0915 - selection preserve
     action = _failure_action(failure, capacity_state)
     failed_id = failure["node_id"] if failure else None
     if failed_id is not None:
-        if failed_id not in ready_ids or entries[failed_id]["dispatch"]["execution_location"] != "worker" or modes[failed_id] != "audit":
-            msg = "creation_failure requires an unstarted dependency-ready audit worker dispatch"
+        if (
+            failed_id not in ready_ids
+            or entries[failed_id]["dispatch"]["execution_location"] != "worker"
+            or modes[failed_id] not in {"audit", "independent-review"}
+        ):
+            msg = "creation_failure requires an unstarted dependency-ready audit or independent review worker dispatch"
             raise ValueError(msg)
         if failed_id in reserved:
             reserved.remove(failed_id)
@@ -102,16 +111,17 @@ def select_execution_lanes(  # noqa: C901, PLR0912, PLR0915 - selection preserve
     fresh_required = required_workers | {
         node_id
         for node_id in candidates
-        if any(unit["disposition"] == "instruction-review" for unit in entries[node_id]["dispatch"].get("coverage_reuse", {}).get("units", []))
+        if modes[node_id] == "independent-review"
+        or any(unit["disposition"] == "instruction-review" for unit in entries[node_id]["dispatch"].get("coverage_reuse", {}).get("units", []))
     }
     creation_blockers = []
     if failure is not None and failed_id in fresh_required and action == "coordinator-fallback":
         action = "fresh-worker-blocked"
         creation_blockers.append(
-            f"{failed_id} requires a fresh worker or explicitly selected model after creation failed: {failure['reason']}. "
-            "Automatic creation retries are exhausted or ineligible; coordinator fallback cannot satisfy this requirement. "
+            f"{failed_id} requires a fresh worker. {failure['reason']} "
+            "No automatic retries remain. Coordinator fallback cannot satisfy this requirement. "
             "Retain this continuation and report the blocked node. Resume only after an explicit executor-recovery decision "
-            "with a new authoritative capacity observation; preserve the previous failure as lineage."
+            "with a new authoritative capacity observation. Preserve the failure history and any explicit model requirement."
         )
     coordinator_id = None
     workers: list[str] = []
@@ -154,8 +164,14 @@ def select_execution_lanes(  # noqa: C901, PLR0912, PLR0915 - selection preserve
                     workers.append(serial)
     selected = [*workers, *([coordinator_id] if coordinator_id is not None else [])]
     reservations = [*reserved, *selected]
+    capacity_blockers = [
+        f"{node_id} requires a fresh worker. Resume with an updated capacity observation when a worker slot is available."
+        for node_id in candidates
+        if modes[node_id] == "independent-review" and node_id != failed_id and node_id not in workers and not free_workers
+    ]
     return {
         "capacity_state": capacity_state,
+        "capacity_blockers": capacity_blockers,
         "coordinator_node_id": coordinator_id,
         "worker_node_ids": workers,
         "worker_requirements": worker_requirements,
