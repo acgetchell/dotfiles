@@ -128,8 +128,7 @@ formatters=(--tool dprint --tool rumdl)
 
 if [[ "$mode" == setup ]]; then
   just python-sync
-  just tools-sync "${formatters[@]}"
-  # The setup report includes the pinned plugin check for disconnected validation.
+  # Setup syncs the pinned formatters and warms the plugin for disconnected validation.
   uv run --locked --no-sync python scripts/linux_review.py setup
   echo "linux-review: setup complete. Run bin/linux-review.sh check in the same site/module environment."
   exit 0

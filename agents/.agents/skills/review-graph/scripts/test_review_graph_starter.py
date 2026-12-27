@@ -477,19 +477,73 @@ def test_starter_executor_permissions(tmp_path: Path, capsys: pytest.CaptureFixt
     assert not list(Path(choices["artifact_root"]).iterdir())
 
 
-def test_starter_preflight_continuation_preserves_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("suffix", [".artifacts", ".ARTIFACTS", ".control", ".runtime"])
+def test_bootstrap_rejects_directory_suffix_before_publication(tmp_path: Path, capsys: pytest.CaptureFixture[str], suffix: str) -> None:
+    capture, choices = _fixture(tmp_path)
+    source, config = tmp_path / "capture.json", tmp_path / "choices.json"
+    source.write_text(json.dumps(capture), encoding="utf-8")
+    config.write_text(json.dumps(choices), encoding="utf-8")
+    output = tmp_path / f"review{suffix}"
+    args = ["--capture", str(source), "--starter-config", str(config), "--output", str(output)]
+    before = set(tmp_path.iterdir())
+    if suffix == ".runtime":
+        script = Path(__file__).with_name("review_graph_bootstrap.py")
+        result = subprocess.run([sys.executable, "-B", str(script), *args], capture_output=True, text=True, check=False, timeout=60)  # noqa: S603
+        assert result.returncode == 2
+        error = result.stderr
+    else:
+        assert main(args) == 2
+        error = capsys.readouterr().err
+    assert "reserved directory suffix" in error
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_sibling_bootstraps_preserve_each_immutable_store(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    capture, choices = _fixture(tmp_path)
+    source = tmp_path / "capture.json"
+    source.write_text(json.dumps(capture), encoding="utf-8")
+
+    def materialize(name: str) -> Path:
+        root = tmp_path / f"{name}-validation"
+        root.mkdir(exist_ok=True)
+        template = starter_template(capture, {**choices, "artifact_root": str(root)})
+        planning = tmp_path / f"{name}-input.json"
+        planning.write_text(json.dumps(template), encoding="utf-8")
+        output = tmp_path / f"{name}.json"
+        assert main(["--capture", str(source), "--input", str(planning), "--output", str(output)]) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["next_command"][2] == "materialize-dispatches"
+        assert runtime_main(receipt["next_command"][2:]) == 0
+        capsys.readouterr()
+        return Path(json.loads(output.read_bytes())["materialization_input"]["artifact_store"])
+
+    first = materialize("original")
+    evidence = {path: path.read_bytes() for path in first.rglob("*") if path.is_file()}
+    assert first / "synthesis-publication-plan.json" in evidence
+    second = materialize("revised")
+    assert second != first
+    assert materialize("revised") == second
+    assert {path: path.read_bytes() for path in first.rglob("*") if path.is_file()} == evidence
+
+
+def test_starter_preflight_continuation_preserves_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     capture, choices = _fixture(tmp_path)
     choices["features"].append("executor-permissions=require_escalated")
     assert _invoke(tmp_path, capture, choices)[0] == 2
     receipt = json.loads(capsys.readouterr().out)
     original_path = tmp_path / "bootstrap.json"
     original = original_path.read_bytes()
+    saved = json.loads(original)
+    prerequisite = saved["preflight_report"]["validation_reuse_prerequisite"]
+    assert receipt["validation_reuse_prerequisite"] == prerequisite
+    refreshed = {**prerequisite, "registry_present": not prerequisite["registry_present"]}
+    monkeypatch.setattr("review_graph_runtime.validation_reuse_prerequisite", lambda _root: refreshed)
     choices["execution_prerequisites"]["sandbox_permissions"] = "require_escalated"
     (tmp_path / "choices.json").write_text(json.dumps(choices))
     assert main(receipt["preflight_retry_command"][2:]) == 0
     result = json.loads(capsys.readouterr().out)
     bundle = json.loads(Path(result["next_operation_inputs"]["input"]).read_bytes())
-    saved = json.loads(original)
+    assert result["validation_reuse_prerequisite"] == bundle["preflight_report"]["validation_reuse_prerequisite"] == refreshed
     for field in ("plan", "planning_input", "materialization_input", "lifecycle_input", "capture"):
         assert bundle[field] == saved[field]
     assert bundle["starter_metrics"]["protocol_operations"] == ["preflight-validation"]

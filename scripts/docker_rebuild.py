@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from linux_review import SourceIdentity, git_source_paths, gitlinks, selected_content_digest, source_identity
+from linux_review import PROVISION_DIAGNOSTICS, SourceIdentity, git_source_paths, gitlinks, provision_summary, selected_content_digest, source_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,6 +42,17 @@ def snapshot(destination: Path) -> SourceIdentity:
         msg = "Working files changed while preparing the rebuild snapshot; rerun"
         raise ValueError(msg)
     return before
+
+
+def _provision_diagnostic(log: Path) -> str:
+    """Recognize only the fixed setup messages after Docker's build progress prefix."""
+    markers = {f"linux-review: {message}".encode(): message for message in PROVISION_DIAGNOSTICS}
+    with log.open("rb") as stream:
+        for line in stream:
+            for marker, message in markers.items():
+                if line.rstrip().endswith(marker):
+                    return message
+    return "Docker build failed. See provision.log in the Linux review artifact"
 
 
 def main() -> int:
@@ -86,6 +97,11 @@ def main() -> int:
                     result = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False, timeout=2400)  # noqa: S603 - owned disposable image.
                 report[f"{phase}_exit_code"] = result.returncode
                 if result.returncode:
+                    if phase == "provision":
+                        diagnostic = _provision_diagnostic(attempt / "provision.log")
+                        report["diagnostic"] = diagnostic
+                        provision_summary(diagnostic)
+                        print(f"Linux provisioning failed: {diagnostic}")
                     return result.returncode
                 if phase == "provision":
                     report["image_id"] = subprocess.run(  # noqa: S603 - public image identity.

@@ -558,6 +558,52 @@ def test_conditional_argument_budget_reports_incomplete_scan() -> None:
     assert inspect_source(source + b'exec("pass")', Path("driver.py")) == [Finding(12, 12, "exec", dynamic=False)]
 
 
+def test_guarded_receipts_exhaust_the_budget_only_at_launch(tmp_path: Path) -> None:
+    source = (
+        b"""\
+def execute(results):
+    subprocess.run(["echo"])
+    results.append({"done": True})
+results = []
+if enabled:
+"""
+        + b"    execute(results)\n" * 8
+    )
+    path = tmp_path / "driver.py"
+    assert inspect_source(source, path) == []
+    path.write_bytes(source + b"    subprocess.run(results)\n")
+    run = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert run.returncode == 2
+    assert run.stderr.strip() == f"{path}:14: incomplete review (conditional argument alternatives, limit 64)"
+
+
+def test_over_budget_mutation_reaches_possible_argv_alias() -> None:
+    source = b'argv = ["python", "-c"]\nselected = ' + b"[] if flag else " * 64 + b"argv\nselected.append(code)\n"
+    assert inspect_source(source, Path("driver.py")) == []
+    with pytest.raises(ValueError, match="conditional argument alternatives"):
+        inspect_source(source + b"subprocess.run(argv)", Path("driver.py"))
+
+
+@pytest.mark.parametrize(
+    ("prepare", "command"),
+    [
+        ("", "argv.copy()"),
+        ("", "list(argv)"),
+        ("", "argv[:]"),
+        ("forwarded = []\nforwarded.extend(argv)\n", "forwarded"),
+        ("forwarded = []\nforwarded += argv\n", "forwarded"),
+    ],
+)
+def test_forwarded_alias_keeps_alternatives_limit_at_launch(tmp_path: Path, prepare: str, command: str) -> None:
+    source = 'argv = ["python", "-c"]\nselected = ' + "[] if flag else " * 64 + "argv\nselected.append(code)\n" + prepare
+    path = tmp_path / "driver.py"
+    assert inspect_source(source.encode(), path) == []
+    path.write_text(source + f"subprocess.run({command})\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert run.returncode == 2
+    assert run.stderr.strip() == f"{path}:{len(source.splitlines()) + 1}: incomplete review (conditional argument alternatives, limit 64)"
+
+
 @pytest.mark.parametrize(("tool", "count"), [("python", 1), ("echo", 0)])
 def test_conditional_command_prefix(tool: str, count: int) -> None:
     source = f'prefix = "{tool} " if flag else "echo "\nsubprocess.run(prefix + "-c pass", shell=True)'
@@ -635,6 +681,90 @@ subprocess.run(joined, shell=True)
 subprocess.run(argv)
 """
     assert inspect_source(data, Path("driver.py")) == [Finding(1, 5, "python -c", dynamic=False), Finding(1, 6, "python -c", dynamic=False)]
+
+
+@pytest.mark.parametrize(
+    ("items", "count"),
+    [
+        ('("python", "-c", "pass")', 0),
+        ('("pass", "-c", "python")', 1),
+        ('("pass", "-c") + ("python",)', 1),
+        ('("pass", "-c", "python") if flag else ("true",)', 1),
+    ],
+)
+def test_reverse_operates_on_the_contents_of_a_copied_sequence(items: str, count: int) -> None:
+    source = f"argv = list({items})\nargv.reverse()\nsubprocess.run(argv)"
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 3, "python -c", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(
+    ("initial", "grow"),
+    [
+        ('("echo",)', "items = items + items"),
+        ('["echo"]', "items = items + items"),
+        ('["echo"]', "items.extend(items)"),
+        ('["echo"]', "items = [*items, *items]"),
+    ],
+)
+def test_sequence_expansion_is_bounded_before_launch(tmp_path: Path, initial: str, grow: str) -> None:
+    path = tmp_path / "driver.py"
+    source = f"items = {initial}\n" + f"{grow}\n" * 12
+    assert inspect_source((source + "subprocess.run(items)").encode(), path) == []
+    source += f"{grow}\n" * 2
+    assert inspect_source(source.encode(), path) == []
+    path.write_text(source + "subprocess.run(list(items))", encoding="utf-8")
+    result = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert result.returncode == 2
+    assert result.stderr.strip() == f"{path}:16: incomplete review (expanded sequence elements, limit 4096)"
+
+
+@pytest.mark.parametrize(
+    ("copy", "alias_count"),
+    [
+        ("base[:]", 0),
+        ("list(base)", 1),
+        ("list(base)[:]", 1),
+        ('(base if flag else ("true",))[:]', 0),
+        ('(base if flag else ["true"])[:]', 0),
+        ('(["true"] if flag else base)[:]', 0),
+    ],
+)
+def test_sliced_tuple_addition_rebinds_only_the_target(copy: str, alias_count: int) -> None:
+    source = f'base = ("env",)\nargv = {copy}\nalias = argv\nargv += ("python", "-c", "pass")\nsubprocess.run(alias)\nsubprocess.run(argv)'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(4, 5, "python -c", dynamic=False)] * alias_count + [
+        Finding(4, 6, "python -c", dynamic=False)
+    ]
+
+
+def test_empty_unpacking_at_sequence_limit_keeps_the_command() -> None:
+    source = b'items = ["python", "-c", "pass", "extra"]\n' + b"items = items + items\n" * 10
+    assert inspect_source(source + b"subprocess.run([*items, *[]])", Path("driver.py")) == [Finding(1, 12, "python -c", dynamic=False)]
+
+
+def test_clear_rebuilds_oversized_list_for_all_direct_aliases() -> None:
+    source = b'items = ["echo"]\nalias = items\n' + b"items.extend(items)\n" * 13
+    source += b'alias.clear()\nitems.extend(["python", "-c", "print(1)"])\nsubprocess.run(alias)'
+    assert inspect_source(source, Path("driver.py")) == [Finding(17, 18, "python -c", dynamic=False)]
+
+
+@pytest.mark.parametrize("operation", ["text + text", '"".join([text, text])'])
+def test_large_literal_expansion_is_deferred_to_its_consumer(operation: str) -> None:
+    source = ('text = "x"\n' + f"text = {operation}\n" * 23).encode()
+    path = Path("driver.py")
+    assert inspect_source(source, path) == []
+    with pytest.raises(ValueError, match="expanded literal length, limit 1048576"):
+        inspect_source(source + b"exec(text)", path)
+
+
+def test_copied_argv_index_write_keeps_first_match_and_original() -> None:
+    source = b"""\
+command = [sys.executable, "-c", "pass", "-c", "later"]
+changed = command.copy()
+changed[changed.index("-c") + 1] = code
+subprocess.run(changed)
+subprocess.run(command)
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 5, "python -c", dynamic=False), Finding(3, 4, "python -c", dynamic=True)]
 
 
 def test_augmented_command_remains_resolvable() -> None:
@@ -898,6 +1028,40 @@ stage({second})
 subprocess.run(["python", program])
 """
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 6, "generated script", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(
+    "launch",
+    [
+        "subprocess.run([program])",
+        'subprocess.run(["python", program])',
+        'subprocess.run(["python"], input="".join(parts))',
+        'subprocess.run(["python", "-c", "".join(parts)])',
+        'exec("".join(parts))',
+        'eval("".join(parts))',
+    ],
+)
+def test_joined_source_reports_deferred_limit_only_at_execution(tmp_path: Path, launch: str) -> None:
+    source = (
+        'parts = ["#!/usr/bin/env python3\\n"]\nselected = ' + "[] if flag else " * 64 + 'parts\nselected.append(code)\nprogram.write_text("".join(parts))\n'
+    )
+    path = tmp_path / "driver.py"
+    assert inspect_source(source.encode(), path) == []
+    path.write_text(source + launch, encoding="utf-8")
+    result = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert result.returncode == 2
+    assert result.stderr.strip() == f"{path}:5: incomplete review (conditional argument alternatives, limit 64)"
+
+
+@pytest.mark.parametrize(("interpreter", "count"), [("python3", 1), ("sh", 0)])
+def test_literal_join_builds_an_executable_shebang(interpreter: str, count: int) -> None:
+    source = f'parts = ["#!/usr/bin/env ", "{interpreter}", "\\npass"]\nprogram.write_text("".join(parts))\nsubprocess.run([program])'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 3, "generated executable", dynamic=False)] * count
+
+
+def test_joined_executable_bytes_capture_content_before_mutation() -> None:
+    source = b'parts = (b"#!/usr/bin/env python3", b"pass")\nprogram.write_bytes(b"\\n".join(parts))\nparts = ()\nsubprocess.run([program])'
+    assert inspect_source(source, Path("driver.py")) == [Finding(2, 4, "generated executable", dynamic=False)]
 
 
 def test_generated_source_budget_requires_manual_review() -> None:

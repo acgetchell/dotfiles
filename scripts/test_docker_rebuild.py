@@ -1,5 +1,6 @@
 """Keep untracked private files out of disposable build contexts."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -14,6 +15,40 @@ from test_support_git import commit_fixture
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import BinaryIO
+
+
+@pytest.mark.parametrize(
+    "diagnostic", ["dprint GitHub release rate limit", "dprint installation failed", "formatter installation failed", "formatter installation timed out"]
+)
+def test_failed_provision_reports_only_safe_formatter_diagnostic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, diagnostic: str) -> None:
+    calls: list[list[str]] = []
+    summary = tmp_path / "summary.md"
+    summary.write_text("Earlier step\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GH_TOKEN", "private-marker")
+    monkeypatch.setattr(docker_rebuild, "ROOT", tmp_path)
+    monkeypatch.setattr(docker_rebuild, "snapshot", lambda _source: {"commit": "fixture", "content_digest": "fixture"})
+    monkeypatch.setattr(shutil, "which", lambda _tool: "/bin/docker")
+
+    def build(argv: list[str], *, stdout: BinaryIO, **_options: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        stdout.write(f"#21 11.91 linux-review: {diagnostic}\n#21 private-marker\n".encode())
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(subprocess, "run", build)
+    assert docker_rebuild.main() == 1
+    assert [command[1] for command in calls] == ["build"]
+    assert all("private-marker" not in arg for arg in calls[0])
+    receipt = next(tmp_path.glob("target/rebuild/*/receipt.json")).read_text()
+    report = json.loads(receipt)
+    assert report["status"] == "failed"
+    assert report["provision_exit_code"] == 1
+    assert "offline_exit_code" not in report
+    assert summary.read_text().startswith("Earlier step\n")
+    for text in (receipt, summary.read_text()):
+        assert diagnostic in text
+        assert "private-marker" not in text
 
 
 def test_snapshot_requires_staging_new_files_and_ignores_private_untracked_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

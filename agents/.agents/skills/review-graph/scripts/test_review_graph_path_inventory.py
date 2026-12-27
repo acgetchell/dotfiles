@@ -3,12 +3,14 @@
 import json
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+import review_graph_files as graph_files
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import main as bootstrap_main
+from review_graph_files import publish_bytes_once
 from review_graph_integrity import digest_bytes
 from review_graph_path_inventory import captured_path_inventory
 from review_graph_plan import plan_from_document
@@ -17,6 +19,9 @@ from review_graph_starter import main as starter_main, prepare_release
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _json_plan, _run_test_git, _sparse_plan, _sparse_plan_document
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_reuse import _audit_request
+
+if TYPE_CHECKING:
+    from typing import BinaryIO
 
 FIXTURE = Path(__file__).parent / "fixtures" / "baseline_path_inventory.json"
 
@@ -27,6 +32,209 @@ def test_release_starter_rejects_ambiguous_capture_before_writing(tmp_path: Path
     assert starter_main(["baseline-release", "--capture", str(capture), "--artifact-root", str(tmp_path), "--output", str(output)]) == 2
     assert "duplicate field 'repository_root'" in capsys.readouterr().err
     assert not output.exists()
+
+
+@pytest.fixture
+def release_request(tmp_path: Path) -> tuple[list[str], Path, Path]:
+    """Supply a valid capture and separate destinations for both starter outputs."""
+    _, _, _, capture = _baseline_planning_inputs(tmp_path)
+    source = tmp_path / "capture.json"
+    source.write_text(json.dumps(capture), encoding="utf-8")
+    root = tmp_path / "validation"
+    root.mkdir()
+    output = tmp_path / "release.json"
+    args = ["baseline-release", "--capture", str(source), "--artifact-root", str(root), "--output", str(output)]
+    return args, output, output.with_suffix(".discovery.json")
+
+
+def test_release_starter_preflights_discovery(release_request: tuple[list[str], Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    args, output, discovery = release_request
+    discovery.write_bytes(b"unrelated discovery")
+    assert starter_main(args) == 2
+    assert "non-identical starter output" in capsys.readouterr().err
+    assert discovery.read_bytes() == b"unrelated discovery"
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_release_starter_preserves_concurrent_replacement(
+    release_request: tuple[list[str], Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, in_place: bool
+) -> None:
+    args, output, discovery = release_request
+    replacement = output.with_name("edited.json")
+    replacement.write_bytes(b"edited choices")
+    link = Path.hardlink_to
+
+    def replace_choices(path: Path, target: Path) -> None:
+        link(path, target)
+        if path == discovery:
+            if in_place:
+                output.write_bytes(replacement.read_bytes())
+            else:
+                replacement.replace(output)
+
+    monkeypatch.setattr(Path, "hardlink_to", replace_choices)
+    assert starter_main(args) == 2
+    assert "non-identical starter output" in capsys.readouterr().err
+    assert output.read_bytes() == b"edited choices"
+    assert not discovery.exists()
+
+
+def test_rollback_preserves_edit_through_open_handle_after_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "choices.json"
+    digest = graph_files._stream_digest
+
+    def interrupt_publication() -> None:
+        with publish_bytes_once(path, b"original", mode=0o600):
+            editor = path.open("r+b")
+
+            def save_after_hash(stream: BinaryIO) -> bytes:
+                observed = digest(stream)
+                monkeypatch.setattr(graph_files, "_stream_digest", digest)
+                with editor:
+                    editor.write(b"modified")
+                    editor.flush()
+                return observed
+
+            monkeypatch.setattr(graph_files, "_stream_digest", save_after_hash)
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        interrupt_publication()
+    assert path.read_bytes() == b"modified"
+    assert any("changed" in note for note in caught.value.__notes__)
+
+
+def test_release_starter_reports_recovery_for_late_writes(
+    release_request: tuple[list[str], Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args, output, discovery = release_request
+    link = Path.hardlink_to
+    editors: list[BinaryIO] = []
+
+    def fail_second_link(path: Path, target: Path) -> None:
+        if path == discovery:
+            editors.append(output.open("r+b"))
+            msg = "discovery failed"
+            raise OSError(msg)
+        link(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "hardlink_to", fail_second_link)
+        assert starter_main(args) == 2
+    with editors[0] as editor:
+        editor.write(b"late edit")
+        editor.truncate()
+    assert not output.exists()
+    assert not discovery.exists()
+    recovered = list(output.parent.rglob(".rollback-*/release.json"))
+    assert [path.read_bytes() for path in recovered] == [b"late edit"]
+    assert str(recovered[0]) in json.loads(capsys.readouterr().err)["message"]
+    assert starter_main(args) == 0
+    assert recovered[0].read_bytes() == b"late edit"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_rollback_destination_failure_protects_a_new_save(
+    release_request: tuple[list[str], Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, moved: bool
+) -> None:
+    args, output, discovery = release_request
+    rename = Path.rename
+    link = Path.hardlink_to
+
+    def fail_discovery(path: Path, target: Path) -> None:
+        if path == discovery:
+            msg = "discovery failed"
+            raise OSError(msg)
+        link(path, target)
+
+    def fail_move(path: Path, target: Path) -> Path:
+        if target.parent.parent == output.parent:
+            return rename(path, target)
+        if moved:
+            rename(path, target)
+            path.write_bytes(b"new save")
+        msg = "recovery move failed"
+        raise OSError(msg)
+
+    monkeypatch.setattr(Path, "hardlink_to", fail_discovery)
+    monkeypatch.setattr(Path, "rename", fail_move)
+    assert starter_main(args) == 2
+    if moved:
+        assert output.read_bytes() == b"new save"
+    else:
+        assert not output.exists()
+    (saved,) = output.parent.rglob(".rollback-*/release.json")
+    assert (saved.parent.parent == output.parent) is not moved
+    assert json.loads(saved.read_bytes())["preset"] == "baseline-release"
+    assert str(saved) in json.loads(capsys.readouterr().err)["message"]
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_streamed_rollback_preserves_in_place_edits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, edited: bool) -> None:
+    path = tmp_path / "archive.log"
+    detached: list[Path] = []
+    rename = Path.rename
+
+    def record_move(source: Path, destination: Path) -> Path:
+        if source == path:
+            detached.append(destination)
+        return rename(source, destination)
+
+    monkeypatch.setattr(Path, "rename", record_move)
+
+    def write_log(stream: BinaryIO) -> None:
+        stream.write(b"original")
+
+    def interrupt_publication() -> None:
+        with publish_bytes_once(path, write_log, mode=0o600) as created:
+            assert created
+            if edited:
+                path.write_bytes(b"modified")
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        interrupt_publication()
+    if edited:
+        assert not detached
+        assert path.read_bytes() == b"modified"
+        assert any("changed" in note for note in caught.value.__notes__)
+    else:
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("existing_choices", [False, True])
+def test_release_starter_interrupted_pair_and_retry(
+    release_request: tuple[list[str], Path, Path], monkeypatch: pytest.MonkeyPatch, *, existing_choices: bool
+) -> None:
+    args, output, discovery = release_request
+    assert starter_main(args) == 0
+    expected = {path: path.read_bytes() for path in (output, discovery)}
+    original = output.stat()
+    discovery.unlink()
+    if not existing_choices:
+        output.unlink()
+    before = set(output.parent.iterdir())
+    link = Path.hardlink_to
+
+    def interrupt_after_link(path: Path, target: Path) -> None:
+        link(path, target)
+        if path == discovery:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "hardlink_to", interrupt_after_link)
+        with pytest.raises(KeyboardInterrupt):
+            starter_main(args)
+    assert set(output.parent.iterdir()) == before
+    if existing_choices:
+        assert output.stat().st_ino == original.st_ino
+        assert output.read_bytes() == expected[output]
+    assert starter_main(args) == 0
+    identities = {path: path.stat().st_ino for path in expected}
+    assert starter_main(args) == 0
+    assert {path: path.stat().st_ino for path in expected} == identities
+    assert {path: path.read_bytes() for path in expected} == expected
 
 
 def _mixed_baseline(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any]]:
