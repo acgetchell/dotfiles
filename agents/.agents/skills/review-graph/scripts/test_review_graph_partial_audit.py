@@ -340,6 +340,11 @@ def test_restarted_audit_precedes_fresh_independent_review(tmp_path: Path, *, pa
     fresh = entries[mapping[independent["node_id"]]]
     assert fresh["dispatch"]["fresh_context"]
     assert not fresh["dispatch"]["predecessor_evidence_ids"]
+    observations = [item for ref in plan.delivery_history for item in runtime._read_delivery_history(ref)["observations"]]
+    (previous,) = (item for item in observations if item["evidence_id"] == independent["dispatch"]["evidence_id"])
+    assert previous["evidence_source"] == source
+    assert previous["replacement_node_ids"] == [fresh["node_id"]]
+    assert previous["disposition"] == "recheck"
     current = {**lifecycle, "current_source_state": lifecycle["source_state"]}
 
     def ready() -> list[str]:

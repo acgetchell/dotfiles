@@ -6836,12 +6836,16 @@ def _historical_gate(record: EvidenceRecord, reasons: list[dict[str, str]], tran
 def _preserved_validations(document: dict[str, Any]) -> set[tuple[str, str]]:
     """A return to an earlier index does not make a carried result a fresh execution."""
     history = _records(document.get("plan", {}), "delivery_history")
-    if not history:
-        return set()
-    latest = _read_delivery_history(ControlReference.from_document(history[-1]))
-    return {
-        (item["node_id"], item["artifact_digest"]) for item in latest["observations"] if item["mode"] == "validation" and item["disposition"] == "preserved"
-    }
+    for reference in reversed(history):
+        latest = _read_delivery_history(ControlReference.from_document(reference))
+        # An audit replacement records the superseded reviews without changing validation applicability.
+        if latest.get("transition_kind") != "audit-replacement":
+            return {
+                (item["node_id"], item["artifact_digest"])
+                for item in latest["observations"]
+                if item["mode"] == "validation" and item["disposition"] == "preserved"
+            }
+    return set()
 
 
 def _metadata_evidence_blockers(document: dict[str, Any], records: Sequence[EvidenceRecord], *, scheduling_plan: GraphPlan | None = None) -> list[str]:
@@ -7081,11 +7085,15 @@ def _restore_reused_reviews(plan: GraphPlan, stale: dict[str, list[dict[str, str
     return updated, decisions
 
 
+def _audit_restart_reason() -> dict[str, str]:
+    return {"reason_code": "source-audit-restarted", "reason": "Independent review must follow the restarted source audits."}
+
+
 def _apply_restarted_audit_barrier(plan: GraphPlan, decisions: Sequence[dict[str, Any]], stale: dict[str, list[dict[str, str]]]) -> None:
     """Apply the same order to executable and exactly reused independent reviews."""
     if not plan.independent_review_after_audits:
         return
-    reason = {"reason_code": "source-audit-restarted", "reason": "Independent review must follow the restarted source audits."}
+    reason = _audit_restart_reason()
     for identity in plan.reused_review_identities:
         if identity.mode == "independent-review":
             stale.setdefault(identity.evidence_id, [reason])
@@ -7689,6 +7697,15 @@ def _delivery_history_artifact(root: Path, entry: dict[str, Any]) -> tuple[Contr
     return ControlReference(str(root / f"delivery-history.{digest[7:]}.json"), digest), content
 
 
+def _replaced_review_decision(evidence_id: str, replacements: list[dict[str, Any]]) -> dict[str, Any]:
+    """Tie an earlier judgment to the fresh nodes responsible for rechecking it."""
+    return {
+        "disposition": "recheck",
+        "reasons": [reason for item in replacements for reason in item["reasons"] if reason["evidence_id"] == evidence_id],
+        "replacement_node_ids": [item["node_id"] for item in replacements],
+    }
+
+
 def _delivery_history_record(
     records: dict[str, EvidenceRecord], decisions: list[dict[str, Any]], sources: Mapping[str, dict[str, Any]], transition: MetadataTransition
 ) -> dict[str, Any]:
@@ -7703,11 +7720,7 @@ def _delivery_history_record(
         record = _record_document(evidence)
         replaced = replacements.get(record["evidence_id"], [])
         if replaced:
-            decision = {
-                "disposition": "recheck",
-                "reasons": [reason for item in replaced for reason in item["reasons"] if reason["evidence_id"] == record["evidence_id"]],
-                "replacement_node_ids": [item["node_id"] for item in replaced],
-            }
+            decision = _replaced_review_decision(record["evidence_id"], replaced)
         else:
             decision = by_node.get(
                 node_id,
@@ -11119,6 +11132,70 @@ def _replacement_plan(plan: GraphPlan, record: dict[str, Any], *, partial: bool 
     )
 
 
+def _replaced_independent_observations(
+    plan: GraphPlan, entries: dict[str, dict[str, Any]], events: tuple[dict[str, Any], ...], record: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Recover the last verified judgment even when invalidation already removed it from active evidence."""
+    last = {event["node_id"]: event["evidence"] for event in events if event.get("evidence") is not None}
+    mapping = record["replacement_node_ids"]
+    observations = []
+    for node in plan.actual_worker_nodes:
+        if node.mode != "independent-review" or node.node_id not in mapping or node.node_id not in last:
+            continue
+        source = {key: entries[node.node_id][key] for key in ("artifact_path", "metadata_path")}
+        loaded = _load_evidence_source(source, require_normalized=True)
+        verified, _ = _verified_journal_evidence(source, plan=plan, node=node, source_state=_state(record, "source_state"), loaded=loaded)
+        if not isinstance(loaded, LoadedReviewSource) or verified != last[node.node_id]:
+            msg = f"superseded independent review differs from journal: {node.node_id}"
+            raise ValueError(msg)
+        decision = {"disposition": "recheck", "reasons": [_audit_restart_reason()], "replacement_node_ids": [mapping[node.node_id]]}
+        root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+        observations.append(_delivery_observation(loaded.normalized_document(), source, decision, root))
+    return observations
+
+
+def _replace_independent_reuse(
+    plan: GraphPlan, document: dict[str, Any], journal: _JournalEvidence, preserved: list[dict[str, str]]
+) -> tuple[GraphPlan, list[dict[str, Any]]]:
+    """Restore exact reuse as fresh work and keep the earlier artifacts off limits to the worker."""
+    stale: dict[str, list[dict[str, str]]] = {}
+    _apply_restarted_audit_barrier(plan, (), stale)
+    if not stale:
+        return plan, []
+    updated, restarted = _restore_reused_reviews(plan, stale, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)))
+    records = {item["evidence_id"]: item for item in journal.records if isinstance(item, dict)}
+    bound = {item.evidence_id: {"artifact_path": item.artifact_path, "metadata_path": item.metadata_path} for item in plan.audit_reuse_transitions}
+    root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+    observations = []
+    for evidence_id in sorted(stale):
+        review = records.get(evidence_id)
+        if review is None:
+            msg = f"audit replacement requires verified independent evidence: {evidence_id}"
+            raise ValueError(msg)
+        source = bound.get(evidence_id) or journal.sources[review["node_id"]]
+        replacements = [item for item in restarted if evidence_id in item["replaced_evidence_ids"]]
+        observations.append(_delivery_observation(review, source, _replaced_review_decision(evidence_id, replacements), root))
+        paths = [source["artifact_path"], source["metadata_path"]]
+        if payload := read_json_object(Path(source["metadata_path"])).get("worker_payload_path"):
+            paths.append(payload)
+        preserved.extend({"path": path, "digest": digest_bytes(_read_regular_file_no_follow(Path(path)))} for path in paths)
+    return updated, observations
+
+
+def _retain_independent_history(
+    plan: GraphPlan, history: Path, state: tuple[str, str, str], observations: list[dict[str, Any]], preserved: list[dict[str, str]]
+) -> GraphPlan:
+    """Make the superseded judgments available to delivery without exposing them to the new reviewers."""
+    if not observations:
+        return plan
+    reference, content = _delivery_history_artifact(
+        history, {"before_state": state, "after_state": state, "transition_kind": "audit-replacement", "observations": observations}
+    )
+    _write_bytes_atomically_once(Path(reference.path), content, mode=0o444)
+    preserved.append({"path": reference.path, "digest": reference.digest})
+    return replace(plan, delivery_history=(*plan.delivery_history, reference))
+
+
 def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.Namespace, plan: GraphPlan, *, partial: bool = False) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915 - one serialized replacement transaction.
     """Publish the replacement plan and continuation under the caller's lock after checking current source state."""
     source_state = _state(document, "source_state")
@@ -11214,14 +11291,14 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
             path = Path(path_text)
             if path.exists():
                 preserved.append({"path": str(path), "digest": digest_bytes(_read_regular_file_no_follow(path))})
-    record["preserved_files"] = preserved
-    record["forbidden_artifacts"] = sorted({*forbidden_artifacts("", {old: entries[old] for old in affected}), *(item["path"] for item in preserved)})
     journal_evidence = _accepted_journal_sources(plan, source_state, events, entries, include_blocked=True)
     sources, records = journal_evidence.sources, journal_evidence.records
-    expanded = _replacement_plan(plan, record, partial=partial)
-    stale: dict[str, list[dict[str, str]]] = {}
-    _apply_restarted_audit_barrier(expanded, (), stale)
-    expanded, _ = _restore_reused_reviews(expanded, stale, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)))
+    observations = _replaced_independent_observations(plan, entries, events, record)
+    expanded, reused = _replace_independent_reuse(plan, document, journal_evidence, preserved)
+    expanded = _retain_independent_history(expanded, history, _current_metadata_state(document), observations + reused, preserved)
+    record["preserved_files"] = preserved
+    record["forbidden_artifacts"] = sorted({*forbidden_artifacts("", {old: entries[old] for old in affected}), *(item["path"] for item in preserved)})
+    expanded = _replacement_plan(expanded, record, partial=partial)
     if context is not None:
         expanded = _partial_audit_plan(expanded, node, context, record["replacement_node_ids"][node_id], _records(document, "captured_path_dispositions"))
     result = _publish_validation_continuation(
