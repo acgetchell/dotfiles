@@ -315,6 +315,7 @@ type ShellPlatform = Literal["posix", "windows", "both"]
 type Function = ast.FunctionDef | ast.AsyncFunctionDef
 type Wrapper = tuple[Function, Scope, dict[str, ast.expr]]
 type Scope = tuple[dict[str, ast.expr], dict[str, Wrapper]]
+type UncertainLists = dict[ast.List, Literal["mutation", "alternatives"]]
 MAX_ALTERNATIVES = 64
 
 
@@ -327,7 +328,7 @@ class _AnalysisLimitError(ValueError):
         super().__init__(f"{limit}, limit {MAX_ALTERNATIVES}")
 
 
-def _concatenate(raw: ast.BinOp, left: ast.expr, right: ast.expr, uncertain: set[ast.List]) -> ast.expr:
+def _concatenate(raw: ast.BinOp, left: ast.expr, right: ast.expr, uncertain: UncertainLists) -> ast.expr:
     """Fold known strings and lists at assignment or after selecting a branch."""
     if (prefix := _literal(left)) is not None and (suffix := _literal(right)) is not None:
         return ast.copy_location(ast.Constant(prefix + suffix), raw)
@@ -342,7 +343,7 @@ class _CallPath:
 
     decisions: dict[ast.expr, bool]
     pending: list[dict[ast.expr, bool]]
-    uncertain: set[ast.List]
+    uncertain: UncertainLists
 
     def select(self, value: ast.expr) -> ast.expr:
         """Queue the other arm only when a new test is reachable on this path."""
@@ -438,7 +439,7 @@ class Review(ast.NodeVisitor):
         """Collect local process wrappers, including definitions below their callers."""
         self.shell_platform = shell_platform
         self.bindings: dict[str, ast.expr] = {}
-        self.uncertain: set[ast.List] = set()
+        self.uncertain: UncertainLists = {}
         self.writes: dict[str, ast.expr] = {}
         self.findings: set[Finding] = set()
         # Imports only nominate wrappers here. Resolve the call in its own scope.
@@ -534,8 +535,20 @@ class Review(ast.NodeVisitor):
         """Update aliases together while keeping earlier copies and shlex.join snapshots intact."""
         original = self.resolve(target)
         if _over_budget(original):
-            msg = "conditional argument alternatives"
-            raise _AnalysisLimitError(msg, target.lineno)
+            # Any selected list may also be bound independently. Invalidate each
+            # identity once without enumerating paths or copying list contents.
+            unknown = self._limited_list(target)
+            changes: dict[ast.expr, ast.expr] = {}
+            pending = [original]
+            while pending:
+                current = pending.pop()
+                if current in changes or not isinstance(current, ast.IfExp | ast.List):
+                    continue
+                changes[current] = unknown
+                if isinstance(current, ast.IfExp):
+                    pending.extend((current.body, current.orelse))
+            self._publish(changes)
+            return
         updated = self._changed_list(original, operation, value, index)
         if updated is original:
             return
@@ -562,7 +575,7 @@ class Review(ast.NodeVisitor):
         elif operation == "extend" and isinstance(value, ast.List | ast.Tuple) and value not in self.uncertain:
             items.extend(value.elts)
         elif not _edit_list(items, operation, value, index):
-            self.uncertain.add(updated)
+            self.uncertain[updated] = "mutation"
         return updated
 
     @override
@@ -653,12 +666,16 @@ class Review(ast.NodeVisitor):
                         merged[pair] = self._merge_choice(node, left, right)
                     scope[name] = merged[pair]
 
+    def _limited_list(self, node: ast.AST) -> ast.List:
+        """Defer a collapsed choice until a launch needs its arguments."""
+        unknown = ast.copy_location(ast.List(elts=[], ctx=ast.Load()), node)
+        self.uncertain[unknown] = "alternatives"
+        return unknown
+
     def _merge_choice(self, node: ast.If, left: ast.expr, right: ast.expr) -> ast.expr:
         """Collapse excess alternatives now, but diagnose them only if used as a command."""
         if _over_budget(left, right):
-            unknown = ast.copy_location(ast.List(elts=[], ctx=ast.Load()), node)
-            self.uncertain.add(unknown)
-            return unknown
+            return self._limited_list(node)
         return ast.copy_location(ast.IfExp(test=node.test, body=left, orelse=right), node)
 
     @override
@@ -740,21 +757,24 @@ class Review(ast.NodeVisitor):
             return
         self.findings.add(Finding(source.lineno, site.lineno, sink, not _fixed(source)))
 
-    def _argv(self, value: ast.expr) -> list[ast.expr]:
+    def _argv(self, value: ast.expr, site: ast.Call) -> list[ast.expr]:
         """Flatten captured sequences without resolving their elements again."""
-        if value in self.uncertain:
+        if isinstance(value, ast.List) and value in self.uncertain:
+            if self.uncertain[value] == "alternatives":
+                msg = "conditional argument alternatives"
+                raise _AnalysisLimitError(msg, site.lineno)
             msg = "Cannot resolve a conditional or mutated argument list"
             raise ValueError(msg)
         if isinstance(value, ast.List | ast.Tuple):
-            return [part for item in value.elts for part in (self._argv(item.value) if isinstance(item, ast.Starred) else [item])]
+            return [part for item in value.elts for part in (self._argv(item.value, site) if isinstance(item, ast.Starred) else [item])]
         if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add) and _starts_with_sequence(value):
-            return self._argv(value.left) + self._argv(value.right)
+            return self._argv(value.left, site) + self._argv(value.right, site)
         if isinstance(value, ast.Call) and _name(value.func) == "join" and value.args:
-            return self._argv(value.args[0])
+            return self._argv(value.args[0], site)
         return [value]
 
     def _process(self, value: ast.expr, site: ast.Call, path: _CallPath, *, shell: bool) -> None:
-        argv: list[ast.expr] = self._argv(value)
+        argv: list[ast.expr] = self._argv(value, site)
         if shell and argv and _starts_with_sequence(value):
             # Windows serializes the entire sequence. POSIX passes the tail as shell parameters.
             if self.shell_platform != "posix":
@@ -762,7 +782,7 @@ class Review(ast.NodeVisitor):
             if self.shell_platform == "windows":
                 return
             value = argv[0]
-            argv = self._argv(value)
+            argv = self._argv(value, site)
         if (line := _literal(value)) is not None and (shell or not (_python(value) or ast.unparse(value) in self.writes)):
             # A direct executable path can contain spaces. Other scalar commands
             # can still carry arguments, including command lines on Windows.

@@ -558,6 +558,32 @@ def test_conditional_argument_budget_reports_incomplete_scan() -> None:
     assert inspect_source(source + b'exec("pass")', Path("driver.py")) == [Finding(12, 12, "exec", dynamic=False)]
 
 
+def test_guarded_receipts_exhaust_the_budget_only_at_launch(tmp_path: Path) -> None:
+    source = (
+        b"""\
+def execute(results):
+    subprocess.run(["echo"])
+    results.append({"done": True})
+results = []
+if enabled:
+"""
+        + b"    execute(results)\n" * 8
+    )
+    path = tmp_path / "driver.py"
+    assert inspect_source(source, path) == []
+    path.write_bytes(source + b"    subprocess.run(results)\n")
+    run = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert run.returncode == 2
+    assert run.stderr.strip() == f"{path}:14: incomplete review (conditional argument alternatives, limit 64)"
+
+
+def test_over_budget_mutation_reaches_possible_argv_alias() -> None:
+    source = b'argv = ["python", "-c"]\nselected = ' + b"[] if flag else " * 64 + b"argv\nselected.append(code)\n"
+    assert inspect_source(source, Path("driver.py")) == []
+    with pytest.raises(ValueError, match="conditional argument alternatives"):
+        inspect_source(source + b"subprocess.run(argv)", Path("driver.py"))
+
+
 @pytest.mark.parametrize(("tool", "count"), [("python", 1), ("echo", 0)])
 def test_conditional_command_prefix(tool: str, count: int) -> None:
     source = f'prefix = "{tool} " if flag else "echo "\nsubprocess.run(prefix + "-c pass", shell=True)'
