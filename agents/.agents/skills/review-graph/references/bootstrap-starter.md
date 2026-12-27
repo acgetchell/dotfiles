@@ -145,6 +145,8 @@ For a new plan before workers start, choose a distinct output stem. Both
 `--input` and `--starter-config` use the bootstrap stem for immutable dispatch
 files. For example, `revised.json` uses `revised.artifacts/` alongside the
 original `bootstrap.artifacts/`. Changing only the extension reuses the stem.
+Use `.json` for the bundle. Bootstrap reserves `.artifacts`, `.control` and
+`.runtime` for directories, including on case-insensitive filesystems.
 Changing the filename leaves validation logs and caches at the paths you
 declared. Use fresh private paths for those outputs or start in a new proof
 directory with its own validation root. If a store conflicts, preserve the

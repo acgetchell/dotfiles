@@ -477,6 +477,27 @@ def test_starter_executor_permissions(tmp_path: Path, capsys: pytest.CaptureFixt
     assert not list(Path(choices["artifact_root"]).iterdir())
 
 
+@pytest.mark.parametrize("suffix", [".artifacts", ".ARTIFACTS", ".control", ".runtime"])
+def test_bootstrap_rejects_directory_suffix_before_publication(tmp_path: Path, capsys: pytest.CaptureFixture[str], suffix: str) -> None:
+    capture, choices = _fixture(tmp_path)
+    source, config = tmp_path / "capture.json", tmp_path / "choices.json"
+    source.write_text(json.dumps(capture), encoding="utf-8")
+    config.write_text(json.dumps(choices), encoding="utf-8")
+    output = tmp_path / f"review{suffix}"
+    args = ["--capture", str(source), "--starter-config", str(config), "--output", str(output)]
+    before = set(tmp_path.iterdir())
+    if suffix == ".runtime":
+        script = Path(__file__).with_name("review_graph_bootstrap.py")
+        result = subprocess.run([sys.executable, "-B", str(script), *args], capture_output=True, text=True, check=False, timeout=60)  # noqa: S603
+        assert result.returncode == 2
+        error = result.stderr
+    else:
+        assert main(args) == 2
+        error = capsys.readouterr().err
+    assert "reserved directory suffix" in error
+    assert set(tmp_path.iterdir()) == before
+
+
 def test_sibling_bootstraps_preserve_each_immutable_store(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     capture, choices = _fixture(tmp_path)
     source = tmp_path / "capture.json"

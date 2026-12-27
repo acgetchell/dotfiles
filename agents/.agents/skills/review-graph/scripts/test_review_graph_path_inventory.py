@@ -105,6 +105,71 @@ def test_rollback_preserves_edit_through_open_handle_after_hash(tmp_path: Path, 
     assert any("changed" in note for note in caught.value.__notes__)
 
 
+def test_release_starter_reports_recovery_for_late_writes(
+    release_request: tuple[list[str], Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args, output, discovery = release_request
+    link = Path.hardlink_to
+    editors: list[BinaryIO] = []
+
+    def fail_second_link(path: Path, target: Path) -> None:
+        if path == discovery:
+            editors.append(output.open("r+b"))
+            msg = "discovery failed"
+            raise OSError(msg)
+        link(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "hardlink_to", fail_second_link)
+        assert starter_main(args) == 2
+    with editors[0] as editor:
+        editor.write(b"late edit")
+        editor.truncate()
+    assert not output.exists()
+    assert not discovery.exists()
+    recovered = list(output.parent.rglob(".rollback-*/release.json"))
+    assert [path.read_bytes() for path in recovered] == [b"late edit"]
+    assert str(recovered[0]) in json.loads(capsys.readouterr().err)["message"]
+    assert starter_main(args) == 0
+    assert recovered[0].read_bytes() == b"late edit"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_rollback_destination_failure_protects_a_new_save(
+    release_request: tuple[list[str], Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, moved: bool
+) -> None:
+    args, output, discovery = release_request
+    rename = Path.rename
+    link = Path.hardlink_to
+
+    def fail_discovery(path: Path, target: Path) -> None:
+        if path == discovery:
+            msg = "discovery failed"
+            raise OSError(msg)
+        link(path, target)
+
+    def fail_move(path: Path, target: Path) -> Path:
+        if target.parent.parent == output.parent:
+            return rename(path, target)
+        if moved:
+            rename(path, target)
+            path.write_bytes(b"new save")
+        msg = "recovery move failed"
+        raise OSError(msg)
+
+    monkeypatch.setattr(Path, "hardlink_to", fail_discovery)
+    monkeypatch.setattr(Path, "rename", fail_move)
+    assert starter_main(args) == 2
+    if moved:
+        assert output.read_bytes() == b"new save"
+    else:
+        assert not output.exists()
+    (saved,) = output.parent.rglob(".rollback-*/release.json")
+    assert (saved.parent.parent == output.parent) is not moved
+    assert json.loads(saved.read_bytes())["preset"] == "baseline-release"
+    assert str(saved) in json.loads(capsys.readouterr().err)["message"]
+
+
 @pytest.mark.parametrize("edited", [False, True])
 def test_streamed_rollback_preserves_in_place_edits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, edited: bool) -> None:
     path = tmp_path / "archive.log"

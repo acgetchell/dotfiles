@@ -233,6 +233,16 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Reserve derived directories before freezing the runtime or publishing the plan."""
+    args = _parser().parse_args(argv)
+    suffix = args.output.resolve().suffix
+    if suffix.casefold() in {".artifacts", ".control", ".runtime"}:
+        msg = f"--output uses a reserved directory suffix {suffix!r}. Choose a JSON filename such as review.json."
+        raise ValueError(msg)
+    return args
+
+
 def _planning_warnings(plan: GraphPlan, root: Path) -> dict[str, list[str]]:
     """Surface static diagnostics before general bootstrap hands off to materialization."""
     units = {unit.node_id: unit for unit in plan.coalesced_validation_units}
@@ -271,8 +281,8 @@ def _path_inventory_reference(output: dict[str, Any], output_path: Path) -> None
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Normalize, validate, plan, and persist one deterministic bootstrap result."""
-    args = _parser().parse_args(argv)
     try:
+        args = _parse_args(argv)
         if args.user_instruction is not None and verified_user_instruction(str(args.user_instruction)) is None:
             msg = "--user-instruction requires bootstrap from the matching frozen runtime"
             raise ValueError(msg)
@@ -417,7 +427,7 @@ def _finish_bootstrap(output: dict[str, Any], args: argparse.Namespace) -> int:
 
 if __name__ == "__main__":
     try:
-        bootstrap_frozen(_parser().parse_args(), sys.argv[1:])
+        bootstrap_frozen(_parse_args(), sys.argv[1:])
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"review_graph_bootstrap: {format_exception_diagnostics(error)}", file=sys.stderr)
         raise SystemExit(2) from error

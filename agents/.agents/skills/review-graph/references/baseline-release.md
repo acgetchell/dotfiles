@@ -25,14 +25,17 @@ uv run --locked python "$SKILLS_ROOT/review-graph/scripts/review_graph_starter.p
 
 The starter checks both `operator.json` and `operator.discovery.json` before
 publishing either file. An identical retry preserves existing files. If a write
-fails or is interrupted, the starter removes only files it just created. To
+fails or is interrupted, the starter rolls back only files it just created. To
 keep edited choices, use a new output stem when generating another pair.
 
-After a forced stop, check the proof directory for interrupted rollbacks
-before retrying. Run `find "$REVIEW_PROOF" -path '*/.rollback-*/*' -print`.
-Each retained file carries its original name. Inspect it alongside the file
-in the parent of the rollback directory. Preserve both versions if they
-differ. Recover edited choices under a fresh name before generating a new pair.
+An editor can still save through an open handle after rollback. The starter
+keeps detached files under their original names in private `.rollback-*`
+directories and reports the paths on failure. Look under `--artifact-root`
+or, if that move was unavailable, beside `--output`. After a forced stop,
+run `find "$REVIEW_PROOF" -path '*/.rollback-*/*' -print` for the layout above.
+Close editors before comparing these files with the current outputs.
+Save any edits under fresh names. Remove retained files manually only once
+you have verified that no edits are needed.
 
 Read the returned discovery artifact. It lists root and applicable nested
 `AGENTS.md` paths, classifier-selected routers, and the catalog projection, including

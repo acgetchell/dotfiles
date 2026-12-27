@@ -231,7 +231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         outputs = {
             path: (json.dumps(document, indent=2, sort_keys=True) + "\n").encode() for path, document in ((args.output, choices), (discovery_path, discovery))
         }
-        with publish_siblings_once(outputs, mode=0o600, description="starter output"):
+        with publish_siblings_once(outputs, mode=0o600, description="starter output", recovery_root=Path(choices["artifact_root"])):
             print(
                 json.dumps(
                     {
@@ -252,7 +252,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return 0
     except (OSError, KeyError, TypeError, ValueError) as error:
-        print(json.dumps({"status": "rejected", "message": str(error)}), file=sys.stderr)
+        message = "\n".join([str(error), *getattr(error, "__notes__", ())])
+        print(json.dumps({"status": "rejected", "message": message}), file=sys.stderr)
         return 2
 
 

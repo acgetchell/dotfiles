@@ -123,7 +123,7 @@ def _stream_digest(stream: BinaryIO) -> bytes:
 def _unchanged_publication(saved: Path, identity: os.stat_result, expected: bytes) -> bool:
     """Check the published bytes, including writes through a previously open handle."""
     before = saved.lstat()
-    if not os.path.samestat(identity, before) or before.st_size != identity.st_size:
+    if not os.path.samestat(identity, before) or before.st_size != identity.st_size or before.st_mode != identity.st_mode:
         return False
     with open_regular_file(saved, requirement="expected a regular publication") as stream:
         current = _stream_digest(stream)
@@ -131,36 +131,62 @@ def _unchanged_publication(saved: Path, identity: os.stat_result, expected: byte
     return current == expected and os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns and before.st_mtime_ns == after.st_mtime_ns
 
 
-def _undo_link(path: Path, identity: os.stat_result, expected: bytes, error: BaseException) -> None:
-    """Keep edits in place and recheck the detached file before removing it."""
+def _detach(path: Path, parent: Path, failure: BaseException) -> Path:
+    """Move the original inode to a private directory without copying its bytes."""
+    directory = Path(tempfile.mkdtemp(prefix=".rollback-", dir=parent))
+    saved = directory / path.name
+    try:
+        path.rename(saved)
+    except BaseException as error:
+        if saved.exists(follow_symlinks=False):
+            # The rename took effect. Never retry against a newer occupant.
+            if isinstance(error, OSError):
+                failure.add_note(f"Move to {saved} completed with an error: {error}")
+                return saved
+            error.add_note(f"Rollback file retained at {saved}")
+        else:
+            with note_cleanup_failure(error, f"Could not remove empty directory {directory}"):
+                directory.rmdir()
+        raise
+    return saved
+
+
+def _undo_link(path: Path, identity: os.stat_result, expected: bytes, error: BaseException, recovery_root: Path | None) -> None:
+    """Keep edits in place and retain the inode for writers that still have it open."""
     if not path.exists(follow_symlinks=False):
         return
     if not _unchanged_publication(path, identity, expected):
         error.add_note(f"Preserved changed file during rollback: {path}")
         return
-    directory = Path(tempfile.mkdtemp(prefix=".rollback-", dir=path.parent))
-    saved = directory / path.name
     try:
-        path.rename(saved)
-        if _unchanged_publication(saved, identity, expected):
+        saved = _detach(path, recovery_root or path.parent, error)
+    except OSError:
+        # An external validation directory may be read-only or on another volume.
+        if recovery_root is None or recovery_root == path.parent:
+            raise
+        if not _unchanged_publication(path, identity, expected):
+            error.add_note(f"Preserved changed file during rollback: {path}")
+            return
+        saved = _detach(path, path.parent, error)
+    try:
+        if not _unchanged_publication(saved, identity, expected):
+            os.link(saved, path, follow_symlinks=False)
+            error.add_note(f"Preserved changed file during rollback: {path}")
+        elif not identity.st_mode & 0o222:
+            # Immutable markers are read-only before their public name exists.
+            # Remove them so a failed transaction leaves no control state.
             saved.unlink()
+            saved.parent.rmdir()
     finally:
+        # An editor can save through an open writable file even after our last read.
         if saved.exists(follow_symlinks=False):
-            # Restore without overwriting a newer save. If the name was claimed,
-            # leave both versions available and identify the private copy.
-            try:
-                os.link(saved, path, follow_symlinks=False)
-            except OSError:
-                error.add_note(f"Preserved changed file during rollback at {saved}")
-            else:
-                error.add_note(f"Preserved changed file during rollback: {path}")
-                saved.unlink()
-        if not saved.exists(follow_symlinks=False):
-            directory.rmdir()
+            error.add_note(f"Rollback file retained at {saved}")
 
 
 @contextmanager
-def _publish_locked(path: Path, content: bytes | Callable[[BinaryIO], None], *, mode: int, before_link: Callable[[], None] | None = None) -> Generator[bool]:
+def _publish_locked(
+    path: Path, content: bytes | Callable[[BinaryIO], None], *, mode: int, before_link: Callable[[], None] | None = None, recovery_root: Path | None = None
+) -> Generator[bool]:
     """Keep the new link provisional while the caller holds the parent directory lock."""
     # Streamed log archives can be large. Let the caller verify an existing
     # archive under the same lock without allocating another temporary copy.
@@ -184,8 +210,8 @@ def _publish_locked(path: Path, content: bytes | Callable[[BinaryIO], None], *, 
                 stream.seek(0)
                 expected = _stream_digest(stream)
             stream.flush()
-            publication = os.fstat(stream.fileno()), expected
             os.fchmod(stream.fileno(), mode)
+            publication = os.fstat(stream.fileno()), expected
             os.fsync(stream.fileno())
         if before_link is not None:
             before_link()
@@ -201,7 +227,7 @@ def _publish_locked(path: Path, content: bytes | Callable[[BinaryIO], None], *, 
         # A signal can arrive between link(2) succeeding and setting created.
         with note_cleanup_failure(error, f"Could not undo publication of {path}"):
             if publication is not None and (created or temporary.exists()):
-                _undo_link(path, *publication, error)
+                _undo_link(path, *publication, error, recovery_root)
         with note_cleanup_failure(error, f"Could not remove temporary file {temporary}"):
             temporary.unlink(missing_ok=True)
         raise
@@ -220,7 +246,7 @@ def publish_bytes_once(path: Path, content: bytes | Callable[[BinaryIO], None], 
 
 
 @contextmanager
-def publish_siblings_once(outputs: dict[Path, bytes], *, mode: int, description: str) -> Generator[None]:
+def publish_siblings_once(outputs: dict[Path, bytes], *, mode: int, description: str, recovery_root: Path) -> Generator[None]:
     """Preflight the entire set and roll back only this attempt's new files together."""
     if len(parents := {path.parent for path in outputs}) != 1:
         msg = "publication requires sibling outputs in one directory"
@@ -241,7 +267,7 @@ def publish_siblings_once(outputs: dict[Path, bytes], *, mode: int, description:
             else:
                 missing[path] = content
         for path, content in missing.items():
-            transaction.enter_context(_publish_locked(path, content, mode=mode))
+            transaction.enter_context(_publish_locked(path, content, mode=mode, recovery_root=recovery_root))
         if missing:
             fsync_directory(parent)
             # An editor can replace an earlier file without taking the publisher lock.
