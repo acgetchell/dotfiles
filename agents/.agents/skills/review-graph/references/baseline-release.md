@@ -23,6 +23,17 @@ uv run --locked python "$SKILLS_ROOT/review-graph/scripts/review_graph_starter.p
   --artifact-root "$REVIEW_PROOF/validation" --output "$REVIEW_PROOF/operator.json"
 ```
 
+The starter checks both `operator.json` and `operator.discovery.json` before
+publishing either file. An identical retry preserves existing files. If a write
+fails or is interrupted, the starter removes only files it just created. To
+keep edited choices, use a new output stem when generating another pair.
+
+After a forced stop, check the proof directory for interrupted rollbacks
+before retrying. Run `find "$REVIEW_PROOF" -path '*/.rollback-*/*' -print`.
+Each retained file carries its original name. Inspect it alongside the file
+in the parent of the rollback directory. Preserve both versions if they
+differ. Recover edited choices under a fresh name before generating a new pair.
+
 Read the returned discovery artifact. It lists root and applicable nested
 `AGENTS.md` paths, classifier-selected routers, and the catalog projection, including
 `unmatched_captured_paths` outside every consulted leaf's candidate patterns.
@@ -53,7 +64,8 @@ identities, repository working directory, and recapture command. It runs read-on
 preflight before returning a materialization command. Follow that command and its
 scheduler continuation. Neither preparation nor bootstrap runs the gate or starts
 workers. Preflight blockers remain saved; use the returned preflight retry command
-for executor-only corrections. Planning changes require a new immutable output.
+for executor-only corrections. For planning changes, follow the
+[new plan recovery steps](bootstrap-starter.md#preflight-and-handoff).
 
 ## Assess Captured Paths
 

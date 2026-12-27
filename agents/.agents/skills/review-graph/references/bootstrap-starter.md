@@ -138,6 +138,18 @@ the receipt's `preflight_retry_command` (`--resume-from <saved bundle>`).
 This checks the original capture, preserves the plan and materialization inputs,
 and reruns only preflight into a new immutable bundle. Changing environment,
 features, routing, authorization, or artifact policy requires a new bootstrap.
+Check `validation_reuse_prerequisite` on each receipt. A retry reports the
+current preflight observation and keeps the original plan and artifact store.
+
+For a new plan before workers start, choose a distinct output stem. Both
+`--input` and `--starter-config` use the bootstrap stem for immutable dispatch
+files. For example, `revised.json` uses `revised.artifacts/` alongside the
+original `bootstrap.artifacts/`. Changing only the extension reuses the stem.
+Changing the filename leaves validation logs and caches at the paths you
+declared. Use fresh private paths for those outputs or start in a new proof
+directory with its own validation root. If a store conflicts, preserve the
+earlier evidence and bootstrap again with a fresh stem or directory.
+
 Existing bundles cannot be overwritten with different contents. Full output retains the planner's own
 `plan.dispatch_allowed`; executor readiness is recorded separately in
 `preflight_report`. For deliberate partial progress with blocked validation,

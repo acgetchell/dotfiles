@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from review_graph_files import publish_siblings_once
 from review_graph_git import generated_change_comparison
 from review_graph_plan import (
     DEFAULT_ROUTING_CATALOG,
@@ -227,33 +228,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             msg = "starter output must be outside the reviewed repository"
             raise ValueError(msg)
         discovery_path = args.output.with_suffix(".discovery.json")
-        for path, document in ((args.output, choices), (discovery_path, discovery)):
-            content = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
-            try:
-                with path.open("xb") as stream:
-                    stream.write(content)
-            except FileExistsError:
-                if path.read_bytes() != content:
-                    msg = f"refusing to overwrite non-identical starter output: {path}"
-                    raise ValueError(msg) from None
-        print(
-            json.dumps(
-                {
-                    "operator_choices": artifact_reference(args.output),
-                    "discovery": artifact_reference(discovery_path),
-                    "operator_operations": 1,
-                    "serialized_output_bytes": args.output.stat().st_size + discovery_path.stat().st_size,
-                    "model_tokens": None,
-                    "provider_cost": None,
-                    "next_action": (
-                        "Inspect routing candidates and unmatched_captured_paths, supply semantic routing_overrides and captured_path_dispositions, "
-                        "confirm authorization, outputs and executor prerequisites, "
-                        "then bootstrap --starter-config."
-                    ),
-                },
-                sort_keys=True,
+        outputs = {
+            path: (json.dumps(document, indent=2, sort_keys=True) + "\n").encode() for path, document in ((args.output, choices), (discovery_path, discovery))
+        }
+        with publish_siblings_once(outputs, mode=0o600, description="starter output"):
+            print(
+                json.dumps(
+                    {
+                        "operator_choices": artifact_reference(args.output),
+                        "discovery": artifact_reference(discovery_path),
+                        "operator_operations": 1,
+                        "serialized_output_bytes": args.output.stat().st_size + discovery_path.stat().st_size,
+                        "model_tokens": None,
+                        "provider_cost": None,
+                        "next_action": (
+                            "Inspect routing candidates and unmatched_captured_paths, supply semantic routing_overrides and captured_path_dispositions, "
+                            "confirm authorization, outputs and executor prerequisites, "
+                            "then bootstrap --starter-config."
+                        ),
+                    },
+                    sort_keys=True,
+                )
             )
-        )
         return 0
     except (OSError, KeyError, TypeError, ValueError) as error:
         print(json.dumps({"status": "rejected", "message": str(error)}), file=sys.stderr)

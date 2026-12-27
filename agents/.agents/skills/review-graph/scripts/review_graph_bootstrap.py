@@ -241,7 +241,7 @@ def _planning_warnings(plan: GraphPlan, root: Path) -> dict[str, list[str]]:
     return {node: notes for node, unit in units.items() if (notes := validation_warnings(unit, grants.get(node, {})) + shared.get(node, []))}
 
 
-def _starter_preflight(output: dict[str, Any], choices: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+def _starter_preflight(output: dict[str, Any], choices: dict[str, Any], args: argparse.Namespace) -> None:
     # Import here: runtime also imports bootstrap_document for continuations.
     """Run validation preflight and attach its input, report, and starter metrics to the output bundle."""
     from review_graph_runtime import preflight_validation  # noqa: PLC0415
@@ -251,9 +251,9 @@ def _starter_preflight(output: dict[str, Any], choices: dict[str, Any], args: ar
     output.update(
         preflight_input=document,
         preflight_report=report,
+        validation_reuse_prerequisite=report["validation_reuse_prerequisite"],
         starter_metrics=starter_metrics(args.capture, args.starter_config, output["planning_input"], document),
     )
-    return report
 
 
 def _path_inventory_reference(output: dict[str, Any], output_path: Path) -> None:
@@ -300,9 +300,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         plan_document = json.loads(json.dumps(asdict(plan)))
         source_state = _source_state(document)
-        proof_store = args.output.resolve().parent
         materialization_input = {
-            "artifact_store": str(proof_store / "artifacts"),
+            "artifact_store": str(args.output.resolve().with_suffix(".artifacts")),
             "authorization": document["authorization"],
             "duplicate_command_authorizations": {},
             "execution_locations": {},
@@ -327,43 +326,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             "planning_input": document,
             "schema_version": 1,
             "delivery_profile": args.delivery_profile,
-            "validation_reuse_prerequisite": validation_reuse_prerequisite(root),
             **recipe_guidance(plan.coalesced_validation_units),
             **({"validation_warnings": _planning_warnings(plan, root)} if choices is None else {}),
         }
         if (reference := verify_current_snapshot()) is not None:
             output["runtime_snapshot"] = reference
-        preflight = _starter_preflight(output, choices, args) if choices is not None else None
-        dispatch_ready = plan.dispatch_allowed and (preflight is None or preflight["status"] == "ready")
-        _path_inventory_reference(output, args.output)
-        _write_once(args.output, output)
-        receipt = stage_receipt("bootstrap", args.output, output)
-        receipt["validation_reuse_prerequisite"] = output["validation_reuse_prerequisite"]
-        if preflight is not None:
-            receipt.update(
-                dispatch_allowed=dispatch_ready,
-                preflight_status=preflight["status"],
-                blockers=[*plan.blockers, *(blocker for unit in preflight["units"] for blocker in unit["blockers"])],
-                starter_metrics=output["starter_metrics"],
-                validation_reuse_prerequisite=preflight["validation_reuse_prerequisite"],
-            )
-        receipt["next_command"] = (
-            runtime_command(
-                Path(__file__).with_name("review_graph_runtime.py"),
-                "materialize-dispatches",
-                "--input",
-                str(args.output.resolve()),
-                "--output",
-                str(args.output.resolve().with_suffix(".dispatches.json")),
-            )
-            if dispatch_ready
-            else None
-        )
-        receipt["next_operation_inputs"] = {"input": str(args.output.resolve()), "current_capture": str(args.capture.resolve())}
         if choices is not None:
-            receipt["preflight_retry_command"] = _retry_command(args)
-        print(json.dumps(output if args.full_output else receipt, sort_keys=True))
-        return 0 if dispatch_ready else 2
+            _starter_preflight(output, choices, args)
+        else:
+            output["validation_reuse_prerequisite"] = validation_reuse_prerequisite(root)
+        return _finish_bootstrap(output, args)
     except (ExecutableNotFoundError, KeyError, OSError, TypeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as error:
         if isinstance(error, SchemaValidationError):
             output = error.as_dict()
@@ -405,18 +377,28 @@ def _resume_starter(capture: dict[str, Any], choices: dict[str, Any], args: argp
     if document != output["planning_input"]:
         msg = "preflight continuation cannot change planning choices; bootstrap a new plan"
         raise ValueError(msg)
-    report = _starter_preflight(output, choices, args)
+    _starter_preflight(output, choices, args)
     output["starter_metrics"].update(protocol_operations=["preflight-validation"], protocol_operation_count=1)
-    ready = output["plan"]["dispatch_allowed"] and report["status"] == "ready"
+    return _finish_bootstrap(output, args)
+
+
+def _finish_bootstrap(output: dict[str, Any], args: argparse.Namespace) -> int:
+    """Publish the bundle and derive both initial and retry receipts from its current preflight."""
+    report = output.get("preflight_report")
+    ready = output["plan"]["dispatch_allowed"] and (report is None or report["status"] == "ready")
     _path_inventory_reference(output, args.output)
     _write_once(args.output, output)
     receipt = stage_receipt("bootstrap", args.output, output)
+    receipt["validation_reuse_prerequisite"] = output["validation_reuse_prerequisite"]
+    if report is not None:
+        receipt.update(
+            dispatch_allowed=ready,
+            preflight_status=report["status"],
+            blockers=[*output["plan"]["blockers"], *(blocker for unit in report["units"] for blocker in unit["blockers"])],
+            starter_metrics=output["starter_metrics"],
+            preflight_retry_command=_retry_command(args),
+        )
     receipt.update(
-        dispatch_allowed=ready,
-        preflight_status=report["status"],
-        blockers=[*output["plan"]["blockers"], *(blocker for unit in report["units"] for blocker in unit["blockers"])],
-        starter_metrics=output["starter_metrics"],
-        preflight_retry_command=_retry_command(args),
         next_command=runtime_command(
             Path(__file__).with_name("review_graph_runtime.py"),
             "materialize-dispatches",
