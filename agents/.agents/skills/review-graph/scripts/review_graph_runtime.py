@@ -170,7 +170,8 @@ from review_graph_plan import (
     _normalized_repository_paths,
     _partition_execution_epochs,
     _review_native_result_blockers,
-    _schedule_with_validation_barrier,
+    _schedule_with_barriers,
+    _scheduling_nodes,
     _skill_loading_fields,
     _synthesis_reused_evidence_ids,
     _validation_environment_identity,
@@ -189,6 +190,7 @@ from review_graph_plan import (
     create_artifact_manifest,
     doi_execution,
     graph_plan_digest,
+    independent_nodes_from_routing,
     is_whole_repository,
     load_routing_catalog,
     plan_doi_check,
@@ -204,7 +206,7 @@ from review_graph_plan import (
     validation_operation,
     validation_requirements_from_document,
 )
-from review_graph_preflight import inspect_executor_executables, unclaimed_caches, validation_warnings
+from review_graph_preflight import inspect_executor_executables, outputs_overlap, recipe_guidance, shared_cache_warnings, unclaimed_caches, validation_warnings
 from review_graph_provenance import INSPECTED_PATHS_POINTER, independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
 from review_graph_read_provenance import (
     MissingReadProvenanceError,
@@ -1844,11 +1846,23 @@ def _independent_findings_body(findings: tuple[tuple[str, dict[str, str]], ...],
     return "\n".join("\n".join((f"- ID: {finding_id}", *(f"  - {label}: {fields[label]}" for label in labels))) for finding_id, fields in findings)
 
 
-def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any], native_content: bytes) -> tuple[bytes, dict[str, Any]]:  # noqa: C901, PLR0912, PLR0915
-    """Verify and envelope generated independent-review sections."""
+def _independent_execution(dispatch: dict[str, Any]) -> tuple[str, bool, bool]:
+    """Verify fresh execution for new results and dispatches retained across continuations."""
     if _required_text(dispatch, "mode") != "independent-review" or _required_text(dispatch, "skill_id") != "repository-independent-review":
         msg = "compile-independent-review requires the planned repository-independent-review node"
         raise ValueError(msg)
+    location = _required_text(dispatch, "execution_location")
+    created = _required_bool(dispatch, "worker_created")
+    fresh = _required_bool(dispatch, "fresh_context")
+    if location != "worker" or not created or not fresh:
+        msg = "independent review requires a fresh worker with fresh_context=true"
+        raise ValueError(msg)
+    return location, created, fresh
+
+
+def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any], native_content: bytes) -> tuple[bytes, dict[str, Any]]:  # noqa: C901, PLR0912, PLR0915
+    """Verify and envelope generated independent-review sections."""
+    execution_location, worker_created, fresh_context = _independent_execution(dispatch)
     status = _required_text(payload, "status")
     if status not in _REVIEW_STATUSES:
         msg = f"invalid independent review status {status}"
@@ -1925,12 +1939,6 @@ def _compile_independent_native(dispatch: dict[str, Any], payload: dict[str, Any
         machine_files = {"inspected_paths": list(inspected_paths)}
     change_target = _required_text(dispatch, "change_target")
     execution_profile = _required_text(dispatch, "execution_profile")
-    execution_location = _required_text(dispatch, "execution_location")
-    worker_created = _required_bool(dispatch, "worker_created")
-    fresh_context = _required_bool(dispatch, "fresh_context")
-    if execution_location == "worker" and not fresh_context:
-        msg = "independent review workers require fresh_context=true"
-        raise ValueError(msg)
     evidence_id = _required_text(dispatch, "evidence_id")
     artifact_id = _required_text(dispatch, "artifact_id")
     reference_digests = tuple((str(path), _file_identity_digest(str(path))) for path in reference_paths)
@@ -5480,6 +5488,7 @@ class _ContinuationOutputs(NamedTuple):
 
     files: tuple[Path, ...] = ()
     result: Path | None = None
+    pending_history: tuple[ControlReference, bytes] | None = None
 
     def reserve(self, retained: set[str], root: Path) -> None:
         retained.update(map(str, self.files))
@@ -5585,6 +5594,9 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     unknown_locations = tuple(sorted(set(locations) - node_ids))
     if unknown_locations:
         msg = "execution_locations reference unknown nodes: " + ", ".join(unknown_locations)
+        raise ValueError(msg)
+    if any(node.mode == "independent-review" and locations.get(node.node_id) == "coordinator" for node in plan.actual_worker_nodes):
+        msg = "independent review requires a fresh worker"
         raise ValueError(msg)
     if plan.execution_profile in {"isolated", "isolated-only"} and any(location == "coordinator" for location in locations.values()):
         msg = "isolated dispatches require worker execution locations"
@@ -5692,9 +5704,12 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         }
         for node in plan.actual_worker_nodes
     }
+    independent_history = _independent_history_artifacts(plan, publication)
     contracts: dict[str, dict[str, Any]] = {}
     for node in plan.actual_worker_nodes:
         if preserved_entries is not None and node.node_id in preserved_entries:
+            if node.mode == "independent-review":
+                _independent_execution(preserved_entries[node.node_id]["dispatch"])
             dispatches.append(preserved_entries[node.node_id])
             continue
         compiler_operation = _COMPILER_BY_MODE.get(node.mode)
@@ -5776,6 +5791,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             common["fresh_context_forbidden_artifacts"] = group_artifacts(
                 {
                     *forbidden_artifacts(node.node_id, isolation_entries),
+                    *(independent_history if node.mode == "independent-review" else ()),
                     *(path for replacement in (*plan.audit_replacements, *plan.audit_continuations) for path in replacement["forbidden_artifacts"]),
                 }
             )
@@ -5984,6 +6000,12 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             content = _json_bytes(entry)
             worker_input_size += len(content)
             worker_execution_size += len(execution_view_bytes(entry, content))
+    waves = None
+    if "concurrent_worker_limit" in document:
+        scheduling = _scheduling_nodes(
+            plan.actual_worker_nodes, plan.pre_review_validation_nodes, independent_review_after_audits=plan.independent_review_after_audits
+        )
+        waves = projected_waves((asdict(node) for node in scheduling), document["concurrent_worker_limit"])
     output["telemetry"] = {
         "instruction_demand": instruction_demand,
         "protocol_read_demand": read_demand(
@@ -6002,13 +6024,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         "nodes_by_mode": dict(Counter(node.mode for node in plan.actual_worker_nodes)),
         "source_demand": source_demand([asdict(node) for node in plan.actual_worker_nodes], repository_root_path.resolve()),
         "concurrent_worker_limit": document.get("concurrent_worker_limit"),
-        "projected_waves": (
-            projected_waves(
-                [asdict(node) for node in plan.actual_worker_nodes], document["concurrent_worker_limit"], early_validation=plan.pre_review_validation_nodes
-            )
-            if "concurrent_worker_limit" in document
-            else None
-        ),
+        "projected_waves": waves,
         "observed_worker_reads": None,
         "observed_review_seconds": None,
         "measurement_scope": (
@@ -6823,12 +6839,16 @@ def _historical_gate(record: EvidenceRecord, reasons: list[dict[str, str]], tran
 def _preserved_validations(document: dict[str, Any]) -> set[tuple[str, str]]:
     """A return to an earlier index does not make a carried result a fresh execution."""
     history = _records(document.get("plan", {}), "delivery_history")
-    if not history:
-        return set()
-    latest = _read_delivery_history(ControlReference.from_document(history[-1]))
-    return {
-        (item["node_id"], item["artifact_digest"]) for item in latest["observations"] if item["mode"] == "validation" and item["disposition"] == "preserved"
-    }
+    for reference in reversed(history):
+        latest = _read_delivery_history(ControlReference.from_document(reference))
+        # An audit replacement records the superseded reviews without changing validation applicability.
+        if latest.get("transition_kind") != "audit-replacement":
+            return {
+                (item["node_id"], item["artifact_digest"])
+                for item in latest["observations"]
+                if item["mode"] == "validation" and item["disposition"] == "preserved"
+            }
+    return set()
 
 
 def _metadata_evidence_blockers(document: dict[str, Any], records: Sequence[EvidenceRecord], *, scheduling_plan: GraphPlan | None = None) -> list[str]:
@@ -6980,10 +7000,12 @@ def _metadata_resume_decisions(
     return decisions
 
 
-def _restart_reused_metadata_audits(
-    plan: GraphPlan, records: Sequence[EvidenceRecord], transition: MetadataTransition, catalog_path: Path
-) -> tuple[GraphPlan, list[dict[str, Any]]]:
-    """Turn invalidated non-executable audit reuse back into routed review work."""
+def _reconcile_metadata_reviews(
+    plan: GraphPlan, records: Sequence[EvidenceRecord], transition: MetadataTransition, catalog_path: Path, decisions: list[dict[str, Any]]
+) -> tuple[GraphPlan, set[str]]:
+    """Reconcile active decisions and restore stale review evidence as fresh routed work."""
+    discarded_coverage: set[str] = {item["node_id"] for item in decisions if any("evidence_id" in reason for reason in item["reasons"])}
+    plan = replace(plan, audit_delta_reviews=tuple(context for context in plan.audit_delta_reviews if context["node_id"] not in discarded_coverage))
     records = [item for item in records if isinstance(item, dict)]
     reused_ids = {evidence_id for _requirement_id, evidence_id in plan.exact_reused_review_evidence}
     stale = {
@@ -6992,31 +7014,49 @@ def _restart_reused_metadata_audits(
         if record["evidence_id"] in reused_ids
         if (reasons := _metadata_node_reasons(record.get("mode", "validation"), (), record, transition))
     }
+    if any(item["mode"] == "audit" and item["disposition"] == "recheck" for item in decisions) or any(
+        identity.mode == "audit" and identity.evidence_id in stale for identity in plan.reused_review_identities
+    ):
+        _apply_restarted_audit_barrier(plan, decisions, stale)
+    plan, restarted = _restore_reused_reviews(plan, stale, catalog_path)
+    decisions.extend(restarted)
+    return plan, discarded_coverage
+
+
+def _restore_reused_reviews(plan: GraphPlan, stale: dict[str, list[dict[str, str]]], catalog_path: Path) -> tuple[GraphPlan, list[dict[str, Any]]]:
+    """Replace stale reuse with fresh routed nodes, retaining the independent review's original target."""
     if not stale:
         return plan, []
+    reused_ids = {evidence_id for _requirement_id, evidence_id in plan.exact_reused_review_evidence}
     routing = tuple(replace(item, disposition="selected", evidence_id=None) if item.evidence_id in stale else item for item in plan.routing_decisions)
     requirement_sources = {requirement_id: evidence_id for requirement_id, evidence_id in plan.exact_reused_review_evidence if evidence_id in stale}
     selected = tuple(item for item in routing if item.requirement_id in requirement_sources)
     catalog = load_routing_catalog(catalog_path, skill_roots=_continuation_skill_roots(plan))
     requirements = review_requirements_from_routing(catalog, selected)
-    if {item.requirement_id for item in requirements} != set(requirement_sources):
-        msg = "external metadata resume cannot restore the invalidated reused review routing; replan required"
-        raise ValueError(msg)
     reserved = tuple(node.node_id for node in plan.actual_worker_nodes) + tuple(evidence_id.removeprefix("review:") for evidence_id in reused_ids)
-    fresh, mappings = coalesce_review_requirements(requirements, reserved_node_ids=reserved)
-    fresh = tuple(_bind_worker_node_provenance(node) for node in fresh)
+    audits, mappings = coalesce_review_requirements(requirements, reserved_node_ids=reserved)
+    targets = {item.change_target for item in plan.reused_review_identities if item.mode == "independent-review" and item.evidence_id in stale}
+    target = next(iter(targets), None) if len(targets) == 1 else None
+    independent = independent_nodes_from_routing(catalog, selected, change_target=target or "", reserved_node_ids=reserved)
+    mappings = (*mappings, *((key, node.node_id) for node in independent for key in node.requirement_ids))
+    if {key for key, _ in mappings} != set(requirement_sources):
+        msg = "continuation cannot restore the invalidated reused review routing; replan required"
+        raise ValueError(msg)
+    fresh = tuple(_bind_worker_node_provenance(node) for node in (*audits, *independent))
     connected = []
     for node in plan.actual_worker_nodes:
         if node.mode == "synthesis":
             restored = tuple(
-                audit.node_id
-                for audit in fresh
+                review.node_id
+                for review in fresh
                 if node.skill_id == "repository-production-review"
-                or any(item.synthesis_dependency == node.node_id and item.requirement_id in audit.requirement_ids for item in selected)
+                or any(item.synthesis_dependency == node.node_id and item.requirement_id in review.requirement_ids for item in selected)
             )
             node = replace(node, predecessors=tuple(dict.fromkeys((*node.predecessors, *restored))))
         connected.append(node)
-    nodes = _schedule_with_validation_barrier((*connected, *fresh), plan.pre_review_validation_nodes)
+    nodes = _schedule_with_barriers(
+        (*connected, *fresh), plan.pre_review_validation_nodes, independent_review_after_audits=plan.independent_review_after_audits
+    )
     epochs = _partition_execution_epochs(nodes, WorkerBudget(plan.worker_budget, plan.recovery_finalization_reserve)) if plan.execution_epochs else ()
     updated = replace(
         plan,
@@ -7048,6 +7088,26 @@ def _restart_reused_metadata_audits(
         for node in fresh
     ]
     return updated, decisions
+
+
+def _audit_restart_reason() -> dict[str, str]:
+    return {"reason_code": "source-audit-restarted", "reason": "Independent review must follow the restarted source audits."}
+
+
+def _apply_restarted_audit_barrier(plan: GraphPlan, decisions: Sequence[dict[str, Any]], stale: dict[str, list[dict[str, str]]]) -> None:
+    """Apply the same order to executable and exactly reused independent reviews."""
+    if not plan.independent_review_after_audits:
+        return
+    reason = _audit_restart_reason()
+    for identity in plan.reused_review_identities:
+        if identity.mode == "independent-review":
+            stale.setdefault(identity.evidence_id, [reason])
+    for item in decisions:
+        if item["mode"] == "independent-review" and item["disposition"] == "preserved":
+            item["disposition"] = "recheck"
+            item["reasons"] = [reason]
+            item.pop("discovery_reconciliation", None)
+            item.pop("reconciliation_policy", None)
 
 
 def _metadata_barrier_history(
@@ -7307,7 +7367,6 @@ def _prepare_commit_handoff(  # noqa: PLR0913 - the continuation binds the compl
     transition = replace(transition, commit_handoff=proof)
     verify_commit_identity(transition)
     proof["preserved_evidence"] = reconciliation_policy(document, records, entries, transition)
-    updated = pin_independent_rechecks(updated, transition)
     root = Path(document["artifact_store"]).resolve()
     repository = Path(transition.after.repository_root)
     if root.is_relative_to(repository) or repository.is_relative_to(root):
@@ -7620,6 +7679,10 @@ def _verification_history(transition: PostHandoffVerification) -> dict[str, Any]
 
 def _delivery_observation(record: dict[str, Any], source: dict[str, Any], decision: dict[str, Any], repository_root: PurePath) -> dict[str, Any]:
     """Keep the predecessor's actual outcome and source separately from the decision to recheck it."""
+    isolation = {}
+    if record["mode"] == "independent-review":
+        payload = read_json_object(Path(source["metadata_path"])).get("worker_payload_path")
+        isolation["forbidden_artifacts"] = forbidden_artifacts("", {record["node_id"]: {**source, "worker_payload_path": payload}})
     return {
         **{key: record[key] for key in ("evidence_id", "artifact_digest", "observed_source_state", "status", "mode", "node_id", "skill_id", "requirement_ids")},
         "findings": record.get("findings", []),
@@ -7629,6 +7692,7 @@ def _delivery_observation(record: dict[str, Any], source: dict[str, Any], decisi
             else {}
         ),
         "evidence_source": source,
+        **isolation,
         **({"validation_boundary_digest": record["validation_boundary_digest"]} if "validation_boundary_digest" in record else {}),
         "disposition": decision["disposition"],
         "reasons": decision["reasons"],
@@ -7643,11 +7707,24 @@ def _delivery_history_artifact(root: Path, entry: dict[str, Any]) -> tuple[Contr
     return ControlReference(str(root / f"delivery-history.{digest[7:]}.json"), digest), content
 
 
+def _replaced_review_decision(evidence_id: str, replacements: list[dict[str, Any]]) -> dict[str, Any]:
+    """Tie an earlier judgment to the fresh nodes responsible for rechecking it."""
+    return {
+        "disposition": "recheck",
+        "reasons": [reason for item in replacements for reason in item["reasons"] if reason["evidence_id"] == evidence_id],
+        "replacement_node_ids": [item["node_id"] for item in replacements],
+    }
+
+
 def _delivery_history_record(
-    records: dict[str, EvidenceRecord], decisions: list[dict[str, Any]], sources: Mapping[str, dict[str, Any]], transition: MetadataTransition
+    records: dict[str, EvidenceRecord],
+    decisions: list[dict[str, Any]],
+    sources: Mapping[str, dict[str, Any]],
+    transition: MetadataTransition,
+    superseded: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Retain the outcomes actually observed before this transition, including negative results."""
-    observations = []
+    observations = list(superseded)
     by_node = {item["node_id"]: item for item in decisions}
     replacements: dict[str, list[dict[str, Any]]] = {}
     for item in decisions:
@@ -7657,11 +7734,7 @@ def _delivery_history_record(
         record = _record_document(evidence)
         replaced = replacements.get(record["evidence_id"], [])
         if replaced:
-            decision = {
-                "disposition": "recheck",
-                "reasons": [reason for item in replaced for reason in item["reasons"] if reason["evidence_id"] == record["evidence_id"]],
-                "replacement_node_ids": [item["node_id"] for item in replaced],
-            }
+            decision = _replaced_review_decision(record["evidence_id"], replaced)
         else:
             decision = by_node.get(
                 node_id,
@@ -7682,7 +7755,28 @@ def _delivery_history_record(
 
 def _history_contracts(record: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Match the planner's requirements and specialist across node and epoch renames."""
+    if record["mode"] == "synthesis" and not record.get("requirement_ids"):
+        # As in _replacement_lineage, a synthesis is routed by its specialist.
+        return [("synthesis", record["skill_id"], "")]
     return [(record["mode"], record["skill_id"], requirement) for requirement in record.get("requirement_ids", [])] or [("", "", record["node_id"])]
+
+
+def _history_owners(accepted: dict[str, Any], plan: GraphPlan | None) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """Require a unique planned synthesis even when only one of several candidates has finished."""
+    synthesis: dict[str, list[str]] = {}
+    if plan is not None:
+        for node in plan.actual_worker_nodes:
+            if node.mode == "synthesis" and node.node_id in plan.synthesis_nodes and not node.requirement_ids:
+                synthesis.setdefault(node.skill_id, []).append(node.node_id)
+    current = {}
+    for node_id, record in accepted.items():
+        current["", "", node_id] = record
+        for contract in _history_contracts(record):
+            mode, skill, requirement = contract
+            if mode == "synthesis" and not requirement and (synthesis.get(skill) != [node_id] or record["node_id"] != node_id):
+                continue
+            current[contract] = record
+    return current
 
 
 def _history_resolution(
@@ -7818,9 +7912,25 @@ def _history_finding_resolutions(
         }
 
 
-def _read_delivery_history(reference: ControlReference) -> dict[str, Any]:
+def _independent_history_artifacts(plan: GraphPlan, publication: _ContinuationOutputs | None) -> set[str]:
+    """Forbid prior conclusions even when a resume has not published its new history file yet."""
+    if not any(node.mode == "independent-review" for node in plan.actual_worker_nodes):
+        return set()
+    pending = publication.pending_history if publication else None
+    selectors = set()
+    for reference in plan.delivery_history:
+        selectors.add(reference.path)
+        entry = _read_delivery_history(reference, pending=pending)
+        for item in entry["observations"]:
+            if item["mode"] == "independent-review":
+                # Older history entries predate explicit sealed-payload selectors.
+                selectors.update(item.get("forbidden_artifacts") or forbidden_artifacts("", {item["node_id"]: item["evidence_source"]}))
+    return selectors
+
+
+def _read_delivery_history(reference: ControlReference, *, pending: tuple[ControlReference, bytes] | None = None) -> dict[str, Any]:
     """Read only the immutable history selected by the current plan."""
-    content = read_control_file(Path(reference.path))
+    content = pending[1] if pending is not None and pending[0] == reference else read_control_file(Path(reference.path))
     if digest_bytes(content) != reference.digest:
         msg = f"delivery history differs from its recorded digest: {reference.path}"
         raise ValueError(msg)
@@ -7846,8 +7956,7 @@ def _historical_delivery(
                     blocked_attempts[contract] = observation
                 else:
                     blocked_attempts.pop(contract, None)
-    current = {contract: record for record in accepted.values() for contract in _history_contracts(record)}
-    current.update({("", "", node_id): record for node_id, record in accepted.items()})
+    current = _history_owners(accepted, plan)
     routing = plan.routing_decisions if plan else ()
     scope_exclusions = plan.review_scope_exclusions if plan else ()
     binding = plan.review_lifecycle.run_control if plan else None
@@ -8242,6 +8351,8 @@ def _resume_metadata(
     recovered = _recover_inflight_validations(plan, transition, entries, journal_evidence, document)
     sources, records = journal_evidence.sources, journal_evidence.records
     by_node = {_record_document(record)["node_id"]: record for record in records}
+    # Keep invalidated judgments out of the active records used for acceptance.
+    superseded = _replaced_independent_observations(plan, entries, events, state, {key: key for key, status in lifecycle.items() if status == "invalidated"})
     # Exact reuse can supply a record without an executable node or journal event.
     history_sources = ChainMap(
         {_record_document(by_node[node_id])["evidence_id"]: source for node_id, source in sources.items()},
@@ -8255,12 +8366,13 @@ def _resume_metadata(
     retained_logs = _retained_validation_logs(by_node, entries, decisions, recovered)
     if retained_logs:
         verify_live_source(document["new_capture"])
+    plan, discarded_coverage = _reconcile_metadata_reviews(
+        plan, records, transition, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)), decisions
+    )
     preserved = {item["node_id"]: entries[item["node_id"]] for item in decisions if item["disposition"] == "preserved"}
+    if isinstance(transition, CommitHandoffTransition):
+        plan = pin_independent_rechecks(plan, transition, preserved=set(preserved))
     _require_repeatable_doi_plans(plan, preserved)
-    discarded_coverage = {item["node_id"] for item in decisions if any("evidence_id" in reason for reason in item["reasons"])}
-    plan = replace(plan, audit_delta_reviews=tuple(context for context in plan.audit_delta_reviews if context["node_id"] not in discarded_coverage))
-    plan, restarted = _restart_reused_metadata_audits(plan, records, transition, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)))
-    decisions.extend(restarted)
     first_entry = next(iter(entries.values()), None)
     if first_entry is None:
         msg = "external metadata resume requires a materialized review graph"
@@ -8270,7 +8382,7 @@ def _resume_metadata(
         plan = replace(plan, capture_request=capture_request(document["new_capture"]))
     if verification_policy is not None:
         plan = replace(plan, review_lifecycle=verification_policy)
-    history_ref, history = _delivery_history_artifact(root, _delivery_history_record(by_node, decisions, history_sources, transition))
+    history_ref, history = _delivery_history_artifact(root, _delivery_history_record(by_node, decisions, history_sources, transition, superseded))
     plan = replace(plan, delivery_history=(*plan.delivery_history, history_ref))
     transitions = [*_records(document, "external_metadata_transitions"), asdict(transition)]
     continuation = json.loads(canonical_json({"plan": asdict(plan), "source_state": list(state), "external_metadata_transitions": transitions}))
@@ -8288,7 +8400,7 @@ def _resume_metadata(
             "sources": _continuation_synthesis_sources(entries),
         },
         preserved_entries=preserved,
-        publication=_ContinuationOutputs((*paths.reserved, root / "validation-log-history"), operation_output_path),
+        publication=_ContinuationOutputs((*paths.reserved, root / "validation-log-history"), operation_output_path, (history_ref, history)),
     )
     _write_bytes_atomically_once(Path(history_ref.path), history, mode=0o444)
     log_archives = _archive_metadata_validation_logs(by_node, decisions, root, Path(transition.after.repository_root), retained_logs)
@@ -9271,7 +9383,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
             "source_state": list(new_state),
             "state_verification_command": state_command,
         },
-        publication=_ContinuationOutputs(tuple(publications), operation_output_path),
+        publication=_ContinuationOutputs(tuple(publications), operation_output_path, repair_history),
         interleaved=_InterleavedInputs(new_capture, tuple(guidance)) if interleaved is not None else None,
     )
     if repair_history:
@@ -9609,21 +9721,30 @@ def _verified_journal_evidence(
     return record, limitations
 
 
+def _review_descendants(plan: GraphPlan, node_id: str) -> set[str]:
+    """Include audit ordering when invalidating or replacing work, without exposing audit evidence."""
+    nodes = _scheduling_nodes(plan.actual_worker_nodes, (), independent_review_after_audits=plan.independent_review_after_audits)
+    descendants = {node_id}
+    while additions := {node.node_id for node in nodes if set(node.predecessors) & descendants} - descendants:
+        descendants.update(additions)
+    return descendants
+
+
 def _journal_affected_nodes(plan: GraphPlan, state: dict[str, str], node_id: str) -> tuple[str, ...]:
     """Return the invalidated node and descendants whose current status requires invalidation."""
-    descendants = {node_id}
-    changed = True
-    while changed:
-        changed = False
-        for node in plan.actual_worker_nodes:
-            if node.node_id not in descendants and any(predecessor in descendants for predecessor in node.predecessors):
-                descendants.add(node.node_id)
-                changed = True
+    descendants = _review_descendants(plan, node_id)
     return tuple(
         node.node_id
         for node in plan.actual_worker_nodes
         if node.node_id == node_id or (node.node_id in descendants and state.get(node.node_id) in {"accepted", "blocked", "in-flight"})
     )
+
+
+def _pending_source_audits(plan: GraphPlan, state: dict[str, str], node: WorkerNode) -> list[str]:
+    """Apply the same non-semantic audit barrier to scheduling, admission and replay."""
+    if not plan.independent_review_after_audits or node.mode != "independent-review":
+        return []
+    return [audit.node_id for audit in plan.actual_worker_nodes if audit.mode == "audit" and state.get(audit.node_id) != "accepted"]
 
 
 def _apply_journal_transition(plan: GraphPlan, state: dict[str, str], *, node_id: str, status: str) -> tuple[str, ...]:
@@ -9648,6 +9769,9 @@ def _apply_journal_transition(plan: GraphPlan, state: dict[str, str], *, node_id
     allowed_from = {None, "invalidated"} if status == "in-flight" else {None, "in-flight", "invalidated"}
     if current not in allowed_from:
         msg = f"cannot transition {node_id} from {current or 'pending'} to {status}"
+        raise ValueError(msg)
+    if pending := _pending_source_audits(plan, state, node):
+        msg = f"cannot transition {node_id} to {status} with pending source audits: " + ", ".join(pending)
         raise ValueError(msg)
     missing = tuple(predecessor for predecessor in node.predecessors if state.get(predecessor) != "accepted")
     if missing:
@@ -9968,6 +10092,7 @@ def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source
         raise ValueError(msg)
     entries: dict[str, dict[str, Any]] = {}
     verified_snapshots: set[RuntimeReference] = set()
+    planned_modes = {node.node_id: node.mode for node in plan.actual_worker_nodes}
     for entry in _records(dispatch_set, "dispatches"):
         node_id = _required_text(entry, "node_id")
         dispatch = entry.get("dispatch")
@@ -9980,6 +10105,8 @@ def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source
                 verify_snapshot(reference)
                 verified_snapshots.add(reference)
         _verify_materialized_view(entry, node_id)
+        if planned_modes.get(node_id) == "independent-review":
+            _independent_execution(dispatch)
         planned_coverage = next((context for context in plan.audit_delta_reviews if context["node_id"] == node_id), None)
         coverage = dispatch.get("coverage_reuse")
         if (None if coverage is None else _coverage_proof(coverage)) != planned_coverage:
@@ -9992,8 +10119,7 @@ def _dispatches_by_node(dispatch_set: dict[str, Any], *, plan: GraphPlan, source
                 msg = f"shared source packet differs from its materialized identity: {node_id}"
                 raise ValueError(msg)
         entries[node_id] = entry
-    expected_node_ids = {node.node_id for node in plan.actual_worker_nodes}
-    if set(entries) != expected_node_ids:
+    if entries.keys() != planned_modes.keys():
         msg = "dispatch set does not contain exactly the planned nodes"
         raise ValueError(msg)
     return entries
@@ -10129,6 +10255,16 @@ def _verify_ready_probes(document: dict[str, Any], plan: GraphPlan, dispatches: 
         _verify_probe_source(_probe_snapshot(recovery, "after-capture.json"), dispatch["repository_root"], document)
 
 
+def _shared_output_blockers(dispatch: dict[str, Any], previous: set[Path]) -> list[str]:
+    """Recheck only sealed directory grants that an earlier validator could have changed."""
+    shared = {
+        path: kind
+        for path, kind in dispatch["timing_prerequisite"].get("write_paths", {}).items()
+        if kind == "directory" and any(outputs_overlap(Path(path), root) for root in previous)
+    }
+    return private_output_blockers(shared) if shared else []
+
+
 def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str, Any], ...], dispatch_set: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
     """Return only dependency-ready dispatches from a verified execution journal."""
     raw_plan = document.get("plan")
@@ -10180,14 +10316,13 @@ def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str
         blockers.append("source mutation requires a fresh plan: " + ", ".join(sorted(needs_replan)))
     ready: list[str] = []
     waiting: list[dict[str, Any]] = []
+    previous_outputs = {Path(path) for node_id in accepted for path in dispatches[node_id]["dispatch"].get("timing_prerequisite", {}).get("write_paths", {})}
     for node in () if stop_reason is not None or needs_replan else plan.actual_worker_nodes:
         if node.node_id in accepted | awaiting_replan | blocked | in_flight:
             continue
-        if plan.independent_review_after_audits and node.mode == "independent-review":
-            pending_audits = [audit.node_id for audit in plan.actual_worker_nodes if audit.mode == "audit" and audit.node_id not in accepted]
-            if pending_audits:
-                waiting.append({"node_id": node.node_id, "pending_source_audits": pending_audits})
-                continue
+        if pending_audits := _pending_source_audits(plan, state, node):
+            waiting.append({"node_id": node.node_id, "pending_source_audits": pending_audits})
+            continue
         barrier = pending_validation_barrier(plan, barrier_state, latest, node.node_id)
         if barrier:
             waiting.append({"node_id": node.node_id, "pre_review_validation_blockers": list(barrier)})
@@ -10200,6 +10335,8 @@ def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str
             waiting.append({"missing_predecessors": list(missing), "node_id": node.node_id})
         elif node.mode == "validation" and (timing := timing_blocker(dispatches[node.node_id]["dispatch"])) is not None:
             waiting.append({"node_id": node.node_id, "timing_prerequisite": timing})
+        elif node.mode == "validation" and (unsafe := _shared_output_blockers(dispatches[node.node_id]["dispatch"], previous_outputs)):
+            waiting.append({"node_id": node.node_id, "preflight_blocker": " ".join(unsafe)})
         else:
             ready.append(node.node_id)
     _verify_ready_probes(document, plan, dispatches, ready)
@@ -10235,6 +10372,9 @@ def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str
 
 def _coordinator_lane_entry(original: dict[str, Any], store: Path, pending: dict[Path, tuple[bytes, int]]) -> dict[str, Any]:
     """Rebind an unstarted adaptive node and its preflight, preserving outputs."""
+    if original["dispatch"]["mode"] == "independent-review":
+        msg = "independent review requires a fresh worker. Wait for available worker capacity and resume the current dispatch."
+        raise ValueError(msg)
     if any(Path(original[field]).exists(follow_symlinks=False) for field in ("artifact_path", "metadata_path", "worker_payload_path") if field in original):
         msg = f"coordinator lane node already has execution output: {original['node_id']}"
         raise ValueError(msg)
@@ -10329,12 +10469,13 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
         if failure["failure_kind"] == "capacity" and failure["attempts"] == 1 and selection["creation_failure_action"] != "bounded-retry":
             failure = {**failure, "retry_ineligible": True}
         schedule_input["creation_failure"] = failure
+    lane_blockers = [*selection["creation_failure_blockers"], *selection["capacity_blockers"]]
     result = {
         **ready,
         **selection,
         **paths,
-        "status": "scheduled" if selected_ids else ("blocked" if selection["creation_failure_blockers"] else "waiting"),
-        "blockers": [*ready["blockers"], *selection["creation_failure_blockers"]],
+        "status": "scheduled" if selected_ids else ("blocked" if lane_blockers else "waiting"),
+        "blockers": [*ready["blockers"], *lane_blockers],
         "ready_node_ids": selected_ids,
         "ready_dispatches": [entries[node_id] for node_id in selected_ids],
         "lineage": lineage,
@@ -10628,7 +10769,7 @@ def _expanded_validation_plan(
         msg = "validation expansion requires the existing baseline validator"
         raise ValueError(msg)
     added_nodes = _validation_nodes(units, skill_path=validator.skill_path, skill_digest=validator.skill_digest, reference_digests=validator.reference_digests)
-    nodes = _schedule_with_validation_barrier(
+    nodes = _schedule_with_barriers(
         (
             *(
                 replace(node, predecessors=(*node.predecessors, *(unit.node_id for unit in units))) if node.mode == "synthesis" else node
@@ -10637,6 +10778,7 @@ def _expanded_validation_plan(
             *added_nodes,
         ),
         plan.pre_review_validation_nodes,
+        independent_review_after_audits=plan.independent_review_after_audits,
     )
     epochs = _partition_execution_epochs(nodes, WorkerBudget(plan.worker_budget, plan.recovery_finalization_reserve)) if plan.execution_epochs else ()
     expanded = replace(
@@ -10844,7 +10986,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
     state, _head = _fold_execution_journal(plan, source_state, journal_events)
     retained = {
         node.node_id: entries[node.node_id]
-        for node in plan.actual_worker_nodes
+        for node in expanded.actual_worker_nodes
         if state.get(node.node_id) in {"accepted", "blocked"} and node.node_id != replaced_node_id and node.mode != "synthesis"
     }
     for node in expanded.actual_worker_nodes:
@@ -11022,6 +11164,74 @@ def _replacement_plan(plan: GraphPlan, record: dict[str, Any], *, partial: bool 
     )
 
 
+def _replaced_independent_observations(
+    plan: GraphPlan, entries: dict[str, dict[str, Any]], events: tuple[dict[str, Any], ...], source_state: tuple[str, str, str], mapping: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Recover the last verified judgment even when invalidation already removed it from active evidence."""
+    last = {event["node_id"]: event["evidence"] for event in events if event.get("evidence") is not None}
+    observations = []
+    for node in plan.actual_worker_nodes:
+        if node.mode != "independent-review" or node.node_id not in mapping or node.node_id not in last:
+            continue
+        source = {key: entries[node.node_id][key] for key in ("artifact_path", "metadata_path")}
+        loaded = _load_evidence_source(source, require_normalized=True)
+        verified, _ = _verified_journal_evidence(source, plan=plan, node=node, source_state=source_state, loaded=loaded)
+        if not isinstance(loaded, LoadedReviewSource) or verified != last[node.node_id]:
+            msg = f"superseded independent review differs from journal: {node.node_id}"
+            raise ValueError(msg)
+        reason = (
+            {"reason_code": "invalidated", "reason": "The prior independent judgment was invalidated before resuming."}
+            if mapping[node.node_id] == node.node_id
+            else _audit_restart_reason()
+        )
+        decision = {"disposition": "recheck", "reasons": [reason], "replacement_node_ids": [mapping[node.node_id]]}
+        root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+        observations.append(_delivery_observation(loaded.normalized_document(), source, decision, root))
+    return observations
+
+
+def _replace_independent_reuse(
+    plan: GraphPlan, document: dict[str, Any], journal: _JournalEvidence, preserved: list[dict[str, str]]
+) -> tuple[GraphPlan, list[dict[str, Any]]]:
+    """Restore exact reuse as fresh work and keep the earlier artifacts off limits to the worker."""
+    stale: dict[str, list[dict[str, str]]] = {}
+    _apply_restarted_audit_barrier(plan, (), stale)
+    if not stale:
+        return plan, []
+    updated, restarted = _restore_reused_reviews(plan, stale, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)))
+    records = {item["evidence_id"]: item for item in journal.records if isinstance(item, dict)}
+    bound = {item.evidence_id: {"artifact_path": item.artifact_path, "metadata_path": item.metadata_path} for item in plan.audit_reuse_transitions}
+    root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+    observations = []
+    for evidence_id in sorted(stale):
+        review = records.get(evidence_id)
+        if review is None:
+            msg = f"audit replacement requires verified independent evidence: {evidence_id}"
+            raise ValueError(msg)
+        source = bound.get(evidence_id) or journal.sources[review["node_id"]]
+        replacements = [item for item in restarted if evidence_id in item["replaced_evidence_ids"]]
+        observations.append(_delivery_observation(review, source, _replaced_review_decision(evidence_id, replacements), root))
+        paths = [source["artifact_path"], source["metadata_path"]]
+        if payload := read_json_object(Path(source["metadata_path"])).get("worker_payload_path"):
+            paths.append(payload)
+        preserved.extend({"path": path, "digest": digest_bytes(_read_regular_file_no_follow(Path(path)))} for path in paths)
+    return updated, observations
+
+
+def _retain_independent_history(
+    plan: GraphPlan, history: Path, state: tuple[str, str, str], observations: list[dict[str, Any]], preserved: list[dict[str, str]]
+) -> GraphPlan:
+    """Make the superseded judgments available to delivery without exposing them to the new reviewers."""
+    if not observations:
+        return plan
+    reference, content = _delivery_history_artifact(
+        history, {"before_state": state, "after_state": state, "transition_kind": "audit-replacement", "observations": observations}
+    )
+    _write_bytes_atomically_once(Path(reference.path), content, mode=0o444)
+    preserved.append({"path": reference.path, "digest": reference.digest})
+    return replace(plan, delivery_history=(*plan.delivery_history, reference))
+
+
 def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.Namespace, plan: GraphPlan, *, partial: bool = False) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915 - one serialized replacement transaction.
     """Publish the replacement plan and continuation under the caller's lock after checking current source state."""
     source_state = _state(document, "source_state")
@@ -11069,9 +11279,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     ):
         msg = "audit replacement allowance exhausted for this contract and source state"
         raise ValueError(msg)
-    affected = {node_id}
-    while additions := {node.node_id for node in plan.actual_worker_nodes if set(node.predecessors) & affected} - affected:
-        affected.update(additions)
+    affected = _review_descendants(plan, node_id)
     if any(status == "invalidated" and other_id not in affected for other_id, status in state.items()):
         msg = "audit replacement requires no unrelated invalidated nodes; preserve their invalidation history"
         raise ValueError(msg)
@@ -11119,11 +11327,14 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
             path = Path(path_text)
             if path.exists():
                 preserved.append({"path": str(path), "digest": digest_bytes(_read_regular_file_no_follow(path))})
-    record["preserved_files"] = preserved
-    record["forbidden_artifacts"] = sorted({*forbidden_artifacts("", {old: entries[old] for old in affected}), *(item["path"] for item in preserved)})
     journal_evidence = _accepted_journal_sources(plan, source_state, events, entries, include_blocked=True)
     sources, records = journal_evidence.sources, journal_evidence.records
-    expanded = _replacement_plan(plan, record, partial=partial)
+    observations = _replaced_independent_observations(plan, entries, events, source_state, record["replacement_node_ids"])
+    expanded, reused = _replace_independent_reuse(plan, document, journal_evidence, preserved)
+    expanded = _retain_independent_history(expanded, history, _current_metadata_state(document), observations + reused, preserved)
+    record["preserved_files"] = preserved
+    record["forbidden_artifacts"] = sorted({*forbidden_artifacts("", {old: entries[old] for old in affected}), *(item["path"] for item in preserved)})
+    expanded = _replacement_plan(expanded, record, partial=partial)
     if context is not None:
         expanded = _partial_audit_plan(expanded, node, context, record["replacement_node_ids"][node_id], _records(document, "captured_path_dispositions"))
     result = _publish_validation_continuation(
@@ -11357,6 +11568,7 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:
         originals.update(_retained_doi_nodes(plan, document["continuation"], repository_root))
     ownership = plan_validation_outputs(planned, repository_root, fresh=planned.keys() - originals, retained=plan.retained_review_paths)
     cache_paths = unclaimed_caches(cache_checks, ownership.grants)
+    shared = shared_cache_warnings(planned.values(), repository_root, ownership.grants)
     for unit in plan.coalesced_validation_units:
         blockers = [unit.planning_blocker] if unit.planning_blocker is not None else []
         if not unit.execution_ids:
@@ -11381,7 +11593,7 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:
                 "status": "blocked" if blockers or output_blockers else "ready",
                 "expected_outputs": [artifact.path for artifact in unit.allowed_artifacts],
                 "output_observations": outputs,
-                "warnings": validation_warnings(unit, grants, prerequisites.get(unit.node_id), cache_paths),
+                "warnings": validation_warnings(unit, grants, prerequisites.get(unit.node_id), cache_paths) + shared.get(unit.node_id, []),
                 "executor_observations": executor_observations,
                 "executor_requirements": {"sandbox_permissions": executor_permissions(unit.features)},
                 "configuration_errors": output_blockers,
@@ -11395,6 +11607,7 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:
         "status": "blocked" if any(unit["blockers"] for unit in units) else "ready",
         "units": units,
         "cache_checks": cache_checks,
+        **recipe_guidance(plan.coalesced_validation_units),
         "validation_reuse_prerequisite": validation_reuse_prerequisite(repository_root),
         "limits": (
             "Read-only prerequisite observations; do not certify command execution or sandbox write permission. "

@@ -116,6 +116,10 @@ combined redirect below. It cannot establish what a wrapper writes. Inspect
 nested recipes, overrides and program-managed logs separately. For example,
 online zizmor can need `$XDG_CACHE_HOME/zizmor/tmp` independently of uv.
 For a new plan, use fresh private outputs. Never grant the user's cache or home directory.
+Use separate private cache directories for sequential validators when feasible.
+Planning and preflight flag cache grants that overlap another unit's writable
+directory, including nested roots. Even with `UV_LINK_MODE=copy`, uv can create
+hard links inside its own cache.
 
 ### General Planning Example
 
@@ -182,6 +186,43 @@ and an authorized change in executor permission mode. Changing only the
 cache path or environment description cannot qualify. Never retrofit evidence
 or retry a started check through launch recovery.
 
+### Semgrep Report Directories
+
+Inspect the effective recipe with `just --show semgrep` and follow nested calls
+from aggregate recipes. For a literal Just invocation, `validation_guidance`
+reminds the planner to inspect these calls. Keep aggregate checks separate from
+independent commands so a failure has a single command and a bound log.
+
+For example, a recipe may run
+`uv run --locked --group dev research-repo-tools semgrep scan --include '*.py'`.
+Check the consumer root, working directory and any `--output` override.
+RRT defaults to `target/security/semgrep` under the consumer root, independently
+of `CARGO_TARGET_DIR`. It also writes `target/security/semgrep.attempt.json`,
+temporary marker files and staging directories **beside** the report directory.
+An exact marker grant plus a grant for the final report directory misses those
+temporary siblings. Preflight warns about uncovered parents for recognized
+direct scans. It never adds grants.
+
+If `target/security` is ignored, exclusive to this scan and free of retained
+evidence, add this directory to the unit's `allowed_artifacts` alongside the
+private caches and separate log from the example above.
+
+```json
+{"path": "target/security", "kind": "build", "repository_status": "ignored"}
+```
+
+Keep the grant narrower than `target`. If that parent contains other evidence,
+plan an authorized scan with `--output /tmp/review/security/semgrep` and grant
+only its dedicated external parent under the approved isolation root.
+
+```json
+{"path": "/tmp/review/security", "kind": "build", "repository_status": "outside-repository"}
+```
+
+Keep the recipe's full input selection and check reports against the same
+destination. Preserve any prior failure and log. Changing a destination
+requires a new plan.
+
 ### Existing Outputs
 
 For local commands, preflight checks the planned output paths with the same
@@ -190,7 +231,14 @@ tree blocks that grant. Choose a fresh output directory, such as a dedicated
 `CARGO_TARGET_DIR` for Cargo, and declare the matching directory in the plan.
 Keep the original cache intact. The launcher checks again before execution.
 
-For verification follow-ups the original gate binds its command, environment
+Before reserving the next validator, `next-ready` rechecks directory grants
+overlapping accepted validators' outputs. An unsafe tree appears in
+`waiting` with a `preflight_blocker` and the affected path. `schedule-ready`
+persists the hold in `preflight_blocked_nodes` without starting a timed attempt.
+Keep the first validator's accepted evidence. Removing the hold while the
+directory is unsafe triggers the same check again.
+
+For sequential validators and verification follow-ups the original gate binds its command, environment
 and cache paths. Only eligible terminal log redirects can change destination.
 Preserve earlier logs, reports, receipts and snapshots outside active write
 grants. Confirm the affected cache is disposable, run-owned and idle before

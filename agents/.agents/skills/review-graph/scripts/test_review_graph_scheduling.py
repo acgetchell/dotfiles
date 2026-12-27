@@ -597,12 +597,36 @@ def test_independent_review_and_serial_work_do_not_use_parallel_coordinator_lane
     selected = select_execution_lanes({"worker_capacity": _capacity(3)}, modes=modes, entries=entries, ready=only_independent)
     assert selected["coordinator_node_id"] is None
     assert selected["worker_node_ids"] == []
+    assert any(independent in reason and "fresh worker" in reason for reason in selected["capacity_blockers"])
+    assert selected["creation_failure"] is None
+    available = select_execution_lanes({"worker_capacity": _capacity(2)}, modes=modes, entries=entries, ready=only_independent)
+    assert available["worker_node_ids"] == [independent]
+    assert not available["capacity_blockers"]
     validation = next(node_id for node_id, mode in modes.items() if mode == "validation")
     ready["lifecycle"]["in_flight_node_ids"] = [validation]
     ready["ready_node_ids"].remove(validation)
     selected = select_execution_lanes({"worker_capacity": _capacity(1)}, modes=modes, entries=entries, ready=ready)
     assert selected["coordinator_node_id"] is None
     assert selected["worker_node_ids"] == []
+
+
+def test_independent_creation_failure_keeps_worker_requirement(tmp_path: Path) -> None:
+    lifecycle, dispatches, _paths = _fixture(tmp_path)
+    entries = {entry["node_id"]: entry for entry in dispatches["dispatches"]}
+    modes = {node["node_id"]: node["mode"] for node in lifecycle["plan"]["actual_worker_nodes"]}
+    node = _audits(dispatches)[0]["node_id"]
+    modes[node] = "independent-review"
+    failure = {"node_id": node, "failure_kind": "capacity", "attempts": 2, "worker_created": False, "reason": "No free slots."}
+    result = select_execution_lanes(
+        {"worker_capacity": _capacity(3), "creation_failure": failure},
+        modes=modes,
+        entries=entries,
+        ready={"ready_node_ids": [node], "lifecycle": {"in_flight_node_ids": []}},
+    )
+    assert result["creation_failure_action"] == "fresh-worker-blocked"
+    assert result["coordinator_node_id"] is None
+    assert result["worker_node_ids"] == []
+    assert any(failure["reason"] in reason for reason in result["creation_failure_blockers"])
 
 
 @pytest.mark.parametrize("serial_mode", ["validation", "fix"])

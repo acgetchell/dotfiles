@@ -63,6 +63,9 @@ the block across capacity refreshes until explicit recovery.
 Use `preflight_blocked_nodes` for unstarted validators whose execution preflight
 is blocked. These holds persist in the continuation and receipt, consume no
 capacity, and keep independent audits eligible. They cannot overlap reservations.
+The scheduler also records a hold if a previous validator left an overlapping
+directory unsafe for the next launch. Preserve the earlier evidence and rerun
+preflight before removing the hold.
 See [validation preflight](validation-preflight.md) for release and recovery.
 
 Validators additionally require the materialized `timing_prerequisite`. Both
@@ -90,7 +93,12 @@ provenance checks.
 
 Validators and fixes remain serialized against all other work. When no work is
 active and host slots remain full, synthesis, validation, or fixes may execute
-on the coordinator too. Independent review stays on a worker.
+on the coordinator too. Independent review stays on a fresh worker in every
+profile. With no free worker slots, `capacity_blockers` names the deferred
+review. Resume with a fresh capacity observation when a slot opens. A failed
+creation that cannot be retried returns `fresh-worker-blocked`. Keep the
+failure in the continuation and follow the same explicit recovery process
+as for instruction-reconciliation audits.
 
 Scheduling preserves every node, dependency, command policy, source identity,
 and accepted artifact. Revised dispatches retain immutable ancestry; the

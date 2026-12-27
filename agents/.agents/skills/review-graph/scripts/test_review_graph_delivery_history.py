@@ -2,6 +2,7 @@
 
 import json
 import shlex
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -43,11 +44,7 @@ def _assert_rechecked_audit(report: dict[str, Any], original: dict[str, Any], ow
     assert historical["current_evidence_id"] == owner["dispatch"]["evidence_id"]
 
 
-@pytest.mark.parametrize("routing", ["not-applicable", "user-excluded"])
-def test_delivery_of_a_finding_without_a_current_specialist(tmp_path: Path, routing: str) -> None:
-    git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
-    lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
-    audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["requirement_ids"] == ["rust.build"])
+def _build_finding(audit: dict[str, Any]) -> dict[str, Any]:
     payload = _payload(["state.rs"], dispatch=audit["dispatch"])
     payload.update(
         status="completed",
@@ -61,6 +58,118 @@ def test_delivery_of_a_finding_without_a_current_specialist(tmp_path: Path, rout
             }
         ],
     )
+    return payload
+
+
+def _complete_with_build_finding(entries: dict[str, Any], lifecycle: dict[str, Any], journal: Path) -> dict[str, dict[str, Any]]:
+    syntheses = {}
+    for entry in entries["dispatches"]:
+        dispatch = entry["dispatch"]
+        if dispatch["mode"] == "synthesis":
+            bundle = runtime._synthesis_publication_bundle(dispatch)
+            payload = _synthesis_payload(dispatch, bundle)
+            _save(entry, lifecycle, journal, payload)
+            if payload["findings"]:
+                syntheses[dispatch["skill_id"]] = dispatch
+        elif dispatch["requirement_ids"] == ["rust.build"]:
+            _save(entry, lifecycle, journal, _build_finding(entry))
+        else:
+            _compile_repair_fixture_entry(entry, lifecycle, journal)
+    return syntheses
+
+
+def test_delivery_rechecks_synthesis_findings_across_repair_epochs(tmp_path: Path) -> None:
+    git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
+    journal = tmp_path / "original.jsonl"
+    previous = _complete_with_build_finding(dispatches, {**lifecycle, "capture": capture}, journal)
+    assert "repository-production-review" in previous
+    (repository / "state.rs").write_bytes(b"pub fn repaired() {}\n")
+    repair = runtime.advance_after_mutation(
+        {
+            **lifecycle,
+            "previous_capture": capture,
+            "new_capture": _scope_data(git, repository, "baseline", None, ()),
+            "journal_path": str(journal),
+            "dispatches_path": str(dispatch_file),
+            "artifact_store": str(tmp_path / "repair"),
+            "changed_paths": ["state.rs"],
+            "repair_epoch": 1,
+            "authorization_before": "review-only",
+            "authorization_after": "review-and-fix",
+            "state_verification_command": "capture_scope.py --mode baseline",
+            "planning_template": template,
+        }
+    )
+    pending = _delivery_report(repair, tmp_path / "pending.json")
+    current = _complete_with_build_finding(repair["dispatch_set"], repair["lifecycle_input"], Path(repair["journal_path"]))
+    report = _delivery_report(repair, tmp_path / "report.json")
+    assert not report["incomplete_node_ids"]
+    assert report["remaining_findings"]
+    assert report["repository_readiness"] == "blocked"
+    for skill, original in previous.items():
+        prior = next(item for item in pending["source_history"] if item["node_id"] == original["node_id"])
+        assert prior["current_disposition"] == "awaiting-verification"
+        history = next(item for item in report["source_history"] if item["node_id"] == original["node_id"])
+        assert current[skill]["node_id"] != original["node_id"]
+        assert history["findings"] == prior["findings"]
+        assert history["current_disposition"] == "rechecked"
+        assert history["current_evidence_id"] == current[skill]["evidence_id"]
+    assert not any("awaiting verification" in blocker for blocker in report["blockers"])
+
+
+def test_synthesis_history_requires_a_unique_planned_replacement(tmp_path: Path) -> None:
+    _, _, _, _, original = _baseline_mutation_fixture(tmp_path)
+    plan = runtime._epoch_scoped_plan(original, 3)
+    prior = next(node for node in runtime._epoch_scoped_plan(original, 2).actual_worker_nodes if node.mode == "synthesis")
+    owner = next(node for node in plan.actual_worker_nodes if node.skill_id == prior.skill_id)
+    observation = {
+        "mode": prior.mode,
+        "skill_id": prior.skill_id,
+        "node_id": prior.node_id,
+        "requirement_ids": [],
+        "evidence_id": "old",
+        "artifact_digest": "before",
+        "observed_source_state": ["old", "worktree", "repository"],
+        "findings": [{"summary": "still outstanding"}],
+        "status": "completed",
+    }
+    reference, content = runtime._delivery_history_artifact(tmp_path, {"observations": [observation]})
+    Path(reference.path).write_bytes(content)
+    plan = replace(plan, delivery_history=(reference,))
+    current: dict[str, Any] = {
+        **observation,
+        "node_id": owner.node_id,
+        "artifact_digest": "after",
+        "evidence_id": "new",
+        "status": "no-findings",
+        "findings": [],
+    }
+    state = ("new", "worktree", "repository")
+    history, _, blockers = runtime._delivery_history_status(plan, {owner.node_id: current}, state)
+    assert not blockers
+    assert history[0]["current_evidence_id"] == "new"
+    assert history[0]["findings"] == observation["findings"]
+    duplicate = replace(owner, node_id="another-synthesis")
+    ambiguous = replace(plan, actual_worker_nodes=(*plan.actual_worker_nodes, duplicate), synthesis_nodes=(*plan.synthesis_nodes, duplicate.node_id))
+    for selected, record in (
+        (ambiguous, current),
+        (plan, {**current, "node_id": "unplanned"}),
+        (plan, {**current, "status": "blocked"}),
+        (plan, {**current, "skill_id": "unrelated"}),
+        (plan, {**current, "mode": "audit"}),
+    ):
+        history, _, blockers = runtime._delivery_history_status(selected, {record["node_id"]: record}, state)
+        assert blockers
+        assert history[0]["current_disposition"] == "awaiting-verification"
+
+
+@pytest.mark.parametrize("routing", ["not-applicable", "user-excluded"])
+def test_delivery_of_a_finding_without_a_current_specialist(tmp_path: Path, routing: str) -> None:
+    git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
+    audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["requirement_ids"] == ["rust.build"])
+    payload = _build_finding(audit)
     journal = tmp_path / "original.jsonl"
     _save(audit, {**lifecycle, "capture": capture}, journal, payload)
     route = next(item for item in template["routing_overrides"] if item["catalog_id"] == "rust.build")

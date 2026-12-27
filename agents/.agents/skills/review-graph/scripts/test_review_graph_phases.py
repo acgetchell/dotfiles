@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from capture_scope import _scope_data
+from review_graph_bootstrap import _planning_warnings
 from review_graph_integrity import digest_bytes
 from review_graph_metrics import projected_waves
 from review_graph_phases import phase_accounting
@@ -26,6 +27,7 @@ from review_graph_runtime import (
     main,
     materialize_dispatches,
     next_ready_nodes,
+    preflight_validation,
     read_execution_journal,
     resume_after_external_metadata,
     review_control,
@@ -35,8 +37,10 @@ from test_support_review_graph import (
     ROUTING_CATALOG,
     SKILL_ROOT,
     _compile_timed_fixture,
+    _fixture_launches,
     _fixture_observations,
     _json_plan,
+    _materialize,
     _prepare_all_fixture_timing,
     _run_fixture_launch,
     _run_test_git,
@@ -44,6 +48,7 @@ from test_support_review_graph import (
 )
 from test_support_review_graph_evidence import _publish_worker_bytes
 from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _control_args, _mutation_request, _mutation_with_audit_source
+from test_support_review_graph_scheduling import _capacity, _run_schedule
 
 
 def _phase_plan(profile: str = "grouped") -> dict[str, Any]:
@@ -179,6 +184,102 @@ def test_multiple_early_units_require_verified_success_in_declared_order(tmp_pat
     else:
         with pytest.raises(ValueError, match="pre-review validation"):
             append_journal_event(journal, lifecycle, JournalEventRequest(second, "in-flight"))
+
+
+def _cache_plan(first: Path, second: Path) -> dict[str, Any]:
+    planning = _phase_plan()
+    planning["pre_review_validation_requirement_ids"].append("remaining-check")
+    for requirement in planning["validation_requirements"]:
+        cache = second if requirement["requirement_id"] == "remaining-check" else first
+        requirement.update(
+            isolation_root=str(first.parent), allowed_artifacts=[{"path": str(cache), "kind": "cache", "repository_status": "outside-repository"}]
+        )
+    return planning
+
+
+@pytest.mark.parametrize("layout", ["nested", "siblings"])
+def test_planning_distinguishes_overlapping_cache_roots(tmp_path: Path, layout: str) -> None:
+    first = tmp_path / "cache"
+    second = first / "uv" if layout == "nested" else tmp_path / "cache-other"
+    root = SKILL_ROOT.parents[2]
+    plan = plan_from_document(_cache_plan(first, second), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=root)
+    warnings = _planning_warnings(plan, root)
+    for node in plan.pre_review_validation_nodes:
+        assert any("separate private" in note and str(first) in note for note in warnings[node]) == (layout == "nested")
+
+
+def _finish_cache_writer(entry: dict[str, Any], lifecycle: dict[str, Any], journal: Path, cache: Path) -> dict[Path, bytes]:
+    """Model the first command's internal hard links and retain its accepted evidence."""
+    dispatch = entry["dispatch"].copy()
+    dispatch["workspace_before"] = capture_workspace_snapshot(dispatch)["records"]
+    member = cache / "archive-v0" / "file"
+    member.parent.mkdir()
+    member.write_bytes(b"retained")
+    (cache / "copy").hardlink_to(member)
+    dispatch["workspace_after"] = capture_workspace_snapshot(dispatch)["records"]
+    source = _compile_repair_fixture_entry({**entry, "dispatch": dispatch}, lifecycle, journal)
+    receipt = Path(_fixture_launches(entry)[0]["receipt_path"])
+    return {path: path.read_bytes() for path in (journal, receipt, *map(Path, source.values()))}
+
+
+def test_second_validator_holds_newly_linked_cache_before_reservation(tmp_path: Path) -> None:
+    cache = tmp_path / "uv-cache"
+    cache.mkdir()
+    root = SKILL_ROOT.parents[2]
+    plan = plan_from_document(_cache_plan(cache, cache), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=root)
+    first, second = plan.pre_review_validation_nodes
+    capture = {
+        "repository_root": str(root),
+        "scope_fingerprint": "scope",
+        "captured_worktree_fingerprint": "worktree",
+        "repository_state_fingerprint": "repository",
+    }
+    lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
+    request = {
+        "plan": lifecycle["plan"],
+        "repository_root": str(root),
+        "cache_paths": [str(cache)],
+        "command_policy": [{"command": command, "disposition": "allowed", "reason": "fixture"} for command in ("true", "just tests")],
+        "execution_prerequisites": [
+            {"node_id": node, "executables": [sys.executable], "native_available": True, "reason": "fixture"} for node in (first, second)
+        ],
+    }
+    report = preflight_validation(request)
+    assert report["status"] == "ready", report["units"]
+    _prepare_all_fixture_timing(dispatches)
+    entries = {entry["node_id"]: entry for entry in dispatches["dispatches"]}
+    paths = {"dispatches": dispatch_file, "journal": tmp_path / "journal.jsonl", "current-capture": tmp_path / "capture.json"}
+    paths["current-capture"].write_text(json.dumps(capture))
+    initial = _run_schedule(tmp_path, paths, {**lifecycle, "worker_capacity": _capacity(0)}, "initial")
+    assert initial["ready_node_ids"] == [first]
+    saved = _finish_cache_writer(entries[first], lifecycle, paths["journal"], cache)
+    continuation = json.loads(Path(initial["schedule_input_path"]).read_bytes())
+    paths["dispatches"] = Path(initial["dispatches_path"])
+    held = _run_schedule(tmp_path, paths, {**continuation, "worker_capacity": _capacity(0)}, "held")
+    assert held["ready_node_ids"] == held["reserved_node_ids"] == []
+    assert held["lifecycle"]["accepted_node_ids"] == [first]
+    (hold,) = held["preflight_blocked_nodes"]
+    assert hold["node_id"] == second
+    assert "multiple hard links" in hold["reason"]
+    assert str(cache) in hold["reason"]
+    assert "Never move or clear user or shared caches" in hold["reason"]
+    assert all(any("separate private" in note and str(cache) in note for note in unit["warnings"]) for unit in report["units"])
+    member = cache / "archive-v0" / "file"
+    assert (cache / "copy").samefile(member)
+    assert member.read_bytes() == b"retained"
+    assert not Path(_fixture_launches(entries[second])[0]["receipt_path"]).exists()
+    assert all(path.read_bytes() == content for path, content in saved.items())
+
+    retry = json.loads(Path(held["schedule_input_path"]).read_bytes())
+    assert retry["preflight_blocked_nodes"] == [hold]
+    paths["dispatches"] = Path(held["dispatches_path"])
+    retry["preflight_blocked_nodes"] = []
+    assert not _run_schedule(tmp_path, paths, retry, "unsafe")["ready_node_ids"]
+    cache.rename(tmp_path / "archived")
+    cache.mkdir()
+    assert preflight_validation(request)["status"] == "ready"
+    assert _run_schedule(tmp_path, paths, retry, "resumed")["ready_node_ids"] == [second]
+    assert all(path.read_bytes() == content for path, content in saved.items())
 
 
 def _ready(result: dict[str, Any]) -> dict[str, Any]:

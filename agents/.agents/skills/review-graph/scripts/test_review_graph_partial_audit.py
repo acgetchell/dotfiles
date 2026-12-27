@@ -175,10 +175,12 @@ def test_rust_iterator_coverage_is_independent_of_style_and_build(tmp_path: Path
 
 
 def _fixture(
-    tmp_path: Path, *, exclude_before: bool = False, citation_only_archives: bool = False, with_dois: bool = False
+    tmp_path: Path, *, exclude_before: bool = False, citation_only_archives: bool = False, with_dois: bool = False, barrier: bool = False
 ) -> tuple[dict[str, Any], Namespace, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Prepare a partial inspection request with scope exclusions attributed to repository instructions."""
     git, repository, template, _capture = _baseline_planning_inputs(tmp_path, instructions=True)
+    if barrier:
+        template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=True)
     (repository / "AGENTS.md").write_text("Historical archives and generated changelog archives are excluded from citation maintenance.\n")
     for path in [*ACTIVE, *ARCHIVES]:
         target = repository / path
@@ -308,6 +310,60 @@ def test_archive_exclusions_apply_before_dispatch_and_active_omissions_still_rej
     record = _compile(entry, _payload(ACTIVE, dispatch=entry["dispatch"]), request, args)
     assert record["status"] == "no-findings"
     assert record["files_inspected"] == ACTIVE
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["replacement", "continuation"])
+def test_restarted_audit_precedes_fresh_independent_review(tmp_path: Path, *, partial: bool) -> None:
+    request, args, old, dispatches, _template = _fixture(tmp_path, barrier=True)
+    payload = {**_partial(old, finding=True), "status": "completed"}
+    _compile(old, payload, request, args)
+    for item in dispatches["dispatches"]:
+        if item["dispatch"]["mode"] == "audit" and item["node_id"] != old["node_id"]:
+            _compile_repair_fixture_entry(item, request, args.journal)
+    (independent,) = (item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "independent-review")
+    source = _compile_repair_fixture_entry(independent, request, args.journal)
+    prior = {Path(path): Path(path).read_bytes() for path in source.values()}
+    if partial:
+        result = runtime.continue_partial_audit(request, args)
+        mapping = result["audit_continuation"]["replacement_node_ids"]
+    else:
+        runtime.append_journal_event(args.journal, request, runtime.JournalEventRequest(old["node_id"], "invalidated", reason="Redo audit."))
+        result = runtime.replace_invalidated_audit(request, args)
+        mapping = result["audit_replacement"]["replacement_node_ids"]
+    assert independent["node_id"] not in result["retained_node_ids"]
+    lifecycle = result["lifecycle_input"]
+    plan = runtime._graph_plan(lifecycle["plan"])
+    journal = Path(result["journal_path"])
+    updated = json.loads(Path(result["dispatches_path"]).read_bytes())
+    entries = {entry["node_id"]: entry for entry in updated["dispatches"]}
+    audit = entries[mapping[old["node_id"]]]
+    fresh = entries[mapping[independent["node_id"]]]
+    assert fresh["dispatch"]["fresh_context"]
+    assert not fresh["dispatch"]["predecessor_evidence_ids"]
+    observations = [item for ref in plan.delivery_history for item in runtime._read_delivery_history(ref)["observations"]]
+    (previous,) = (item for item in observations if item["evidence_id"] == independent["dispatch"]["evidence_id"])
+    assert previous["evidence_source"] == source
+    assert previous["replacement_node_ids"] == [fresh["node_id"]]
+    assert previous["disposition"] == "recheck"
+    current = {**lifecycle, "current_source_state": lifecycle["source_state"]}
+
+    def ready() -> list[str]:
+        events, _, _ = runtime.read_execution_journal(journal, plan=plan, source_state=tuple(current["source_state"]))
+        return cast("list[str]", runtime.next_ready_nodes(current, journal_events=events, dispatch_set=updated)["ready_node_ids"])
+
+    pending = ready()
+    assert audit["node_id"] in pending
+    assert fresh["node_id"] not in pending
+    if partial:
+        successor = _payload(ACTIVE[1:], dispatch=audit["dispatch"])
+        successor.update(status="completed", validation_requirements=payload["validation_requirements"])
+        _compile(audit, successor, lifecycle, Namespace(dispatches=Path(result["dispatches_path"]), journal=journal, current_capture=args.current_capture))
+    else:
+        _compile_repair_fixture_entry(audit, lifecycle, journal)
+    assert fresh["node_id"] in ready()
+    _compile_repair_fixture_entry(fresh, lifecycle, journal)
+    assert fresh["node_id"] not in ready()
+    assert all(path.read_bytes() == content for path, content in prior.items())
 
 
 @pytest.mark.parametrize("finding", [False, True])

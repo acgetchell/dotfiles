@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from review_graph_handoffs import literal_command_words
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
     from review_graph_plan import ValidationUnit
 
@@ -183,8 +183,8 @@ def _tool_name(executable: str) -> str:
     return PureWindowsPath(executable).name.casefold().removesuffix(".exe")
 
 
-def _cache_settings(words: list[str]) -> tuple[str, dict[str, str], str]:
-    """Inspect leading assignments and direct uv options without running the recipe."""
+def _launch_settings(words: list[str]) -> tuple[str, dict[str, str], str, list[str]]:
+    """Separate leading assignments, uv options and the literal child argv without executing it."""
     settings: dict[str, str] = {}
     arguments = iter(words)
     tool = ""
@@ -205,27 +205,73 @@ def _cache_settings(words: list[str]) -> tuple[str, dict[str, str], str]:
             break
     working_dir = settings.pop("UV_WORKING_DIR", "")
     if tool not in {"uv", "uvx"}:
-        return tool, settings, ""
-    overrides = _uv_cache_options(tool, arguments)
+        return tool, settings, "", [tool, *arguments]
+    overrides, child = _uv_launch(tool, arguments)
     if "--cache-dir" in overrides:
         settings["UV_CACHE_DIR"] = overrides["--cache-dir"]
-    return tool, settings, overrides.get("--directory", working_dir)
+    return tool, settings, overrides.get("--directory", working_dir), child
 
 
-def _uv_cache_options(tool: str, arguments: Iterator[str]) -> dict[str, str]:
+def _uv_launch(tool: str, arguments: Iterator[str]) -> tuple[dict[str, str], list[str]]:
     """Ignore cache options passed through to the child of uv run or uvx."""
     launching = tool == "uvx"
     overrides: dict[str, str] = {}
     for arg in arguments:
-        if arg == "--" or (launching and not arg.startswith("-")):
-            break
+        if arg == "--":
+            return overrides, list(arguments) if launching else []
+        if launching and not arg.startswith("-"):
+            return overrides, [arg, *arguments]
         launching |= arg == "run"
         name, separator, value = arg.partition("=")
         if name in {"--cache-dir", "--directory"}:
             overrides[name] = value if separator else next(arguments, "")
         elif not separator and name in _UV_VALUE_OPTIONS:
             next(arguments, None)
-    return overrides
+    return overrides, []
+
+
+def recipe_guidance(units: Iterable[ValidationUnit]) -> dict[str, str]:
+    """Prompt inspection of opaque Just recipes separately from concrete grant warnings."""
+    for unit in units:
+        for command in unit.commands:
+            words, _ = _launch_words(command)
+            _, _, _, argv = _launch_settings(words)
+            if argv and _tool_name(argv[0]) == "just":
+                return {
+                    "validation_guidance": (
+                        "Inspect nested Just recipes for shared tooling. Check Semgrep report, attempt marker and temporary sibling paths. "
+                        "Keep aggregate checks in separate validation units from independent commands."
+                    )
+                }
+    return {}
+
+
+def _semgrep_destination(argv: list[str], directory: Path) -> Path | None:
+    """Recognize RRT scans only. Relative outputs use the consumer root, independent of Cargo."""
+    if not argv or _tool_name(argv[0]) != "research-repo-tools":
+        return None
+    args = iter(argv[1:])
+    options: dict[str, str] = {}
+    for word in args:
+        name, separator, value = word.partition("=")
+        if name not in {"--root", "--config"}:
+            if word != "semgrep" or next(args, None) != "scan":
+                return None
+            break
+        options[name] = value if separator else next(args, "")
+    else:
+        return None
+    root = directory / options["--root"] if "--root" in options else (directory / options.get("--config", "pyproject.toml")).parent
+    output = "target/security/semgrep"
+    for word in args:
+        name, separator, value = word.partition("=")
+        if name == "--output":
+            output = value if separator else next(args, "")
+    return root / output if output else None
+
+
+def _covered(path: Path, directories: list[Path]) -> bool:
+    return ".." not in path.parts and any(path.is_relative_to(root) and path.resolve().is_relative_to(root) for root in directories)
 
 
 def _bound_log(directory: Path, log: str | None, grants: dict[str, str]) -> bool:
@@ -241,6 +287,35 @@ def unclaimed_caches(checks: list[dict[str, Any]], grants: dict[str, dict[str, s
     roots = {Path(path) for outputs in grants.values() for path, kind in outputs.items() if kind == "directory"}
     paths = (Path(item["path"]) for item in checks)
     return tuple(str(path) for path in paths if not any(path.is_relative_to(root) for root in roots))
+
+
+def outputs_overlap(left: Path, right: Path) -> bool:
+    """Compare path components on the host without traversing either output tree."""
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def shared_cache_warnings(units: Iterable[ValidationUnit], root: Path, grants: dict[str, dict[str, str]]) -> dict[str, list[str]]:
+    """Identify writable cache trees shared by distinct units, including nested grants."""
+    directories = [(node, Path(path)) for node, outputs in grants.items() for path, kind in outputs.items() if kind == "directory"]
+    shared: dict[str, set[Path]] = {}
+    for unit in units:
+        for artifact in unit.allowed_artifacts:
+            if artifact.kind != "cache":
+                continue
+            cache = root / artifact.path
+            for node, directory in directories:
+                if node != unit.node_id and outputs_overlap(cache, directory):
+                    shared.setdefault(unit.node_id, set()).add(cache)
+                    shared.setdefault(node, set()).add(directory)
+    return {
+        node: [
+            (
+                f"Validators share writable cache paths ({', '.join(map(str, sorted(paths)))}). "
+                "Use separate private directories when possible. Earlier commands can leave hard links. Recheck before each launch."
+            )
+        ]
+        for node, paths in shared.items()
+    }
 
 
 def validation_warnings(
@@ -260,7 +335,7 @@ def validation_warnings(
         warnings.append("Execution recovery requires one failed command. Multi-command units cannot replay earlier checks.")
     for command, directory in zip(unit.commands, unit.working_directories, strict=True):
         words, log = _launch_words(command)
-        tool, settings, working_dir = _cache_settings(words)
+        tool, settings, working_dir, argv = _launch_settings(words)
         if (inspected_uv or tool in {"uv", "uvx", "just"}) and not settings.get("UV_CACHE_DIR", ""):
             warnings.append(
                 "Check nested recipes for uv. Its default cache may be outside the write grants. "
@@ -271,13 +346,19 @@ def validation_warnings(
         # uv changes directory before opening its cache. The shell opens the log before starting uv.
         cache_root = Path(directory) / working_dir
         caches.update({cache_root / value: name for name, value in settings.items() if value})
+        output = _semgrep_destination(argv, cache_root)
+        if output is not None and not _covered(output.parent, directories):
+            warnings.append(
+                f"Semgrep publishes {output}, {output}.attempt.json and temporary siblings. "
+                f"Check directory write grants for {output.parent}. Use a dedicated ignored or external parent for the scan."
+            )
         if len(unit.commands) == 1 and not _bound_log(Path(directory), log, grants):
             warnings.append(
                 "Cannot verify a bound recovery log. Declare a kind=log file, redirect with > FILE 2>&1 and record it in execution artifact_paths. "
                 "A timing receipt and diagnostic alone cannot recover a failed command."
             )
     for path, origin in caches.items():
-        if ".." in path.parts or not any(path.is_relative_to(root) and path.resolve().is_relative_to(root) for root in directories):
+        if not _covered(path, directories):
             warnings.append(
                 f"{origin}: {path} is outside this validator's directory write grants. Choose a declared private cache. Leave shared caches untouched."
             )

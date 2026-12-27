@@ -261,9 +261,8 @@ def _handoff_comparison(target: str, transition: MetadataTransition) -> bool:
     return fixed_branch_comparison(target, comparison, transition.before.requested_paths)
 
 
-def pin_independent_rechecks(plan: GraphPlan, transition: CommitHandoffTransition) -> GraphPlan:
-    """Keep fresh reviews on the original comparison even after HEAD moves."""
-    preserved = {item["node_id"] for item in transition.commit_handoff["preserved_evidence"].values()}
+def pin_independent_rechecks(plan: GraphPlan, transition: CommitHandoffTransition, *, preserved: set[str]) -> GraphPlan:
+    """Pin all fresh reviews after the audit barrier has settled which nodes are preserved."""
     nodes = []
     for node in plan.actual_worker_nodes:
         if node.mode == "independent-review" and node.node_id not in preserved:

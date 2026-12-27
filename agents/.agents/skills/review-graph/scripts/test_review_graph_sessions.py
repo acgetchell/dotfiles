@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from argparse import Namespace
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -497,6 +498,126 @@ def test_compact_view_publishes_semantics_and_tampering_blocks_scheduling(tmp_pa
     view_path.write_text("{}")
     with pytest.raises(ValueError, match="execution view"):
         runtime._dispatches_by_node(entries, plan=runtime._graph_plan(lifecycle["plan"]), source_state=tuple(lifecycle["source_state"]))
+
+
+@pytest.mark.parametrize("operation", ["materialize", "preserved", "fallback", "compile"])
+def test_independent_review_rejects_coordinator_execution(tmp_path: Path, operation: str) -> None:
+    _, repository, template, capture = _baseline_planning_inputs(tmp_path)
+    template.update(concrete_change_target=True, change_target="captured fixture")
+    plan = plan_from_document(bootstrap_document(capture, template), delivery_profile="routine", repository_root=repository)
+    lifecycle, entries, dispatches = _materialize(tmp_path, capture, plan)
+    (dispatch,) = (item["dispatch"] for item in entries["dispatches"] if item["dispatch"]["mode"] == "independent-review")
+    node = dispatch["node_id"]
+    store = tmp_path / "coordinator"
+    request = {**lifecycle, "artifact_store": str(store)}
+    coordinator = {**dispatch, "execution_location": "coordinator", "worker_created": False, "fresh_context": False}
+    capture_path = tmp_path / "capture.json"
+    capture_path.write_text(json.dumps(capture))
+
+    def assign_coordinator() -> None:
+        if operation in {"materialize", "preserved"}:
+            original = next(item for item in entries["dispatches"] if item["node_id"] == node)
+            runtime.materialize_dispatches(
+                {
+                    **request,
+                    "repository_root": str(repository),
+                    "authorization": "review-only",
+                    "state_verification_command": dispatch["state_verification_command"],
+                    "execution_locations": {node: "coordinator"} if operation == "materialize" else {},
+                },
+                preserved_entries={node: {**original, "dispatch": coordinator}} if operation == "preserved" else None,
+            )
+        elif operation == "fallback":
+            runtime.fallback_to_coordinator(
+                {**request, "worker_created": False, "reason": "worker slots exhausted", "node_id": node},
+                Namespace(journal=tmp_path / "journal.jsonl", current_capture=capture_path, dispatches=dispatches),
+            )
+        else:
+            state = lifecycle["source_state"]
+            runtime.compile_independent_payload(
+                {"dispatch": {**coordinator, "before_state": state, "after_state": state}, "payload": _compact_independent_payload(dispatch)}
+            )
+
+    with pytest.raises(ValueError, match="independent review requires a fresh worker"):
+        assign_coordinator()
+    assert not store.exists()
+
+
+def test_projected_concurrency_respects_the_independent_review_barrier(tmp_path: Path) -> None:
+    _, repository, template, capture = _baseline_planning_inputs(tmp_path)
+    template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=True)
+    plan = plan_from_document(bootstrap_document(capture, template), delivery_profile="routine", repository_root=repository)
+    entries = runtime.materialize_dispatches(
+        {
+            "artifact_store": str(tmp_path / "projected"),
+            "authorization": "review-and-fix",
+            "plan": _json_plan(plan),
+            "source_state": [capture[field] for field in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")],
+            "repository_root": str(repository),
+            "state_verification_command": "capture_scope.py --mode baseline",
+            "concurrent_worker_limit": len(plan.actual_worker_nodes),
+        }
+    )
+    waves = {node_id: index for index, wave in enumerate(entries["telemetry"]["projected_waves"]) for node_id in wave}
+    (independent,) = (node for node in plan.actual_worker_nodes if node.mode == "independent-review")
+    assert all(waves[node.node_id] < waves[independent.node_id] for node in plan.actual_worker_nodes if node.mode == "audit")
+
+
+@pytest.mark.parametrize("phase", ["initial", "journal", "repair"])
+def test_independent_review_with_one_worker_per_epoch(tmp_path: Path, phase: str) -> None:
+    git, repository, template, capture = _baseline_planning_inputs(tmp_path)
+    template.update(
+        concrete_change_target=True,
+        change_target="captured fixture",
+        independent_review_after_audits=True,
+        execution_profile="isolated",
+        worker_budget=2,
+        recovery_finalization_reserve=1,
+        authorization="review-and-fix",
+    )
+    plan = plan_from_document(bootstrap_document(capture, template), delivery_profile="routine", repository_root=repository)
+    lifecycle, entries, dispatches = _materialize(tmp_path, capture, plan, authorization="review-and-fix")
+    journal = tmp_path / "journal.jsonl"
+    if phase == "repair":
+        (repository / "tool.py").write_text("value = 2\n")
+        advanced = runtime.advance_after_mutation(
+            {
+                **lifecycle,
+                "previous_capture": capture,
+                "new_capture": _scope_data(git, repository, "baseline", None, ()),
+                "planning_template": template,
+                "authorization_before": "review-and-fix",
+                "authorization_after": "review-and-fix",
+                "repair_epoch": 1,
+                "changed_paths": ["tool.py"],
+                "artifact_store": str(tmp_path / "repair"),
+                "journal_path": str(journal),
+                "dispatches_path": str(dispatches),
+                "state_verification_command": "capture_scope.py --mode baseline",
+            }
+        )
+        lifecycle, entries, journal = advanced["lifecycle_input"], advanced["dispatch_set"], Path(advanced["journal_path"])
+        plan = runtime._graph_plan(lifecycle["plan"])
+    (independent,) = (node for node in plan.actual_worker_nodes if node.mode == "independent-review")
+    if phase == "journal":
+        with pytest.raises(ValueError, match="pending source audits"):
+            runtime.append_journal_event(journal, lifecycle, runtime.JournalEventRequest(independent.node_id, "in-flight"))
+        assert not journal.exists()
+        return
+    assert all(len(epoch.node_ids) == 1 for epoch in plan.execution_epochs)
+    order = [epoch.node_ids[0] for epoch in plan.execution_epochs]
+    audits = [node.node_id for node in plan.actual_worker_nodes if node.mode == "audit"]
+    assert max(order.index(audit) for audit in audits) < order.index(independent.node_id)
+    assert independent.predecessors == ()
+    by_id = {item["node_id"]: item for item in entries["dispatches"]}
+    worker = by_id[independent.node_id]
+    assert worker["dispatch"]["fresh_context"]
+    assert worker["dispatch"]["predecessor_evidence_ids"] == []
+    assert "shared_inspection_evidence" not in worker["dispatch"]
+    for node_id in [*audits, independent.node_id]:
+        _compile_repair_fixture_entry(by_id[node_id], lifecycle, journal)
+    events, _, _ = runtime.read_execution_journal(journal, plan=plan, source_state=tuple(lifecycle["source_state"]))
+    assert [event["status"] for event in events if event["node_id"] == independent.node_id] == ["accepted"]
 
 
 @pytest.mark.parametrize("profile", ["routine", "certification"])
