@@ -718,6 +718,24 @@ def test_sequence_expansion_is_bounded_before_launch(tmp_path: Path, initial: st
     assert result.stderr.strip() == f"{path}:16: incomplete review (expanded sequence elements, limit 4096)"
 
 
+@pytest.mark.parametrize(
+    ("copy", "alias_count"),
+    [
+        ("base[:]", 0),
+        ("list(base)", 1),
+        ("list(base)[:]", 1),
+        ('(base if flag else ("true",))[:]', 0),
+        ('(base if flag else ["true"])[:]', 0),
+        ('(["true"] if flag else base)[:]', 0),
+    ],
+)
+def test_sliced_tuple_addition_rebinds_only_the_target(copy: str, alias_count: int) -> None:
+    source = f'base = ("env",)\nargv = {copy}\nalias = argv\nargv += ("python", "-c", "pass")\nsubprocess.run(alias)\nsubprocess.run(argv)'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(4, 5, "python -c", dynamic=False)] * alias_count + [
+        Finding(4, 6, "python -c", dynamic=False)
+    ]
+
+
 def test_empty_unpacking_at_sequence_limit_keeps_the_command() -> None:
     source = b'items = ["python", "-c", "pass", "extra"]\n' + b"items = items + items\n" * 10
     assert inspect_source(source + b"subprocess.run([*items, *[]])", Path("driver.py")) == [Finding(1, 12, "python -c", dynamic=False)]

@@ -606,6 +606,8 @@ class Review(ast.NodeVisitor):
             left = self._copy_sequence(raw, sequence.body)
             right = self._copy_sequence(raw, sequence.orelse)
             return ast.copy_location(ast.IfExp(test=sequence.test, body=left, orelse=right), raw)
+        if isinstance(sequence, ast.Tuple) and isinstance(raw, ast.Subscript):
+            return sequence
         if isinstance(sequence, ast.List | ast.Tuple):
             copied = ast.copy_location(ast.List(elts=sequence.elts.copy(), ctx=ast.Load()), raw)
             if isinstance(sequence, ast.List) and sequence in self.uncertain:
@@ -749,16 +751,29 @@ class Review(ast.NodeVisitor):
             return _deferred(original, self.uncertain, "elements")
         return ast.copy_location(ast.List(elts=[*original.elts, *value.elts], ctx=ast.Load()), original)
 
+    def _rebind_addition(self, node: ast.AugAssign, current: ast.expr, value: ast.expr) -> ast.expr:
+        """Rebind immutable branches after list branches have updated their aliases."""
+        if isinstance(current, ast.IfExp):
+            left = self._rebind_addition(node, current.body, value)
+            right = self._rebind_addition(node, current.orelse, value)
+            if left is current.body and right is current.orelse:
+                return current
+            return ast.copy_location(ast.IfExp(test=current.test, body=left, orelse=right), current)
+        if isinstance(current, ast.List):
+            return current
+        addition = ast.copy_location(ast.BinOp(left=current, op=node.op, right=value), node)
+        return _concatenate(addition, current, value, self.uncertain)
+
     @override
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        """List addition mutates aliases. String addition rebinds just the target."""
+        """List addition mutates aliases. Tuple and string addition rebind only the target."""
         self.generic_visit(node)
         if isinstance(node.op, ast.Add):
+            value = self._assignment(node.value)
             if isinstance(self.resolve(node.target), ast.List | ast.IfExp):
-                self._mutate(node.target, "extend", self._assignment(node.value))
-            elif isinstance(node.target, ast.Name):
-                addition = ast.copy_location(ast.BinOp(left=node.target, op=node.op, right=node.value), node)
-                self.bindings[node.target.id] = self._assignment(addition)
+                self._mutate(node.target, "extend", value)
+            if isinstance(node.target, ast.Name):
+                self.bindings[node.target.id] = self._rebind_addition(node, self.resolve(node.target), value)
 
     @override
     def visit_Delete(self, node: ast.Delete) -> None:
