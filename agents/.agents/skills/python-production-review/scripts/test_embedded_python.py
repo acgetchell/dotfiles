@@ -584,6 +584,26 @@ def test_over_budget_mutation_reaches_possible_argv_alias() -> None:
         inspect_source(source + b"subprocess.run(argv)", Path("driver.py"))
 
 
+@pytest.mark.parametrize(
+    ("prepare", "command"),
+    [
+        ("", "argv.copy()"),
+        ("", "list(argv)"),
+        ("", "argv[:]"),
+        ("forwarded = []\nforwarded.extend(argv)\n", "forwarded"),
+        ("forwarded = []\nforwarded += argv\n", "forwarded"),
+    ],
+)
+def test_forwarded_alias_keeps_alternatives_limit_at_launch(tmp_path: Path, prepare: str, command: str) -> None:
+    source = 'argv = ["python", "-c"]\nselected = ' + "[] if flag else " * 64 + "argv\nselected.append(code)\n" + prepare
+    path = tmp_path / "driver.py"
+    assert inspect_source(source.encode(), path) == []
+    path.write_text(source + f"subprocess.run({command})\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert run.returncode == 2
+    assert run.stderr.strip() == f"{path}:{len(source.splitlines()) + 1}: incomplete review (conditional argument alternatives, limit 64)"
+
+
 @pytest.mark.parametrize(("tool", "count"), [("python", 1), ("echo", 0)])
 def test_conditional_command_prefix(tool: str, count: int) -> None:
     source = f'prefix = "{tool} " if flag else "echo "\nsubprocess.run(prefix + "-c pass", shell=True)'
@@ -661,6 +681,17 @@ subprocess.run(joined, shell=True)
 subprocess.run(argv)
 """
     assert inspect_source(data, Path("driver.py")) == [Finding(1, 5, "python -c", dynamic=False), Finding(1, 6, "python -c", dynamic=False)]
+
+
+def test_copied_argv_index_write_keeps_first_match_and_original() -> None:
+    source = b"""\
+command = [sys.executable, "-c", "pass", "-c", "later"]
+changed = command.copy()
+changed[changed.index("-c") + 1] = code
+subprocess.run(changed)
+subprocess.run(command)
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(1, 5, "python -c", dynamic=False), Finding(3, 4, "python -c", dynamic=True)]
 
 
 def test_augmented_command_remains_resolvable() -> None:

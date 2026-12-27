@@ -246,6 +246,22 @@ def _remove_literal(items: list[ast.expr], target: str) -> bool:
     return False
 
 
+def _match_slots(items: list[ast.expr], target: str, offset: int) -> list[int]:
+    """Bound possible first matches of a literal before a fixed-position write."""
+    slots: list[int] = []
+    for position, item in enumerate(items):
+        if isinstance(item, ast.Starred) or position + offset >= len(items):
+            break
+        literal = _literal(item)
+        if literal is None or literal == target:
+            slots.append(position + offset)
+        if literal == target or len(slots) > MAX_ALTERNATIVES:
+            if any(isinstance(part, ast.Starred) for part in items[position : position + offset + 1]):
+                break
+            return slots
+    return []
+
+
 def _edit_list(items: list[ast.expr], operation: str, value: ast.expr, index: ast.expr | None) -> bool:
     """Apply only deterministic position changes. Other mutations invalidate a later launch."""
     if operation == "clear":
@@ -326,6 +342,19 @@ class _AnalysisLimitError(ValueError):
         """Attach the one-based line of the operation that exhausted the budget."""
         self.line = line
         super().__init__(f"{limit}, limit {MAX_ALTERNATIVES}")
+
+
+def _copy_source(node: ast.expr) -> ast.expr | None:
+    """Recognize shallow sequence copies without treating indexing as a copy."""
+    match node:
+        case ast.Call(func=ast.Attribute(value=value, attr="copy"), args=[], keywords=[]):
+            return value
+        case ast.Call(func=ast.Name(id="list"), args=[value], keywords=[]):
+            return value
+        case ast.Subscript(value=value, slice=ast.Slice(lower=None, upper=None, step=None)):
+            return value
+        case _:
+            return None
 
 
 def _concatenate(raw: ast.BinOp, left: ast.expr, right: ast.expr, uncertain: UncertainLists) -> ast.expr:
@@ -503,6 +532,22 @@ class Review(ast.NodeVisitor):
                 return literal
         return test
 
+    def _copy_or_resolve(self, raw: ast.expr) -> ast.expr:
+        """Give a shallow copy its own identity, preserving any deferred diagnostic."""
+        source = _copy_source(raw)
+        if source is None:
+            return self.resolve(raw)
+        sequence = self._assignment(source)
+        if isinstance(sequence, ast.List):
+            copied = ast.copy_location(ast.List(elts=sequence.elts.copy(), ctx=ast.Load()), raw)
+            if sequence in self.uncertain:
+                self.uncertain[copied] = self.uncertain[sequence]
+            return copied
+        if isinstance(sequence, ast.IfExp | ast.Tuple | ast.BinOp):
+            unpacked = ast.copy_location(ast.Starred(value=sequence, ctx=ast.Load()), raw)
+            return ast.copy_location(ast.List(elts=[unpacked], ctx=ast.Load()), raw)
+        return self.resolve(raw)
+
     def _assignment(self, raw: ast.expr) -> ast.expr:
         """Capture unpacking and concatenation before rebinding the old argv."""
         # Recurse only into the current expression. Bound sequences already captured their elements.
@@ -529,7 +574,7 @@ class Review(ast.NodeVisitor):
         if isinstance(raw, ast.Call) and _name(raw.func) == "join" and raw.args:
             args = [self._assignment(raw.args[0]), *raw.args[1:]]
             return ast.copy_location(ast.Call(func=raw.func, args=args, keywords=raw.keywords), raw)
-        return self.resolve(raw)
+        return self._copy_or_resolve(raw)
 
     def _mutate(self, target: ast.expr, operation: str, value: ast.expr, index: ast.expr | None = None) -> None:
         """Update aliases together while keeping earlier copies and shlex.join snapshots intact."""
@@ -561,6 +606,32 @@ class Review(ast.NodeVisitor):
             self.mutated.update(name for name, bound in self.shared.items() if bound in changes)
         _replace_aliases((self.bindings, self.wrappers), changes, self.shared)
 
+    def _indexed_write(self, original: ast.List, index: ast.expr, value: ast.expr) -> ast.expr | None:
+        """Track argv[argv.index(flag) + offset] even when earlier values may match."""
+        lookup, offset = index, 0
+        if isinstance(index, ast.BinOp) and isinstance(index.op, ast.Add):
+            lookup, offset = index.left, _signed_integer(index.right)
+        match lookup:
+            case ast.Call(func=ast.Attribute(value=owner, attr="index"), args=[key], keywords=[]):
+                if self.resolve(owner) is not original or offset is None or offset < 0 or (target := _literal(key)) is None:
+                    return None
+            case _:
+                return None
+        slots = _match_slots(original.elts, target, offset)
+        if len(slots) > MAX_ALTERNATIVES:
+            return self._limited_list(index)
+        result: ast.expr | None = None
+        for slot in reversed(slots):
+            items = original.elts.copy()
+            items[slot] = value
+            updated = ast.copy_location(ast.List(elts=items, ctx=ast.Load()), original)
+            if result is None:
+                result = updated
+            else:
+                test = ast.copy_location(ast.Compare(left=original.elts[slot - offset], ops=[ast.Eq()], comparators=[key]), index)
+                result = ast.copy_location(ast.IfExp(test=test, body=updated, orelse=result), index)
+        return result
+
     def _changed_list(self, original: ast.expr, operation: str, value: ast.expr, index: ast.expr | None) -> ast.expr:
         if isinstance(original, ast.IfExp):
             left = self._changed_list(original.body, operation, value, index)
@@ -572,9 +643,14 @@ class Review(ast.NodeVisitor):
         updated = ast.copy_location(ast.List(elts=items, ctx=ast.Load()), original)
         if operation == "append":
             items.append(value)
-        elif operation == "extend" and isinstance(value, ast.List | ast.Tuple) and value not in self.uncertain:
-            items.extend(value.elts)
+        elif operation == "extend" and isinstance(value, ast.List | ast.Tuple):
+            if isinstance(value, ast.List) and value in self.uncertain:
+                self.uncertain[updated] = self.uncertain[value]
+            else:
+                items.extend(value.elts)
         elif not _edit_list(items, operation, value, index):
+            if operation == "set" and index is not None and (choice := self._indexed_write(original, index, value)) is not None:
+                return choice
             self.uncertain[updated] = "mutation"
         return updated
 
