@@ -43,14 +43,19 @@ def _index(root: Path) -> dict[bytes, bytes]:
     return entries
 
 
-def _identities(root: Path, anchor: str) -> dict[str, str]:
-    """Keep both sides of partial staging, but allow ordinary staging and commits."""
+def _identities(root: Path, anchor: str) -> tuple[dict[str, str], frozenset[str]]:
+    """Fingerprint the pending snapshot and identify outgoing changes hidden by it."""
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    # The anchor-to-index diff alone loses committed paths restored to the
+    # anchor in the index. Compare the two commits independently of local edits.
+    committed = _paths(_git(root, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", anchor, "HEAD", "--"))
     outgoing = _paths(git_diff_paths_bytes(root, base=anchor, cached=True, env=env).stdout)
+    staged = _paths(git_diff_paths_bytes(root, cached=True, env=env).stdout)
     dirty = _paths(git_diff_paths_bytes(root, env=env).stdout)
     new = _paths(_git(root, "ls-files", "--others", "--exclude-standard", "-z"))
     local = dirty | new
-    partial = local & _paths(git_diff_paths_bytes(root, cached=True, env=env).stdout) if local else set()
+    partial = local & staged
+    masked = committed & (staged | local)
     index = _index(root)
     # An index deletion can now be a directory or sit below a replacement
     # file. As in RRT, bind the deletion separately from any new leaves.
@@ -71,7 +76,7 @@ def _identities(root: Path, anchor: str) -> dict[str, str]:
         elif isinstance(item.value, RegularFile):
             extra = b"100755" if item.value.executable else b"100644"
         identities[os.fsdecode(name)] = sha256(fingerprint.encode("ascii") + extra)
-    return identities
+    return identities, frozenset(map(os.fsdecode, masked))
 
 
 def _decode(payload: bytes) -> dict[str, int]:
@@ -94,6 +99,7 @@ class Selection:
 
     source: Provenance
     files: dict[str, str]
+    masked: frozenset[str]
     directory: Path
 
     def retained(self) -> dict[str, int]:
@@ -131,33 +137,44 @@ def _selection(root: Path, base: str | None) -> Selection:
         raise ValueError(msg)
     policy = fingerprint_paths(observe_paths(root, INSTRUCTIONS))
     source = Provenance(tip, harness_sha256=policy, context=(("checkout", checkout), ("merge-base", anchor)))
-    return Selection(source, _identities(root, anchor), directory)
+    files, masked = _identities(root, anchor)
+    return Selection(source, files, masked, directory)
+
+
+def _incomplete(missing: dict[str, str], findings: int) -> IncompleteReview:
+    reason = "Hold the push. Missing review coverage for " + ", ".join(map(ascii, sorted(missing)))
+    if "masked_committed_change" in missing.values():
+        reason += ". Local edits hide committed changes. Recheck after committing the reviewed content."
+    return IncompleteReview(1, reason, findings, len(missing), tuple(sorted(missing.items())))
 
 
 def _verify(selection: Selection, result: CompletedReview | None) -> FailedReview | None:
     """A reused completion can confirm a previous review but cannot add coverage."""
     if result and result.skipped:
         return FailedReview(1, "CodeRabbit skipped the review. Hold the push.")
-    if not selection.files:
+    if not selection.files and not selection.masked:
         return FailedReview(1, "No outgoing changes selected. Check the review base and scope.")
     retained = selection.retained()
     current = selection.files.keys() & result.reviewed_files if result and not result.reused else set()
     covered = {}
-    missing = []
+    # A fresh review can cover a pending correction before it is committed.
+    # Never let retained worktree evidence vouch for a different pushed HEAD.
+    missing = dict.fromkeys(selection.masked - current, "masked_committed_change")
     for path, identity in selection.files.items():
         if result and path in current:
             covered[identity] = result.findings
         elif identity in retained:
             covered[identity] = retained[identity]
         else:
-            missing.append(path)
+            missing.setdefault(path, "missing_review_evidence")
     if current:
         selection.save(covered)
     if any(covered.values()):
         print("Coverage includes reviews with findings. Reconcile those findings before pushing.", file=sys.stderr)
     if missing:
-        reason = "Hold the push. Missing review coverage for " + ", ".join(map(ascii, missing))
-        return IncompleteReview(1, reason, result.findings if result else 0, len(missing), tuple((path, "missing_review_evidence") for path in missing))
+        return _incomplete(missing, result.findings if result else 0)
+    if selection.masked:
+        print("Pending changes cover committed paths. Recheck coverage after committing and before pushing.", file=sys.stderr)
     print(f"Verified coverage at base {selection.source.revision} ({len(current)} newly reviewed, {len(covered) - len(current)} retained).", file=sys.stderr)
     return None
 

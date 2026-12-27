@@ -234,6 +234,10 @@ RRT publishes digest and finding-count evidence under
 `${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles/review-coverage/` outside the worktree.
 The evidence binds the checkout, branch, base tip, merge base and review
 instructions. Staging and committing identical files preserves coverage.
+The check also compares the merge base directly with HEAD. If local edits
+hide a committed change, a fresh review can cover the pending correction.
+Reuse and the offline check stay blocked for that path until the reviewed
+content is committed. Run `just review-coverage` again before pushing.
 Keep the review output to resolve findings. A matching digest alone cannot
 show that a finding was addressed.
 

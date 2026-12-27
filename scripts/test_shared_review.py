@@ -235,6 +235,46 @@ def test_partial_staging_and_base_tip_are_bound(consumer: ReviewConsumer) -> Non
     assert path.name in stale.stderr
 
 
+def test_staged_restore_cannot_hide_an_unreviewed_commit(consumer: ReviewConsumer) -> None:
+    sibling = consumer.root / "reviewed.txt"
+    sibling.write_bytes(b"reviewed\n")
+    consumer.change("add", sibling.name)
+    assert consumer.run("review", files=(sibling.name,)).returncode == 0
+    hidden = consumer.root / "tracked.txt"
+    hidden.write_bytes(b"unreviewed\n")
+    consumer.change("add", hidden.name)
+    consumer.change("commit", "-qm", "Include an unreviewed change")
+    consumer.change("restore", "--source=main", "--staged", "--worktree", "--", hidden.name)
+
+    for result in (consumer.run("review-coverage"), consumer.run("review", reused=True)):
+        assert result.returncode != 0
+        assert hidden.name in result.stderr
+        assert sibling.name not in result.stderr
+    consumer.change("commit", "-qm", "Remove the unreviewed change")
+    assert consumer.run("review-coverage").returncode == 0
+
+
+def test_reviewed_worktree_cannot_hide_different_committed_bytes(consumer: ReviewConsumer) -> None:
+    path = consumer.root / "tracked.txt"
+    path.write_bytes(b"B\n")
+    consumer.change("add", path.name)
+    consumer.change("commit", "-qm", "Baseline branch change")
+    path.write_bytes(b"C\n")
+    assert consumer.run("review", files=(path.name,)).returncode == 0
+    path.write_bytes(b"D\n")
+    consumer.change("add", path.name)
+    path.write_bytes(b"C\n")
+    assert consumer.run("review-coverage").returncode != 0
+    consumer.change("commit", "-qm", "Commit different bytes")
+
+    for result in (consumer.run("review-coverage"), consumer.run("review", reused=True)):
+        assert result.returncode != 0
+        assert path.name in result.stderr
+    consumer.change("add", path.name)
+    consumer.change("commit", "-qm", "Commit the reviewed bytes")
+    assert consumer.run("review-coverage").returncode == 0
+
+
 @pytest.mark.parametrize(("status", "expected"), [("review_skipped", "failed"), ("awaiting_confirmation", "consent_required")])
 def test_skips_and_consent_do_not_create_evidence(consumer: ReviewConsumer, status: str, expected: str) -> None:
     path = consumer.root / "tracked.txt"
