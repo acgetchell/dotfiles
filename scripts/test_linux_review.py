@@ -4,12 +4,14 @@ import hashlib
 import io
 import json
 import os
+import selectors
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
 import tomllib
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -223,6 +225,45 @@ def test_formatter_timeout_stops_descendants_before_returning(monkeypatch: pytes
         linux_review._sync_formatters()
     assert events == ["isolated", "killed group", "reaped"]
     assert "private-marker" not in summary.read_text()
+
+
+def test_formatter_timeout_closes_real_descendant_pipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name != "posix":
+        pytest.skip("requires a POSIX process group")
+    installer = tmp_path / "installer.py"
+    installer.write_text("import os, time\nif os.fork() == 0:\n    os.write(2, str(os.getpid()).encode())\ntime.sleep(30)\n", encoding="utf-8")
+    communicate = subprocess.Popen.communicate
+    with selectors.DefaultSelector() as selector:
+        reader: int | None = None
+        group: int | None = None
+
+        def timeout_after_ready(child: subprocess.Popen[bytes], *, timeout: float) -> None:
+            nonlocal reader, group
+            assert child.stderr is not None
+            group = child.pid
+            reader = os.dup(child.stderr.fileno())
+            selector.register(reader, selectors.EVENT_READ)
+            assert selector.select(timeout=5), "descendant did not start"
+            descendant = int(os.read(reader, 64))
+            assert descendant != group
+            assert os.getpgid(descendant) == group
+            communicate(child, timeout=0)
+            pytest.fail("installer exited before the timeout")
+
+        monkeypatch.setattr(subprocess.Popen, "communicate", timeout_after_ready)
+        try:
+            with pytest.raises(subprocess.TimeoutExpired):
+                linux_review._run_formatter_sync([sys.executable, "-I", str(installer)])
+            assert reader is not None
+            assert selector.select(timeout=5), "descendant still owns the pipe after timeout"
+            assert os.read(reader, 1) == b""
+            group = None
+        finally:
+            if reader is not None:
+                os.close(reader)
+            if group is not None:
+                with suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
 
 
 @pytest.mark.parametrize(("tool", "http"), [("dprint", "403: rate limit exceeded"), ("rumdl", "429: Too Many Requests")])

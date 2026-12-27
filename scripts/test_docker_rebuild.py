@@ -18,8 +18,10 @@ if TYPE_CHECKING:
     from typing import BinaryIO
 
 
-@pytest.mark.parametrize("reason", ["GitHub release rate limit", "installation failed"])
-def test_failed_provision_reports_only_safe_formatter_diagnostic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+@pytest.mark.parametrize(
+    "diagnostic", ["dprint GitHub release rate limit", "dprint installation failed", "formatter installation failed", "formatter installation timed out"]
+)
+def test_failed_provision_reports_only_safe_formatter_diagnostic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, diagnostic: str) -> None:
     calls: list[list[str]] = []
     summary = tmp_path / "summary.md"
     summary.write_text("Earlier step\n", encoding="utf-8")
@@ -31,7 +33,7 @@ def test_failed_provision_reports_only_safe_formatter_diagnostic(tmp_path: Path,
 
     def build(argv: list[str], *, stdout: BinaryIO, **_options: object) -> subprocess.CompletedProcess[bytes]:
         calls.append(argv)
-        stdout.write(f"#21 11.91 linux-review: dprint {reason}\n#21 private-marker\n".encode())
+        stdout.write(f"#21 11.91 linux-review: {diagnostic}\n#21 private-marker\n".encode())
         return subprocess.CompletedProcess(argv, 1)
 
     monkeypatch.setattr(subprocess, "run", build)
@@ -45,7 +47,7 @@ def test_failed_provision_reports_only_safe_formatter_diagnostic(tmp_path: Path,
     assert "offline_exit_code" not in report
     assert summary.read_text().startswith("Earlier step\n")
     for text in (receipt, summary.read_text()):
-        assert f"dprint {reason}" in text
+        assert diagnostic in text
         assert "private-marker" not in text
 
 

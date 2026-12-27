@@ -32,6 +32,11 @@ SMOKE = SKILLS / "review-graph/scripts/review_graph_smoke.py"
 FORMATTERS = ("dprint", "rumdl")
 RATE_LIMIT = "GitHub release rate limit"
 INSTALL_FAILURE = "installation failed"
+FORMATTER_FAILURE = f"formatter {INSTALL_FAILURE}"
+FORMATTER_TIMEOUT = "formatter installation timed out"
+PROVISION_DIAGNOSTICS = frozenset(
+    {FORMATTER_FAILURE, FORMATTER_TIMEOUT} | {f"{tool} {reason}" for tool in FORMATTERS for reason in (RATE_LIMIT, INSTALL_FAILURE)}
+)
 
 
 class SourceIdentity(TypedDict, closed=True):
@@ -334,13 +339,13 @@ def _sync_formatters() -> None:
         msg = "just is required to install managed formatters"
         raise ValueError(msg)
     command = [just, "tools-sync", *(arg for name in FORMATTERS for arg in ("--tool", name))]
-    diagnostic = "formatter installation failed"
+    diagnostic = FORMATTER_FAILURE
     # RRT 0.3.8 reports the HTTP status and reason, without response headers.
     for delay in (60, 120, 0):
         try:
             result = _run_formatter_sync(command)
         except subprocess.TimeoutExpired:
-            diagnostic = "formatter installation timed out"
+            diagnostic = FORMATTER_TIMEOUT
             break
         if result.returncode == 0:
             return

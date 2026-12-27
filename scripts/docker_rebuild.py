@@ -7,17 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from linux_review import (
-    FORMATTERS,
-    INSTALL_FAILURE,
-    RATE_LIMIT,
-    SourceIdentity,
-    git_source_paths,
-    gitlinks,
-    provision_summary,
-    selected_content_digest,
-    source_identity,
-)
+from linux_review import PROVISION_DIAGNOSTICS, SourceIdentity, git_source_paths, gitlinks, provision_summary, selected_content_digest, source_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,8 +46,7 @@ def snapshot(destination: Path) -> SourceIdentity:
 
 def _provision_diagnostic(log: Path) -> str:
     """Recognize only the fixed setup messages after Docker's build progress prefix."""
-    messages = {f"{tool} {reason}" for tool in FORMATTERS for reason in (RATE_LIMIT, INSTALL_FAILURE)}
-    markers = {f"linux-review: {message}".encode(): message for message in messages}
+    markers = {f"linux-review: {message}".encode(): message for message in PROVISION_DIAGNOSTICS}
     with log.open("rb") as stream:
         for line in stream:
             for marker, message in markers.items():
