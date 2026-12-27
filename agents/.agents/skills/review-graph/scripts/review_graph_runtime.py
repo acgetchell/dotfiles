@@ -9821,23 +9821,30 @@ def _persist_journal_event(stream: Any, path: Path, event: dict[str, Any], *, ex
 
 
 @contextmanager
-def _journal_append(path: Path, event: dict[str, Any], *, existing_size: int, existed: bool) -> Generator[None]:
-    """Keep a locked append reversible through the caller's final source checks."""
-    started = False
-    try:
+def _journal_append(path: Path, *, existed: bool, created_paths: list[Path] | None = None) -> Generator[Callable[[dict[str, Any], int], None]]:
+    """Commit the locked append and its evidence together after the final source checks."""
+    rollback_size: int | None = None
+
+    def append(event: dict[str, Any], existing_size: int) -> None:
+        nonlocal rollback_size
         with path.open("ab" if existed else "xb") as stream:
             if stream.seek(0, os.SEEK_END) != existing_size:
                 msg = f"execution journal changed during append: {path}"
                 raise ValueError(msg)
-            started = True
+            rollback_size = existing_size
             _persist_journal_event(stream, path, event, existing_size=existing_size)
         if not existed:
             _fsync_directory(path.parent)
-        yield
+
+    try:
+        yield append
     except BaseException as error:
-        if started:
-            with note_cleanup_failure(error, f"Could not roll back execution journal {path}"):
-                _rollback_journal_append(path, existing_size=existing_size, remove_after_truncate=not existed)
+        with note_cleanup_failure(error, f"Could not roll back execution journal {path} and its evidence"):
+            if rollback_size is not None:
+                _rollback_journal_append(path, existing_size=rollback_size, remove_after_truncate=not existed)
+            # A failed rollback can leave the event live. Keep its evidence in that case.
+            if created_paths is not None:
+                _remove_attempt_created_files(created_paths)
         raise
 
 
@@ -9927,7 +9934,8 @@ def append_journal_event(path: Path, document: dict[str, Any], request: JournalE
             _verify_ready_probes(document, plan, None, [request.node_id])
             if transitions := _records(document, "external_metadata_transitions"):
                 _check_metadata_index(metadata_transition(transitions[-1]))
-        with _journal_append(path, event, existing_size=existing_size, existed=existed):
+        with _journal_append(path, existed=existed) as append:
+            append(event, existing_size)
             return event
 
 
@@ -13154,7 +13162,7 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
         journal_limitations = _review_limitation_reasons(normalized) if isinstance(normalized, dict) else ()
         _new_journal_reason(request, journal_limitations)
         created_paths: list[Path] = []
-        try:
+        with _journal_append(journal, existed=journal_existed, created_paths=created_paths) as append:
             for path, output_bytes in ((sealed_payload_path, payload_bytes), (artifact_path, content), (metadata_path, metadata_bytes)):
                 if _write_bytes_atomically_once(path, output_bytes, mode=0o444):
                     created_paths.append(path)
@@ -13179,15 +13187,11 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
             )
             if verify_source:
                 verify_live_source(dispatch["source_capture"])
-            with _journal_append(journal, event, existing_size=existing_size, existed=journal_existed):
-                _check_validation_index(dispatch, captured_index)
-                if verify_source:
-                    verify_live_source(dispatch["source_capture"])
-                return result
-        except BaseException as error:
-            with note_cleanup_failure(error, "Could not remove failed compile outputs"):
-                _remove_attempt_created_files(created_paths)
-            raise
+            append(event, existing_size)
+            _check_validation_index(dispatch, captured_index)
+            if verify_source:
+                verify_live_source(dispatch["source_capture"])
+            return result
 
 
 def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:  # noqa: C901, PLR0911, PLR0912

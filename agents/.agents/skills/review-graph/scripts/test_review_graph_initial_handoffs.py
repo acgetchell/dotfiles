@@ -8,8 +8,9 @@ import shutil
 import subprocess
 import sys
 from argparse import Namespace
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import review_graph_runtime as runtime
@@ -39,6 +40,9 @@ from test_support_review_graph_evidence import _compact_audit_payload, _executio
 from test_support_review_graph_handoffs import _external, _handoff, _staging_fixture
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 from test_support_review_graph_sessions import _fixture, _invoke
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 
 @pytest.mark.parametrize("form", ["token", "relative", "absolute", "outside", "symlink"])
@@ -259,6 +263,30 @@ def test_validation_append_rolls_back_a_concurrent_source_edit(tmp_path: Path, m
     assert not (tmp_path / "execution.jsonl").exists()
     assert not (tmp_path / "compiled.json").exists()
     assert (tmp_path / "repository" / "tool.py").read_text() == "value = 42\n"
+
+
+def test_interrupt_after_journal_commit_preserves_validation_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    append = runtime._journal_append
+    interrupt = KeyboardInterrupt()
+
+    @contextmanager
+    def interrupt_after_commit(*args: Any, **kwargs: Any) -> Generator[object]:
+        with append(*args, **kwargs) as transaction:
+            yield transaction
+        raise interrupt
+
+    monkeypatch.setattr(runtime, "_journal_append", interrupt_after_commit)
+    with pytest.raises(KeyboardInterrupt) as failure:
+        _handoff(tmp_path, dependencies=[])
+    assert failure.value is interrupt
+
+    event = json.loads((tmp_path / "execution.jsonl").read_bytes())
+    assert event["status"] == "accepted"
+    result = json.loads((tmp_path / "compiled.json").read_bytes())
+    assert result["journal_event"] == event
+    metadata = json.loads(Path(result["metadata_path"]).read_bytes())
+    assert runtime.digest_bytes(Path(result["artifact_path"]).read_bytes()) == event["evidence"]["artifact_digest"]
+    assert runtime.digest_bytes(Path(result["worker_payload_path"]).read_bytes()) == metadata["worker_payload_digest"]
 
 
 def test_retained_execution_requires_typed_policy_fields(subtests: pytest.Subtests) -> None:
