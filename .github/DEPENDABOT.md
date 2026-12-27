@@ -53,8 +53,9 @@ still waits for strict `verify`, `CodeRabbit`, and `Linux portable review`
 checks and resolved threads.
 The optional approval job must never become an ordinary PR's required check.
 
-`just actions-check` checks every workflow for consistent `astral-sh/setup-uv`
-SHAs and version comments, including both CI occurrences and zizmor. Its scope
+`just actions-check` checks every occurrence of `actions/checkout`,
+`actions/setup-python` and `astral-sh/setup-uv` for consistent SHAs and version
+comments across jobs and workflows. Its scope
 matches Dependabot's root GitHub Actions inventory: `.github/workflows`, with no
 local composite actions. Dependabot remains the sole routine update path for
 this group; `.github/action-updates.toml` declares consistency without selecting

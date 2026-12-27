@@ -91,14 +91,32 @@ def _run(command: str, repo: Path, *, check: bool = True) -> subprocess.Complete
     return subprocess.run(shlex.split(command), cwd=repo, capture_output=True, check=check, timeout=30)  # noqa: S603 - generated fixture commands.
 
 
+def _assert_staged_selection(document: dict[str, Any], repo: Path, selection: CaptureSelection, other: str) -> None:
+    """Verify that the plan accepts only the retained selection from this capture."""
+    assert plan_from_document(document, repository_root=repo).dispatch_allowed
+    bound = plan_from_document(document, repository_root=repo, selection=selection)
+    assert bound.dispatch_allowed
+    assert bound.capture_request["selection"]["digest"] == selection.digest
+    unrelated = selection.capture.with_name("other selection.json")
+    unrelated.write_text(json.dumps({"requested_paths": [other]}))
+    with pytest.raises(ValueError, match="selection differs"):
+        plan_from_document(document, repository_root=repo, selection=CaptureSelection(unrelated, digest_json([other])))
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_long_staged_comparison_reads_index_bytes_and_preserves_literal_selection(
-    tmp_path: Path, long_branch: tuple[dict[str, Any], dict[str, Any], str], *, explicit: bool
+    tmp_path: Path, long_branch: tuple[dict[str, Any], dict[str, Any], str], monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests, *, explicit: bool
 ) -> None:
     branch, choices, other = long_branch
     repo = Path(branch["repository_root"])
     selected = branch["captured_scope_paths"][0]
+    index = repo / ".git/index"
+    alternate = tmp_path / "clean alternate index"
+    clean_bytes = index.read_bytes()
+    alternate.write_bytes(clean_bytes)
     _run_test_git("git", "-C", str(repo), "add", "--", selected)
+    staged_bytes = index.read_bytes()
+    assert staged_bytes != clean_bytes
     (repo / selected).write_text("pub fn worktree_only() {}\n", encoding="utf-8")
     capture = _scope_data("git", repo, "staged", None, branch["requested_paths"])
     snapshot = source_snapshot(capture)
@@ -115,14 +133,7 @@ def test_long_staged_comparison_reads_index_bytes_and_preserves_literal_selectio
     document = bootstrap_document(capture, template, selection=selection)
     target = document["change_target"]
     assert len(target) <= 4096
-    assert plan_from_document(document, repository_root=repo).dispatch_allowed
-    bound = plan_from_document(document, repository_root=repo, selection=selection)
-    assert bound.dispatch_allowed
-    assert bound.capture_request["selection"]["digest"] == selection.digest
-    unrelated = tmp_path / "other selection.json"
-    unrelated.write_text(json.dumps({"requested_paths": [other]}))
-    with pytest.raises(ValueError, match="selection differs"):
-        plan_from_document(document, repository_root=repo, selection=CaptureSelection(unrelated, digest_json([other])))
+    _assert_staged_selection(document, repo, selection, other)
     expected = _run_git("git", repo, ("diff", "--cached", snapshot.head, "--", selected))
     assert b"+pub fn in_scope()" in expected
     assert b"worktree_only" not in expected
@@ -132,6 +143,21 @@ def test_long_staged_comparison_reads_index_bytes_and_preserves_literal_selectio
     inline = shlex.join(["git", "--literal-pathspecs", "diff", "--cached", snapshot.head, "--", selected])
     changed_inventory = {**capture, "captured_scope_paths": [selected, other]}
     assert refresh_comparison_scope(inline, capture, changed_inventory, selection=selection) == target
+
+    # A Git hook can export an unrelated index. Both replay paths must use the
+    # checkout that supplied the capture, without refreshing either index.
+    monkeypatch.setenv("GIT_INDEX_FILE", str(alternate))
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    assert _scope_data("git", repo, "staged", None, branch["requested_paths"]) == capture
+    with subtests.test(replay="manifest diff"):
+        assert _run(target, repo).stdout == expected
+    for retained in (None, selection):
+        with subtests.test(replay="branch sides", retained=retained is not None):
+            sides = _run(branch_sides_command(snapshot.head, snapshot.requested_paths, retained), repo).stdout
+            assert sides.split(b"Staged\n", 1)[1].split(b"Worktree\n", 1)[0] == expected
+            assert b"outside the selected scope" not in sides
+    assert index.read_bytes() == staged_bytes
+    assert alternate.read_bytes() == clean_bytes
 
 
 def _assert_replay(dispatch_set: dict[str, Any], capture: dict[str, Any]) -> tuple[str, str]:

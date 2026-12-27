@@ -102,10 +102,31 @@ def command_output(argv: list[str]) -> str:
     return result.stdout.strip() if result.returncode == 0 else "unavailable"
 
 
+def _checkout_environment() -> dict[str, str]:
+    """Read the selected checkout's own index, worktree and object store, even inside a Git hook."""
+    # Cloud startup fingerprints source before RRT or the project environment is available.
+    selectors = {
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+    }
+    return {**{name: value for name, value in os.environ.items() if name.upper() not in selectors}, "GIT_NO_REPLACE_OBJECTS": "1"}
+
+
 def gitlinks(git: str, repository: Path) -> dict[bytes, bytes]:
     """Retain the parent's recorded submodule commits, including index stages."""
     listing = subprocess.run(  # noqa: S603 - fixed read-only index metadata; preserve raw path bytes.
-        [git, "ls-files", "--stage", "-z"], check=True, capture_output=True, timeout=10, cwd=repository
+        [git, "ls-files", "--stage", "-z"], check=True, capture_output=True, timeout=10, cwd=repository, env=_checkout_environment()
     ).stdout
     if listing and not listing.endswith(b"\0"):
         msg = "Source identity unavailable; Git index listing is incomplete."
@@ -124,7 +145,7 @@ def gitlinks(git: str, repository: Path) -> dict[bytes, bytes]:
 def _source_content(path: Path, *, gitlink: bytes | None, include_untracked: bool) -> tuple[bytes, bytes]:
     """Read one worktree entry, preserving links and checked-out submodule state."""
     if path.is_symlink():
-        kind, content = b"symlink", os.fsencode(path.readlink())
+        kind, content = b"symlink", os.fsencode(os.readlink(path))  # noqa: PTH115 - Path.readlink normalizes literal target bytes.
     elif path.is_file():
         kind = b"executable" if path.stat().st_mode & 0o111 else b"regular"
         content = path.read_bytes()
@@ -185,6 +206,7 @@ def git_source_paths(git: str, repository: Path, *, include_untracked: bool, tim
     """Parse unique Git filenames in byte order before path consumers can access them."""
     listing = subprocess.run(  # noqa: S603 - fixed, read-only Git enumeration.
         [git, "ls-files", "--cached", *(["--others", "--exclude-standard"] if include_untracked else []), "-z"],
+        env=_checkout_environment(),
         check=True,
         capture_output=True,
         timeout=timeout,
@@ -206,7 +228,7 @@ def source_identity(repository: Path | None = None, *, include_untracked: bool =
     try:
         entries = git_source_paths(git, repository, include_untracked=include_untracked, timeout=10)
         head = subprocess.run(  # noqa: S603 - read HEAD from the same checkout as the file enumeration.
-            [git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10, cwd=repository
+            [git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10, cwd=repository, env=_checkout_environment()
         )
         links = gitlinks(git, repository)
     except OSError, subprocess.SubprocessError:
@@ -273,6 +295,31 @@ def scanner_inventory() -> ScannerIdentity:
     }
 
 
+def formatter_inventory() -> ToolIdentities:
+    """Inspect the same managed binaries as the formatter recipes, ignoring ambient copies."""
+    from research_repo_tools import config, toolchain, toolchain_config  # noqa: PLC0415 - cloud startup fingerprints files before installing RRT.
+
+    try:
+        plan = toolchain_config.load(config.load(root=REPOSITORY))
+        statuses = toolchain.Runtime(plan, tools=("dprint", "rumdl")).inspect()
+    except (ValueError, RuntimeError) as error:
+        # Raw configuration errors can contain authenticated dependency URLs.
+        msg = "Cannot inspect managed formatters. Check pyproject.toml and RESEARCH_REPO_TOOLS_HOME, then rerun setup."
+        raise ValueError(msg) from error
+    tools: ToolIdentities = {}
+    for status in statuses:
+        # On failure actual may contain a diagnostic. Only record version identities.
+        available = bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", status.actual))
+        tools[status.name] = {
+            "executable": status.path if available else None,
+            "identity": f"{status.name} {status.actual}" if available else "unavailable",
+            "expected_version": status.required,
+            "available": available,
+            "pin_matches": status.ok,
+        }
+    return tools
+
+
 def inventory() -> EnvironmentInventory:
     """Record allowlisted host/tool fields, never the environment or credentials."""
     expected = {"uv": uv_pin(REPOSITORY, "review environment")}
@@ -289,10 +336,9 @@ def inventory() -> EnvironmentInventory:
         cargo=cargo_version if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", cargo_version) else "unavailable",
     )
     just = shutil.which("just")
-    for name in ("just", "dprint", "rumdl"):
-        expected[name] = command_output([just, "--evaluate", f"{name}_version"]) if just is not None else "unavailable"
-    tools: ToolIdentities = {}
-    for name in ("uv", "just", "dprint", "rumdl", "git", "bash", "zsh", "stow", "jq", "rustc", "cargo"):
+    expected["just"] = command_output([just, "--evaluate", "just_version"]) if just is not None else "unavailable"
+    tools = formatter_inventory()
+    for name in ("uv", "just", "git", "bash", "zsh", "stow", "jq", "rustc", "cargo"):
         executable = shutil.which(name)
         lines = command_output([executable, "--version"]).splitlines() if executable is not None else []
         identity = next(iter(lines), "unavailable")

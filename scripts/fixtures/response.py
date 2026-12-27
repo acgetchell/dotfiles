@@ -15,7 +15,7 @@ if "probes" in config:
     with Path(config["probes"]).open("a") as out:
         print(json.dumps([Path(sys.argv[0]).name, args, *(os.environ.get(k) for k in ("RUSTUP_AUTO_INSTALL", "CARGO_HOME", "RUSTUP_HOME"))]), file=out)
 if "system" in config:
-    print({"-s": config["system"], "-m": "x86_64"}[args[0]])
+    print({"-s": config["system"], "-m": config.get("machine", "x86_64")}[args[0]])
 elif "sysroot" in config and args == ["--print", "sysroot"]:
     print(config["sysroot"])
 elif "output" in config:

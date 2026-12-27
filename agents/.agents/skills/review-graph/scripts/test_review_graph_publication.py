@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import shlex
 import shutil
 import sys
@@ -50,6 +51,45 @@ def dispatch_set(tmp_path: Path) -> dict[str, Any]:
     """Materialize benchmark workers and their publication contracts in a temporary proof directory."""
     document = benchmark_fixture(tmp_path / "repository")
     return runtime.materialize_dispatches({**document, "artifact_store": str(tmp_path / "proof")})
+
+
+@pytest.mark.parametrize("stage", ["review", "publish", "approved", "lock"])
+def test_payload_redirect_preserves_link_and_destination(tmp_path: Path, stage: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject a substituted output before writing either the review or the submission."""
+    _document, dispatches = _worker_input_fixture(tmp_path)
+    entry = next(item for item in dispatches["dispatches"] if item["result_contract"] == "compact-review")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    content = json.dumps(_compact_audit_payload(entry)).encode()
+    target = Path(entry["worker_payload_path"])
+    unrelated = target.with_name("unrelated")
+    unrelated.write_bytes(b"preserve")
+    original = unrelated.stat()
+    inventory = set(target.parent.iterdir())
+    approval = runtime.review_worker_payload_write(contract, content)["approval_identity"] if stage == "approved" else None
+    spelling = "./unrelated"
+    lock = runtime._submission_lock
+
+    def redirect_before_lock(worker_input: Path) -> Any:
+        target.symlink_to(spelling)
+        return lock(worker_input)
+
+    if stage == "lock":
+        monkeypatch.setattr(runtime, "_submission_lock", redirect_before_lock)
+    else:
+        target.symlink_to(spelling)
+    if stage == "review":
+        with pytest.raises(ValueError, match=r"worker payload.*symlink"):
+            runtime.review_worker_payload_write(contract, content)
+    else:
+        with pytest.raises(ValueError, match=r"worker payload.*symlink"):
+            runtime.publish_worker_payload_bytes(contract, content, approval_identity=approval)
+
+    assert set(target.parent.iterdir()) == inventory | {target}
+    assert target.is_symlink()
+    assert os.readlink(target) == spelling  # noqa: PTH115 - Path.readlink would discard the leading ./.
+    assert target.samefile(unrelated)
+    assert os.path.samestat(original, unrelated.stat())
+    assert unrelated.read_bytes() == b"preserve"
 
 
 @pytest.fixture(params=[21, 84])

@@ -9,19 +9,36 @@ import subprocess
 import sys
 import tarfile
 import tomllib
-import zipfile
+from functools import partial
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
+from research_repo_tools import config, toolchain, toolchain_config
 from research_repo_tools.tool_pins import pin_assignment
 
 import linux_review
 from skills_install import uv_pin
-from test_support_tools import executable, rustup_release, tool_bytes
+from test_support_git import commit_fixture
+from test_support_tools import executable, link_snapshot, rustup_release, tool_bytes
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RUST_PIN = tomllib.loads((REPOSITORY / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+
+
+@pytest.fixture(autouse=True)
+def isolate_cli_environment() -> Generator[None]:
+    """Restore PATH and RUSTUP_AUTO_INSTALL after in-process CLI calls."""
+    original = {key: os.environ.get(key) for key in ("PATH", "RUSTUP_AUTO_INSTALL")}
+    yield
+    for key, value in original.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
 
 
 def test_timing_launcher_binds_exact_bytes_and_preserves_exit(tmp_path: Path) -> None:
@@ -39,17 +56,13 @@ def test_timing_launcher_binds_exact_bytes_and_preserves_exit(tmp_path: Path) ->
 
 
 def release_fixture(directory: Path, asset: str, member: str, pins: dict[str, str], sums: str) -> None:
-    """Create real tar/zip bytes and their published checksum stand-ins."""
+    """Create real bootstrap tarballs and their published checksum stand-ins."""
     content = tool_bytes("linux_tool", pins=pins, tool=Path(member).name)
     path = directory / asset
-    if asset.endswith(".zip"):
-        with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr(member, content)
-    else:
-        with tarfile.open(path, "w:gz") as archive:
-            info = tarfile.TarInfo(member)
-            info.size = len(content)
-            archive.addfile(info, io.BytesIO(content))
+    with tarfile.open(path, "w:gz") as archive:
+        info = tarfile.TarInfo(member)
+        info.size = len(content)
+        archive.addfile(info, io.BytesIO(content))
     (directory / sums).write_text(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {asset}\n")
 
 
@@ -65,7 +78,7 @@ def _linux_boundary(tmp_path: Path) -> dict[str, str]:
     binaries.mkdir()
     releases.mkdir()
     # GNU tar invokes gzip through PATH when reading compressed release archives.
-    for name in ("git", "bash", "env", "tar", "gzip", "unzip", "sed", "head", "awk", "mkdir", "mktemp", "chmod", "cp", "mv", "rm", "dirname"):
+    for name in ("git", "bash", "env", "tar", "gzip", "sed", "head", "awk", "mkdir", "mktemp", "chmod", "cp", "mv", "rm", "dirname"):
         tool = shutil.which(name)
         assert tool is not None
         (binaries / name).symlink_to(tool)
@@ -87,16 +100,18 @@ def _linux_boundary(tmp_path: Path) -> dict[str, str]:
     executable(scanner_bin / "python", output=json.dumps(scanner_observation))
     executable(scanner_bin / "semgrep", output=f"semgrep {scanner_version}")
     justfile = (REPOSITORY / "justfile").read_text(encoding="utf-8")
-    pins = {name: pin_assignment(justfile, f"{name}_version")["version"] for name in ("just", "dprint", "rumdl")}
+    pins = {"just": pin_assignment(justfile, "just_version")["version"]}
     pins["uv"] = uv_pin(REPOSITORY, "Linux fixture")
     uv_asset = "uv-x86_64-unknown-linux-gnu.tar.gz"
     release_fixture(releases, uv_asset, "uv-x86_64-unknown-linux-gnu/uv", pins, uv_asset + ".sha256")
     release_fixture(releases, f"just-{pins['just']}-x86_64-unknown-linux-musl.tar.gz", "just", pins, "SHA256SUMS")
-    release_fixture(releases, "dprint-x86_64-unknown-linux-gnu.zip", "dprint", pins, "SHASUMS256.txt")
-    rumdl_asset = f"rumdl-v{pins['rumdl']}-x86_64-unknown-linux-gnu.tar.gz"
-    release_fixture(releases, rumdl_asset, "rumdl", pins, rumdl_asset + ".sha256")
+    # Let the installed package locate the managed paths. Stage tool doubles for
+    # the connected sync step, then exercise real offline inspection and execution.
+    (scanner_bin / "research-repo-tools").symlink_to(Path(sys.executable).with_name("research-repo-tools"))
+    _stage_formatters(releases / "formatters")
     return {
         **os.environ,
+        "RESEARCH_REPO_TOOLS_HOME": "",
         "PATH": str(binaries),
         "DOTFILES_REVIEW_PREFIX": str(tmp_path / "install"),
         "DOTFILES_REVIEW_CACHE": str(tmp_path / "cache"),
@@ -109,10 +124,21 @@ def _linux_boundary(tmp_path: Path) -> dict[str, str]:
     }
 
 
-def run_installer(environment: dict[str, str], mode: str = "setup") -> subprocess.CompletedProcess[str]:
+def _stage_formatters(store: Path) -> None:
+    with pytest.MonkeyPatch.context() as local:
+        local.setenv("RESEARCH_REPO_TOOLS_HOME", str(store))
+        plan = toolchain_config.load(config.load(root=REPOSITORY))
+        for status in toolchain.Runtime(plan, tools=("dprint", "rumdl")).inspect():
+            path = Path(status.path)
+            assert path.is_relative_to(store)
+            path.parent.mkdir(parents=True)
+            executable(path, output=f"{status.name} {status.required}")
+
+
+def run_installer(environment: dict[str, str], mode: str = "setup", *args: str) -> subprocess.CompletedProcess[str]:
     """Run the real installer against the isolated host boundary."""
     result = subprocess.run(  # noqa: S603
-        ["/bin/bash", str(REPOSITORY / "bin/linux-review.sh"), mode], env=environment, capture_output=True, text=True, check=False, timeout=30
+        ["/bin/bash", str(REPOSITORY / "bin/linux-review.sh"), mode, *args], env=environment, capture_output=True, text=True, check=False, timeout=30
     )
 
     _check_tool_calls(environment)
@@ -155,16 +181,24 @@ def test_fresh_setup_and_rerun_use_pins_custom_storage_and_no_shell_changes(linu
     for _ in range(2):
         result = run_installer(linux_boundary)
         assert result.returncode == 0, result.stderr
-    assert len(Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()) == 8
-    assert {path.name for path in (Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "bin").iterdir()} == {"uv", "just", "dprint", "rumdl"}
+    downloads = Path(linux_boundary["DOWNLOAD_LOG"]).read_text().splitlines()
+    assert len(downloads) == 4
+    assert not any("dprint" in name or "rumdl" in name for name in downloads)
+    prefix = Path(linux_boundary["DOTFILES_REVIEW_PREFIX"])
+    assert {path.name for path in (prefix / "bin").iterdir()} == {"uv", "just"}
     calls = [" ".join(call.args) for call in _tool_calls(linux_boundary)]
     assert calls.count("python-sync") == 2
+    assert calls.count("tools-sync --tool dprint --tool rumdl") == 2
     assert all("--project tooling/semgrep" not in command for command in calls)
     assert "run --locked --no-sync python scripts/linux_review.py setup" in calls
     assert "yaml-fmt-check" in calls
     reports = list(Path(linux_boundary["DOTFILES_REVIEW_ARTIFACTS"]).glob("setup-*/environment.json"))
     assert len(reports) == 2
     assert all(json.loads(path.read_text())["status"] == "passed" for path in reports)
+    for name in ("dprint", "rumdl"):
+        tool = json.loads(reports[0].read_text())["tools"][name]
+        assert tool["pin_matches"]
+        assert Path(tool["executable"]).is_relative_to(prefix / "research-repo-tools")
 
 
 def test_uv_environment_does_not_shadow_provisioned_tools(linux_boundary: dict[str, str]) -> None:
@@ -180,6 +214,28 @@ def test_uv_environment_does_not_shadow_provisioned_tools(linux_boundary: dict[s
         assert report["status"] == "passed"
         assert report["tools"]["just"]["executable"] == str(prefix / "bin/just")
     assert any(call.name == "just" and call.args == ["ci"] for call in _tool_calls(linux_boundary))
+
+
+@pytest.mark.parametrize("actual", ["0.0.1", "1.2.3-rc.1+build.2", "1.2.3-rc.1+build.2/unknown", None])
+def test_managed_formatter_drift_cannot_fall_back_to_path(offline_boundary: dict[str, str], actual: str | None) -> None:
+    """A matching ambient executable cannot mask a damaged managed release."""
+    store = Path(offline_boundary["RESEARCH_REPO_TOOLS_HOME"])
+    (managed,) = store.rglob("bin/dprint")
+    pinned = config.load(root=REPOSITORY).toolchain.binaries["dprint"]
+    executable(Path(offline_boundary["PATH"]) / "dprint", output=f"dprint {pinned}")
+    if actual is None:
+        managed.unlink()
+    else:
+        executable(managed, output=f"dprint {actual}")
+    result = run_installer(offline_boundary, "check")
+    assert result.returncode == 2, result.stderr
+    assert "dprint" in result.stderr
+    # exec takes a separate path through RRT and must reject drift before launching Just.
+    child = run_installer(offline_boundary, "exec", "just", "ci")
+    assert child.returncode != 0, child.stdout
+    assert "dprint" in child.stderr
+    assert not any(call.args == ["ci"] for call in _tool_calls(offline_boundary))
+    assert not Path(offline_boundary["DOWNLOAD_LOG"]).exists()
 
 
 def test_root_python_selector_is_shared_by_tooling_and_scanner(linux_boundary: dict[str, str]) -> None:
@@ -239,10 +295,57 @@ def offline_boundary(linux_boundary: dict[str, str], installed_linux_tools: Path
     """Give each offline probe its own tools, skill links, logs and report directory."""
     prefix = Path(linux_boundary["DOTFILES_REVIEW_PREFIX"])
     shutil.copytree(installed_linux_tools / "install/bin", prefix / "bin")
+    store = prefix / "research-repo-tools"
+    shutil.copytree(installed_linux_tools / "install/research-repo-tools", store)
+    linux_boundary["RESEARCH_REPO_TOOLS_HOME"] = str(store)
     shutil.copytree(installed_linux_tools / "skills", linux_boundary["DOTFILES_REVIEW_SKILLS_DIR"], symlinks=True)
     (prefix / "recipe-tmp").mkdir()
     linux_boundary.update(JUST_TEMPDIR=str(prefix / "recipe-tmp"), UV_PROJECT_ENVIRONMENT=str(prefix / "venv"))
     return linux_boundary
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+@pytest.mark.parametrize("selection", ["profile", "override", "darwin"])
+def test_fresh_shell_finds_managed_formatters(tmp_path: Path, offline_boundary: dict[str, str], shell: str, selection: str) -> None:
+    """Probe the installed RRT from a fresh shell without the launcher's exported store."""
+    interpreter = shutil.which(shell)
+    assert interpreter is not None
+    prefix = Path(offline_boundary["DOTFILES_REVIEW_PREFIX"])
+    home = tmp_path / "fresh home"
+    home.mkdir()
+    environment = {"HOME": str(home), "DOTFILES_REVIEW_PREFIX": str(prefix), "PATH": offline_boundary["PATH"], "UV_OFFLINE": "1"}
+    store = prefix / "research-repo-tools"
+    if selection == "override":
+        store = Path(shutil.copytree(store, tmp_path / "custom store"))
+        environment["RESEARCH_REPO_TOOLS_HOME"] = str(store)
+    elif selection == "darwin":
+        executable(Path(environment["PATH"]) / "uname", system="Darwin", machine="arm64")
+        store = Path(shutil.copytree(store, home / ".cache/research-repo-tools"))
+
+    result = subprocess.run(  # noqa: S603 - isolated shell, tracked startup file and installed CLI.
+        [
+            interpreter,
+            "-f",
+            "-c",
+            '. "$1" && exec "$2" toolchain check --tool dprint --tool rumdl --json',
+            shell,
+            str(REPOSITORY / "zsh/.dotfiles-env"),
+            str(prefix / "venv/bin/research-repo-tools"),
+        ],
+        cwd=REPOSITORY,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    statuses = json.loads(result.stdout)
+    assert {item["name"] for item in statuses} == {"dprint", "rumdl"}
+    for item in statuses:
+        assert item["ok"]
+        assert Path(item["path"]).is_relative_to(store)
+    assert not Path(offline_boundary["DOWNLOAD_LOG"]).exists()
 
 
 @pytest.mark.parametrize("tool", ["rustc", "cargo"])
@@ -348,13 +451,17 @@ def test_report_write_failure_does_not_announce_a_receipt(
 
     existing = tmp_path / "existing"
     existing.write_bytes(b"preserve")
+    target_before = None
 
     def unavailable_inventory() -> None:
+        nonlocal target_before
         receipt = next(tmp_path.glob("check-*")) / "environment.json"
         if collision == "directory":
             receipt.mkdir()
+            (receipt / "keep").write_bytes(b"preserve")
         else:
             receipt.symlink_to(existing)
+            target_before = link_snapshot(receipt)
         msg = "missing required tool"
         raise ValueError(msg)
 
@@ -366,6 +473,14 @@ def test_report_write_failure_does_not_announce_a_receipt(
     assert "environment.json" in captured.err
     assert str(tmp_path) not in captured.err
     assert existing.read_bytes() == b"preserve"
+    (receipt,) = tmp_path.glob("check-*/environment.json")
+    if collision == "directory":
+        assert receipt.is_dir()
+        assert not receipt.is_symlink()
+        assert (receipt / "keep").read_bytes() == b"preserve"
+    else:
+        assert link_snapshot(receipt) == target_before
+        assert receipt.samefile(existing)
 
 
 @pytest.mark.parametrize("existing_path", [None, ""])
@@ -640,7 +755,26 @@ def test_direct_check_distinguishes_scanner_pin_mismatch_from_unavailability(
     assert "private-marker" not in report_path.read_text()
 
 
+@pytest.mark.parametrize("error_type", [ValueError, RuntimeError])
+def test_formatter_configuration_failures_are_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error_type: type[Exception]
+) -> None:
+    def invalid(*args: object, **kwargs: object) -> None:
+        marker = "private-config-marker"
+        raise error_type(marker)
+
+    monkeypatch.setattr(toolchain_config, "load", invalid)
+    monkeypatch.setenv("DOTFILES_REVIEW_ARTIFACTS", str(tmp_path))
+    assert linux_review.main(["check"]) == 2
+    receipt = next(tmp_path.glob("check-*/environment.json")).read_text()
+    report = json.loads(receipt)
+    assert report["status"] == "unavailable"
+    assert "private-config-marker" not in receipt + capsys.readouterr().err
+    assert "formatter" in report["diagnostic"]
+
+
 def test_empty_version_output_is_an_unavailable_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RESEARCH_REPO_TOOLS_HOME", str(tmp_path / "empty store"))
     tool = tmp_path / "stow"
     executable(tool)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
@@ -676,17 +810,17 @@ def test_inventory_compares_the_complete_tool_version(monkeypatch: pytest.Monkey
     original = linux_review.command_output
 
     def output(argv: list[str]) -> str:
-        """Supply distinct pinned and installed dprint versions while forwarding unrelated commands."""
-        if argv[-2:] == ["--evaluate", "dprint_version"]:
+        """Just still supports Cargo prerelease and build metadata, unlike stable release binaries."""
+        if argv[-2:] == ["--evaluate", "just_version"]:
             return expected
-        if Path(argv[0]).name == "dprint" and argv[-1] == "--version":
-            return f"dprint {actual}"
+        if Path(argv[0]).name == "just" and argv[-1] == "--version":
+            return f"just {actual}"
         return original(argv)
 
     monkeypatch.setattr(linux_review, "command_output", output)
     tools = linux_review.inventory()["tools"]
     assert isinstance(tools, dict)
-    assert tools["dprint"]["pin_matches"] is (actual == expected)
+    assert tools["just"]["pin_matches"] is (actual == expected)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX byte filenames and newline filenames")
@@ -735,10 +869,13 @@ def test_source_identity_requires_a_full_git_object_id(tmp_path: Path, monkeypat
 
 
 def test_failed_git_enumeration_cannot_publish_a_passing_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    index = tmp_path / "malformed-index"
+    # Corrupt the checkout's own index. Ambient GIT_INDEX_FILE is deliberately ignored.
+    (tmp_path / "source").write_text("tracked")
+    commit_fixture(tmp_path, "source", monkeypatch)
+    index = tmp_path / ".git/index"
     marker = "private-index-fixture"
     index.write_text(marker)
-    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    monkeypatch.setattr(linux_review, "source_identity", partial(linux_review.source_identity, tmp_path))
     monkeypatch.setenv("DOTFILES_REVIEW_ARTIFACTS", str(tmp_path / "artifacts"))
     assert linux_review.main(["smoke"]) == 2
     report_path = next((tmp_path / "artifacts").glob("smoke-*/environment.json"))

@@ -23,7 +23,7 @@ Use a review worktree only where the consumer's local worktree policy permits
 it. If that setup is unavailable, use full local review or hold the push.
 If candidate preflight rejects a submodule anywhere in the index or HEAD,
 including an unchanged submodule, use a supported full-review path or hold the push.
-RRT 0.3.6 also exports the entire preparation commit during offline preflight.
+RRT exports the entire preparation commit during offline preflight.
 A symbolic link anywhere in that commit, including an unchanged link, requires ordinary full local review.
 
 Before contacting the provider, RRT observes the materialized index paths,
@@ -93,3 +93,9 @@ The helper checks preflight, staged paths, bytes and the base ref in both the pr
 and review tree before and after review. Its receipt binds that invocation to the original comparison. A moved base, changed input, skipped
 manifest or report, or missing completion blocks the push. Rerun full-tree
 security, CI and required scientific checks on the complete preparation.
+
+For a Gitleaks finding in an acquired Criterion run, keep the original payload
+and policy intact. Starting with version 0.3.8, RRT checks matching Tukey statistics against the run
+and its evidence. Follow the [acquisition recovery procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/RUNNING_CHECKS.md#recovering-an-acquired-benchmark-release)
+to compare redacted reports with and without `--include-verified-tukey`.
+An unresolved finding or scanner error still blocks the push.

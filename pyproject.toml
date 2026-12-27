@@ -31,8 +31,10 @@ job = "approve-and-enable-auto-merge"
 reusable = "dependabot-approve.yml"
 
 [tool.research-repo-tools.toolchain.binaries]
+dprint = "0.67.2"
 gitleaks = "8.30.1"
 osv-scanner = "2.8.1"
+rumdl = "0.4.4"
 
 [tool.research-repo-tools.zizmor]
 persona = "regular"
@@ -40,8 +42,6 @@ timeout = 300
 
 [tool.research-repo-tools.deps.tools]
 cargo_update_version = "cargo-update"
-dprint_version = "dprint"
-rumdl_version = "rumdl"
 
 [tool.research-repo-tools.semgrep]
 config = "semgrep.yaml"

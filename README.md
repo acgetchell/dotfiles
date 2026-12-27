@@ -41,6 +41,10 @@ currently accepting unsolicited pull requests.
 
 ### Fresh macOS setup
 
+Use a native Apple Silicon shell (`uname -m` reports `arm64`). The locked
+Semgrep release only provides an arm64 wheel for macOS. Setup stops before
+installation on Intel Macs and under Rosetta.
+
 ```sh
 mkdir -p ~/projects
 git clone https://github.com/acgetchell/dotfiles.git ~/projects/dotfiles
@@ -52,9 +56,10 @@ Bootstrap installs Homebrew dependencies and Oh My Zsh, links the `git`, `zsh`,
 and `agents` packages, installs pinned Cargo tools, and verifies the setup.
 Resolve any Stow conflicts before retrying.
 
-Once Homebrew and Just are on `PATH`, run `just python-sync` and
-`just tools-sync` to install the locked Python environment and managed security
-scanners. With Just already installed, `just setup macos` runs the full setup.
+Once Homebrew and Just are on `PATH`, run `just python-sync` and then
+`just tools-sync` to install the locked Python environment, Rust toolchain,
+formatters and security scanners. With Just already installed, `just setup macos`
+runs the full setup.
 
 Run `just macos-defaults` separately to apply the captured Dock, Finder, input,
 and appearance preferences. It prompts before applying changes and restarts Dock
@@ -87,13 +92,19 @@ After setup, open a fresh shell and run the check for your installation.
 
 | Setup | Command | What it checks |
 | --- | --- | --- |
-| macOS | `just profile-doctor macos` | Homebrew dependencies, pinned tools, and Stow links through `bin/verify.sh`. |
+| macOS | `just profile-doctor macos` | Homebrew dependencies and Stow links through `bin/verify.sh`, plus the managed toolchain through `just tools-check`. |
 | Linux rebuild profile | `just profile-doctor linux-cloud` | Pinned tools, fresh Bash and Zsh sessions, links, and the installed skill helper. |
 | Tooling-only Linux | `bash bin/linux-review.sh check` | The provisioned environment and the offline portable CI suite. |
 
 ## Development workflow
 
 Run these commands from the checkout. Validate one stable batch at a time.
+
+On a provisioned Linux host, use `bash bin/linux-review.sh exec just check`
+for iteration and `bash bin/linux-review.sh check` for the full portable suite.
+Both use the private Python environment and managed formatters offline.
+The [Linux guide](docs/linux-review-environment.md#disconnected-validation-and-optional-capabilities)
+lists checks that need extra tools or connectivity.
 
 | When | Command | Purpose |
 | --- | --- | --- |
@@ -118,7 +129,15 @@ macOS. Install it separately on Linux and authenticate before running
 `just review`. The default comparison base is verified `origin/main`. Follow
 the [PR push and paid-review policy](agents/.agents/AGENTS.md#required-pr-push-gates).
 
-Run `just --list` to see all recipes.
+Run `just` or `just help` to list recipes. After pulling a change to the
+formatter or scanner pins, refresh the environment you use for validation.
+
+- On macOS, run `just python-sync` followed by `just tools-sync-binaries`.
+  Older Cargo installations of dprint and rumdl remain available to your
+  shell. The repository recipes use the RRT versions.
+- For tooling-only Linux, rerun `bash bin/linux-review.sh setup` while
+  connected. The launcher updates the private review environment.
+- For the Linux rebuild profile, run `just update linux-cloud`.
 
 See the guides for [CI evidence](docs/validation-adoption.md),
 [review validation handoffs](docs/review-validation-system.md), and
@@ -156,11 +175,18 @@ them. Preview removals with `just brew-cleanup-preview` before running
 Use `brew bundle dump --file=Brewfile.local --force --describe` for an ignored
 snapshot to review.
 
-`just update macos` updates Homebrew, uv, the Python environment, Cargo tools,
-and managed security scanners. If RRT needs to change the Dependabot workflow,
+`just update macos` updates Homebrew, uv and the Python environment, audits the
+new lockfile, then updates Cargo tools and managed binaries. Preview managed
+binary changes with `just update-managed-tools --dry-run`.
+If RRT needs to change the Dependabot workflow,
 review `just shared-python-plan` and use the printed plan ID as described in
 [tooling upgrades](docs/shared-tooling.md#python-authority-and-upgrades).
 `just update linux-cloud` restores the checked-in versions.
+
+`just clean` previews obsolete tools, retained coverage, stale completed
+reviews and uv cache pruning. Stop writers and review the
+[cleanup scope](docs/shared-tooling.md#managed-tools-and-cleanup) before
+`just clean --apply`. Use `just clean-tools` for installations alone.
 
 [research-repo-tools](https://pypi.org/project/research-repo-tools/) supplies the
 Python baseline, dependency updates, file selection, workflow and security

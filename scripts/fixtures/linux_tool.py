@@ -43,6 +43,10 @@ match name:
         os.environ["PATH"] = os.environ["UV_PROJECT_ENVIRONMENT"] + "/bin:" + os.environ["PATH"]
         script = "scripts/linux_review.py"
         os.execv(sys.executable, [sys.executable, script, *args[args.index(script) + 1 :]])  # noqa: S606 - fixed fixture interpreter and arguments
+    case "just" if args == ["tools-sync", "--tool", "dprint", "--tool", "rumdl"]:
+        store = Path(os.environ["RESEARCH_REPO_TOOLS_HOME"])
+        if not store.exists():
+            shutil.copytree(Path(os.environ["RELEASES"]) / "formatters", store)
     case "just" if args == ["yaml-fmt-check"]:
         sys.exit(int(os.environ.get("PLUGIN_CHECK_EXIT_CODE", "0")))
     case "chmod":

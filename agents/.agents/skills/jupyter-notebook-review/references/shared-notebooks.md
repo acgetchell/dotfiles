@@ -57,16 +57,17 @@ to install the notebook dependencies with the release's exact Ruff and ty pins.
 Consumers that pin their own checkers can use the notebook extra with their
 locked versions. See the [extra definitions](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/pyproject.toml).
 
-The default group name is `notebook`; substitute the consumer's configured group
-where it differs. Run from the consumer root. These examples include `dev`
-because it supplies the checkers here. Use the groups that supply them in the
-consumer's lock.
+Run from the consumer root. These examples assume the base package is in
+`tooling` and the checkers are in `dev`. Use the groups that supply them in
+the consumer's lock. Ask RRT for the configured notebook group (default
+`notebook`) and keep that selection for the commands below.
 
 ```sh
-uv run --locked --group notebook --group dev research-repo-tools notebooks inspect notebooks/example.ipynb
-uv run --locked --group notebook --group dev research-repo-tools notebooks check notebooks/example.ipynb
-uv run --locked --group notebook --group dev research-repo-tools notebooks advise notebooks/example.ipynb
-uv run --locked --group notebook --group dev research-repo-tools notebooks lint notebooks/example.ipynb
+uv run --locked --only-group tooling --inexact research-repo-tools notebooks inspect notebooks/example.ipynb
+notebook_group="$(uv run --locked --only-group tooling --inexact research-repo-tools notebooks group)" || exit 1
+uv run --locked --group dev --group "$notebook_group" research-repo-tools notebooks check notebooks/example.ipynb
+uv run --locked --group dev --group "$notebook_group" research-repo-tools notebooks advise notebooks/example.ipynb
+uv run --locked --group dev --group "$notebook_group" research-repo-tools notebooks lint notebooks/example.ipynb
 ```
 
 `inspect` requires only the base package. It reports original cell positions,
@@ -147,7 +148,7 @@ See the [advisory contract and limits](https://github.com/acgetchell/research-re
 When cleanup is requested:
 
 ```sh
-uv run --locked --group notebook research-repo-tools notebooks clear notebooks/example.ipynb
+uv run --locked --group dev --group "$notebook_group" research-repo-tools notebooks clear notebooks/example.ipynb
 ```
 
 This validates the selection, then removes outputs, execution counts, execution
@@ -157,11 +158,13 @@ metadata. There is no local cleanup implementation.
 Execution additionally requires the consumer's declared Python/uv toolchain and
 locked notebook environment. Follow its setup recipe and the
 [upstream environment contract](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/RUNNING_NOTEBOOKS.md).
-Synchronize that environment before deliberate execution:
+Run sync from an isolated tooling environment so the launcher stays available
+while RRT synchronizes the project and registers its kernel. Execute in the
+consumer's locked environment only after sync succeeds.
 
 ```sh
-uv run --locked --group notebook research-repo-tools notebooks sync
-uv run --locked --group notebook research-repo-tools notebooks execute notebooks/example.ipynb
+uv run --isolated --locked --managed-python --only-group tooling research-repo-tools notebooks sync &&
+  uv run --locked --group dev --group "$notebook_group" research-repo-tools notebooks execute notebooks/example.ipynb
 ```
 
 Execution leaves source notebooks unchanged and writes an executed notebook plus

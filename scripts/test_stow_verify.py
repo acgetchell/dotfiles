@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import stow_verify
+from test_support_tools import link_snapshot
 
 
 def make_env(tmp_path: Path) -> tuple[Path, Path]:
@@ -21,10 +22,13 @@ def make_env(tmp_path: Path) -> tuple[Path, Path]:
     (dotfiles / "git" / ".gitconfig").write_text("[user]\n", encoding="utf-8")
     skill_dir = dotfiles / "agents" / ".agents" / "skills" / "skill-a"
     skill_dir.mkdir(parents=True)
+    instructions = dotfiles / "agents/.agents/AGENTS.md"
+    instructions.write_text("Shared instructions\n", encoding="utf-8")
     (skill_dir / "SKILL.md").write_text("---\nname: skill-a\n---\n", encoding="utf-8")
 
     home_skills = home / ".agents" / "skills"
     home_skills.mkdir(parents=True)
+    (home / ".agents/AGENTS.md").symlink_to(os.path.relpath(instructions, home / ".agents"))
     (home / ".zshrc").symlink_to(dotfiles / "zsh" / ".zshrc")
     (home / ".gitconfig").symlink_to(dotfiles / "git" / ".gitconfig")
     (home_skills / "skill-a").symlink_to(skill_dir)
@@ -58,6 +62,24 @@ def test_valid_layout_has_no_failures(tmp_path: Path) -> None:
     home, dotfiles = make_env(tmp_path)
 
     assert all_failures(home, dotfiles) == []
+
+
+@pytest.mark.parametrize("layout", ["missing", "wrong", "dangling", "folded"])
+def test_shared_instructions_follow_the_agents_package(tmp_path: Path, layout: str) -> None:
+    home, dotfiles = make_env(tmp_path)
+    installed = home / ".agents/AGENTS.md"
+    installed.unlink()
+    if layout == "wrong":
+        installed.symlink_to(dotfiles / "zsh/.zshrc")
+    elif layout == "dangling":
+        installed.symlink_to(dotfiles / "agents/.agents/missing/../AGENTS.md")
+        assert not installed.is_file()
+    elif layout == "folded":
+        (home / ".agents").rename(tmp_path / "old layout")
+        (home / ".agents").symlink_to(dotfiles / "agents/.agents", target_is_directory=True)
+        assert all_failures(home, dotfiles) == []
+        return
+    assert any(str(installed) in failure for failure in all_failures(home, dotfiles))
 
 
 def test_no_folding_skill_tree_fails_codex_discovery_check(tmp_path: Path) -> None:
@@ -168,6 +190,8 @@ def test_restow_recipe_migrates_file_links_to_discoverable_directory_links(tmp_p
     (cache / "old.pyc").write_bytes(b"bytecode")
     (legacy_manifest.parent / "old.pyo").write_bytes(b"bytecode")
     extra = prepare_leftover(legacy_manifest.parent, cache, dotfiles, leftover)
+    target_before = link_snapshot(extra) if leftover in {"symlink", "external-bytecode"} else None
+    external = extra.resolve() if leftover == "external-bytecode" else None
     personal = home / ".agents" / "skills" / "personal" / "SKILL.md"
     personal.parent.mkdir()
     personal.write_text("personal skill\n", encoding="utf-8")
@@ -187,6 +211,12 @@ def test_restow_recipe_migrates_file_links_to_discoverable_directory_links(tmp_p
             assert "manual review" in result.stderr
             if leftover in {"symlink", "external-bytecode"}:
                 assert extra.is_symlink()
+                assert link_snapshot(extra) == target_before
+                if external is None:
+                    assert not extra.exists()
+                else:
+                    assert extra.samefile(external)
+                    assert external.read_bytes() == b"preserve"
             else:
                 assert extra.read_text(encoding="utf-8") == "preserve"
             assert personal.read_text(encoding="utf-8") == "personal skill\n"

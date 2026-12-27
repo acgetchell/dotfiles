@@ -1,7 +1,5 @@
 """Test bootstrap and workflow consumers of repository tool-version pins."""
 
-import os
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -9,6 +7,8 @@ from shutil import which
 
 import pytest
 import yaml
+from research_repo_tools import config, toolchain_config
+from research_repo_tools.just_inspect import dry_run
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 RESOLVER = REPOSITORY_ROOT / "bin" / "resolve-just-version.sh"
@@ -63,28 +63,44 @@ def test_missing_or_invalid_pin_fails(tmp_path: Path, declaration: str) -> None:
     assert "Invalid or missing just_version" in result.stderr
 
 
-@pytest.mark.parametrize("cargo_version", ["1.2.3", "2.0.0-rc.1+build.2", "latest"])
-def test_ci_resolver_preserves_supported_cargo_versions(tmp_path: Path, cargo_version: str) -> None:
-    """Run the actual workflow step against candidate Just pins, without installs."""
-    source = (REPOSITORY_ROOT / "justfile").read_text()
+@pytest.mark.parametrize("version", ["1.2.3", "2.0.0-rc.1+build.2", "latest"])
+def test_managed_formatter_pins_require_stable_releases(tmp_path: Path, version: str) -> None:
+    """RRT release assets require stable X.Y.Z, while Cargo bootstrap accepts SemVer."""
+    for name in ("pyproject.toml", ".python-version"):
+        shutil.copy2(REPOSITORY_ROOT / name, tmp_path)
+    manifest = tmp_path / "pyproject.toml"
+    text = manifest.read_text(encoding="utf-8")
     for tool in ("dprint", "rumdl"):
-        source = re.sub(rf'^{tool}_version := "[^"]+"', f'{tool}_version := "{cargo_version}"', source, flags=re.MULTILINE)
-    (tmp_path / "justfile").write_text(source)
-    shutil.copy2(REPOSITORY_ROOT / "pyproject.toml", tmp_path)
-    workflow = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/ci.yml").read_text())
-    step = next(item for item in workflow["jobs"]["verify"]["steps"] if item.get("id") == "tool_versions")
-    outputs = tmp_path / "outputs"
-
-    result = subprocess.run(  # noqa: S603 - actual workflow code with temporary pins and output file.
-        [BASH, "-c", step["run"]], cwd=tmp_path, env={**os.environ, "GITHUB_OUTPUT": str(outputs)}, capture_output=True, text=True, check=False
-    )
-
-    if cargo_version == "latest":
-        assert result.returncode != 0
-        assert "Invalid dprint_version" in result.stderr
-        assert not outputs.exists()
+        pin = config.load(root=tmp_path).toolchain.binaries[tool]
+        text = text.replace(f'{tool} = "{pin}"', f'{tool} = "{version}"')
+    manifest.write_text(text, encoding="utf-8")
+    if version == "1.2.3":
+        plan = toolchain_config.load(config.load(root=tmp_path))
+        assert {tool.name: tool.version for tool in plan.binaries if tool.name in {"dprint", "rumdl"}} == {"dprint": version, "rumdl": version}
     else:
-        assert result.returncode == 0, result.stderr
-        values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
-        assert values["dprint_version"] == cargo_version
-        assert values["rumdl_version"] == cargo_version
+        with pytest.raises(ValueError, match="stable"):
+            toolchain_config.load(config.load(root=tmp_path))
+
+
+def test_ci_uses_locked_just_and_isolates_authenticated_binary_setup() -> None:
+    workflow = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/ci.yml").read_text())
+    for name in ("verify", "validation-timing"):
+        steps = workflow["jobs"][name]["steps"]
+        (setup,) = [step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@")]
+        assert setup["with"]["version-file"] == "pyproject.toml"
+        assert not any("cache-cargo-install-action" in step.get("uses", "") for step in steps)
+    verify = workflow["jobs"]["verify"]
+    assert "GITHUB_TOKEN" not in workflow.get("env", {})
+    assert "GITHUB_TOKEN" not in verify.get("env", {})
+    steps = verify["steps"]
+    commands = [step["run"] for step in steps if "run" in step]
+    binary_setup = ".venv/bin/just tools-sync-binaries"
+    (authenticated,) = [step for step in steps if "GITHUB_TOKEN" in step.get("env", {})]
+    assert authenticated["run"] == binary_setup
+    assert authenticated["env"].get("GITHUB_TOKEN") == "${{ github.token }}"
+    assert commands.index("uv sync --locked --group dev") < commands.index(binary_setup) < commands.index(".venv/bin/just security")
+    assert ".venv/bin/just tools-sync --tool cargo\n.venv/bin/just tools-export --tool cargo\n" in commands
+    launch = dry_run(REPOSITORY_ROOT, "tools-sync-binaries").stderr
+    assert "uv run --locked --no-sync --no-python-downloads python -I -X utf8 -m research_repo_tools toolchain sync-binaries" in launch
+    timing = workflow["jobs"]["validation-timing"]["steps"]
+    assert any(step.get("run") == "uv run --locked --isolated --only-group tooling just test-validation-timing" for step in timing)

@@ -25,16 +25,18 @@ When the pair is missing or mismatched, setup installs the checkout's toolchain
 under `DOTFILES_REVIEW_PREFIX`. The review fixture declares Rust 1.85 as its
 minimum. Repo builds and offline checks use the checkout pin even when that
 minimum is lower. Connected provisioning also
-needs curl, tar, unzip, sha256sum, getconf, standard Unix utilities, and HTTPS CA
+needs curl, tar, sha256sum, getconf, standard Unix utilities, and HTTPS CA
 certificates. Load approved modules or ask the environment owner to supply base
 tools. The installer does not run sudo, install system packages, or install a
 global Python package. Linux CI supplies base tools before testing this installer.
 
-uv's pin comes from `pyproject.toml`; Just's bootstrap pin uses the existing
-`bin/resolve-just-version.sh`; dprint and rumdl use `just --evaluate`. Matching
-tools on PATH are reused, including site/module tools. Otherwise the installer
-downloads the pinned upstream release binary and verifies its published SHA-256
-checksum before installation. Locked `uv sync --locked --group dev` selects the
+uv's pin comes from `pyproject.toml` and Just's bootstrap pin comes from
+`bin/resolve-just-version.sh`. The installer reuses matching copies of these
+two tools on PATH or verifies their published SHA-256 checksums before installation.
+After Python setup, `just tools-sync --tool dprint --tool rumdl` provisions
+only the two formatters through RRT. The environment report and `exec` check
+the managed versions even when the site provides other copies.
+Locked `uv sync --locked --group dev` selects the
 repository Python from `.python-version`; a matching site Python can be selected
 with `UV_PYTHON`. The native scanner shares that locked Python 3.15 environment
 under `DOTFILES_REVIEW_PREFIX/venv`, including the selected site interpreter.
@@ -66,7 +68,7 @@ environment is built. The example inventory's dotfiles entry runs the full
 machine-profile doctor, including shell link checks, and belongs on managed hosts.
 
 Network destinations for provisioning include Rust distributions and rustup from
-`static.rust-lang.org`, GitHub release assets, Python
+`static.rust-lang.org`, GitHub release metadata at `api.github.com` and release assets, Python
 distributions selected by uv, the configured package index, and the pinned
 dprint plugin in `dprint.json`. Use a site-approved proxy or mirror and certificate
 configuration. Setup warms dprint's plugin cache. A failed download, checksum,
@@ -76,6 +78,7 @@ Do not relax TLS or checksum validation to bypass a site restriction.
 | Directory setting | Default | Purpose |
 | --- | --- | --- |
 | `DOTFILES_REVIEW_PREFIX` | `~/.local/share/dotfiles-review` | Binaries, private uv environment, managed Python |
+| `RESEARCH_REPO_TOOLS_HOME` | `$DOTFILES_REVIEW_PREFIX/research-repo-tools` | Managed formatter installations on executable storage |
 | `DOTFILES_REVIEW_CACHE` | `$XDG_CACHE_HOME/dotfiles-review` or `~/.cache/dotfiles-review` | uv and formatter caches |
 | `DOTFILES_REVIEW_TMP` | `$TMPDIR/dotfiles-review-$UID` or `/tmp/dotfiles-review-$UID` | Temporary work |
 | `DOTFILES_REVIEW_ARTIFACTS` | Checkout `target/linux-review` | Unique private evidence directories |
@@ -110,7 +113,12 @@ provisioned command layer without changing shell startup files.
 
 ## Disconnected validation and optional capabilities
 
-After connected provisioning, use the same directories and modules:
+After connected provisioning, use the same directories and modules.
+For the early guards and static checks during development, run
+`bash bin/linux-review.sh exec just check`. The launcher selects the
+provisioned Python environment and verifies both managed formatters.
+
+Run the complete portable suite and the scripted smoke test separately.
 
 ```sh
 bash bin/linux-review.sh check

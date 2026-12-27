@@ -35,24 +35,29 @@ def supplier_version(policy: str) -> str:
     return release_version(tomllib.loads(policy)["sources"]["tooling"]["version"])
 
 
-def projections(root: Path, version: str, just: str) -> tuple[dict[Path, bytes], dict[Path, bytes]]:
+def projections(root: Path, version: str, just: str, markdown: str) -> tuple[dict[Path, bytes], dict[Path, bytes]]:
     """Prepare matching input snapshots and their versioned replacements."""
     from research_repo_tools import tool_pins, workflow_uses  # noqa: PLC0415 - the version query uses only the standard library.
 
     notebook = SKILLS / "jupyter-notebook-review/references/shared-notebooks.md"
-    # Shared tooling also cites historical releases. Only its current path API link moves.
+    environment = SKILLS / "review-graph/references/python-environment.md"
+    # Preserve historical release citations in the tooling guide.
     references = {
-        HELPER: rf'(?m)^(STANDALONE_HELPER_VERSION = "){VERSION}(?=")',
-        notebook: rf"({re.escape(UPSTREAM)}/(?:blob|tree)/v|research-repo-tools(?:\[[a-z0-9,-]+\])?==){VERSION}",
-        SKILLS / "local-validation/references/benchmark-review.md": TAG_LINK + r"(?=/)",
-        Path("docs/shared-tooling.md"): TAG_LINK + r"(?=/docs/files-api\.md)",
+        HELPER: (rf'(?m)^(STANDALONE_HELPER_VERSION = "){VERSION}(?=")', version),
+        environment: (rf"""((['"])markdown-it-py[ \t]*==[ \t]*){_RELEASE.pattern}(?=\2)""", markdown),
+        notebook: (rf"({re.escape(UPSTREAM)}/(?:blob|tree)/v|research-repo-tools(?:\[[a-z0-9,-]+\])?==){VERSION}", version),
+        SKILLS / "local-validation/references/benchmark-review.md": (TAG_LINK + r"(?=/)", version),
+        Path("docs/shared-tooling.md"): (TAG_LINK + r"(?=/docs/files-api\.md)", version),
     }
     originals: dict[Path, bytes] = {}
     updates: dict[Path, bytes] = {}
-    for path, pattern in references.items():
+    for path, (pattern, pin) in references.items():
         path = root / path
         originals[path] = path.read_bytes()
-        text, count = re.subn(pattern, rf"\g<1>{version}", originals[path].decode("utf-8"))
+        text, count = re.subn(pattern, rf"\g<1>{pin}", originals[path].decode("utf-8"))
+        # The standalone guide installs the parser via uv add, uv run and uv pip.
+        if path == root / environment and count != 3:
+            raise ValueError(f"Expected three quoted exact markdown-it-py requirements in {path}")
         if count == 0:
             raise ValueError(f"Expected release reference missing from {path}")
         if text.encode() != originals[path]:
@@ -91,13 +96,13 @@ def sync(root: Path, *, version: str | None = None, check: bool = False) -> None
 
     from skills_install import locked_versions  # noqa: PLC0415 - standalone version lookup runs before installation.
 
-    locked, just = locked_versions(root, "research-repo-tools", "rust-just")
+    locked, just, markdown = locked_versions(root, "research-repo-tools", "rust-just", "markdown-it-py")
     if locked != target:
         raise ValueError(
             f"uv.lock must select RRT {target}. Run 'just shared-python-plan {target}' and review the changes. "
             f"Then run 'just shared-python-update {target} PLAN_ID' with the printed plan ID."
         )
-    originals, changes = projections(root, target, just)
+    originals, changes = projections(root, target, just, markdown)
     originals[root / SUPPLIER] = policy.encode()
     if target != current:
         changes[root / SUPPLIER] = replace_string(policy, "sources.tooling", "version", target).encode()

@@ -7,7 +7,9 @@ and restore locked environments on a cloud machine.
 
 `just setup` selects macOS or the Linux-cloud profile. Explicit selections are
 `just setup macos` and `just setup linux-cloud`. Unsupported operating systems,
-architectures, and Linux releases fail before installation. The Linux-cloud
+architectures, and Linux releases fail before installation. The macOS
+profile requires native arm64 for the locked Semgrep wheel. On Apple
+Silicon, start a native shell before setup if Rosetta reports x86_64. The Linux-cloud
 profile accepts Ubuntu 24.04 and Debian 13 on x86_64. The separate
 [site-managed Linux/HPC route](linux-review-environment.md) retains its broader
 tooling-only scope and does not require root.
@@ -35,6 +37,13 @@ Bash/Zsh/Git links. It preserves existing unrelated files and local overrides;
 resolve collisions explicitly rather than replacing user files. Oh My Zsh is
 optional. Cargo and GitHub CLI lookup work without Homebrew. No credential or
 global agent instruction file is created.
+
+Fresh Bash and Zsh sessions on Linux use the managed formatter store at
+`$DOTFILES_REVIEW_PREFIX/research-repo-tools` when it exists. An explicit
+`RESEARCH_REPO_TOOLS_HOME` takes precedence. Keep custom paths consistent
+between setup and validation. To use the provisioned Python environment
+as well, run `bash bin/linux-review.sh exec just check` during development
+or `bash bin/linux-review.sh check` for the full portable suite.
 
 Linux setup reads the Rust compiler version from the checkout's
 `rust-toolchain.toml`. It reuses a rustup installation or an administrator's

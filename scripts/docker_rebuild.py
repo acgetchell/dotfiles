@@ -1,6 +1,7 @@
 """Exercise the current public working files in a credential-free disposable Linux image."""
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -32,7 +33,8 @@ def snapshot(destination: Path) -> SourceIdentity:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         if source.is_symlink():
-            target.symlink_to(source.readlink(), target_is_directory=source.is_dir())
+            # The source digest distinguishes literal targets such as "file" and "file/".
+            target.symlink_to(os.readlink(source), target_is_directory=source.is_dir())  # noqa: PTH115 - keep trailing separators.
         else:
             shutil.copy2(source, target)
     copied = selected_content_digest(destination, entries, links, include_untracked=False)

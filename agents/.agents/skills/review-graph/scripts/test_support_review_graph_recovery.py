@@ -134,7 +134,7 @@ def _recovery_fixture(
     return request, args, validation
 
 
-def _interrupt_recovery_write(monkeypatch: pytest.MonkeyPatch, stage: str, name: str) -> list[Path]:
+def _interrupt_recovery_write(monkeypatch: pytest.MonkeyPatch, stage: str, name: str, *, short: bool = False) -> list[Path]:
     """Fail below either direct or atomic publication after writing a prefix."""
     original_open, original_fdopen, original_mkstemp = Path.open, os.fdopen, tempfile.mkstemp
     descriptors: dict[int, Path] = {}
@@ -149,10 +149,12 @@ def _interrupt_recovery_write(monkeypatch: pytest.MonkeyPatch, stage: str, name:
             write = stream.write
 
             def fail(content: bytes) -> int:
-                """Flush the first 17 bytes to disk before raising the injected write error."""
-                write(content[:17])
+                """Flush a partial record before reporting a short write or an interruption."""
+                count = write(content[:17])
                 stream.flush()
                 interrupted.append(path)
+                if short:
+                    return count
                 msg = "injected interrupted recovery write"
                 raise OSError(msg)
 

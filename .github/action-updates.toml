@@ -1,6 +1,6 @@
 # Dependabot owns workflow updates; no second updater selects versions here.
 [actions]
 
-# CI and zizmor must move together, including every occurrence within CI.
+# Pin every repeated action consistently across jobs and workflows.
 [consistency]
-actions = ["astral-sh/setup-uv"]
+actions = ["actions/checkout", "actions/setup-python", "astral-sh/setup-uv"]

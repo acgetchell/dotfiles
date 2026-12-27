@@ -31,85 +31,34 @@ jobs:
         with:
           python-version-file: ".python-version"
 
-      - name: Resolve just version
-        id: just_version
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(bash bin/resolve-just-version.sh justfile)"
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-
-      - name: Install just
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
-        with:
-          tool: just@${{ steps.just_version.outputs.version }}
-
-      - name: Resolve repository tool versions
-        id: tool_versions
-        run: |
-          set -euo pipefail
-
-          resolve_version() {
-            local name="$1"
-            local value
-            local version_pattern
-            value="$(just --evaluate "$name")"
-            version_pattern="$(just --evaluate cargo_version_pattern)"
-            if [[ "$name" == uv_version ]]; then
-              version_pattern='[0-9]+\.[0-9]+\.[0-9]+'
-            fi
-            if [[ ! "$value" =~ ^${version_pattern}$ ]]; then
-              echo "::error::Invalid $name in justfile: ${value:-missing}" >&2
-              return 1
-            fi
-            printf '%s\n' "$value"
-          }
-
-          dprint_version="$(resolve_version dprint_version)"
-          rumdl_version="$(resolve_version rumdl_version)"
-          uv_version="$(resolve_version uv_version)"
-          {
-            printf 'dprint_version=%s\n' "$dprint_version"
-            printf 'rumdl_version=%s\n' "$rumdl_version"
-            printf 'uv_version=%s\n' "$uv_version"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Install dprint
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
-        with:
-          tool: dprint@${{ steps.tool_versions.outputs.dprint_version }}
-
-      - name: Install rumdl
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
-        with:
-          tool: rumdl@${{ steps.tool_versions.outputs.rumdl_version }}
-
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: ${{ steps.tool_versions.outputs.uv_version }}
+          version-file: pyproject.toml
           enable-cache: true
           prune-cache: true
 
-      - name: Sync Python tooling
-        run: just python-sync
+      - name: Install locked Python tooling and Just
+        run: uv sync --locked --group dev
 
       - name: Install Stow for integration tests
         run: brew install stow
 
-      - name: Install managed security scanners
+      - name: Verify and install pinned formatters and security scanners
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: just tools-sync
+        run: .venv/bin/just tools-sync-binaries
 
       - name: Audit dependencies and secrets
-        run: just security
+        run: .venv/bin/just security
 
-      - name: Use the verified Rust toolchain for fixture builds
-        run: uv run --locked --no-sync research-repo-tools toolchain export --tool cargo
+      - name: Provision and export the Rust toolchain for fixture builds
+        run: |
+          .venv/bin/just tools-sync --tool cargo
+          .venv/bin/just tools-export --tool cargo
 
       - name: Run CI checks
-        run: just ci
+        run: .venv/bin/just ci
 
   linux-review:
     name: Linux portable review
@@ -138,7 +87,7 @@ jobs:
         run: |
           { echo; cat tests/rebuild/ubuntu-fallback-mirrors.txt; } | sudo tee -a /etc/apt/apt-mirrors.txt >/dev/null
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y bash curl git jq tar unzip zsh stow
+          sudo apt-get install --no-install-recommends -y bash curl git jq tar zsh stow
 
       - name: Provision unprivileged pinned tools and locked Python
         run: bash bin/linux-review.sh setup
@@ -212,31 +161,14 @@ jobs:
         with:
           python-version-file: ".python-version"
 
-      - name: Resolve just version
-        id: just_version
-        run: |
-          version="$(bash bin/resolve-just-version.sh justfile)"
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-
-      - name: Install just
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
-        with:
-          tool: just@${{ steps.just_version.outputs.version }}
-
-      - name: Resolve uv version
-        id: uv_version
-        run: |
-          version="$(just --evaluate uv_version)"
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: ${{ steps.uv_version.outputs.version }}
+          version-file: pyproject.toml
           enable-cache: false
 
       - name: Exercise native executor timing
-        run: just test-validation-timing
+        run: uv run --locked --isolated --only-group tooling just test-validation-timing
 
       - name: Exercise native Windows Semgrep engine
         if: runner.os == 'Windows'

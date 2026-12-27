@@ -24,12 +24,16 @@ def test_bootstrap_version_matches_supplier_policy(value: str) -> None:
 def test_release_sync_upgrades_pins_and_preserves_historical_examples(tmp_path: Path) -> None:
     notebook = release.SKILLS / "jupyter-notebook-review/references/shared-notebooks.md"
     benchmark = release.SKILLS / "local-validation/references/benchmark-review.md"
+    environment = release.SKILLS / "review-graph/references/python-environment.md"
     shared = Path("docs/shared-tooling.md")
-    for path in (notebook, benchmark, shared, release.HELPER, release.WORKFLOW, release.SUPPLIER, Path("justfile")):
+    for path in (notebook, benchmark, environment, shared, release.HELPER, release.WORKFLOW, release.SUPPLIER, Path("justfile")):
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(release.ROOT / path, tmp_path / path)
     target = "9.8.7"
-    (tmp_path / "uv.lock").write_text(f'[[package]]\nname = "research-repo-tools"\nversion = "{target}"\n[[package]]\nname = "rust-just"\nversion = "2.3.4"\n')
+    (tmp_path / "uv.lock").write_text(
+        f'[[package]]\nname = "research-repo-tools"\nversion = "{target}"\n[[package]]\nname = "rust-just"\nversion = "2.3.4"\n'
+        '[[package]]\nname = "markdown-it-py"\nversion = "5.0.1"\n'
+    )
     current = release.supplier_version((tmp_path / release.SUPPLIER).read_text(encoding="utf-8"))
     with pytest.raises(ValueError, match=r"uv\.lock") as mismatch:
         release.sync(tmp_path, check=True)
@@ -57,12 +61,33 @@ def test_release_sync_upgrades_pins_and_preserves_historical_examples(tmp_path: 
     assert historical in (tmp_path / shared).read_text(encoding="utf-8")
     assert workflow.read_bytes() == reviewed
     assert 'just_version := "2.3.4"' in (tmp_path / "justfile").read_text()
+    assert (tmp_path / environment).read_text(encoding="utf-8").count("markdown-it-py==5.0.1") == 3
     assert f"research-repo-tools[notebooks,python-tools]=={target}" in (tmp_path / notebook).read_text(encoding="utf-8")
     assert f'STANDALONE_HELPER_VERSION = "{target}"' in (tmp_path / release.HELPER).read_text(encoding="utf-8")
     release.sync(tmp_path, check=True)
     release.sync(tmp_path)
+    _check_parser_constraints(tmp_path, tmp_path / environment)
     edited = (tmp_path / benchmark).read_bytes().replace(f"/blob/v{target}/".encode(), b"/blob/v1.2.3/")
     (tmp_path / benchmark).write_bytes(edited)
     with pytest.raises(ValueError, match=r"benchmark-review\.md"):
         release.sync(tmp_path, check=True)
     assert (tmp_path / benchmark).read_bytes() == edited
+
+
+def _check_parser_constraints(tmp_path: Path, guide: Path) -> None:
+    """Check single-example drift with the other two pins still correct."""
+    pinned = guide.read_text(encoding="utf-8")
+    stale = pinned.replace("markdown-it-py==5.0.1", "markdown-it-py == 4.3.0", 1)
+    guide.write_text(stale, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"python-environment\.md"):
+        release.sync(tmp_path, check=True)
+    assert guide.read_text(encoding="utf-8") == stale
+    release.sync(tmp_path)
+    assert "markdown-it-py == 5.0.1" in guide.read_text(encoding="utf-8")
+    for bad in ("markdown-it-py==4.*", "markdown-it-py>=4", "other-package==5.0.1"):
+        edited_guide = pinned.replace("markdown-it-py==5.0.1", bad, 1)
+        guide.write_text(edited_guide, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"python-environment\.md"):
+            release.sync(tmp_path)
+        assert guide.read_text(encoding="utf-8") == edited_guide
+    guide.write_text(pinned, encoding="utf-8")

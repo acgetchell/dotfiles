@@ -17,6 +17,7 @@ from capture_scope import _file_blob_id, _scope_data, captured_head_changes
 from review_graph_git_objects import GitPathIdentity
 from review_graph_integrity import digest_json
 from review_graph_reuse import source_snapshot
+from review_graph_source_change import recapture_request
 from test_support_review_graph_capture import _capture, _capture_result, _commit_all, _git, _init_repo
 
 
@@ -849,6 +850,72 @@ def test_absolute_path_through_repository_symlink_is_accepted(tmp_path: Path) ->
 
     assert manifest["requested_paths"] == ["tracked.txt"]
     assert manifest["captured_scope_paths"] == ["tracked.txt"]
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_nested_repo_selection_replays_from_git_root(tmp_path: Path, *, alias: bool, absolute: bool) -> None:
+    """A same-named root file must never replace the selected package member."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    package = repo / "pkg"
+    package.mkdir()
+    (repo / "module.py").write_bytes(b"root = True\n")
+    (package / "module.py").write_bytes(b"nested = True\n")
+    _commit_all(repo)
+    if alias:
+        package = tmp_path / "alias"
+        package.symlink_to(repo / "pkg", target_is_directory=True)
+
+    manifest = _capture(package, "baseline", "--path", str(package / "module.py") if absolute else "module.py")
+
+    assert manifest["repository_root"] == str(repo)
+    assert manifest["requested_paths"] == ["pkg/module.py"]
+    assert manifest["captured_scope_paths"] == ["pkg/module.py"]
+    assert recapture_request(repo, manifest) == source_snapshot(manifest)
+
+
+def test_nested_selection_preserves_link_and_rejects_external_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    package = repo / "pkg"
+    package.mkdir()
+    external = tmp_path / "outside"
+    external.write_bytes(b"external")
+    (package / "link").symlink_to(external)
+    _commit_all(repo)
+    alias = tmp_path / "alias"
+    alias.symlink_to(repo, target_is_directory=True)
+
+    manifest = _capture(package, "baseline", "--path", str(alias / "pkg/link"))
+    assert manifest["captured_scope_paths"] == ["pkg/link"]
+    assert manifest["repository_symlink_paths"] == ["pkg/link"]
+    for outside in (str(external), "../../outside"):
+        result = _capture_result(package, "baseline", "--path", outside)
+        assert result.returncode == 2
+        assert "outside the repository" in result.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX preserves exact target bytes in a Git symlink blob")
+def test_link_spelling_matches_git_and_changes_source_identity(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "target").write_bytes(b"file")
+    link = repo / "link"
+    link.symlink_to("./target")
+    _commit_all(repo)
+    clean = _capture(repo, "baseline")
+    identity = GitPathIdentity.parse(dict(source_snapshot(clean).repository_path_fingerprints)["link"])
+    assert identity.object_id == _git(repo, "rev-parse", "HEAD:link").strip()
+    assert clean["repository_git_tree_id"] == f"git:{identity.algorithm}:tree:" + _git(repo, "rev-parse", "HEAD^{tree}").strip()
+
+    link.unlink()
+    link.symlink_to("target/")
+    assert link.is_symlink()
+    assert not link.exists()
+    changed = _capture(repo, "baseline")
+    for field in ("scope_fingerprint", "repository_state_fingerprint", "repository_git_tree_id"):
+        assert changed[field] != clean[field]
 
 
 def test_invalid_mode_and_base_combination_are_rejected(tmp_path: Path) -> None:

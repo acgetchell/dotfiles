@@ -373,6 +373,36 @@ def prepare_rust(profile: RepositoryProfile, mode: Mode, results: list[dict[str,
     return version
 
 
+@contextmanager
+def _verify_source(path: Path, name: str, report: dict[str, object]) -> Generator[None]:
+    """Record source drift without replacing an in-flight cancellation."""
+    before = source_identity(path)
+    report["source_before"] = before
+
+    def verify_after(*, interrupted: bool) -> None:
+        try:
+            after = source_identity(path)
+        except OSError, ValueError:
+            report["source_verification"] = "unavailable"
+            if not interrupted:
+                raise
+        else:
+            report["source_after"] = after
+            if before != after:
+                report["source_verification"] = "changed"
+                if not interrupted:
+                    raise ValueError(f"{name}: source or HEAD changed during lifecycle; preserve and inspect the changes")
+
+    interrupted = False
+    try:
+        yield
+    except KeyboardInterrupt, SystemExit:
+        interrupted = True
+        raise
+    finally:
+        verify_after(interrupted=interrupted)
+
+
 def run_repository(profile: RepositoryProfile, mode: Mode, report: dict[str, object]) -> None:
     """Check pins and preserve checkout identity across synchronization and tool probes."""
     just = shutil.which("just")
@@ -388,38 +418,30 @@ def run_repository(profile: RepositoryProfile, mode: Mode, report: dict[str, obj
         environment=str(profile.environment),
         lock_sha256=hashlib.sha256((profile.path / "uv.lock").read_bytes()).hexdigest(),
     )
-    with environment_lock(profile.environment):
-        before = source_identity(profile.path)
-        report["source_before"] = before
-        try:
-            uv, version = select_uv(profile, mode, pin, results)
-            report.update(uv=version, uv_executable=str(uv))
-            if (profile.path / "rust-toolchain.toml").is_file():
-                report["rust_required_version"] = prepare_rust(profile, mode, results, uv)
-            arguments = sync_arguments(profile, mode)
-            execute([str(uv), *arguments], profile, mode, results, uv=uv)
-            if mode == "startup" and "--reinstall-package" in arguments:
-                # A restored setuptools tree can create egg-info during the forced build,
-                # changing uv's source timestamp. Reconcile once without forcing another
-                # rebuild, then require the normal read-only health check to pass.
-                execute([str(uv), *sync_arguments(profile, "provision"), "--offline", "--no-python-downloads"], profile, mode, results, uv=uv)
-            for provision, check in profile.tools:
-                if mode == "provision":
-                    execute([str(just), provision], profile, mode, results, uv=uv)
-                execute([str(just), check], profile, mode, results, uv=uv)
-            if mode != "doctor":
-                execute([str(uv), *sync_arguments(profile, "doctor")], profile, "doctor", results, uv=uv)
-            if profile.review_environment:
-                bash = shutil.which("bash")
-                if bash is None:
-                    msg = "Bash is required for the profile health check"
-                    raise ValueError(msg)
-                execute([bash, str(ROOT / "bin/setup-profile.sh"), "auto", "doctor"], profile, mode, results, uv=uv)
-        finally:
-            after = source_identity(profile.path)
-            report["source_after"] = after
-            if before != after:
-                raise ValueError(f"{profile.name}: source or HEAD changed during lifecycle; preserve and inspect the changes")
+    with environment_lock(profile.environment), _verify_source(profile.path, profile.name, report):
+        uv, version = select_uv(profile, mode, pin, results)
+        report.update(uv=version, uv_executable=str(uv))
+        if (profile.path / "rust-toolchain.toml").is_file():
+            report["rust_required_version"] = prepare_rust(profile, mode, results, uv)
+        arguments = sync_arguments(profile, mode)
+        execute([str(uv), *arguments], profile, mode, results, uv=uv)
+        if mode == "startup" and "--reinstall-package" in arguments:
+            # A restored setuptools tree can create egg-info during the forced build,
+            # changing uv's source timestamp. Reconcile once without forcing another
+            # rebuild, then require the normal read-only health check to pass.
+            execute([str(uv), *sync_arguments(profile, "provision"), "--offline", "--no-python-downloads"], profile, mode, results, uv=uv)
+        for provision, check in profile.tools:
+            if mode == "provision":
+                execute([str(just), provision], profile, mode, results, uv=uv)
+            execute([str(just), check], profile, mode, results, uv=uv)
+        if mode != "doctor":
+            execute([str(uv), *sync_arguments(profile, "doctor")], profile, "doctor", results, uv=uv)
+        if profile.review_environment:
+            bash = shutil.which("bash")
+            if bash is None:
+                msg = "Bash is required for the profile health check"
+                raise ValueError(msg)
+            execute([bash, str(ROOT / "bin/setup-profile.sh"), "auto", "doctor"], profile, mode, results, uv=uv)
     report["status"] = "passed"
 
 

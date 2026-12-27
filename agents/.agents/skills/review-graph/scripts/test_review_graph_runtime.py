@@ -114,6 +114,7 @@ from test_support_review_graph_lifecycle import (
     _mutation_request,
     _mutation_with_audit_source,
 )
+from test_support_review_graph_recovery import _interrupt_recovery_write
 
 RUST_ERROR_SKILL = SKILL_ROOT / "rust-error-variants" / "SKILL.md"
 FORBIDDEN_DISPATCH_KEYS = frozenset(
@@ -4131,6 +4132,28 @@ def test_plan_digest_retains_nonempty_reuse_fields(tmp_path: Path) -> None:
     assert graph_plan_digest(with_history) != expected
 
 
+@pytest.mark.parametrize("short", [False, True])
+def test_partial_continuation_write_allows_identical_repair_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, short: bool) -> None:
+    request = _mutation_request(tmp_path)
+    with monkeypatch.context() as patch:
+        interrupted = _interrupt_recovery_write(patch, "result", "dispatches.json", short=short)
+        with pytest.raises(OSError, match=r"short write|injected interrupted"):
+            advance_after_mutation(request)
+    (partial_write,) = interrupted
+    assert not partial_write.exists()
+    destination = partial_write.parent / "dispatches.json"
+    assert not destination.exists()
+    lifecycle = destination.with_name("lifecycle.json")
+    original = lifecycle.read_bytes()
+    result = advance_after_mutation(request)
+    assert Path(result["dispatches_path"]) == destination
+    assert json.loads(destination.read_bytes()) == result["dispatch_set"]
+    assert lifecycle.read_bytes() == original
+    with pytest.raises(ValueError, match="non-identical"):
+        _write_bytes_once(lifecycle, b"conflicting continuation")
+    assert lifecycle.read_bytes() == original
+
+
 def test_repair_explains_conservative_nonreuse_and_emits_continuation_files(tmp_path: Path) -> None:
     request, entry, source = _mutation_with_audit_source(tmp_path, limitations=("Validation was limited to the current platform.",))
     original = {Path(path): Path(path).read_bytes() for path in source.values()}
@@ -4607,6 +4630,85 @@ def test_append_only_journal_drives_scheduling_and_cascade_invalidation(tmp_path
     tampered.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
     with pytest.raises(ValueError, match="digest"):
         read_execution_journal(tampered, plan=plan, source_state=("scope", "worktree", "repository"))
+
+
+@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.parametrize("failure", ["short", "write", "flush", "fsync"])
+def test_failed_standalone_journal_append_can_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, *, populated: bool) -> None:
+    plan = _sparse_plan()
+    source = ("scope", "worktree", "repository")
+    document = {"plan": _json_plan(plan), "source_state": list(source)}
+    first, second = [JournalEventRequest(node.node_id, "in-flight") for node in plan.actual_worker_nodes if not node.predecessors][:2]
+    journal = tmp_path / "execution.jsonl"
+    if populated:
+        append_journal_event(journal, document, first)
+    prefix = journal.read_bytes() if populated else b""
+    persist = runtime._persist_journal_event
+
+    def interrupt(stream: Any, path: Path, event: dict[str, Any], *, existing_size: int) -> None:
+        """Inject faults into the actual journal stream without affecting the admission lock."""
+        write = stream.write
+
+        def partial_write(data: bytes) -> int:
+            count = write(data[:17])
+            if failure == "write":
+                msg = "injected write failure"
+                raise OSError(msg)
+            assert isinstance(count, int)
+            return count
+
+        def fail_sync(*_args: object) -> None:
+            raise OSError(f"injected {failure} failure")
+
+        with monkeypatch.context() as patch:
+            if failure in {"short", "write"}:
+                patch.setattr(stream, "write", partial_write)
+            elif failure == "flush":
+                patch.setattr(stream, "flush", fail_sync)
+            else:
+                patch.setattr(os, "fsync", fail_sync)
+            persist(stream, path, event, existing_size=existing_size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_persist_journal_event", interrupt)
+        with pytest.raises(OSError, match=r"short write|injected"):
+            append_journal_event(journal, document, second)
+    assert journal.exists() == populated
+    if populated:
+        assert journal.read_bytes() == prefix
+    before, _, _ = read_execution_journal(journal, plan=plan, source_state=source)
+    assert len(before) == int(populated)
+    appended = append_journal_event(journal, document, second)
+    after, _, head = read_execution_journal(journal, plan=plan, source_state=source)
+    assert [*after] == [*before, appended]
+    assert head == appended["event_digest"]
+
+
+def test_journal_cleanup_failure_retains_original_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = _sparse_plan()
+    document = {"plan": _json_plan(plan), "source_state": ["scope", "worktree", "repository"]}
+    node = next(node.node_id for node in plan.actual_worker_nodes if not node.predecessors)
+    journal = tmp_path / "execution.jsonl"
+    original = OSError("journal write interrupted")
+    unlink = Path.unlink
+
+    def interrupt(stream: Any, *_args: object, **_kwargs: object) -> None:
+        stream.write(b"partial")
+        raise original
+
+    def fail_cleanup(path: Path, *, missing_ok: bool = False) -> None:
+        if path == journal:
+            msg = "journal cleanup refused"
+            raise OSError(msg)
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(runtime, "_persist_journal_event", interrupt)
+    monkeypatch.setattr(Path, "unlink", fail_cleanup)
+    with pytest.raises(OSError, match="journal write interrupted") as failure:
+        append_journal_event(journal, document, JournalEventRequest(node, "in-flight"))
+    assert failure.value is original
+    assert any("journal cleanup refused" in note for note in failure.value.__notes__)
+    assert journal.read_bytes() == b""
 
 
 def test_concurrent_journal_appends_serialize_sequence_and_hash_chain(tmp_path: Path) -> None:

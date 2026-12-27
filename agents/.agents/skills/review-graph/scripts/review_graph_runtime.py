@@ -87,6 +87,7 @@ from review_graph_executor import executor_permissions, remedied_features
 from review_graph_files import (
     fsync_directory as _fsync_directory,
     locked_file,
+    note_cleanup_failure,
     open_regular_file,
     publish_bytes_once,
     require_coordinator_host,
@@ -449,13 +450,7 @@ def _json_bytes(value: object) -> bytes:
 
 def _write_bytes_once(path: Path, content: bytes) -> None:
     """Create an immutable artifact, permitting only an identical replay."""
-    try:
-        with path.open("xb") as stream:
-            stream.write(content)
-    except FileExistsError:
-        if _read_regular_file_no_follow(path) != content:
-            msg = f"refusing to overwrite non-identical artifact: {path}"
-            raise ValueError(msg) from None
+    _write_bytes_atomically_once(path, content, mode=0o600)
 
 
 def _write_text_once(path: Path, content: str) -> None:
@@ -524,8 +519,9 @@ def _publish_materialized_writes(artifact_store: Path, pending: dict[Path, tuple
             staging_root.rename(artifact_store)
             try:
                 _fsync_directory(artifact_store.parent)
-            except OSError:
-                artifact_store.rename(staging_root)
+            except BaseException as error:
+                with note_cleanup_failure(error, f"Could not restore staging directory {staging_root}"):
+                    artifact_store.rename(staging_root)
                 raise
             return True
         missing = tuple(final_path for final_path in pending if not final_path.exists())
@@ -2744,8 +2740,8 @@ def _workspace_file_digest(path: Path) -> str:
         return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _log_link_target(path: Path) -> str:
-    """Retain the exact spelling used by tar, including leading dot segments."""
+def _link_target(path: Path) -> str:
+    """Retain literal link text for workspace snapshots and archived logs."""
     return os.readlink(path)  # noqa: PTH115 - Path.readlink normalizes the target.
 
 
@@ -2754,7 +2750,7 @@ def _fail_walk(error: OSError) -> None:
     raise error
 
 
-def _recursive_workspace_directory_digest(path: Path, *, log: bool = False) -> str:
+def _recursive_workspace_directory_digest(path: Path, *, log: bool = False, legacy_links: bool = False) -> str:
     """Hash every log entry, pruning known cache and build subtrees only for other outputs."""
     records: list[dict[str, object]] = []
     for directory, directory_names, file_names in path.walk(top_down=True, follow_symlinks=False, on_error=_fail_walk if log else None):
@@ -2774,7 +2770,8 @@ def _recursive_workspace_directory_digest(path: Path, *, log: bool = False) -> s
             child = directory / name
             relative = child.relative_to(path).as_posix()
             if child.is_symlink():
-                records.append({"kind": "symlink", "path": relative, "target": _log_link_target(child) if log else str(child.readlink())})
+                target = str(child.readlink()) if legacy_links else _link_target(child)
+                records.append({"kind": "symlink", "path": relative, "target": target})
             elif child.is_file():
                 records.append({"digest": _archived_log_digest(child) if log else _workspace_file_digest(child), "kind": "file", "path": relative})
             elif log:
@@ -2786,14 +2783,14 @@ def _recursive_workspace_directory_digest(path: Path, *, log: bool = False) -> s
     return digest_json(records)
 
 
-def _workspace_content_digest(path: Path, *, declared_cache: bool = False, log: bool = False) -> tuple[bool, str, str]:
-    """Bound declared cache directories while retaining file and symlink identities."""
+def _workspace_content_digest(path: Path, *, declared_cache: bool = False, log: bool = False, legacy_links: bool = False) -> tuple[bool, str, str]:
+    """Snapshot literal links. Only legacy log recovery needs the former normalized representation."""
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
         return False, digest_bytes(b"absent"), "absent-v1"
     if stat.S_ISLNK(mode):
-        target = os.fsencode(_log_link_target(path)) if log else str(path.readlink()).encode()
+        target = str(path.readlink()).encode() if legacy_links else os.fsencode(_link_target(path))
         return True, digest_bytes(b"symlink:" + target), "symlink-target-v1"
     if stat.S_ISREG(mode):
         return True, _workspace_file_digest(path), "content-sha256-v1"
@@ -2804,7 +2801,7 @@ def _workspace_content_digest(path: Path, *, declared_cache: bool = False, log: 
         return True, digest_bytes(f"special:{mode}".encode()), "special-metadata-v1"
     if not log and (declared_cache or path.name in _BOUNDED_WORKSPACE_DIRECTORY_NAMES):
         return True, _bounded_workspace_directory_digest(path), _BOUNDED_WORKSPACE_POLICY
-    return True, _recursive_workspace_directory_digest(path, log=log), _RECURSIVE_WORKSPACE_POLICY
+    return True, _recursive_workspace_directory_digest(path, log=log, legacy_links=legacy_links), _RECURSIVE_WORKSPACE_POLICY
 
 
 def _git_path_status(repository_root: Path, path: Path) -> str:
@@ -5157,6 +5154,16 @@ def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_by
     raise ValueError(msg)
 
 
+def _worker_payload_destination(document: dict[str, Any]) -> Path:
+    """Check the assigned path without substituting a link target for the worker slot."""
+    assigned = _required_text(document, "worker_payload_path")
+    path = Path(assigned)
+    if path.is_symlink() or str(path.resolve()) != assigned:
+        msg = f"worker payload requires a canonical path without symlink traversal: {assigned}"
+        raise ValueError(msg)
+    return path
+
+
 def _worker_write_identity(contract: dict[str, Any], content: bytes, plans: dict[str, Any]) -> dict[str, Any]:
     """Bind the worker bytes and all external inputs that affect a DOI decision."""
     return {
@@ -5166,7 +5173,7 @@ def _worker_write_identity(contract: dict[str, Any], content: bytes, plans: dict
         "payload_digest": digest_bytes(content),
         "payload_input": "stdin",
         "result_contract": contract["result_contract"],
-        "worker_payload_path": str(Path(contract["worker_payload_path"]).resolve()),
+        "worker_payload_path": contract["worker_payload_path"],
         **({"doi_plans": plans} if plans else {}),
     }
 
@@ -5201,8 +5208,7 @@ def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes
     """Validate bytes and bind their publication to the complete persistence contract."""
     require_schema_definition(contract_document, _RUNTIME_OPERATION_INPUT_SCHEMA, "stdinWorkerPayloadContract")
     result_contract = _required_text(contract_document, "result_contract")
-    target = Path(_required_text(contract_document, "worker_payload_path")).resolve()
-    target_path = str(target)
+    target_path = _worker_payload_destination(contract_document)
     try:
         payload = _validate_worker_payload_bytes(contract_document, payload_bytes)
         preflight = _preflight_audit_payload(contract_document, payload)
@@ -5217,7 +5223,7 @@ def review_worker_payload_write(contract_document: dict[str, Any], payload_bytes
     eligibility = preflight.pop("reuse_eligibility", None) if preflight is not None else None
     review: dict[str, Any] = {
         "approval_identity": digest_json(identity_record),
-        "artifact_write_targets": [target_path],
+        "artifact_write_targets": [str(target_path)],
         "decision": "valid-bound-artifact-write",
         **identity_record,
         **({"native_size_preflight": preflight} if preflight is not None else {}),
@@ -5333,7 +5339,7 @@ def _worker_payload_receipt(
         "approval_identity": artifact_write_review["approval_identity"],
         "worker_payload_byte_count": len(payload_bytes),
         "worker_payload_digest": digest_bytes(payload_bytes),
-        "worker_payload_path": str(Path(_required_text(contract_document, "worker_payload_path")).resolve()),
+        "worker_payload_path": artifact_write_review["worker_payload_path"],
         "artifact_write_review": artifact_write_review,
         "artifact_write_review_reference": review_reference,
     }
@@ -5350,7 +5356,7 @@ def _replace_worker_payload(target_path: Path, payload_bytes: bytes) -> None:
             os.fsync(stream.fileno())
         temporary_path.replace(target_path)
         _fsync_directory(target_path.parent)
-        if target_path.read_bytes() != payload_bytes:
+        if _read_regular_file_no_follow(target_path) != payload_bytes:
             msg = f"atomically published worker payload bytes differ from the validated input: {target_path}"
             raise ValueError(msg)
     finally:
@@ -5372,7 +5378,7 @@ def _submission_lock(worker_input: Path) -> Generator[None]:
 
 def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_bytes: bytes, *, approval_identity: str | None = None) -> dict[str, Any]:
     """Review once, then atomically publish those exact bytes under the resulting approval."""
-    target_path = Path(_required_text(contract_document, "worker_payload_path")).resolve()
+    target_path = _worker_payload_destination(contract_document)
     if not target_path.parent.is_dir():
         msg = f"worker payload target directory does not exist: {target_path.parent}"
         raise ValueError(msg)
@@ -5391,6 +5397,8 @@ def publish_worker_payload_bytes(contract_document: dict[str, Any], payload_byte
         if _submission_history(contract_document) != history:
             msg = "submission history changed during approval. Review the retained rejection before publishing."
             raise ValueError(msg)
+        # A link may have appeared while reviewing the submission or waiting for the lock.
+        target_path = _worker_payload_destination(artifact_write_review)
         if "doi_plans" in artifact_write_review and target_path.exists(follow_symlinks=False) and _read_regular_file_no_follow(target_path) != payload_bytes:
             msg = "cannot publish a DOI approval over a different worker payload"
             raise ValueError(msg)
@@ -7425,7 +7433,7 @@ def _log_archive_identity(source: Path, artifact: ArtifactIdentity, *, allow_leg
     current = _workspace_content_digest(source, log=True)
     expected = (True, artifact.digest, artifact.digest_mode)
     if current == expected or (
-        allow_legacy and current[2] in {_RECURSIVE_WORKSPACE_POLICY, "symlink-target-v1"} and _workspace_content_digest(source) == expected
+        allow_legacy and current[2] in {_RECURSIVE_WORKSPACE_POLICY, "symlink-target-v1"} and _workspace_content_digest(source, legacy_links=True) == expected
     ):
         return current
     msg = f"prior validation log changed before archival: {source}"
@@ -7457,7 +7465,7 @@ def _archive_validation_log(
             # TemporaryFile returns a binary stream, wrapped on non-POSIX platforms.
             spool = cast("BinaryIO", temporary)
             if artifact.digest_mode == "symlink-target-v1":
-                content = os.fsencode(_log_link_target(source))
+                content = os.fsencode(_link_target(source))
                 if digest_bytes(b"symlink:" + content) != expected[1]:
                     msg = f"prior validation log changed during archival: {source}"
                     raise ValueError(msg)
@@ -8857,13 +8865,19 @@ def _publish_review_control_transaction(  # noqa: PLR0913
         store_created = _publish_materialized_writes(store, pending)
         if control_marker_content is not None:
             _write_bytes_atomically_once(control_marker, control_marker_content, mode=0o444)
-    except OSError, ValueError:
+    except BaseException as error:
+        # The admission lock covers this transaction. An interrupt can arrive
+        # after the shared marker commits but before its writer returns.
+        if control_marker_content is not None and control_marker.exists(follow_symlinks=False):
+            raise
         if store_created:
-            shutil.rmtree(store)
-            _fsync_directory(store.parent)
+            with note_cleanup_failure(error, f"Could not roll back control store {store}"):
+                shutil.rmtree(store)
+                _fsync_directory(store.parent)
         if output_created and operation_output_path is not None:
-            operation_output_path.unlink()
-            _fsync_directory(operation_output_path.parent)
+            with note_cleanup_failure(error, f"Could not roll back control output {operation_output_path}"):
+                operation_output_path.unlink()
+                _fsync_directory(operation_output_path.parent)
         raise
     if marker_content is not None:
         # Shared terminal authority and its complete retained receipt have
@@ -9799,13 +9813,39 @@ def _new_journal_reason(request: JournalEventRequest, limitations: tuple[str, ..
 def _persist_journal_event(stream: Any, path: Path, event: dict[str, Any], *, existing_size: int) -> None:
     """Append one canonical event only at the expected file size and sync it before returning."""
     encoded = (canonical_json(event) + "\n").encode()
-    stream.seek(0, os.SEEK_END)
-    if stream.tell() != existing_size:
-        msg = f"execution journal changed during append: {path}"
-        raise ValueError(msg)
-    stream.write(encoded)
+    if stream.write(encoded) != len(encoded) or stream.tell() != existing_size + len(encoded):
+        msg = f"short write appending execution journal: {path}"
+        raise OSError(msg)
     stream.flush()
     os.fsync(stream.fileno())
+
+
+@contextmanager
+def _journal_append(path: Path, *, existed: bool, created_paths: list[Path] | None = None) -> Generator[Callable[[dict[str, Any], int], None]]:
+    """Commit the locked append and its evidence together after the final source checks."""
+    rollback_size: int | None = None
+
+    def append(event: dict[str, Any], existing_size: int) -> None:
+        nonlocal rollback_size
+        with path.open("ab" if existed else "xb") as stream:
+            if stream.seek(0, os.SEEK_END) != existing_size:
+                msg = f"execution journal changed during append: {path}"
+                raise ValueError(msg)
+            rollback_size = existing_size
+            _persist_journal_event(stream, path, event, existing_size=existing_size)
+        if not existed:
+            _fsync_directory(path.parent)
+
+    try:
+        yield append
+    except BaseException as error:
+        with note_cleanup_failure(error, f"Could not roll back execution journal {path} and its evidence"):
+            if rollback_size is not None:
+                _rollback_journal_append(path, existing_size=rollback_size, remove_after_truncate=not existed)
+            # A failed rollback can leave the event live. Keep its evidence in that case.
+            if created_paths is not None:
+                _remove_attempt_created_files(created_paths)
+        raise
 
 
 def _admission_gates(plan: GraphPlan, latest: dict[str, dict[str, Any]]) -> list[EvidenceRecord]:
@@ -9885,16 +9925,18 @@ def append_journal_event(path: Path, document: dict[str, Any], request: JournalE
             _require_running_review(document, path)
         try:
             content = path.read_bytes()
+            existed = True
         except FileNotFoundError:
             content = b""
+            existed = False
         event, existing_size = _prepare_journal_event(path, plan=plan, source_state=source_state, request=request, content=content, admission=document)
         if in_flight:
             _verify_ready_probes(document, plan, None, [request.node_id])
             if transitions := _records(document, "external_metadata_transitions"):
                 _check_metadata_index(metadata_transition(transitions[-1]))
-        with path.open("ab") as journal_stream:
-            _persist_journal_event(journal_stream, path, event, existing_size=existing_size)
-        return event
+        with _journal_append(path, existed=existed) as append:
+            append(event, existing_size)
+            return event
 
 
 def _verify_materialized_view(entry: dict[str, Any], node_id: str) -> None:
@@ -12860,7 +12902,7 @@ def _preflight_compile_destination(path: Path, content: bytes) -> None:
         raise ValueError(msg)
 
 
-def _rollback_compile_journal(path: Path, *, existing_size: int, remove_after_truncate: bool) -> None:
+def _rollback_journal_append(path: Path, *, existing_size: int, remove_after_truncate: bool) -> None:
     """Remove a failed append while preserving the pre-attempt journal prefix."""
     with path.open("r+b") as stream:
         stream.truncate(existing_size)
@@ -13119,11 +13161,8 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
         normalized = metadata.get("normalized_record")
         journal_limitations = _review_limitation_reasons(normalized) if isinstance(normalized, dict) else ()
         _new_journal_reason(request, journal_limitations)
-        existing_size = len(journal_content)
         created_paths: list[Path] = []
-        journal_append_started = False
-        completed = False
-        try:
+        with _journal_append(journal, existed=journal_existed, created_paths=created_paths) as append:
             for path, output_bytes in ((sealed_payload_path, payload_bytes), (artifact_path, content), (metadata_path, metadata_bytes)):
                 if _write_bytes_atomically_once(path, output_bytes, mode=0o444):
                     created_paths.append(path)
@@ -13148,25 +13187,11 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
             )
             if verify_source:
                 verify_live_source(dispatch["source_capture"])
-            with journal.open("ab") as journal_stream:
-                journal_stream.seek(0, os.SEEK_END)
-                if journal_stream.tell() != existing_size:
-                    msg = f"execution journal changed during append: {journal}"
-                    raise ValueError(msg)
-                journal_append_started = True
-                _persist_journal_event(journal_stream, journal, event, existing_size=existing_size)
+            append(event, existing_size)
             _check_validation_index(dispatch, captured_index)
             if verify_source:
                 verify_live_source(dispatch["source_capture"])
-            completed = True
             return result
-        finally:
-            if not completed:
-                try:
-                    if journal_append_started:
-                        _rollback_compile_journal(journal, existing_size=existing_size, remove_after_truncate=not journal_existed)
-                finally:
-                    _remove_attempt_created_files(created_paths)
 
 
 def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:  # noqa: C901, PLR0911, PLR0912

@@ -228,6 +228,22 @@ def test_coverage_products_stream_exact_bytes_and_detect_changes_to_retained_fil
         _validation_workspace_audit({**dispatch, "workspace_before": after, "workspace_after": capture_workspace_snapshot(dispatch)["records"]}, unit)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks retain literal target spelling")
+@pytest.mark.parametrize("nested", [False, True])
+def test_ordinary_output_distinguishes_link_spelling(tmp_path: Path, *, nested: bool) -> None:
+    directory = tmp_path / "reports"
+    directory.mkdir()
+    link = directory / "link"
+    output = directory if nested else link
+    link.symlink_to("./missing")
+    before = _workspace_content_digest(output)
+    link.unlink()
+    link.symlink_to("missing/")
+    assert link.is_symlink()
+    assert not link.exists()
+    assert _workspace_content_digest(output)[1] != before[1]
+
+
 def test_declared_cache_policy_preserves_symlink_identity_without_following_contents(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.mkdir()
