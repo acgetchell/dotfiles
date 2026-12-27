@@ -267,6 +267,8 @@ def _edit_list(items: list[ast.expr], operation: str, value: ast.expr, index: as
     if operation == "clear":
         items.clear()
     elif operation == "reverse":
+        if any(isinstance(item, ast.Starred) for item in items):
+            return False
         items.reverse()
     elif operation == "insert" and index is not None and (position := _signed_integer(index)) is not None:
         if any(isinstance(item, ast.Starred) for item in items):
@@ -363,7 +365,31 @@ def _concatenate(raw: ast.BinOp, left: ast.expr, right: ast.expr, uncertain: Unc
         return ast.copy_location(ast.Constant(prefix + suffix), raw)
     if isinstance(left, ast.List) and isinstance(right, ast.List) and left not in uncertain and right not in uncertain:
         return ast.copy_location(ast.List(elts=[*left.elts, *right.elts], ctx=ast.Load()), raw)
+    if isinstance(left, ast.Tuple) and isinstance(right, ast.Tuple):
+        return ast.copy_location(ast.Tuple(elts=[*left.elts, *right.elts], ctx=ast.Load()), raw)
     return ast.copy_location(ast.BinOp(left=left, op=raw.op, right=right), raw)
+
+
+def _joined_source(call: ast.Call, sequence: ast.expr, uncertain: UncertainLists) -> ast.expr:
+    """Fold literal text or bytes joins without consuming a deferred list marker."""
+    if (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Constant)
+        and isinstance(sequence, ast.List | ast.Tuple)
+        and sequence not in uncertain
+        and len(call.args) == 1
+        and not call.keywords
+    ):
+        separator = call.func.value.value
+        if isinstance(separator, str):
+            texts = [item.value for item in sequence.elts if isinstance(item, ast.Constant) and isinstance(item.value, str)]
+            if len(texts) == len(sequence.elts):
+                return ast.copy_location(ast.Constant(separator.join(texts)), call)
+        if isinstance(separator, bytes):
+            chunks = [item.value for item in sequence.elts if isinstance(item, ast.Constant) and isinstance(item.value, bytes)]
+            if len(chunks) == len(sequence.elts):
+                return ast.copy_location(ast.Constant(separator.join(chunks)), call)
+    return ast.copy_location(ast.Call(func=call.func, args=[sequence, *call.args[1:]], keywords=call.keywords), call)
 
 
 @dataclass
@@ -390,8 +416,7 @@ class _CallPath:
         if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Div):
             return _path_join(self.select(value.left), self.select(value.right), value)
         if isinstance(value, ast.Call) and _name(value.func) == "join" and value.args:
-            args = [self.select(value.args[0]), *value.args[1:]]
-            return ast.copy_location(ast.Call(func=value.func, args=args, keywords=value.keywords), value)
+            return _joined_source(value, self.select(value.args[0]), self.uncertain)
         return value
 
 
@@ -538,12 +563,22 @@ class Review(ast.NodeVisitor):
         if source is None:
             return self.resolve(raw)
         sequence = self._assignment(source)
-        if isinstance(sequence, ast.List):
+        if _over_budget(sequence):
+            return self._limited_list(raw)
+        return self._copy_sequence(raw, sequence)
+
+    def _copy_sequence(self, raw: ast.expr, sequence: ast.expr) -> ast.expr:
+        """Copy each bounded branch before a later edit changes element positions."""
+        if isinstance(sequence, ast.IfExp):
+            left = self._copy_sequence(raw, sequence.body)
+            right = self._copy_sequence(raw, sequence.orelse)
+            return ast.copy_location(ast.IfExp(test=sequence.test, body=left, orelse=right), raw)
+        if isinstance(sequence, ast.List | ast.Tuple):
             copied = ast.copy_location(ast.List(elts=sequence.elts.copy(), ctx=ast.Load()), raw)
-            if sequence in self.uncertain:
+            if isinstance(sequence, ast.List) and sequence in self.uncertain:
                 self.uncertain[copied] = self.uncertain[sequence]
             return copied
-        if isinstance(sequence, ast.IfExp | ast.Tuple | ast.BinOp):
+        if isinstance(sequence, ast.BinOp):
             unpacked = ast.copy_location(ast.Starred(value=sequence, ctx=ast.Load()), raw)
             return ast.copy_location(ast.List(elts=[unpacked], ctx=ast.Load()), raw)
         return self.resolve(raw)
@@ -827,20 +862,30 @@ class Review(ast.NodeVisitor):
 
     def _record(self, source: ast.expr, site: ast.Call, sink: str) -> None:
         """Record an already bound source without consulting later assignments."""
+        if self.uncertain:
+            for node in ast.walk(source):
+                if isinstance(node, ast.List):
+                    self._require_resolved(node, site)
+        if sink == "generated executable" and not _python_shebang(source):
+            return
         if isinstance(source, ast.Call) and _name(source.func) in {"read_bytes", "read_text"} and sink.startswith("generated"):
             return
         if isinstance(source, ast.Constant) and not isinstance(source.value, str | bytes):
             return
         self.findings.add(Finding(source.lineno, site.lineno, sink, not _fixed(source)))
 
-    def _argv(self, value: ast.expr, site: ast.Call) -> list[ast.expr]:
-        """Flatten captured sequences without resolving their elements again."""
-        if isinstance(value, ast.List) and value in self.uncertain:
+    def _require_resolved(self, value: ast.List, site: ast.Call) -> None:
+        if value in self.uncertain:
             if self.uncertain[value] == "alternatives":
                 msg = "conditional argument alternatives"
                 raise _AnalysisLimitError(msg, site.lineno)
             msg = "Cannot resolve a conditional or mutated argument list"
             raise ValueError(msg)
+
+    def _argv(self, value: ast.expr, site: ast.Call) -> list[ast.expr]:
+        """Flatten captured sequences without resolving their elements again."""
+        if isinstance(value, ast.List):
+            self._require_resolved(value, site)
         if isinstance(value, ast.List | ast.Tuple):
             return [part for item in value.elts for part in (self._argv(item.value, site) if isinstance(item, ast.Starred) else [item])]
         if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add) and _starts_with_sequence(value):
@@ -874,8 +919,8 @@ class Review(ast.NodeVisitor):
         argv = _launcher_command(argv)
         if argv and _python(argv[0]):
             self._interpreter(argv[1:], site, path)
-        elif argv and (written := self.writes.get(ast.unparse(argv[0]))) and _python_shebang(source := path.select(written)):
-            self._record(source, site, "generated executable")
+        elif argv and (written := self.writes.get(ast.unparse(argv[0]))):
+            self._record(path.select(written), site, "generated executable")
 
     def _interpreter(self, args: list[ast.expr], site: ast.Call, path: _CallPath) -> None:
         """Stop at the first program, module or script, including attached option values."""
@@ -988,7 +1033,7 @@ class Review(ast.NodeVisitor):
         if first is None:
             return
         if name in {"exec", "eval"}:
-            self._record(self.resolve(first), node, name)
+            self._record(path.select(self._assignment(first)), node, name)
         elif name in {"write_text", "write_bytes"} and isinstance(node.func, ast.Attribute):
             target = ast.unparse(path.select(self._assignment(node.func.value)))
             source = path.select(self._assignment(first))

@@ -683,6 +683,20 @@ subprocess.run(argv)
     assert inspect_source(data, Path("driver.py")) == [Finding(1, 5, "python -c", dynamic=False), Finding(1, 6, "python -c", dynamic=False)]
 
 
+@pytest.mark.parametrize(
+    ("items", "count"),
+    [
+        ('("python", "-c", "pass")', 0),
+        ('("pass", "-c", "python")', 1),
+        ('("pass", "-c") + ("python",)', 1),
+        ('("pass", "-c", "python") if flag else ("true",)', 1),
+    ],
+)
+def test_reverse_operates_on_the_contents_of_a_copied_sequence(items: str, count: int) -> None:
+    source = f"argv = list({items})\nargv.reverse()\nsubprocess.run(argv)"
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 3, "python -c", dynamic=False)] * count
+
+
 def test_copied_argv_index_write_keeps_first_match_and_original() -> None:
     source = b"""\
 command = [sys.executable, "-c", "pass", "-c", "later"]
@@ -955,6 +969,40 @@ stage({second})
 subprocess.run(["python", program])
 """
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 6, "generated script", dynamic=False)] * count
+
+
+@pytest.mark.parametrize(
+    "launch",
+    [
+        "subprocess.run([program])",
+        'subprocess.run(["python", program])',
+        'subprocess.run(["python"], input="".join(parts))',
+        'subprocess.run(["python", "-c", "".join(parts)])',
+        'exec("".join(parts))',
+        'eval("".join(parts))',
+    ],
+)
+def test_joined_source_reports_deferred_limit_only_at_execution(tmp_path: Path, launch: str) -> None:
+    source = (
+        'parts = ["#!/usr/bin/env python3\\n"]\nselected = ' + "[] if flag else " * 64 + 'parts\nselected.append(code)\nprogram.write_text("".join(parts))\n'
+    )
+    path = tmp_path / "driver.py"
+    assert inspect_source(source.encode(), path) == []
+    path.write_text(source + launch, encoding="utf-8")
+    result = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert result.returncode == 2
+    assert result.stderr.strip() == f"{path}:5: incomplete review (conditional argument alternatives, limit 64)"
+
+
+@pytest.mark.parametrize(("interpreter", "count"), [("python3", 1), ("sh", 0)])
+def test_literal_join_builds_an_executable_shebang(interpreter: str, count: int) -> None:
+    source = f'parts = ["#!/usr/bin/env ", "{interpreter}", "\\npass"]\nprogram.write_text("".join(parts))\nsubprocess.run([program])'
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 3, "generated executable", dynamic=False)] * count
+
+
+def test_joined_executable_bytes_capture_content_before_mutation() -> None:
+    source = b'parts = (b"#!/usr/bin/env python3", b"pass")\nprogram.write_bytes(b"\\n".join(parts))\nparts = ()\nsubprocess.run([program])'
+    assert inspect_source(source, Path("driver.py")) == [Finding(2, 4, "generated executable", dynamic=False)]
 
 
 def test_generated_source_budget_requires_manual_review() -> None:
