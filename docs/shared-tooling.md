@@ -44,7 +44,7 @@ reuse policy remain its own protocol contract.
 | Dependency/tool updates | Shared `deps update-python --all-projects --adopt-supplier tooling` for the root environment, Homebrew uv pin reconciliation and machine-owned Cargo tools |
 | Semgrep | Shared scanner, rules, and fixture runner with local path and count expectations. The scanner verifies coverage and writes JSON and SARIF. |
 | Notebooks | Published inspection/advice/lint/cleanup/execution in the Jupyter skill; its consumer template prohibits dependency installs inside cells |
-| Reviews | Shared opt-in CodeRabbit wrapper defaults to verified `origin/main`; no review is sent merely by running CI |
+| Reviews | RRT runs the opt-in CodeRabbit review against verified `origin/main` by default. Dotfiles [checks file coverage](#coderabbit-coverage) across runs. |
 | Review-graph helpers | Public exact-byte hashing, subprocess, and index-preserving status/diff APIs; graph serialization and immutable publication retain their protocol contracts |
 | Dependabot | Reusable workflow pinned to the commit for the selected RRT release. See [the rollout guide](../.github/DEPENDABOT.md). |
 
@@ -214,6 +214,34 @@ module. Run `just rust-review-fixture` for that comparison. Review graph
 diffs, parser inputs, scanner regression samples and the smoke fixture's
 source digest use Rust text as data. Trace any new compiler consumer before
 retaining those exceptions.
+
+## CodeRabbit coverage
+
+The [RRT 0.3.8 review API](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/review-api.md)
+checks for changes during a run, reports skipped files and stops for consent.
+Its completed result gives paths, a finding count and reuse and skip flags.
+It carries no per-file digests from the earlier review.
+
+The [coverage adapter](../agents/.agents/skills/local-validation/scripts/review_coverage.py)
+calls RRT once per `just review` or `just review-uncommitted`. It uses RRT's Git
+diff and native path APIs to fingerprint each selected name, mode and content,
+including deletions, symlink targets, partial staging and non-ignored new files.
+Only paths explicitly reported by a completed, non-skipped, non-reused review
+gain coverage. An incremental review can carry forward matches for unchanged
+files. Missing paths produce an incomplete result and a nonzero exit.
+
+RRT publishes digest and finding-count evidence under
+`${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles/review-coverage/` outside the worktree.
+The evidence binds the checkout, branch, base tip, merge base and review
+instructions. Staging and committing identical files preserves coverage.
+Keep the review output to resolve findings. A matching digest alone cannot
+show that a finding was addressed.
+
+`just review-coverage` checks the local `origin/main` reference offline.
+Pass the same base argument used for a different target. The check neither
+contacts CodeRabbit nor verifies the remote tip. Follow the
+[included-review recovery steps](../agents/.agents/skills/local-validation/SKILL.md#verify-retained-coverage)
+when prior evidence is absent, damaged or stale.
 
 ## Scope decisions
 

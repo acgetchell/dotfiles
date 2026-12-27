@@ -189,13 +189,17 @@ python-profile-tracing +args: _ensure-uv
 python315-benchmark repeats="7" scale="20": _ensure-uv
     uv run --locked python scripts/python315_benchmark.py --repeats {{ quote(repeats) }} --scale {{ quote(scale) }}
 
-# Review committed and local changes with CodeRabbit; the base defaults to main.
+# Review committed and local changes and verify coverage against the base.
 review base="origin/main": _ensure-uv
-    uv run --locked --only-group tooling --inexact research-repo-tools review branch --base={{ quote(base) }}
+    uv run --locked --only-group tooling --inexact python -I agents/.agents/skills/local-validation/scripts/review_coverage.py --base={{ quote(base) }}
 
 # Review only staged, unstaged, and non-ignored untracked changes with CodeRabbit.
 review-uncommitted: _ensure-uv
-    uv run --locked --only-group tooling --inexact research-repo-tools review uncommitted
+    uv run --locked --only-group tooling --inexact python -I agents/.agents/skills/local-validation/scripts/review_coverage.py --uncommitted
+
+# Recheck retained coverage of the outgoing changes offline, without calling CodeRabbit.
+review-coverage base="origin/main": _ensure-uv
+    uv run --locked --offline --only-group tooling --inexact python -I agents/.agents/skills/local-validation/scripts/review_coverage.py --check --base={{ quote(base) }}
 
 # Sequential Rust review instruction accounting and deterministic callback evidence.
 rust-review-fixture: _ensure-uv

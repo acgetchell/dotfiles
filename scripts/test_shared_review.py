@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,10 @@ def _consumer(tmp_path: Path, git: str, environment: dict[str, str]) -> tuple[Pa
     root.mkdir()
     for name in ("justfile", "pyproject.toml", "uv.lock", ".python-version", "AGENTS.md", ".coderabbit.yaml"):
         shutil.copy2(REPOSITORY / name, root / name)
+    adapter = Path("agents/.agents/skills/local-validation/scripts/review_coverage.py")
+    (root / adapter).parent.mkdir(parents=True)
+    shutil.copy2(REPOSITORY / adapter, root / adapter)
+    (root / "tracked.txt").write_bytes(b"original\n")
     hooks = tmp_path / "empty-hooks"
     hooks.mkdir()
     for arguments in (
@@ -86,3 +91,174 @@ def test_review_recipe_preserves_scope_and_shared_exit_status(tmp_path: Path, mo
     assert "--agent" in arguments
     assert "--include-untracked" in arguments
     assert "--use-credits" not in arguments
+
+
+@dataclass
+class ReviewConsumer:
+    root: Path
+    git: str
+    just: str
+
+    def change(self, *arguments: str) -> None:
+        subprocess.run(  # noqa: S603 - disposable checkout with isolated Git configuration.
+            [self.git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *arguments],
+            cwd=self.root,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+
+    def run(self, *recipe: str, files: tuple[str, ...] = (), reused: bool = False, status: str = "review_completed") -> subprocess.CompletedProcess[str]:
+        folder = self.root.parent
+        log = folder / "review.json"
+        log.unlink(missing_ok=True)
+        kind = "action_required" if status == "awaiting_confirmation" else "complete"
+        event = {"type": kind, "status": status, "findings": 0, "reviewedFiles": files, "reused": reused}
+        executable(folder / "coderabbit", "shared_tool", mode="review", log=log, event=event)
+        environment = {
+            **os.environ,
+            "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}",
+            "UV_PROJECT_ENVIRONMENT": sys.prefix,
+            "UV_CACHE_DIR": str(folder / ".uv-cache"),
+            "UV_OFFLINE": "1",
+            "XDG_CACHE_HOME": str(folder / "cache"),
+            "TMPDIR": str(folder),
+        }
+        result = subprocess.run([self.just, *recipe], cwd=self.root, env=environment, capture_output=True, text=True, check=False, timeout=30)  # noqa: S603
+        if recipe[0] == "review-coverage":
+            assert not log.exists()
+        else:
+            assert log.exists(), result.stderr
+            assert {"--fresh", "--gate", "--use-credits"}.isdisjoint(json.loads(log.read_text()))
+        return result
+
+
+@pytest.fixture
+def consumer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReviewConsumer:
+    git = isolated_git(monkeypatch)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    just = shutil.which("just")
+    assert just is not None
+    root, _ = _consumer(tmp_path, git, os.environ.copy())
+    checkout = ReviewConsumer(root, git, just)
+    checkout.change("remote", "add", "origin", str(root))
+    return checkout
+
+
+def test_reuse_after_staged_edit_and_identical_commit(consumer: ReviewConsumer) -> None:
+    """Reproduce #509 with the real locked RRT and an offline provider."""
+    path = consumer.root / "review_graph_files.py"
+    path.write_bytes(b"before\n")
+    consumer.change("add", path.name)
+    assert consumer.run("review", files=(path.name,)).returncode == 0
+    assert consumer.run("review", reused=True).returncode == 0
+
+    path.write_bytes(b"after!\n")
+    consumer.change("add", path.name)
+    staged = consumer.run("review", reused=True)
+    assert staged.returncode != 0
+    assert path.name in staged.stderr
+    consumer.change("commit", "-qm", "Preserve staged content")
+    committed = consumer.run("review", reused=True)
+    assert committed.returncode != 0
+    assert path.name in committed.stderr
+
+    assert consumer.run("review", "main", files=(path.name,)).returncode == 0
+    assert consumer.run("review-coverage").returncode == 0
+
+
+def test_incremental_review_requires_each_changed_path(consumer: ReviewConsumer) -> None:
+    first = consumer.root / "tracked.txt"
+    second = consumer.root / "new name.txt"
+    first.write_bytes(b"modified\n")
+    assert consumer.run("review", reused=True, files=(first.name,)).returncode != 0
+    assert consumer.run("review", files=(first.name,)).returncode == 0
+    second.write_bytes(b"new\n")
+    assert consumer.run("review", files=(second.name,)).returncode == 0
+
+    first.write_bytes(b"changed again\n")
+    second.write_bytes(b"changed too\n")
+    partial = consumer.run("review", files=(second.name,))
+    assert partial.returncode != 0
+    terminal = json.loads(partial.stdout.splitlines()[-1])
+    assert terminal["status"] == "incomplete"
+    assert [entry["path"] for entry in terminal["unreviewed_files"]] == [first.name]
+    assert consumer.run("review-coverage").returncode != 0
+    assert consumer.run("review", files=(first.name,)).returncode == 0
+
+
+def test_uncommitted_selection_survives_staging_and_commit(consumer: ReviewConsumer) -> None:
+    tracked = consumer.root / "tracked.txt"
+    staged = consumer.root / "staged"
+    new = consumer.root / "new"
+    tracked.write_bytes(b"unstaged\n")
+    staged.write_bytes(b"staged\n")
+    consumer.change("add", staged.name)
+    new.write_bytes(b"new\n")
+    assert consumer.run("review-uncommitted", files=(tracked.name, staged.name, new.name)).returncode == 0
+    consumer.change("add", ".")
+    consumer.change("commit", "-qm", "Same reviewed snapshot")
+    assert consumer.run("review", reused=True).returncode == 0
+    assert consumer.run("review-coverage").returncode == 0
+
+    consumer.change("update-index", "--chmod=+x", staged.name)
+    mode = consumer.run("review-coverage")
+    assert mode.returncode != 0
+    assert staged.name in mode.stderr
+    tracked.unlink()
+    deletion = consumer.run("review-coverage")
+    assert deletion.returncode != 0
+    assert tracked.name in deletion.stderr
+
+
+def test_partial_staging_and_base_tip_are_bound(consumer: ReviewConsumer) -> None:
+    path = consumer.root / "tracked.txt"
+    path.write_bytes(b"index\n")
+    consumer.change("add", path.name)
+    path.write_bytes(b"worktree\n")
+    assert consumer.run("review", files=(path.name,)).returncode == 0
+    path.write_bytes(b"other index\n")
+    consumer.change("add", path.name)
+    path.write_bytes(b"worktree\n")
+    assert consumer.run("review-coverage").returncode != 0
+    consumer.change("add", path.name)
+    assert consumer.run("review", files=(path.name,)).returncode == 0
+    consumer.change("commit", "-qm", "Reviewed")
+    assert consumer.run("review-coverage").returncode == 0
+    consumer.change("switch", "-qc", "advanced", "main")
+    consumer.change("commit", "--allow-empty", "-qm", "Base tip advances without tree changes")
+    consumer.change("checkout", "--detach", "-q", "@{-1}")
+    stale = consumer.run("review-coverage", "advanced")
+    assert stale.returncode != 0
+    assert path.name in stale.stderr
+
+
+@pytest.mark.parametrize(("status", "expected"), [("review_skipped", "failed"), ("awaiting_confirmation", "consent_required")])
+def test_skips_and_consent_do_not_create_evidence(consumer: ReviewConsumer, status: str, expected: str) -> None:
+    path = consumer.root / "tracked.txt"
+    path.unlink()
+    result = consumer.run("review", files=(path.name,), status=status)
+    assert result.returncode != 0
+    assert json.loads(result.stdout.splitlines()[-1])["status"] == expected
+    assert consumer.run("review-coverage").returncode != 0
+
+
+def test_corrupt_receipt_and_changed_instructions_require_new_evidence(consumer: ReviewConsumer) -> None:
+    path = consumer.root / "tracked.txt"
+    path.unlink()
+    consumer.change("add", path.name)
+    assert consumer.run("review", files=(path.name,)).returncode == 0
+    (payload,) = (consumer.root.parent / "cache").rglob("coverage.json")
+    payload.write_bytes(b"{}")
+    corrupt = consumer.run("review", reused=True)
+    assert corrupt.returncode != 0
+    assert path.name in corrupt.stderr
+
+    assert consumer.run("review", files=(path.name,)).returncode == 0
+    instructions = consumer.root / "AGENTS.md"
+    instructions.write_bytes(b"Different review policy\n")
+    changed = consumer.run("review", files=(instructions.name,))
+    assert changed.returncode != 0
+    assert path.name in changed.stderr

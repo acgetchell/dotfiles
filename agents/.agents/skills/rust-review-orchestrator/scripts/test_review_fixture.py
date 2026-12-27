@@ -1,8 +1,9 @@
 """The controlled review case distinguishes discarded hooks from its correction."""
 
+import os
 import shutil
 from itertools import product
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 import review_fixture
@@ -21,9 +22,6 @@ from review_fixture import (
     validate_source,
 )
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 def _expected_callbacks(warmup_calls: int) -> list[str]:
     """Expect each accepted/rejected, immediate/delayed, warmup/control case once."""
@@ -35,7 +33,8 @@ def _expected_callbacks(warmup_calls: int) -> list[str]:
 
 def test_repair_copies_the_named_module_verbatim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fixtures = tmp_path / "fixtures"
-    shutil.copytree(SCRIPT / "fixtures/warmup", fixtures / "warmup")
+    fixtures.mkdir()
+    review_fixture._copy_source(fixtures / "warmup")
     module = fixtures / "repaired/adaptive.rs"
     module.parent.mkdir()
     expected = (SCRIPT / "fixtures/repaired/adaptive.rs").read_bytes() + b"\r\n\n"
@@ -49,7 +48,15 @@ def test_repair_copies_the_named_module_verbatim(tmp_path: Path, monkeypatch: py
     assert (fixtures / "warmup/src/adaptive.rs").read_bytes() == (SCRIPT / "fixtures/warmup/src/adaptive.rs").read_bytes()
 
 
-def test_callback_probe_distinguishes_original_and_corrected_warmup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("site_compiler", [False, True])
+def test_callback_probe_distinguishes_original_and_corrected_warmup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, site_compiler: bool) -> None:
+    """The repaired copy sits under a different, unavailable rustup override."""
+    monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
+    monkeypatch.setenv("RUSTUP_AUTO_INSTALL", "0")
+    (tmp_path / "rust-toolchain.toml").write_bytes(b'[toolchain]\nchannel = "missing-fixture-toolchain"\n')
+    if site_compiler:
+        binaries = Path(run(["rustc", "--print", "sysroot"], SCRIPT).strip()) / "bin"
+        monkeypatch.setenv("PATH", os.pathsep.join((str(binaries), os.environ["PATH"])))
     original = tmp_path / "original"
     original.mkdir()
     before = validate_source(original)
@@ -60,8 +67,38 @@ def test_callback_probe_distinguishes_original_and_corrected_warmup(tmp_path: Pa
     corrected = tmp_path / "corrected"
     corrected.mkdir()
     after = validate_source(corrected, source)
+    assert before["toolchain"] == after["toolchain"]
+    assert Path(before["cwd"]) == SCRIPT / "fixtures/warmup"
+    assert Path(after["cwd"]) == source
     assert after["source_sha256"] != before["source_sha256"]
     assert sorted(after["callbacks"]) == _expected_callbacks(0)
+
+
+def test_build_products_are_neither_fingerprinted_nor_copied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixtures = tmp_path / "fixtures"
+    source = fixtures / "warmup"
+    shutil.copytree(SCRIPT / "fixtures/warmup", source, ignore=shutil.ignore_patterns("target"))
+    shutil.copytree(SCRIPT / "fixtures/repaired", fixtures / "repaired")
+    nested = source / "docs/target/input.txt"
+    nested.parent.mkdir()
+    nested.write_bytes(b"source, not Cargo output\n")
+    expected = {path.relative_to(source).as_posix() for path in source.rglob("*") if path.is_file()}
+    stale = source / "target/debug/deps/stale.rlib"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"old build\n")
+    monkeypatch.setattr(review_fixture, "SCRIPT", tmp_path)
+    shutil.copyfile(SCRIPT / "fixtures/callback_probe.rs", fixtures / "callback_probe.rs")
+    output = tmp_path / "validation"
+    output.mkdir()
+
+    report = validate_source(output, source)
+    assert {"Cargo.toml", "Cargo.lock", "src/adaptive.rs", "docs/target/input.txt"} <= expected
+    assert set(report["files"]) == expected
+    assert report["source_read_bytes"] == sum((source / path).stat().st_size for path in expected)
+    repaired = tmp_path / "repaired"
+    prepare_repaired_source(repaired)
+    assert not (repaired / "target").exists()
+    assert {path.relative_to(repaired).as_posix() for path in repaired.rglob("*") if path.is_file()} == expected
 
 
 def test_oversized_view_resumes_and_survives_source_only_repair(tmp_path: Path) -> None:
@@ -96,8 +133,8 @@ def test_oversized_view_resumes_and_survives_source_only_repair(tmp_path: Path) 
 @pytest.mark.parametrize("configuration", ["environment", "config"])
 def test_callback_probe_with_explicit_cargo_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configuration: str) -> None:
     source = tmp_path / "source"
-    shutil.copytree(SCRIPT / "fixtures/warmup", source)
-    host = next(line.removeprefix("host: ") for line in run(["rustc", "-vV"], source).splitlines() if line.startswith("host: "))
+    review_fixture._copy_source(source)
+    host = next(line.removeprefix("host: ") for line in run(["rustc", "-vV"], SCRIPT).splitlines() if line.startswith("host: "))
     monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
     if configuration == "environment":
         monkeypatch.setenv("CARGO_BUILD_TARGET", host)

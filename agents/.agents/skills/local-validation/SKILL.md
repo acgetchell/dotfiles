@@ -45,6 +45,23 @@ Accept incremental or reused results only when retained evidence establishes
 review of the final content and scope. Identify reused results in the report.
 Follow the [paid-review rules](#preserve-paid-review-consent) on every pass.
 
+## Verify retained coverage
+
+Where available, run `just review-coverage <base>` after staging or committing
+and before pushing. Check upstream freshness separately. This offline check
+compares the local base and final files with retained review evidence. It
+cannot establish a completed review, resolve findings or clear a consent stop.
+Hold the push for any uncovered paths, even after a zero-finding reuse.
+
+If an included review returns stale reuse, verify the intended upstream tip
+and outgoing diff again. For `origin/main`, use `just review main` only if
+local `main` resolves to that same fresh commit and the selected changes
+are identical. An explicit local base skips RRT's remote check. Use
+`just review-uncommitted` only when HEAD is the intended base and the entire
+change is uncommitted. Require evidence for every remaining path. If coverage
+is still missing, wait for included capacity. Keep billing settings unchanged
+and stop immediately on a consent request, including during recovery.
+
 ## Fix and repeat
 
 Verify each finding against the code. For moved or missing paths apply the

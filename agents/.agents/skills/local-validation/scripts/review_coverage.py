@@ -1,0 +1,199 @@
+"""Verify CodeRabbit coverage across included RRT reviews of the same checkout."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from research_repo_tools import review
+from research_repo_tools.evidence import Evidence, Provenance, deterministic_json, load_evidence, publish_evidence, sha256
+from research_repo_tools.git_inspect import git_diff_paths_bytes
+from research_repo_tools.path_identity import MissingPath, PathInventory, PathObservation, RegularFile, fingerprint_paths, observe_paths
+from research_repo_tools.process import ExecutableNotFoundError, run_git_bytes
+from research_repo_tools.review_protocol import CompletedReview, FailedReview, IncompleteReview, ReviewResult
+
+SCHEMA = "dotfiles/review-coverage/v1"
+INSTRUCTIONS = (b"AGENTS.md", b".coderabbit.yaml", b".coderabbit.yml")
+
+
+def _git(root: Path, *arguments: str) -> bytes:
+    options = ["--no-pager", "--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false"]
+    return run_git_bytes([*options, *arguments], cwd=root).stdout
+
+
+def _paths(data: bytes) -> set[bytes]:
+    if data and not data.endswith(b"\0"):
+        msg = "Unterminated Git path inventory"
+        raise ValueError(msg)
+    return set(data[:-1].split(b"\0")) if data else set()
+
+
+def _index(root: Path) -> dict[bytes, bytes]:
+    entries = {}
+    for record in _paths(_git(root, "ls-files", "-v", "--stage", "-z")):
+        header, name = record.split(b"\t", 1)
+        flag, mode, oid, stage = header.split()
+        if flag != b"H" or mode not in {b"100644", b"100755", b"120000"} or stage != b"0":
+            raise ValueError(f"Cannot verify hidden, unmerged or unsupported index entry {name!r}")
+        entries[name] = mode + b" " + oid
+    return entries
+
+
+def _identities(root: Path, anchor: str) -> dict[str, str]:
+    """Keep both sides of partial staging, but allow ordinary staging and commits."""
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    outgoing = _paths(git_diff_paths_bytes(root, base=anchor, cached=True, env=env).stdout)
+    dirty = _paths(git_diff_paths_bytes(root, env=env).stdout)
+    new = _paths(_git(root, "ls-files", "--others", "--exclude-standard", "-z"))
+    local = dirty | new
+    partial = local & _paths(git_diff_paths_bytes(root, cached=True, env=env).stdout) if local else set()
+    index = _index(root)
+    # An index deletion can now be a directory or sit below a replacement
+    # file. As in RRT, bind the deletion separately from any new leaves.
+    deleted = outgoing - index.keys() - new
+    inventory = observe_paths(root, sorted((outgoing | local) - deleted))
+    identities = {}
+    removed = (PathObservation(name, MissingPath()) for name in sorted(deleted))
+    for item in (*inventory.observations, *removed):
+        name = item.name
+        fingerprint = fingerprint_paths(PathInventory(inventory.policy, (item,)))
+        # Git can carry a different executable bit from the native filesystem.
+        # A staged deletion followed by a new file at the same name is partial too.
+        extra = b""
+        if name in partial:
+            extra = index.get(name, b"deleted")
+        elif isinstance(item.value, RegularFile) and name in index and (name not in dirty or os.name == "nt"):
+            extra = index[name].split()[0]
+        elif isinstance(item.value, RegularFile):
+            extra = b"100755" if item.value.executable else b"100644"
+        identities[os.fsdecode(name)] = sha256(fingerprint.encode("ascii") + extra)
+    return identities
+
+
+def _decode(payload: bytes) -> dict[str, int]:
+    entries: object = json.loads(payload)
+    if not isinstance(entries, dict):
+        msg = "Expected an object of reviewed identities"
+        raise TypeError(msg)
+    covered: dict[str, int] = {}
+    for key, count in entries.items():
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key) or type(count) is not int or count < 0:
+            msg = "Invalid review evidence entry"
+            raise ValueError(msg)
+        covered[key] = count
+    return covered
+
+
+@dataclass(frozen=True)
+class Selection:
+    """The base tip and comparison tree stay fixed across a content-preserving commit."""
+
+    source: Provenance
+    files: dict[str, str]
+    directory: Path
+
+    def retained(self) -> dict[str, int]:
+        """Return only verified per-path identities and their review's finding count."""
+        try:
+            receipt = load_evidence(self.directory / "coverage.json", self.directory / "manifest.json")
+            if receipt.payload_schema != SCHEMA or receipt.sources != (("base", self.source),):
+                return {}
+            return _decode(receipt.payload)
+        except FileNotFoundError:
+            return {}
+        except TypeError, ValueError, RecursionError:
+            print("Ignoring invalid review evidence.", file=sys.stderr)
+            return {}
+
+    def save(self, covered: dict[str, int]) -> None:
+        """Persist digests only, outside the reviewed tree."""
+        receipt = Evidence(deterministic_json(covered), SCHEMA, (("base", self.source),))
+        publish_evidence(receipt, self.directory / "coverage.json", self.directory / "manifest.json")
+
+
+def _selection(root: Path, base: str | None) -> Selection:
+    ref = "HEAD" if base is None else base
+    tip = _git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("ascii").strip()
+    if base == review.DEFAULT_BASE and _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}").decode("ascii").strip() != tip:
+        msg = "Ambiguous origin/main. Resolve the local ref conflict before reviewing."
+        raise ValueError(msg)
+    (anchor,) = _git(root, "merge-base", "--all", "HEAD", tip).decode("ascii").split()
+    branch = _git(root, "rev-parse", "--symbolic-full-name", "HEAD")
+    checkout = sha256(os.fsencode(root) + b"\0" + branch)
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    directory = (cache / "dotfiles" / "review-coverage" / checkout / tip).resolve()
+    if directory.is_relative_to(root):
+        msg = "Use a review cache outside the worktree"
+        raise ValueError(msg)
+    policy = fingerprint_paths(observe_paths(root, INSTRUCTIONS))
+    source = Provenance(tip, harness_sha256=policy, context=(("checkout", checkout), ("merge-base", anchor)))
+    return Selection(source, _identities(root, anchor), directory)
+
+
+def _verify(selection: Selection, result: CompletedReview | None) -> FailedReview | None:
+    """A reused completion can confirm a previous review but cannot add coverage."""
+    if result and result.skipped:
+        return FailedReview(1, "CodeRabbit skipped the review. Hold the push.")
+    if not selection.files:
+        return FailedReview(1, "No outgoing changes selected. Check the review base and scope.")
+    retained = selection.retained()
+    current = selection.files.keys() & result.reviewed_files if result and not result.reused else set()
+    covered = {}
+    missing = []
+    for path, identity in selection.files.items():
+        if result and path in current:
+            covered[identity] = result.findings
+        elif identity in retained:
+            covered[identity] = retained[identity]
+        else:
+            missing.append(path)
+    if current:
+        selection.save(covered)
+    if any(covered.values()):
+        print("Coverage includes reviews with findings. Reconcile those findings before pushing.", file=sys.stderr)
+    if missing:
+        reason = "Hold the push. Missing review coverage for " + ", ".join(map(ascii, missing))
+        return IncompleteReview(1, reason, result.findings if result else 0, len(missing), tuple((path, "missing_review_evidence") for path in missing))
+    print(f"Verified coverage at base {selection.source.revision} ({len(current)} newly reviewed, {len(covered) - len(current)} retained).", file=sys.stderr)
+    return None
+
+
+def _run(root: Path, base: str | None) -> ReviewResult:
+    before = _selection(root, base)
+    result = review.start(root, base=base)
+    if not isinstance(result, CompletedReview):
+        return result
+    if _selection(root, base) != before:
+        return FailedReview(1, "Review selection changed during the run. Hold the push.")
+    return _verify(before, result) or result
+
+
+def main() -> int:
+    """Run one included review or recheck an existing receipt offline."""
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--base")
+    scope.add_argument("--uncommitted", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.check:
+            failure = _verify(_selection(Path.cwd(), args.base), None)
+            if failure:
+                print(failure.reason, file=sys.stderr)
+                return 1
+            return 0
+        result = _run(Path.cwd(), args.base)
+    except (ExecutableNotFoundError, OSError, ValueError, subprocess.SubprocessError) as error:
+        result = FailedReview(1, f"Cannot verify review coverage. {error}")
+    except KeyboardInterrupt:
+        result = FailedReview(130, "CodeRabbit review interrupted")
+    return review.report(result)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

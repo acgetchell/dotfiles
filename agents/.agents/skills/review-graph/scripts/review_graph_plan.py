@@ -1691,21 +1691,17 @@ def _repository_signals(paths: Sequence[str], *, release_readiness: bool, python
         signals[surface].add((path, reason))
 
     has_cpp = any(path.endswith(CPP_SOURCE_SUFFIXES) for path in normalized)
-    has_rust = any(path.endswith(".rs") or PurePosixPath(path).name in {"Cargo.toml", "Cargo.lock"} for path in normalized)
+    rust_inputs = {
+        path
+        for path in normalized
+        if path.endswith(".rs") or PurePosixPath(path).name in {"Cargo.toml", "Cargo.lock"} or path in {".cargo/config", ".cargo/config.toml"}
+    }
     has_python = any(path.endswith((".py", ".pyi", ".ipynb")) or PurePosixPath(path).name in {"pyproject.toml", "uv.lock"} for path in normalized)
     for path in normalized:
         basename = PurePosixPath(path).name
         if path.endswith(CPP_SOURCE_SUFFIXES):
             add("cpp", path, "C++ source or contract")
-        if path.endswith(".rs") or basename in {
-            "Cargo.toml",
-            "Cargo.lock",
-            "rust-toolchain",
-            "rust-toolchain.toml",
-            "clippy.toml",
-            ".clippy.toml",
-            "rustfmt.toml",
-        }:
+        if path in rust_inputs or basename in {"rust-toolchain", "rust-toolchain.toml", "clippy.toml", ".clippy.toml", "rustfmt.toml"}:
             add("rust", path, "Rust source, package, or toolchain surface")
         if path.endswith((".py", ".pyi", ".ipynb")) or basename in {"pyproject.toml", "uv.lock"}:
             add("python", path, "Python source, notebook, package, or lock surface")
@@ -1745,7 +1741,7 @@ def _repository_signals(paths: Sequence[str], *, release_readiness: bool, python
             add("tooling", path, "repository command or CI surface")
             if has_cpp:
                 add("cpp", path, "shared workflow/recipe may alter C++ validation")
-            if has_rust:
+            if rust_inputs:
                 add("rust", path, "shared workflow/recipe may alter Rust validation")
             if has_python:
                 add("python", path, "shared workflow/recipe may alter Python validation")

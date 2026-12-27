@@ -67,12 +67,15 @@ match config["mode"]:
             print("0.7.7")
         else:
             log.write_text(json.dumps(args))
+            if "event" in config:
+                print(json.dumps(config["event"]))
+                sys.exit(0)
             sys.exit(23)
     case "git":
         record(args)
         if args == ["--no-pager", "ls-remote", "--exit-code", "origin", "refs/heads/main"]:
             print(config["head"] + "\trefs/heads/main")
-        elif any(command in args for command in ("rev-parse", "ls-files", "ls-tree", "merge-base")) or ("config" in args and "--list" in args):
+        elif any(command in args for command in ("rev-parse", "ls-files", "ls-tree", "merge-base", "diff")) or ("config" in args and "--list" in args):
             sys.exit(subprocess.run([config["git"], *args], check=False).returncode)  # noqa: S603 - selected Git
         else:
             sys.exit("unexpected Git operation")
