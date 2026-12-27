@@ -5488,6 +5488,7 @@ class _ContinuationOutputs(NamedTuple):
 
     files: tuple[Path, ...] = ()
     result: Path | None = None
+    pending_history: tuple[ControlReference, bytes] | None = None
 
     def reserve(self, retained: set[str], root: Path) -> None:
         retained.update(map(str, self.files))
@@ -5703,6 +5704,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         }
         for node in plan.actual_worker_nodes
     }
+    independent_history = _independent_history_artifacts(plan, publication)
     contracts: dict[str, dict[str, Any]] = {}
     for node in plan.actual_worker_nodes:
         if preserved_entries is not None and node.node_id in preserved_entries:
@@ -5789,6 +5791,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             common["fresh_context_forbidden_artifacts"] = group_artifacts(
                 {
                     *forbidden_artifacts(node.node_id, isolation_entries),
+                    *(independent_history if node.mode == "independent-review" else ()),
                     *(path for replacement in (*plan.audit_replacements, *plan.audit_continuations) for path in replacement["forbidden_artifacts"]),
                 }
             )
@@ -6999,8 +7002,10 @@ def _metadata_resume_decisions(
 
 def _reconcile_metadata_reviews(
     plan: GraphPlan, records: Sequence[EvidenceRecord], transition: MetadataTransition, catalog_path: Path, decisions: list[dict[str, Any]]
-) -> GraphPlan:
+) -> tuple[GraphPlan, set[str]]:
     """Reconcile active decisions and restore stale review evidence as fresh routed work."""
+    discarded_coverage: set[str] = {item["node_id"] for item in decisions if any("evidence_id" in reason for reason in item["reasons"])}
+    plan = replace(plan, audit_delta_reviews=tuple(context for context in plan.audit_delta_reviews if context["node_id"] not in discarded_coverage))
     records = [item for item in records if isinstance(item, dict)]
     reused_ids = {evidence_id for _requirement_id, evidence_id in plan.exact_reused_review_evidence}
     stale = {
@@ -7015,7 +7020,7 @@ def _reconcile_metadata_reviews(
         _apply_restarted_audit_barrier(plan, decisions, stale)
     plan, restarted = _restore_reused_reviews(plan, stale, catalog_path)
     decisions.extend(restarted)
-    return plan
+    return plan, discarded_coverage
 
 
 def _restore_reused_reviews(plan: GraphPlan, stale: dict[str, list[dict[str, str]]], catalog_path: Path) -> tuple[GraphPlan, list[dict[str, Any]]]:
@@ -7674,6 +7679,10 @@ def _verification_history(transition: PostHandoffVerification) -> dict[str, Any]
 
 def _delivery_observation(record: dict[str, Any], source: dict[str, Any], decision: dict[str, Any], repository_root: PurePath) -> dict[str, Any]:
     """Keep the predecessor's actual outcome and source separately from the decision to recheck it."""
+    isolation = {}
+    if record["mode"] == "independent-review":
+        payload = read_json_object(Path(source["metadata_path"])).get("worker_payload_path")
+        isolation["forbidden_artifacts"] = forbidden_artifacts("", {record["node_id"]: {**source, "worker_payload_path": payload}})
     return {
         **{key: record[key] for key in ("evidence_id", "artifact_digest", "observed_source_state", "status", "mode", "node_id", "skill_id", "requirement_ids")},
         "findings": record.get("findings", []),
@@ -7683,6 +7692,7 @@ def _delivery_observation(record: dict[str, Any], source: dict[str, Any], decisi
             else {}
         ),
         "evidence_source": source,
+        **isolation,
         **({"validation_boundary_digest": record["validation_boundary_digest"]} if "validation_boundary_digest" in record else {}),
         "disposition": decision["disposition"],
         "reasons": decision["reasons"],
@@ -7707,10 +7717,14 @@ def _replaced_review_decision(evidence_id: str, replacements: list[dict[str, Any
 
 
 def _delivery_history_record(
-    records: dict[str, EvidenceRecord], decisions: list[dict[str, Any]], sources: Mapping[str, dict[str, Any]], transition: MetadataTransition
+    records: dict[str, EvidenceRecord],
+    decisions: list[dict[str, Any]],
+    sources: Mapping[str, dict[str, Any]],
+    transition: MetadataTransition,
+    superseded: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Retain the outcomes actually observed before this transition, including negative results."""
-    observations = []
+    observations = list(superseded)
     by_node = {item["node_id"]: item for item in decisions}
     replacements: dict[str, list[dict[str, Any]]] = {}
     for item in decisions:
@@ -7898,9 +7912,25 @@ def _history_finding_resolutions(
         }
 
 
-def _read_delivery_history(reference: ControlReference) -> dict[str, Any]:
+def _independent_history_artifacts(plan: GraphPlan, publication: _ContinuationOutputs | None) -> set[str]:
+    """Forbid prior conclusions even when a resume has not published its new history file yet."""
+    if not any(node.mode == "independent-review" for node in plan.actual_worker_nodes):
+        return set()
+    pending = publication.pending_history if publication else None
+    selectors = set()
+    for reference in plan.delivery_history:
+        selectors.add(reference.path)
+        entry = _read_delivery_history(reference, pending=pending)
+        for item in entry["observations"]:
+            if item["mode"] == "independent-review":
+                # Older history entries predate explicit sealed-payload selectors.
+                selectors.update(item.get("forbidden_artifacts") or forbidden_artifacts("", {item["node_id"]: item["evidence_source"]}))
+    return selectors
+
+
+def _read_delivery_history(reference: ControlReference, *, pending: tuple[ControlReference, bytes] | None = None) -> dict[str, Any]:
     """Read only the immutable history selected by the current plan."""
-    content = read_control_file(Path(reference.path))
+    content = pending[1] if pending is not None and pending[0] == reference else read_control_file(Path(reference.path))
     if digest_bytes(content) != reference.digest:
         msg = f"delivery history differs from its recorded digest: {reference.path}"
         raise ValueError(msg)
@@ -8321,6 +8351,8 @@ def _resume_metadata(
     recovered = _recover_inflight_validations(plan, transition, entries, journal_evidence, document)
     sources, records = journal_evidence.sources, journal_evidence.records
     by_node = {_record_document(record)["node_id"]: record for record in records}
+    # Keep invalidated judgments out of the active records used for acceptance.
+    superseded = _replaced_independent_observations(plan, entries, events, state, {key: key for key, status in lifecycle.items() if status == "invalidated"})
     # Exact reuse can supply a record without an executable node or journal event.
     history_sources = ChainMap(
         {_record_document(by_node[node_id])["evidence_id"]: source for node_id, source in sources.items()},
@@ -8334,9 +8366,9 @@ def _resume_metadata(
     retained_logs = _retained_validation_logs(by_node, entries, decisions, recovered)
     if retained_logs:
         verify_live_source(document["new_capture"])
-    discarded_coverage = {item["node_id"] for item in decisions if any("evidence_id" in reason for reason in item["reasons"])}
-    plan = replace(plan, audit_delta_reviews=tuple(context for context in plan.audit_delta_reviews if context["node_id"] not in discarded_coverage))
-    plan = _reconcile_metadata_reviews(plan, records, transition, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)), decisions)
+    plan, discarded_coverage = _reconcile_metadata_reviews(
+        plan, records, transition, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)), decisions
+    )
     preserved = {item["node_id"]: entries[item["node_id"]] for item in decisions if item["disposition"] == "preserved"}
     if isinstance(transition, CommitHandoffTransition):
         plan = pin_independent_rechecks(plan, transition, preserved=set(preserved))
@@ -8350,7 +8382,7 @@ def _resume_metadata(
         plan = replace(plan, capture_request=capture_request(document["new_capture"]))
     if verification_policy is not None:
         plan = replace(plan, review_lifecycle=verification_policy)
-    history_ref, history = _delivery_history_artifact(root, _delivery_history_record(by_node, decisions, history_sources, transition))
+    history_ref, history = _delivery_history_artifact(root, _delivery_history_record(by_node, decisions, history_sources, transition, superseded))
     plan = replace(plan, delivery_history=(*plan.delivery_history, history_ref))
     transitions = [*_records(document, "external_metadata_transitions"), asdict(transition)]
     continuation = json.loads(canonical_json({"plan": asdict(plan), "source_state": list(state), "external_metadata_transitions": transitions}))
@@ -8368,7 +8400,7 @@ def _resume_metadata(
             "sources": _continuation_synthesis_sources(entries),
         },
         preserved_entries=preserved,
-        publication=_ContinuationOutputs((*paths.reserved, root / "validation-log-history"), operation_output_path),
+        publication=_ContinuationOutputs((*paths.reserved, root / "validation-log-history"), operation_output_path, (history_ref, history)),
     )
     _write_bytes_atomically_once(Path(history_ref.path), history, mode=0o444)
     log_archives = _archive_metadata_validation_logs(by_node, decisions, root, Path(transition.after.repository_root), retained_logs)
@@ -9351,7 +9383,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
             "source_state": list(new_state),
             "state_verification_command": state_command,
         },
-        publication=_ContinuationOutputs(tuple(publications), operation_output_path),
+        publication=_ContinuationOutputs(tuple(publications), operation_output_path, repair_history),
         interleaved=_InterleavedInputs(new_capture, tuple(guidance)) if interleaved is not None else None,
     )
     if repair_history:
@@ -11133,22 +11165,26 @@ def _replacement_plan(plan: GraphPlan, record: dict[str, Any], *, partial: bool 
 
 
 def _replaced_independent_observations(
-    plan: GraphPlan, entries: dict[str, dict[str, Any]], events: tuple[dict[str, Any], ...], record: dict[str, Any]
+    plan: GraphPlan, entries: dict[str, dict[str, Any]], events: tuple[dict[str, Any], ...], source_state: tuple[str, str, str], mapping: dict[str, str]
 ) -> list[dict[str, Any]]:
     """Recover the last verified judgment even when invalidation already removed it from active evidence."""
     last = {event["node_id"]: event["evidence"] for event in events if event.get("evidence") is not None}
-    mapping = record["replacement_node_ids"]
     observations = []
     for node in plan.actual_worker_nodes:
         if node.mode != "independent-review" or node.node_id not in mapping or node.node_id not in last:
             continue
         source = {key: entries[node.node_id][key] for key in ("artifact_path", "metadata_path")}
         loaded = _load_evidence_source(source, require_normalized=True)
-        verified, _ = _verified_journal_evidence(source, plan=plan, node=node, source_state=_state(record, "source_state"), loaded=loaded)
+        verified, _ = _verified_journal_evidence(source, plan=plan, node=node, source_state=source_state, loaded=loaded)
         if not isinstance(loaded, LoadedReviewSource) or verified != last[node.node_id]:
             msg = f"superseded independent review differs from journal: {node.node_id}"
             raise ValueError(msg)
-        decision = {"disposition": "recheck", "reasons": [_audit_restart_reason()], "replacement_node_ids": [mapping[node.node_id]]}
+        reason = (
+            {"reason_code": "invalidated", "reason": "The prior independent judgment was invalidated before resuming."}
+            if mapping[node.node_id] == node.node_id
+            else _audit_restart_reason()
+        )
+        decision = {"disposition": "recheck", "reasons": [reason], "replacement_node_ids": [mapping[node.node_id]]}
         root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
         observations.append(_delivery_observation(loaded.normalized_document(), source, decision, root))
     return observations
@@ -11293,7 +11329,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
                 preserved.append({"path": str(path), "digest": digest_bytes(_read_regular_file_no_follow(path))})
     journal_evidence = _accepted_journal_sources(plan, source_state, events, entries, include_blocked=True)
     sources, records = journal_evidence.sources, journal_evidence.records
-    observations = _replaced_independent_observations(plan, entries, events, record)
+    observations = _replaced_independent_observations(plan, entries, events, source_state, record["replacement_node_ids"])
     expanded, reused = _replace_independent_reuse(plan, document, journal_evidence, preserved)
     expanded = _retain_independent_history(expanded, history, _current_metadata_state(document), observations + reused, preserved)
     record["preserved_files"] = preserved

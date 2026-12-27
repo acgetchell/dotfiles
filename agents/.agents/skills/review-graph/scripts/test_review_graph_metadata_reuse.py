@@ -9,11 +9,13 @@ from typing import Any
 import pytest
 from capture_scope import _run_git, _scope_data
 from review_graph_bootstrap import bootstrap_document
+from review_graph_isolation import artifact_selectors
 from review_graph_plan import plan_from_document
 from review_graph_runtime import (
     JournalEventRequest,
     _compact_reuse_overrides,
     _graph_plan,
+    _sealed_worker_metadata,
     advance_after_mutation,
     append_journal_event,
     compile_independent_payload,
@@ -170,6 +172,9 @@ def _review_source(entry: dict[str, Any], state: list[str], *, finding: bool = F
                 ],
             )
         content, metadata = compile_independent_payload({"dispatch": dispatch, "payload": payload})
+        payload_bytes = json.dumps(payload).encode()
+        sealed, metadata = _sealed_worker_metadata(metadata, Path(entry["worker_payload_path"]), payload_bytes)
+        sealed.write_bytes(payload_bytes)
     Path(entry["artifact_path"]).write_bytes(content)
     Path(entry["metadata_path"]).write_text(json.dumps(metadata))
     return {key: entry[key] for key in ("artifact_path", "metadata_path")}
@@ -233,6 +238,27 @@ def _replace_fixture_audit(tmp_path: Path, request: dict[str, Any], audit: dict[
     )
 
 
+def _check_fresh_isolation(resumed: dict[str, Any], independent: dict[str, Any]) -> None:
+    entries = json.loads(Path(resumed["dispatches_path"]).read_bytes())["dispatches"]
+    (fresh,) = (item["dispatch"] for item in entries if item["dispatch"]["mode"] == "independent-review")
+    metadata = json.loads(Path(independent["metadata_path"]).read_bytes())
+    forbidden = {
+        independent["artifact_path"],
+        independent["metadata_path"],
+        metadata["worker_payload_path"],
+        resumed["lifecycle_input"]["plan"]["delivery_history"][-1]["path"],
+    }
+    assert forbidden <= set(artifact_selectors(fresh))
+    state = resumed.get("current_source_state", resumed["lifecycle_input"]["source_state"])
+    dispatch = {**fresh, "before_state": state, "after_state": state}
+    for path in forbidden:
+        payload = _compact_independent_payload(dispatch)
+        payload.update(before_state=state, after_state=state)
+        payload["nearby_contract_owners"].append(path)
+        with pytest.raises(ValueError, match="fresh-context review read another node"):
+            compile_independent_payload({"dispatch": dispatch, "payload": payload})
+
+
 @pytest.mark.parametrize("restart", ["staged-reused", "staged-active", "replaced"])
 def test_audit_restarts_exact_independent_reuse(tmp_path: Path, restart: str) -> None:
     git, repo, request, audit, independent = _independent_reuse_fixture(tmp_path, reuse_audit=restart == "staged-reused")
@@ -249,10 +275,50 @@ def test_audit_restarts_exact_independent_reuse(tmp_path: Path, restart: str) ->
     assert not fresh.predecessors
     if restart != "replaced":
         assert fresh.node_id in resumed["recheck_node_ids"]
+    _check_fresh_isolation(resumed, independent)
     executed, accepted, reused = _finish_resumed(resumed, {})
     assert executed.count(fresh.node_id) == 1
     assert f"review:{fresh.node_id}" in accepted
     assert independent["dispatch"]["evidence_id"] not in accepted + reused
+
+
+def test_staging_retains_an_invalidated_independent_finding_for_recheck(tmp_path: Path) -> None:
+    git, repo, template, _ = _baseline_planning_inputs(tmp_path)
+    (repo / "tool.py").write_text("value = 2\n")
+    capture = _scope_data(git, repo, "baseline", None, ())
+    template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=True)
+    plan = plan_from_document(bootstrap_document(capture, template), repository_root=repo)
+    lifecycle, entries, path = _materialize(tmp_path, capture, plan)
+    journal = tmp_path / "journal.jsonl"
+    audits = [item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit"]
+    (independent,) = (item for item in entries["dispatches"] if item["dispatch"]["mode"] == "independent-review")
+    finished = {item["node_id"]: _compile_repair_fixture_entry(item, lifecycle, journal) for item in audits}
+    source = _review_source(independent, lifecycle["source_state"], finding=True)
+    append_journal_event(journal, lifecycle, JournalEventRequest(independent["node_id"], "accepted", source=source))
+    append_journal_event(journal, lifecycle, JournalEventRequest(audits[0]["node_id"], "invalidated", reason="Incorrect checklist."))
+    _run_test_git(git, "-C", str(repo), "add", "tool.py")
+    resumed = resume_after_external_metadata(
+        {
+            **lifecycle,
+            "previous_capture": capture,
+            "new_capture": _scope_data(git, repo, "baseline", None, ()),
+            "dispatches_path": str(path),
+            "journal_path": str(journal),
+            "artifact_store": str(tmp_path / "resumed"),
+        }
+    )
+    assert independent["node_id"] in resumed["recheck_node_ids"]
+    (old,) = _delivery_report(resumed, tmp_path / "pending.json")["source_history"]
+    assert old["evidence_source"] == source
+    assert old["current_disposition"] == "awaiting-verification"
+    assert old["findings"][0]["summary"] == "Default changed"
+    _check_fresh_isolation(resumed, independent)
+    executed, _, _ = _finish_resumed(resumed, finished)
+    assert executed.count(independent["node_id"]) == 1
+    (rechecked,) = _delivery_report(resumed, tmp_path / "report.json")["source_history"]
+    assert rechecked["current_disposition"] == "rechecked"
+    assert rechecked["current_status"] == "no-findings"
+    assert rechecked["current_artifact_digest"] != old["artifact_digest"]
 
 
 def test_replacement_preserves_reused_independent_finding_in_delivery_history(tmp_path: Path) -> None:
