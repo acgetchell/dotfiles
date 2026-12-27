@@ -190,6 +190,7 @@ from review_graph_plan import (
     create_artifact_manifest,
     doi_execution,
     graph_plan_digest,
+    independent_nodes_from_routing,
     is_whole_repository,
     load_routing_catalog,
     plan_doi_check,
@@ -6992,10 +6993,10 @@ def _metadata_resume_decisions(
     return decisions
 
 
-def _restart_reused_metadata_audits(
-    plan: GraphPlan, records: Sequence[EvidenceRecord], transition: MetadataTransition, catalog_path: Path
-) -> tuple[GraphPlan, list[dict[str, Any]]]:
-    """Turn invalidated non-executable audit reuse back into routed review work."""
+def _reconcile_metadata_reviews(
+    plan: GraphPlan, records: Sequence[EvidenceRecord], transition: MetadataTransition, catalog_path: Path, decisions: list[dict[str, Any]]
+) -> GraphPlan:
+    """Reconcile active decisions and restore stale review evidence as fresh routed work."""
     records = [item for item in records if isinstance(item, dict)]
     reused_ids = {evidence_id for _requirement_id, evidence_id in plan.exact_reused_review_evidence}
     stale = {
@@ -7004,27 +7005,43 @@ def _restart_reused_metadata_audits(
         if record["evidence_id"] in reused_ids
         if (reasons := _metadata_node_reasons(record.get("mode", "validation"), (), record, transition))
     }
+    if any(item["mode"] == "audit" and item["disposition"] == "recheck" for item in decisions) or any(
+        identity.mode == "audit" and identity.evidence_id in stale for identity in plan.reused_review_identities
+    ):
+        _apply_restarted_audit_barrier(plan, decisions, stale)
+    plan, restarted = _restore_reused_reviews(plan, stale, catalog_path)
+    decisions.extend(restarted)
+    return plan
+
+
+def _restore_reused_reviews(plan: GraphPlan, stale: dict[str, list[dict[str, str]]], catalog_path: Path) -> tuple[GraphPlan, list[dict[str, Any]]]:
+    """Replace stale reuse with fresh routed nodes, retaining the independent review's original target."""
     if not stale:
         return plan, []
+    reused_ids = {evidence_id for _requirement_id, evidence_id in plan.exact_reused_review_evidence}
     routing = tuple(replace(item, disposition="selected", evidence_id=None) if item.evidence_id in stale else item for item in plan.routing_decisions)
     requirement_sources = {requirement_id: evidence_id for requirement_id, evidence_id in plan.exact_reused_review_evidence if evidence_id in stale}
     selected = tuple(item for item in routing if item.requirement_id in requirement_sources)
     catalog = load_routing_catalog(catalog_path, skill_roots=_continuation_skill_roots(plan))
     requirements = review_requirements_from_routing(catalog, selected)
-    if {item.requirement_id for item in requirements} != set(requirement_sources):
-        msg = "external metadata resume cannot restore the invalidated reused review routing; replan required"
-        raise ValueError(msg)
     reserved = tuple(node.node_id for node in plan.actual_worker_nodes) + tuple(evidence_id.removeprefix("review:") for evidence_id in reused_ids)
-    fresh, mappings = coalesce_review_requirements(requirements, reserved_node_ids=reserved)
-    fresh = tuple(_bind_worker_node_provenance(node) for node in fresh)
+    audits, mappings = coalesce_review_requirements(requirements, reserved_node_ids=reserved)
+    targets = {item.change_target for item in plan.reused_review_identities if item.mode == "independent-review" and item.evidence_id in stale}
+    target = next(iter(targets), None) if len(targets) == 1 else None
+    independent = independent_nodes_from_routing(catalog, selected, change_target=target or "", reserved_node_ids=reserved)
+    mappings = (*mappings, *((key, node.node_id) for node in independent for key in node.requirement_ids))
+    if {key for key, _ in mappings} != set(requirement_sources):
+        msg = "continuation cannot restore the invalidated reused review routing; replan required"
+        raise ValueError(msg)
+    fresh = tuple(_bind_worker_node_provenance(node) for node in (*audits, *independent))
     connected = []
     for node in plan.actual_worker_nodes:
         if node.mode == "synthesis":
             restored = tuple(
-                audit.node_id
-                for audit in fresh
+                review.node_id
+                for review in fresh
                 if node.skill_id == "repository-production-review"
-                or any(item.synthesis_dependency == node.node_id and item.requirement_id in audit.requirement_ids for item in selected)
+                or any(item.synthesis_dependency == node.node_id and item.requirement_id in review.requirement_ids for item in selected)
             )
             node = replace(node, predecessors=tuple(dict.fromkeys((*node.predecessors, *restored))))
         connected.append(node)
@@ -7064,14 +7081,18 @@ def _restart_reused_metadata_audits(
     return updated, decisions
 
 
-def _apply_metadata_audit_barrier(plan: GraphPlan, decisions: list[dict[str, Any]]) -> None:
-    """Reconcile the independent review after both active and reused audits have been reconsidered."""
-    if not plan.independent_review_after_audits or not any(item["mode"] == "audit" and item["disposition"] == "recheck" for item in decisions):
+def _apply_restarted_audit_barrier(plan: GraphPlan, decisions: Sequence[dict[str, Any]], stale: dict[str, list[dict[str, str]]]) -> None:
+    """Apply the same order to executable and exactly reused independent reviews."""
+    if not plan.independent_review_after_audits:
         return
+    reason = {"reason_code": "source-audit-restarted", "reason": "Independent review must follow the restarted source audits."}
+    for identity in plan.reused_review_identities:
+        if identity.mode == "independent-review":
+            stale.setdefault(identity.evidence_id, [reason])
     for item in decisions:
         if item["mode"] == "independent-review" and item["disposition"] == "preserved":
             item["disposition"] = "recheck"
-            item["reasons"] = [{"reason_code": "source-audit-restarted", "reason": "Independent review must follow the restarted source audits."}]
+            item["reasons"] = [reason]
             item.pop("discovery_reconciliation", None)
             item.pop("reconciliation_policy", None)
 
@@ -7333,7 +7354,6 @@ def _prepare_commit_handoff(  # noqa: PLR0913 - the continuation binds the compl
     transition = replace(transition, commit_handoff=proof)
     verify_commit_identity(transition)
     proof["preserved_evidence"] = reconciliation_policy(document, records, entries, transition)
-    updated = pin_independent_rechecks(updated, transition)
     root = Path(document["artifact_store"]).resolve()
     repository = Path(transition.after.repository_root)
     if root.is_relative_to(repository) or repository.is_relative_to(root):
@@ -8303,10 +8323,10 @@ def _resume_metadata(
         verify_live_source(document["new_capture"])
     discarded_coverage = {item["node_id"] for item in decisions if any("evidence_id" in reason for reason in item["reasons"])}
     plan = replace(plan, audit_delta_reviews=tuple(context for context in plan.audit_delta_reviews if context["node_id"] not in discarded_coverage))
-    plan, restarted = _restart_reused_metadata_audits(plan, records, transition, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)))
-    decisions.extend(restarted)
-    _apply_metadata_audit_barrier(plan, decisions)
+    plan = _reconcile_metadata_reviews(plan, records, transition, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)), decisions)
     preserved = {item["node_id"]: entries[item["node_id"]] for item in decisions if item["disposition"] == "preserved"}
+    if isinstance(transition, CommitHandoffTransition):
+        plan = pin_independent_rechecks(plan, transition, preserved=set(preserved))
     _require_repeatable_doi_plans(plan, preserved)
     first_entry = next(iter(entries.values()), None)
     if first_entry is None:
@@ -11199,6 +11219,9 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     journal_evidence = _accepted_journal_sources(plan, source_state, events, entries, include_blocked=True)
     sources, records = journal_evidence.sources, journal_evidence.records
     expanded = _replacement_plan(plan, record, partial=partial)
+    stale: dict[str, list[dict[str, str]]] = {}
+    _apply_restarted_audit_barrier(expanded, (), stale)
+    expanded, _ = _restore_reused_reviews(expanded, stale, Path(document.get("routing_catalog_path", DEFAULT_ROUTING_CATALOG)))
     if context is not None:
         expanded = _partial_audit_plan(expanded, node, context, record["replacement_node_ids"][node_id], _records(document, "captured_path_dispositions"))
     result = _publish_validation_continuation(

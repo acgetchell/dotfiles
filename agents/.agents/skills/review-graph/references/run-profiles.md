@@ -67,7 +67,9 @@ of the finished change. Repeat it when subsequent source or dependency changes
 affect its judgment. If staging restarts a source audit under the scheduling
 barrier, recheck the independent review after that audit finishes. Replacing an
 invalidated audit or continuing a partial audit also assigns a fresh independent
-review under that barrier. Preserve an otherwise valid independent review when
+review under that barrier. If the plan reused an earlier independent review,
+schedule a new worker for the original change target after the audits finish.
+Preserve an otherwise valid independent review when
 staging leaves all audits intact.
 Do not launch it on intermediate source just to satisfy
 bookkeeping. Routine review-and-fix bootstrap plans hold independent scheduling
