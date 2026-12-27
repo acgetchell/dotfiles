@@ -333,17 +333,27 @@ type ShellPlatform = Literal["posix", "windows", "both"]
 type Function = ast.FunctionDef | ast.AsyncFunctionDef
 type Wrapper = tuple[Function, Scope, dict[str, ast.expr]]
 type Scope = tuple[dict[str, ast.expr], dict[str, Wrapper]]
-type UncertainLists = dict[ast.List, Literal["mutation", "alternatives"]]
+type ListUncertainty = Literal["mutation", "alternatives", "elements", "literal"]
+type UncertainLists = dict[ast.List, ListUncertainty]
 MAX_ALTERNATIVES = 64
+MAX_SEQUENCE_ELEMENTS = 4096
+MAX_LITERAL_LENGTH = 1024 * 1024
 
 
 class _AnalysisLimitError(ValueError):
     """Report only a scanner-defined limit and its location, never the inspected expression."""
 
-    def __init__(self, limit: str, line: int) -> None:
+    def __init__(self, limit: str, line: int, maximum: int = MAX_ALTERNATIVES) -> None:
         """Attach the one-based line of the operation that exhausted the budget."""
         self.line = line
-        super().__init__(f"{limit}, limit {MAX_ALTERNATIVES}")
+        super().__init__(f"{limit}, limit {maximum}")
+
+
+def _deferred(node: ast.AST, uncertain: UncertainLists, reason: ListUncertainty) -> ast.List:
+    """Keep only the diagnostic until an execution site needs this value."""
+    marker = ast.copy_location(ast.List(elts=[], ctx=ast.Load()), node)
+    uncertain[marker] = reason
+    return marker
 
 
 def _copy_source(node: ast.expr) -> ast.expr | None:
@@ -360,14 +370,42 @@ def _copy_source(node: ast.expr) -> ast.expr | None:
 
 
 def _concatenate(raw: ast.BinOp, left: ast.expr, right: ast.expr, uncertain: UncertainLists) -> ast.expr:
-    """Fold known strings and lists at assignment or after selecting a branch."""
+    """Bound expansion before allocating repeated strings or sequences."""
+    for operand in (left, right):
+        if isinstance(operand, ast.List) and operand in uncertain:
+            return _deferred(raw, uncertain, uncertain[operand])
     if (prefix := _literal(left)) is not None and (suffix := _literal(right)) is not None:
+        if len(prefix) + len(suffix) > MAX_LITERAL_LENGTH:
+            return _deferred(raw, uncertain, "literal")
         return ast.copy_location(ast.Constant(prefix + suffix), raw)
-    if isinstance(left, ast.List) and isinstance(right, ast.List) and left not in uncertain and right not in uncertain:
-        return ast.copy_location(ast.List(elts=[*left.elts, *right.elts], ctx=ast.Load()), raw)
-    if isinstance(left, ast.Tuple) and isinstance(right, ast.Tuple):
-        return ast.copy_location(ast.Tuple(elts=[*left.elts, *right.elts], ctx=ast.Load()), raw)
+    if isinstance(left, ast.List | ast.Tuple) and isinstance(right, type(left)):
+        if len(left.elts) + len(right.elts) > MAX_SEQUENCE_ELEMENTS:
+            return _deferred(raw, uncertain, "elements")
+        return ast.copy_location(type(left)(elts=[*left.elts, *right.elts], ctx=ast.Load()), raw)
     return ast.copy_location(ast.BinOp(left=left, op=raw.op, right=right), raw)
+
+
+def _literal_join(call: ast.Call, separator: str | bytes, sequence: ast.List | ast.Tuple, uncertain: UncertainLists) -> ast.expr | None:
+    """Compute the exact size before folding a text or bytes join."""
+    texts: list[str] = []
+    chunks: list[bytes] = []
+    size = max(0, len(sequence.elts) - 1) * len(separator)
+    for item in sequence.elts:
+        if isinstance(item, ast.List) and item in uncertain:
+            return _deferred(call, uncertain, uncertain[item])
+        if not isinstance(item, ast.Constant):
+            return None
+        if isinstance(separator, str) and isinstance(item.value, str):
+            texts.append(item.value)
+        elif isinstance(separator, bytes) and isinstance(item.value, bytes):
+            chunks.append(item.value)
+        else:
+            return None
+        size += len(item.value)
+    if size > MAX_LITERAL_LENGTH:
+        return _deferred(call, uncertain, "literal")
+    result = separator.join(texts) if isinstance(separator, str) else separator.join(chunks)
+    return ast.copy_location(ast.Constant(result), call)
 
 
 def _joined_source(call: ast.Call, sequence: ast.expr, uncertain: UncertainLists) -> ast.expr:
@@ -375,20 +413,15 @@ def _joined_source(call: ast.Call, sequence: ast.expr, uncertain: UncertainLists
     if (
         isinstance(call.func, ast.Attribute)
         and isinstance(call.func.value, ast.Constant)
+        and isinstance(call.func.value.value, str | bytes)
         and isinstance(sequence, ast.List | ast.Tuple)
         and sequence not in uncertain
         and len(call.args) == 1
         and not call.keywords
     ):
-        separator = call.func.value.value
-        if isinstance(separator, str):
-            texts = [item.value for item in sequence.elts if isinstance(item, ast.Constant) and isinstance(item.value, str)]
-            if len(texts) == len(sequence.elts):
-                return ast.copy_location(ast.Constant(separator.join(texts)), call)
-        if isinstance(separator, bytes):
-            chunks = [item.value for item in sequence.elts if isinstance(item, ast.Constant) and isinstance(item.value, bytes)]
-            if len(chunks) == len(sequence.elts):
-                return ast.copy_location(ast.Constant(separator.join(chunks)), call)
+        folded = _literal_join(call, call.func.value.value, sequence, uncertain)
+        if folded is not None:
+            return folded
     return ast.copy_location(ast.Call(func=call.func, args=[sequence, *call.args[1:]], keywords=call.keywords), call)
 
 
@@ -583,6 +616,26 @@ class Review(ast.NodeVisitor):
             return ast.copy_location(ast.List(elts=[unpacked], ctx=ast.Load()), raw)
         return self.resolve(raw)
 
+    def _sequence(self, raw: ast.List | ast.Tuple) -> ast.expr:
+        """Bound unpacking and preserve unknown widths for positional analysis."""
+        items: list[ast.expr] = []
+        for item in raw.elts:
+            if len(items) >= MAX_SEQUENCE_ELEMENTS:
+                return _deferred(raw, self.uncertain, "elements")
+            if not isinstance(item, ast.Starred):
+                items.append(self._assignment(item))
+                continue
+            sequence = self._assignment(item.value)
+            if isinstance(sequence, ast.List) and sequence in self.uncertain:
+                return _deferred(raw, self.uncertain, self.uncertain[sequence])
+            if isinstance(sequence, ast.List | ast.Tuple):
+                if len(items) + len(sequence.elts) > MAX_SEQUENCE_ELEMENTS:
+                    return _deferred(raw, self.uncertain, "elements")
+                items.extend(sequence.elts)
+            else:
+                items.append(ast.copy_location(ast.Starred(value=sequence, ctx=item.ctx), item))
+        return ast.copy_location(type(raw)(elts=items, ctx=raw.ctx), raw)
+
     def _assignment(self, raw: ast.expr) -> ast.expr:
         """Capture unpacking and concatenation before rebinding the old argv."""
         # Recurse only into the current expression. Bound sequences already captured their elements.
@@ -592,23 +645,11 @@ class Review(ast.NodeVisitor):
                 return self._assignment(raw.body if bool(test.value) else raw.orelse)
             return ast.copy_location(ast.IfExp(test=raw.test, body=self._assignment(raw.body), orelse=self._assignment(raw.orelse)), raw)
         if isinstance(raw, ast.List | ast.Tuple):
-            items: list[ast.expr] = []
-            for item in raw.elts:
-                if not isinstance(item, ast.Starred):
-                    items.append(self._assignment(item))
-                    continue
-                sequence = self._assignment(item.value)
-                if isinstance(sequence, ast.List | ast.Tuple) and sequence not in self.uncertain:
-                    items.extend(sequence.elts)
-                else:
-                    # Keep unknown widths explicit until a consumer needs a position.
-                    items.append(ast.copy_location(ast.Starred(value=sequence, ctx=item.ctx), item))
-            return ast.copy_location(type(raw)(elts=items, ctx=raw.ctx), raw)
+            return self._sequence(raw)
         if isinstance(raw, ast.BinOp) and isinstance(raw.op, ast.Add):
             return _concatenate(raw, self._assignment(raw.left), self._assignment(raw.right), self.uncertain)
         if isinstance(raw, ast.Call) and _name(raw.func) == "join" and raw.args:
-            args = [self._assignment(raw.args[0]), *raw.args[1:]]
-            return ast.copy_location(ast.Call(func=raw.func, args=args, keywords=raw.keywords), raw)
+            return _joined_source(raw, self._assignment(raw.args[0]), self.uncertain)
         return self._copy_or_resolve(raw)
 
     def _mutate(self, target: ast.expr, operation: str, value: ast.expr, index: ast.expr | None = None) -> None:
@@ -674,20 +715,27 @@ class Review(ast.NodeVisitor):
             return ast.copy_location(ast.IfExp(test=original.test, body=left, orelse=right), original)
         if not isinstance(original, ast.List) or original in self.uncertain:
             return original
+        if operation == "extend" and isinstance(value, ast.List | ast.Tuple):
+            return self._extended(original, value)
+        if operation in {"append", "insert"} and len(original.elts) >= MAX_SEQUENCE_ELEMENTS:
+            return _deferred(original, self.uncertain, "elements")
         items = original.elts.copy()
         updated = ast.copy_location(ast.List(elts=items, ctx=ast.Load()), original)
         if operation == "append":
             items.append(value)
-        elif operation == "extend" and isinstance(value, ast.List | ast.Tuple):
-            if isinstance(value, ast.List) and value in self.uncertain:
-                self.uncertain[updated] = self.uncertain[value]
-            else:
-                items.extend(value.elts)
         elif not _edit_list(items, operation, value, index):
             if operation == "set" and index is not None and (choice := self._indexed_write(original, index, value)) is not None:
                 return choice
             self.uncertain[updated] = "mutation"
         return updated
+
+    def _extended(self, original: ast.List, value: ast.List | ast.Tuple) -> ast.List:
+        """Bound in-place extensions, including repeated self-extension."""
+        if isinstance(value, ast.List) and value in self.uncertain:
+            return _deferred(original, self.uncertain, self.uncertain[value])
+        if len(original.elts) + len(value.elts) > MAX_SEQUENCE_ELEMENTS:
+            return _deferred(original, self.uncertain, "elements")
+        return ast.copy_location(ast.List(elts=[*original.elts, *value.elts], ctx=ast.Load()), original)
 
     @override
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
@@ -779,9 +827,7 @@ class Review(ast.NodeVisitor):
 
     def _limited_list(self, node: ast.AST) -> ast.List:
         """Defer a collapsed choice until a launch needs its arguments."""
-        unknown = ast.copy_location(ast.List(elts=[], ctx=ast.Load()), node)
-        self.uncertain[unknown] = "alternatives"
-        return unknown
+        return _deferred(node, self.uncertain, "alternatives")
 
     def _merge_choice(self, node: ast.If, left: ast.expr, right: ast.expr) -> ast.expr:
         """Collapse excess alternatives now, but diagnose them only if used as a command."""
@@ -876,6 +922,12 @@ class Review(ast.NodeVisitor):
 
     def _require_resolved(self, value: ast.List, site: ast.Call) -> None:
         if value in self.uncertain:
+            if self.uncertain[value] == "elements":
+                msg = "expanded sequence elements"
+                raise _AnalysisLimitError(msg, site.lineno, MAX_SEQUENCE_ELEMENTS)
+            if self.uncertain[value] == "literal":
+                msg = "expanded literal length"
+                raise _AnalysisLimitError(msg, site.lineno, MAX_LITERAL_LENGTH)
             if self.uncertain[value] == "alternatives":
                 msg = "conditional argument alternatives"
                 raise _AnalysisLimitError(msg, site.lineno)

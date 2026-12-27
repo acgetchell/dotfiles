@@ -697,6 +697,36 @@ def test_reverse_operates_on_the_contents_of_a_copied_sequence(items: str, count
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(1, 3, "python -c", dynamic=False)] * count
 
 
+@pytest.mark.parametrize(
+    ("initial", "grow"),
+    [
+        ('("echo",)', "items = items + items"),
+        ('["echo"]', "items = items + items"),
+        ('["echo"]', "items.extend(items)"),
+        ('["echo"]', "items = [*items, *items]"),
+    ],
+)
+def test_sequence_expansion_is_bounded_before_launch(tmp_path: Path, initial: str, grow: str) -> None:
+    path = tmp_path / "driver.py"
+    source = f"items = {initial}\n" + f"{grow}\n" * 12
+    assert inspect_source((source + "subprocess.run(items)").encode(), path) == []
+    source += f"{grow}\n" * 2
+    assert inspect_source(source.encode(), path) == []
+    path.write_text(source + "subprocess.run(list(items))", encoding="utf-8")
+    result = subprocess.run([sys.executable, "-I", str(CHECK), str(path)], text=True, capture_output=True, check=False, timeout=10)  # noqa: S603
+    assert result.returncode == 2
+    assert result.stderr.strip() == f"{path}:16: incomplete review (expanded sequence elements, limit 4096)"
+
+
+@pytest.mark.parametrize("operation", ["text + text", '"".join([text, text])'])
+def test_large_literal_expansion_is_deferred_to_its_consumer(operation: str) -> None:
+    source = ('text = "x"\n' + f"text = {operation}\n" * 23).encode()
+    path = Path("driver.py")
+    assert inspect_source(source, path) == []
+    with pytest.raises(ValueError, match="expanded literal length, limit 1048576"):
+        inspect_source(source + b"exec(text)", path)
+
+
 def test_copied_argv_index_write_keeps_first_match_and_original() -> None:
     source = b"""\
 command = [sys.executable, "-c", "pass", "-c", "later"]
