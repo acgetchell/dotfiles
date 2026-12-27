@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,7 @@ from test_support_tools import executable, link_snapshot, rustup_release, tool_b
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from typing import Self
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RUST_PIN = tomllib.loads((REPOSITORY / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
@@ -175,6 +177,111 @@ def _check_tool_calls(environment: dict[str, str]) -> None:
                 start = call.args.index("python")
                 assert all(arg.startswith("--") for arg in call.args[1:start])
                 assert call.args[start + 1] == "scripts/linux_review.py"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux formatter setup owns a POSIX process group")
+def test_formatter_timeout_stops_descendants_before_returning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    events: list[str] = []
+    summary = tmp_path / "summary"
+
+    class Installer:
+        pid = 901
+
+        def __init__(self, argv: list[str], **options: object) -> None:
+            self.argv = argv
+            if options.get("start_new_session"):
+                events.append("isolated")
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            events.append("reaped")
+
+        def communicate(self, _input: bytes | None = None, timeout: float | None = None) -> tuple[bytes, bytes]:
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(self.argv, timeout, stderr=b"private-marker")
+            return b"", b""
+
+        def kill(self) -> None:
+            events.append("killed only just")
+
+        def wait(self) -> int:
+            return -1
+
+    def kill_group(pid: int, sig: int) -> None:
+        assert pid == Installer.pid
+        assert os.name == "posix"
+        assert sig == signal.SIGKILL
+        events.append("killed group")
+
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(shutil, "which", lambda _name: "/bin/just")
+    monkeypatch.setattr(subprocess, "Popen", Installer)
+    monkeypatch.setattr(os, "killpg", kill_group)
+    with pytest.raises(ValueError, match="formatter installation timed out"):
+        linux_review._sync_formatters()
+    assert events == ["isolated", "killed group", "reaped"]
+    assert "private-marker" not in summary.read_text()
+
+
+@pytest.mark.parametrize(("tool", "http"), [("dprint", "403: rate limit exceeded"), ("rumdl", "429: Too Many Requests")])
+def test_formatter_release_retry_keeps_rrt_verification(monkeypatch: pytest.MonkeyPatch, tool: str, http: str) -> None:
+    failure = f"research-repo-tools: {tool} installation failed: binary release lookup failed: HTTP Error {http}\n".encode()
+    commands: list[list[str]] = []
+    waits: list[int] = []
+
+    def run(argv: list[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
+        commands.append(argv.copy())
+        if len(commands) == 1:
+            return subprocess.CompletedProcess(argv, 1, stderr=failure)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/bin/just")
+    monkeypatch.setattr(linux_review, "_run_formatter_sync", run)
+    monkeypatch.setattr(linux_review.time, "sleep", waits.append)
+    linux_review._sync_formatters()
+    assert waits == [60]
+    assert commands == [["/bin/just", "tools-sync", "--tool", "dprint", "--tool", "rumdl"]] * 2
+
+
+@pytest.mark.parametrize(
+    ("cause", "delays"),
+    [
+        ("binary release lookup failed: HTTP Error 403: rate limit exceeded", [60, 120]),
+        ("binary release lookup failed: HTTP Error 403: Forbidden", []),
+        ("binary release asset checksum mismatch", []),
+    ],
+)
+def test_formatter_failure_is_bounded_and_redacted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], cause: str, delays: list[int]
+) -> None:
+    summary = tmp_path / "step.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("DOTFILES_REVIEW_ARTIFACTS", str(tmp_path))
+    failure = f"research-repo-tools: rumdl installation failed: {cause}\nprivate-marker\n".encode()
+    expected = "GitHub release rate limit" if delays else "installation failed"
+    commands: list[list[str]] = []
+    waits: list[int] = []
+
+    def run(argv: list[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
+        commands.append(argv.copy())
+        return subprocess.CompletedProcess(argv, 1, stdout=b"private-marker", stderr=failure)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/bin/just")
+    monkeypatch.setattr(linux_review, "_run_formatter_sync", run)
+    monkeypatch.setattr(linux_review.time, "sleep", waits.append)
+    assert linux_review.main(["setup"]) == 2
+    assert len(commands) == len(delays) + 1
+    assert waits == delays
+    result = capsys.readouterr()
+    receipt = next(tmp_path.glob("setup-*/environment.json")).read_text()
+    assert json.loads(receipt)["status"] == "unavailable"
+    for text in (receipt, result.err, summary.read_text()):
+        assert "rumdl" in text
+        assert expected in text
+        assert "private-marker" not in text
+    assert "private-marker" not in result.out
 
 
 def test_fresh_setup_and_rerun_use_pins_custom_storage_and_no_shell_changes(linux_boundary: dict[str, str]) -> None:

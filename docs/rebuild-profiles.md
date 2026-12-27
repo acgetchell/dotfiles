@@ -193,6 +193,14 @@ diagnosis; remove that specific image manually when finished. Update the pinned
 base digest deliberately and rerun both phases when refreshing OS packages.
 The Linux CI job runs this same harness and uploads its logs.
 
+During connected setup, RRT verifies and installs the pinned dprint and rumdl
+releases. If GitHub limits a release lookup, setup retries the same formatter
+sync after 60 seconds and again after 120 seconds. RRT 0.3.8 exposes the HTTP
+status and reason without the response headers. A permission denial or failed
+integrity check stops setup immediately. No credentials are passed into the
+image. A failed build skips disconnected startup. Check the Actions step
+summary and the rebuild receipt for the affected formatter and failure category.
+
 ## Evidence boundaries
 
 Container checks establish the disposable Ubuntu path. They do not establish a

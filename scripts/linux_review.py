@@ -9,10 +9,12 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
@@ -27,6 +29,9 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 SKILLS = REPOSITORY / "agents/.agents/skills"
 TIMING = SKILLS / "review-validator/scripts/run_timed.py"
 SMOKE = SKILLS / "review-graph/scripts/review_graph_smoke.py"
+FORMATTERS = ("dprint", "rumdl")
+RATE_LIMIT = "GitHub release rate limit"
+INSTALL_FAILURE = "installation failed"
 
 
 class SourceIdentity(TypedDict, closed=True):
@@ -295,13 +300,71 @@ def scanner_inventory() -> ScannerIdentity:
     }
 
 
+def provision_summary(diagnostic: str) -> None:
+    """Append only a caller-supplied safe diagnosis, never command output."""
+    if destination := os.environ.get("GITHUB_STEP_SUMMARY", ""):
+        try:
+            with Path(destination).open("a", encoding="utf-8") as summary:
+                print(f"\n**Linux provisioning failed** — {diagnostic}.", file=summary)
+        except OSError:
+            print("linux-review: cannot write the Actions step summary", file=sys.stderr)
+
+
+def _run_formatter_sync(command: list[str]) -> subprocess.CompletedProcess[bytes]:
+    """Keep Just and the installer it launches in one owned process group."""
+    if os.name != "posix":
+        msg = "Linux formatter setup requires a POSIX process group"
+        raise ValueError(msg)
+    with subprocess.Popen(  # noqa: S603 - fixed setup recipe.
+        command, cwd=REPOSITORY, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True
+    ) as child:
+        try:
+            _, stderr = child.communicate(timeout=300)
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(command, child.returncode, stderr=stderr)
+
+
+def _sync_formatters() -> None:
+    """Retry only explicit release lookup throttling, retaining RRT's pinned install checks."""
+    just = shutil.which("just")
+    if just is None:
+        msg = "just is required to install managed formatters"
+        raise ValueError(msg)
+    command = [just, "tools-sync", *(arg for name in FORMATTERS for arg in ("--tool", name))]
+    diagnostic = "formatter installation failed"
+    # RRT 0.3.8 reports the HTTP status and reason, without response headers.
+    for delay in (60, 120, 0):
+        try:
+            result = _run_formatter_sync(command)
+        except subprocess.TimeoutExpired:
+            diagnostic = "formatter installation timed out"
+            break
+        if result.returncode == 0:
+            return
+        match = re.search(rb"(?m)^research-repo-tools: (dprint|rumdl) installation failed: (.*)$", result.stderr)
+        if not match:
+            break
+        tool = match[1].decode("ascii")
+        limited = re.match(rb"binary release lookup failed: HTTP Error (?:429\b|403: (?:API )?rate limit exceeded\b)", match[2], re.IGNORECASE)
+        if not limited or not delay:
+            diagnostic = f"{tool} {RATE_LIMIT if limited else INSTALL_FAILURE}"
+            break
+        print(f"linux-review: retrying {tool} release lookup in {delay} seconds", file=sys.stderr, flush=True)
+        time.sleep(delay)
+    provision_summary(diagnostic)
+    raise ValueError(diagnostic)
+
+
 def formatter_inventory() -> ToolIdentities:
     """Inspect the same managed binaries as the formatter recipes, ignoring ambient copies."""
     from research_repo_tools import config, toolchain, toolchain_config  # noqa: PLC0415 - cloud startup fingerprints files before installing RRT.
 
     try:
         plan = toolchain_config.load(config.load(root=REPOSITORY))
-        statuses = toolchain.Runtime(plan, tools=("dprint", "rumdl")).inspect()
+        statuses = toolchain.Runtime(plan, tools=FORMATTERS).inspect()
     except (ValueError, RuntimeError) as error:
         # Raw configuration errors can contain authenticated dependency URLs.
         msg = "Cannot inspect managed formatters. Check pyproject.toml and RESEARCH_REPO_TOOLS_HOME, then rerun setup."
@@ -460,6 +523,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     code = 2
     try:
+        if args.mode == "setup":
+            _sync_formatters()
         environment = inventory()
         report.update(environment)
         _require_tools(environment)
