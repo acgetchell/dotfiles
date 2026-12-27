@@ -718,6 +718,17 @@ def test_sequence_expansion_is_bounded_before_launch(tmp_path: Path, initial: st
     assert result.stderr.strip() == f"{path}:16: incomplete review (expanded sequence elements, limit 4096)"
 
 
+def test_empty_unpacking_at_sequence_limit_keeps_the_command() -> None:
+    source = b'items = ["python", "-c", "pass", "extra"]\n' + b"items = items + items\n" * 10
+    assert inspect_source(source + b"subprocess.run([*items, *[]])", Path("driver.py")) == [Finding(1, 12, "python -c", dynamic=False)]
+
+
+def test_clear_rebuilds_oversized_list_for_all_direct_aliases() -> None:
+    source = b'items = ["echo"]\nalias = items\n' + b"items.extend(items)\n" * 13
+    source += b'alias.clear()\nitems.extend(["python", "-c", "print(1)"])\nsubprocess.run(alias)'
+    assert inspect_source(source, Path("driver.py")) == [Finding(17, 18, "python -c", dynamic=False)]
+
+
 @pytest.mark.parametrize("operation", ["text + text", '"".join([text, text])'])
 def test_large_literal_expansion_is_deferred_to_its_consumer(operation: str) -> None:
     source = ('text = "x"\n' + f"text = {operation}\n" * 23).encode()

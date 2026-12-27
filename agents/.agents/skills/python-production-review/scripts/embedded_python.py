@@ -620,9 +620,9 @@ class Review(ast.NodeVisitor):
         """Bound unpacking and preserve unknown widths for positional analysis."""
         items: list[ast.expr] = []
         for item in raw.elts:
-            if len(items) >= MAX_SEQUENCE_ELEMENTS:
-                return _deferred(raw, self.uncertain, "elements")
             if not isinstance(item, ast.Starred):
+                if len(items) >= MAX_SEQUENCE_ELEMENTS:
+                    return _deferred(raw, self.uncertain, "elements")
                 items.append(self._assignment(item))
                 continue
             sequence = self._assignment(item.value)
@@ -633,6 +633,8 @@ class Review(ast.NodeVisitor):
                     return _deferred(raw, self.uncertain, "elements")
                 items.extend(sequence.elts)
             else:
+                if len(items) >= MAX_SEQUENCE_ELEMENTS:
+                    return _deferred(raw, self.uncertain, "elements")
                 items.append(ast.copy_location(ast.Starred(value=sequence, ctx=item.ctx), item))
         return ast.copy_location(type(raw)(elts=items, ctx=raw.ctx), raw)
 
@@ -713,10 +715,20 @@ class Review(ast.NodeVisitor):
             left = self._changed_list(original.body, operation, value, index)
             right = self._changed_list(original.orelse, operation, value, index)
             return ast.copy_location(ast.IfExp(test=original.test, body=left, orelse=right), original)
-        if not isinstance(original, ast.List) or original in self.uncertain:
+        if not isinstance(original, ast.List):
+            return original
+        if original in self.uncertain:
+            # Clearing a concrete list resets its size and contents. A collapsed
+            # choice may stand for several distinct objects, so keep it unknown.
+            if operation == "clear" and self.uncertain[original] in {"elements", "mutation"}:
+                return ast.copy_location(ast.List(elts=[], ctx=ast.Load()), original)
             return original
         if operation == "extend" and isinstance(value, ast.List | ast.Tuple):
             return self._extended(original, value)
+        return self._edited_list(original, operation, value, index)
+
+    def _edited_list(self, original: ast.List, operation: str, value: ast.expr, index: ast.expr | None) -> ast.expr:
+        """Apply a positional change to a materialized list."""
         if operation in {"append", "insert"} and len(original.elts) >= MAX_SEQUENCE_ELEMENTS:
             return _deferred(original, self.uncertain, "elements")
         items = original.elts.copy()
