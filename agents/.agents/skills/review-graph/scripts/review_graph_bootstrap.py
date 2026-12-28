@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
 from review_graph_doi import plan_validation_outputs
+from review_graph_files import publish_files_once
 from review_graph_git import compact_branch_target, generated_change_comparison
 from review_graph_handoffs import SCOPE_MODES, capture_arguments, capture_request, literal_command_words
 from review_graph_integrity import MAX_NATIVE_IDENTIFIER_LENGTH, digest_json
@@ -188,13 +189,8 @@ def bootstrap_document(capture: dict[str, Any], template: dict[str, Any], *, sel
 def _write_once(path: Path, value: object) -> None:
     """Create the JSON output, accept byte-identical retries, and reject conflicting content."""
     content = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
-    try:
-        with path.open("xb") as stream:
-            stream.write(content)
-    except FileExistsError:
-        if path.read_bytes() != content:
-            msg = f"refusing to overwrite non-identical bootstrap output: {path}"
-            raise ValueError(msg) from None
+    with publish_files_once({path: content}, mode=0o600, description="bootstrap output"):
+        pass
 
 
 def _parser() -> argparse.ArgumentParser:

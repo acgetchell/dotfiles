@@ -277,10 +277,59 @@ def _file_blob_id(path: Path, expected_size: int, algorithm: str) -> str:
     return digest.hexdigest()
 
 
+def _linked_parent(repo: Path, relative: str) -> bool:
+    """Stop at the first link, before even statting a child outside the checkout."""
+    parent = repo
+    for part in Path(relative).parts[:-1]:
+        parent /= part
+        if parent.is_symlink():
+            return True
+    return False
+
+
+def _update_regular_file(digest: _Digest, path: Path, metadata: os.stat_result, algorithm: str) -> str:
+    """Hash a regular file and detect concurrent modification."""
+    mode = b"100755" if metadata.st_mode & stat.S_IXUSR else b"100644"
+    _update_part(digest, "mode", mode)
+    oid = _file_blob_id(path, metadata.st_size, algorithm)
+    identity = GitPathIdentity(algorithm, mode.decode(), oid).serialize()
+    _update_part(digest, "git-object", identity.encode())
+    final_metadata = path.lstat()
+    if (final_metadata.st_mode, final_metadata.st_size, final_metadata.st_mtime_ns) != (metadata.st_mode, metadata.st_size, metadata.st_mtime_ns):
+        message = f"file changed while capturing scope: {path}"
+        raise RuntimeError(message)
+    return identity
+
+
+def _update_directory(digest: _Digest, git: str, repo: Path, relative: str) -> str:
+    """Distinguish a tracked submodule from a file replaced by a directory."""
+    path = repo / relative
+    index_entry = _index_entry(git, repo, relative)
+    if not _is_gitlink(index_entry):
+        # Git records the replacement directory's children as separate paths.
+        _update_part(digest, "mode", b"deleted")
+        return "absent"
+    if not (path / ".git").exists():
+        if any(path.iterdir()):
+            message = f"nonempty gitlink directory has no repository metadata: {relative}"
+            raise RuntimeError(message)
+        _update_part(digest, "mode", b"160000-unchecked-out")
+        _update_part(digest, "gitlink-index", index_entry)
+        return "submodule:" + sha256(index_entry)
+    _update_part(digest, "mode", b"160000")
+    _update_part(digest, "gitlink-index", index_entry)
+    submodule = _submodule_fingerprint(git, path)
+    _update_part(digest, "gitlink-worktree", submodule.encode())
+    return "submodule:" + sha256(index_entry + submodule.encode())
+
+
 def _update_worktree_path(digest: _Digest, git: str, repo: Path, relative: str, algorithm: str) -> str:
     """Bind one path to its native Git mode/object identity without writing objects."""
     path = repo / relative
     _update_part(digest, "path", os.fsencode(relative))
+    if _linked_parent(repo, relative):
+        _update_part(digest, "mode", b"deleted")
+        return "absent"
     try:
         metadata = path.lstat()
     except FileNotFoundError, NotADirectoryError:
@@ -301,34 +350,9 @@ def _update_worktree_path(digest: _Digest, git: str, repo: Path, relative: str, 
         _update_part(digest, "git-object", identity.encode())
         return identity
     if stat.S_ISREG(metadata.st_mode):
-        mode = b"100755" if metadata.st_mode & stat.S_IXUSR else b"100644"
-        _update_part(digest, "mode", mode)
-        oid = _file_blob_id(path, metadata.st_size, algorithm)
-        identity = GitPathIdentity(algorithm, mode.decode(), oid).serialize()
-        _update_part(digest, "git-object", identity.encode())
-        final_metadata = path.lstat()
-        if (final_metadata.st_mode, final_metadata.st_size, final_metadata.st_mtime_ns) != (metadata.st_mode, metadata.st_size, metadata.st_mtime_ns):
-            message = f"file changed while capturing scope: {path}"
-            raise RuntimeError(message)
-        return identity
+        return _update_regular_file(digest, path, metadata, algorithm)
     if stat.S_ISDIR(metadata.st_mode):
-        index_entry = _index_entry(git, repo, relative)
-        if not _is_gitlink(index_entry):
-            # Git records the replacement directory's children as separate paths.
-            _update_part(digest, "mode", b"deleted")
-            return "absent"
-        if not (path / ".git").exists():
-            if any(path.iterdir()):
-                message = f"nonempty gitlink directory has no repository metadata: {relative}"
-                raise RuntimeError(message)
-            _update_part(digest, "mode", b"160000-unchecked-out")
-            _update_part(digest, "gitlink-index", index_entry)
-            return "submodule:" + sha256(index_entry)
-        _update_part(digest, "mode", b"160000")
-        _update_part(digest, "gitlink-index", index_entry)
-        submodule = _submodule_fingerprint(git, path)
-        _update_part(digest, "gitlink-worktree", submodule.encode())
-        return "submodule:" + sha256(index_entry + submodule.encode())
+        return _update_directory(digest, git, repo, relative)
     message = f"unsupported filesystem entry in review scope: {relative}"
     raise RuntimeError(message)
 
@@ -746,9 +770,7 @@ def _scope_data(git: str, repo: Path, mode: str, base: str | None, pathspecs: Se
         # Symlink hashes bind link text, not bytes read through the link. Record
         # traversal separately so later proof replay never consults the live tree.
         "repository_symlink_paths": [
-            relative
-            for relative in sorted(repository_path_fingerprints)
-            if any((repo / component).is_symlink() for component in (Path(relative), *Path(relative).parents) if component != Path())
+            relative for relative in sorted(repository_path_fingerprints) if _linked_parent(repo, relative) or (repo / relative).is_symlink()
         ],
         "repository_state_format": SNAPSHOT_FORMAT,
         "requested_paths": list(pathspecs),
@@ -875,12 +897,12 @@ def main() -> int:
     with collect_timings() as timing:
         code = 1
         try:
-            with phase("runtime_verification"):
-                verify_current_snapshot()
-            arguments = _parser().parse_args()
             try:
+                with phase("runtime_verification"):
+                    verify_current_snapshot()
+                arguments = _parser().parse_args()
                 check_helper_compatibility()
-            except ValueError as error:
+            except (OSError, TypeError, ValueError, KeyError) as error:  # fmt: skip
                 print(f"capture_scope.py: {error}", file=sys.stderr)
                 code = 2
                 return code

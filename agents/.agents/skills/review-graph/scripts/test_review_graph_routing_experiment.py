@@ -76,6 +76,19 @@ def test_suite_validates_selected_cases_before_first_request(
     assert not output.exists()
 
 
+@pytest.mark.parametrize("level", ["scope", "file", "dependency"])
+def test_scope_rejects_embedded_answer_keys(case: dict[str, Any], level: str) -> None:
+    scope = case["scope"]
+    if level == "file":
+        scope["files"][0]["baseline"] = case["baseline"]
+    elif level == "dependency":
+        scope["dependency_context"] = {"expected": case["expected"]}
+    else:
+        scope["expected"] = case["expected"]
+    with pytest.raises(ValueError, match="unexpected"):
+        experiment.prepare(case)
+
+
 def test_every_leaf_is_asked_and_labels_do_not_leak(case: dict[str, Any], packet: dict[str, Any]) -> None:
     expected = {e.catalog_id for e in load_routing_catalog(DEFAULT_ROUTING_CATALOG) if e.target_kind == "leaf"}
     assert set(packet["request"]["questions"]) == expected
@@ -176,6 +189,25 @@ class Response:
     def read(self, limit: int) -> bytes:
         """Return at most the requested bytes from the fixture response body."""
         return self.body[:limit]
+
+
+def test_nested_reply_retains_sanitized_failure(case: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fixture-key")
+    reply = Response({})
+    reply.body = b"[" * 4096 + b'"private-response-marker"' + b"]" * 4096
+
+    class Opener:
+        def open(self, _request: Request, **_kwargs: object) -> Response:
+            return reply
+
+    monkeypatch.setattr(experiment, "build_opener", lambda *_: Opener())
+    output = tmp_path / "nested"
+    summary = experiment.run_case(case, output, live=True, policy={"max_retries": 1})
+    assert summary["status"] == "failed"
+    assert [item.name for item in output.glob("attempt-*.json")] == ["attempt-000.json"]
+    for name in ("attempt-000.json", "result.json"):
+        assert read_json(output / name)["error"] == "invalid-response"
+        assert "private-response-marker" not in (output / name).read_text()
 
 
 def test_live_request_counts_usage_without_leaking_secret(packet: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -320,7 +352,7 @@ def test_oversized_or_unsafe_scope_is_rejected(case: dict[str, Any]) -> None:
         experiment.prepare(case)
 
 
-@pytest.mark.parametrize("content", ['{"a":1,"a":2}', '{"a":NaN}', '{"a":Infinity}'])
+@pytest.mark.parametrize("content", ['{"a":1,"a":2}', '{"a":NaN}', '{"a":Infinity}', '{"a":-1e-9999}'])
 def test_strict_json_rejects_duplicate_or_nonfinite_values(content: str) -> None:
     with pytest.raises(ValueError, match=r"duplicate|Out of range"):
         parse_json(content)

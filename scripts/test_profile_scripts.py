@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -145,6 +146,11 @@ def test_doctor_requires_shell_startup_to_expose_managed_tools(tmp_path: Path, m
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("DOTFILES_REVIEW_PREFIX", str(prefix))
     monkeypatch.setenv("PATH", str(binaries), prepend=os.pathsep)
+    venv = tmp_path / "private environment"
+    (venv / "bin").mkdir(parents=True)
+    executable(venv / "bin" / tool.name, output="fixture-version")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(venv))
+    monkeypatch.setenv("PATH", str(venv / "bin"), prepend=os.pathsep)
     profile = tmp_path / ".bash_profile"
     profile.write_text(":\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Fresh bash"):
@@ -153,6 +159,50 @@ def test_doctor_requires_shell_startup_to_expose_managed_tools(tmp_path: Path, m
     shutil.copyfile(ROOT / "zsh/.dotfiles-env", tmp_path / ".dotfiles-env")
     profile.write_text('. "$HOME/.dotfiles-env"\n', encoding="utf-8")
     profile_doctor.check_shell("bash", {tool.name: "fixture-version"})
+    executable(tool, output="fixture-version", status=37)
+    with pytest.raises(ValueError, match="Fresh bash"):
+        profile_doctor.check_shell("bash", {tool.name: "fixture-version"})
+
+
+def test_profile_defers_publication_until_helper_setup() -> None:
+    """The nested provisioning step must use source skills without creating links."""
+    commands = (ROOT / "bin/setup-profile.sh").read_text(encoding="utf-8").splitlines()
+    setup = next(index for index, line in enumerate(commands) if line.endswith("bash bin/linux-review.sh setup"))
+    helper = next(index for index, line in enumerate(commands) if line.endswith("scripts/skills_install.py helper-setup"))
+    install = next(index for index, line in enumerate(commands) if 'install --destination "$DOTFILES_REVIEW_SKILLS_DIR"' in line)
+    assert setup < helper < install
+    assert commands[setup].startswith('DOTFILES_REVIEW_SKILLS_DIR="$repository/agents/.agents/skills" ')
+
+
+def test_skill_check_preserves_literal_dollar_in_path(tmp_path: Path) -> None:
+    just = shutil.which("just")
+    assert just is not None
+    shutil.copy2(ROOT / "justfile", tmp_path)
+    manifest = tmp_path / "pyproject.toml"
+    shutil.copy2(ROOT / "pyproject.toml", manifest)
+    version = tomllib.loads(manifest.read_text())["tool"]["uv"]["required-version"].removeprefix("==")
+    probes = tmp_path / "probes.jsonl"
+    executable(tmp_path / "uv", probes=probes, output=f"uv {version}")
+    path = "checkout $HOME/skill"
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp_path)}
+    subprocess.run([just, "skill-check", path], cwd=tmp_path, env=env, check=True, capture_output=True, timeout=10)  # noqa: S603 - isolated recipe and uv stub.
+    assert [json.loads(line)[1] for line in probes.read_text().splitlines()] == [
+        ["--version"],
+        ["run", "--locked", "python", "scripts/skill_validate.py", path],
+    ]
+
+
+def test_stow_rejects_quoted_package_as_a_single_argument(tmp_path: Path) -> None:
+    just = shutil.which("just")
+    assert just is not None
+    shutil.copy2(ROOT / "justfile", tmp_path)
+    shutil.copy2(ROOT / "pyproject.toml", tmp_path)
+    package = "isn't valid"
+    result = subprocess.run(  # noqa: S603 - copied recipe with an invalid package and isolated home.
+        [just, "stow-apply", package], cwd=tmp_path, env={**os.environ, "HOME": str(tmp_path)}, check=False, capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode != 0
+    assert f"Unsupported stow package: {package}" in result.stderr
 
 
 def test_shell_check_detects_syntax_error_after_first_file(tmp_path: Path) -> None:

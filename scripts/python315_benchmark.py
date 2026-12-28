@@ -282,6 +282,8 @@ def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
     before = source_identity()
     trials: dict[str, list[_WorkerTrial]] = {"off": [], "on": []}
     pair_order = []
+    worker_environment = os.environ.copy()
+    worker_environment.pop("REVIEW_GRAPH_USAGE_LEDGER", None)
     for index in range(repeats):
         modes = ("off", "on") if index % 2 == 0 else ("on", "off")
         pair_order.append({"pair_index": index, "modes": list(modes)})
@@ -293,7 +295,7 @@ def run(output: Path, repeats: int, scale: int) -> dict[str, Any]:
                 result = subprocess.run(  # noqa: S603 - fixed local worker, explicit mode and private artifact directory.
                     [sys.executable, str(Path(__file__).resolve()), "--worker", "--output", str(store), "--fixture-root", str(output), "--scale", str(scale)],
                     cwd=REPOSITORY,
-                    env={**os.environ, "PYTHON_JIT": "1" if mode == "on" else "0"},
+                    env={**worker_environment, "PYTHON_JIT": "1" if mode == "on" else "0"},
                     capture_output=True,
                     text=True,
                     check=False,

@@ -24,11 +24,17 @@ def check_shell(shell: str, expected: dict[str, str]) -> None:
     for name, version in expected.items():
         commands.append(f"command -v {shlex.quote(name)} >/dev/null || exit 2")
         if version:
-            commands.append(f'[ "$({shlex.quote(name)} --version | head -n 1)" = {shlex.quote(version)} ] || exit 2')
+            commands.append(f"version=$({shlex.quote(name)} --version) || exit 2")
+            commands.append(f"""[ "${{version%%$'\\n'*}}" = {shlex.quote(version)} ] || exit 2""")
     options = "-lic" if shell in {"bash", "zsh"} else "-lc"
     environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     prefix = review_prefix()
-    provisioned = {(prefix / directory).resolve() for directory in ("bin", "cargo/bin")}
+    provisioned = {(prefix / directory).resolve() for directory in ("bin", "cargo/bin", "venv/bin")}
+    for key in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV"):
+        if root := environment.get(key, ""):
+            provisioned.add((Path(root) / "bin").resolve())
+    if sys.prefix != sys.base_prefix:
+        provisioned.add((Path(sys.prefix) / "bin").resolve())
     inherited = environment.get("PATH", os.defpath).split(os.pathsep)
     environment["PATH"] = os.pathsep.join(entry for entry in inherited if Path(entry).resolve() not in provisioned)
     result = subprocess.run(  # noqa: S603 - fixed shells and read-only version probes.

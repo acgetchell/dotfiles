@@ -8,11 +8,11 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import run_timed
@@ -260,15 +260,24 @@ def test_signal_exit_retains_raw_code(timing: TimingRun) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX runner-only interrupt delivery")
-def test_interruption_is_not_success_or_not_run(timing: TimingRun) -> None:
-    argv = timing.launch("ready")
+@pytest.mark.parametrize(("action", "interrupt"), [("ready", signal.SIGINT), ("tree", signal.SIGINT), ("tree", signal.SIGTERM)])
+def test_interruption_is_not_success_or_not_run(timing: TimingRun, action: str, interrupt: signal.Signals) -> None:
+    argv = timing.launch(action)
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:  # noqa: S603 -- fixture-owned arguments
         try:
             _wait_for(timing.root / "ready")
-            process.send_signal(signal.SIGINT)
-            process.communicate(timeout=10)
-            assert process.returncode == 130
-            finish = timing.events()[1]
+            process.send_signal(interrupt)
+            try:
+                assert process.communicate(timeout=10) == (b"", b"")
+            except subprocess.TimeoutExpired:
+                if os.name == "posix" and action == "tree":
+                    with suppress(ProcessLookupError):
+                        os.kill(int((timing.root / "descendant").read_text()), signal.SIGKILL)
+                raise
+            assert process.returncode == 128 + interrupt
+            start, finish = timing.events()
+            assert start["event"] == "attempt-started"
+            assert finish["event"] == "finished"
             assert finish["status"] == "interrupted"
             assert finish["command_started"] is True
             assert finish["exit_code"] != 0
@@ -276,6 +285,22 @@ def test_interruption_is_not_success_or_not_run(timing: TimingRun) -> None:
             if process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX orphaned process group")
+def test_cleanup_stops_descendant_after_launcher_exit(timing: TimingRun) -> None:
+    """A worker retaining stdout must not outlive its reaped launcher and the receipt."""
+    with subprocess.Popen([sys.executable, CHILD, "tree"], cwd=timing.root, start_new_session=True, stdout=subprocess.PIPE) as process:  # noqa: S603
+        try:
+            _wait_for(timing.root / "ready")
+            process.kill()
+            code = process.wait(timeout=10)
+            assert run_timed._stop(process) == code
+            assert process.communicate(timeout=2)[0] == b""
+        finally:
+            if os.name == "posix":
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
 
 
 def test_second_interrupt_reaps_child_and_records_completion(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -432,6 +457,49 @@ def test_interruption_during_handoff_reaps_the_child(
             if child.poll() is None:
                 child.kill()
                 child.wait()
+
+
+@pytest.mark.parametrize("confined", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "posix", reason="POSIX confinement"))])
+def test_interrupt_before_launch_returns_reaps_child(timing: TimingRun, monkeypatch: pytest.MonkeyPatch, *, confined: bool) -> None:
+    launch = run_timed.Launch((sys.executable, CHILD, "sleep"), str(timing.root), () if confined else None)
+    children: list[subprocess.Popen[bytes]] = []
+    start = subprocess.Popen.__init__
+
+    def interrupt(child: subprocess.Popen[bytes], *args: Any, **kwargs: Any) -> None:
+        start(child, *args, **kwargs)
+        children.append(child)
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", interrupt)
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with timing.receipt.open("x", encoding="utf-8") as stream:
+            assert run_timed.execute(launch, stream) == 130
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert children[0].returncode is not None
+        assert timing.events()[1]["status"] == "interrupted"
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def test_interrupt_takes_priority_over_a_simultaneous_launch_failure(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupt_and_fail(*_args: object, **_kwargs: object) -> None:
+        signal.raise_signal(signal.SIGINT)
+        msg = "startup failed"
+        raise OSError(msg)
+
+    monkeypatch.setattr(run_timed.subprocess, "Popen", interrupt_and_fail)
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        assert run_timed.main(timing.launch("exit", "0")[2:]) == 130
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert timing.events()[1]["status"] == "interrupted"
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def test_cleanup_failure_preserves_completed_status(timing: TimingRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

@@ -55,6 +55,52 @@ class _Scope:
     complete: bool
 
 
+def _check_scope_fields(scope: dict[str, Any]) -> None:
+    """Allow source and provenance fields only, including historical dependency excerpts."""
+    text = {"context", "diff", "base_commit", "head_commit", "repository"}
+    if (
+        scope.keys() - text - {"complete", "request", "files", "dependency_context", "pr"}
+        or any(not isinstance(scope[key], str) for key in text & scope.keys())
+        or ("pr" in scope and type(scope["pr"]) is not int)
+    ):
+        msg = "unexpected routing scope fields"
+        raise ValueError(msg)
+    dependencies = scope.get("dependency_context", [])
+    if isinstance(dependencies, dict):
+        # Historical packets map file names and contract names to plain source excerpts.
+        if all(isinstance(value, str) and key.casefold() not in {"baseline", "expected", "decisions", "labels"} for key, value in dependencies.items()):
+            return
+    elif isinstance(dependencies, list):
+        fields = {"path", "role", "excerpt", "excerpt_sha256", "whole_file_sha256", "first_line", "last_line"}
+        if all(
+            isinstance(item, dict)
+            and not item.keys() - fields
+            and all(type(value) is int if key in {"first_line", "last_line"} else isinstance(value, str) for key, value in item.items())
+            for item in dependencies
+        ):
+            return
+    msg = "unexpected routing dependency fields"
+    raise ValueError(msg)
+
+
+def _routing_path(file: object) -> str:
+    """Validate the only file fields exposed to the router."""
+    if not isinstance(file, dict) or not isinstance(file.get("path"), str) or not isinstance(file.get("content"), str):
+        msg = "each source needs a relative path and content"
+        raise TypeError(msg)
+    if file.keys() - {"path", "content", "complete", "change", "sha256"} or any(not isinstance(file[key], str) for key in {"change", "sha256"} & file.keys()):
+        msg = "unexpected routing file fields"
+        raise ValueError(msg)
+    path = PurePosixPath(file["path"])
+    if path.is_absolute() or ".." in path.parts or str(path) != file["path"] or not path.parts:
+        msg = "source paths must be normalized repository-relative paths"
+        raise ValueError(msg)
+    if type(file.get("complete")) is not bool:
+        msg = "each source needs an explicit complete flag"
+        raise ValueError(msg)
+    return str(path)
+
+
 def _parse_scope(scope: object) -> _Scope:
     """Parse the ordered source paths and require an explicit completeness flag for every input."""
     if not isinstance(scope, dict):
@@ -63,23 +109,12 @@ def _parse_scope(scope: object) -> _Scope:
     if not isinstance(scope.get("request"), str) or not scope["request"].strip() or type(scope.get("complete")) is not bool:
         msg = "scope requires request text and explicit complete flag"
         raise ValueError(msg)
+    _check_scope_fields(scope)
     files = scope.get("files")
     if not isinstance(files, list) or not files:
         msg = "scope requires explicit source files, including dependency context when relevant"
         raise ValueError(msg)
-    paths: list[str] = []
-    for file in files:
-        if not isinstance(file, dict) or not isinstance(file.get("path"), str) or not isinstance(file.get("content"), str):
-            msg = "each source needs a relative path and content"
-            raise TypeError(msg)
-        path = PurePosixPath(file["path"])
-        if path.is_absolute() or ".." in path.parts or str(path) != file["path"] or not path.parts:
-            msg = "source paths must be normalized repository-relative paths"
-            raise ValueError(msg)
-        if type(file.get("complete")) is not bool:
-            msg = "each source needs an explicit complete flag"
-            raise ValueError(msg)
-        paths.append(str(path))
+    paths = [_routing_path(file) for file in files]
     if len(paths) != len(set(paths)):
         msg = "source paths must be unique"
         raise ValueError(msg)
@@ -265,6 +300,7 @@ def _snapshot_request(packet: dict[str, Any]) -> tuple[dict[str, Any], str]:
     if request_digest != packet["request_digest"] or request["model"] != MODEL:
         msg = "stale routing request or model"
         raise ValueError(msg)
+    _parse_scope(request["state"])
     return request, request_digest
 
 
@@ -311,7 +347,7 @@ def call_jev(packet: dict[str, Any], ledger: Path) -> dict[str, Any]:
         result["error"] = "timeout" if isinstance(error.reason, TimeoutError) else "connection-failed"
     except OSError:
         result["error"] = "connection-failed"
-    except ValueError, TypeError, OverflowError:
+    except (ValueError, TypeError, OverflowError, RecursionError):  # fmt: skip
         result.setdefault("error", "invalid-response")
     except KeyboardInterrupt:
         result["status"] = "cancelled"

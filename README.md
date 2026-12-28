@@ -221,7 +221,9 @@ just stow-verify
 
 Run `just check-skills` to validate the full skill inventory. The
 [TypeSafe routing experiment guide](agents/.agents/skills/review-graph/references/routing-experiment.md)
-covers the optional evaluation and its historical results.
+covers the optional evaluation and its historical results. Separate evaluations
+describe the [issue planning](docs/issue-planning-to-release-evaluation.md) and
+[scientific benchmarking](docs/scientific-benchmarking-evaluation.md) skills.
 
 ### Global agent instructions
 

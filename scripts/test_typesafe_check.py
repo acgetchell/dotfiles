@@ -83,6 +83,7 @@ def test_success_uses_injected_key_without_printing_it(monkeypatch: pytest.Monke
     "result",
     [
         b"private-response-marker",
+        pytest.param(b"[" * 4096 + b'"private-response-marker"' + b"]" * 4096, id="deeply-nested"),
         b'{"models": []}',
         b'{"models": [{"name": 123}]}',
         HTTPError(typesafe_check.MODELS_URL, 401, "private-response-marker", Message(), io.BytesIO(b"private-response-marker")),

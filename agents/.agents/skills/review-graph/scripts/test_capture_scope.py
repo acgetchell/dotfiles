@@ -1044,3 +1044,8 @@ def test_capture_records_symlink_traversal_in_parent_directories(tmp_path: Path)
 
     assert capture["repository_symlink_paths"] == ["config", "config/context.toml"]
     source_snapshot(capture)
+    fingerprints = capture["repository_path_fingerprints"]
+    assert isinstance(fingerprints, dict)
+    assert fingerprints["config/context.toml"] == "absent"
+    (external / "context.toml").write_text("outside\n" * 5)
+    assert _capture(repo, "baseline") == capture

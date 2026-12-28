@@ -94,6 +94,50 @@ def test_source_as_destination_is_rejected_without_self_links(tmp_path: Path) ->
     assert not (root / "nested").exists()
 
 
+def test_interrupt_after_symlink_creation_reports_pending_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = sources(tmp_path)
+    destination = tmp_path / "skills"
+    create = Path.symlink_to
+
+    def interrupted(path: Path, target: Path, *, target_is_directory: bool) -> None:
+        create(path, target, target_is_directory=target_is_directory)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "symlink_to", interrupted)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        skills_install.link_skills(root, destination)
+    assert str(destination / "first") in str(caught.value.__notes__)
+    assert not (destination / "second").is_symlink()
+
+
+def test_interruption_attempts_all_link_rollbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = sources(tmp_path)
+    (root / "third").mkdir()
+    (root / "third/SKILL.md").write_text("third skill")
+    destination = tmp_path / "discovery"
+    symlink, unlink = Path.symlink_to, Path.unlink
+
+    def create(path: Path, target: Path, *, target_is_directory: bool) -> None:
+        if path.name == "third":
+            raise KeyboardInterrupt
+        symlink(path, target, target_is_directory=target_is_directory)
+
+    def remove(path: Path) -> None:
+        if path.name == "second":
+            msg = "link busy"
+            raise PermissionError(msg)
+        unlink(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "symlink_to", create)
+        patch.setattr(Path, "unlink", remove)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            skills_install.link_skills(root, destination)
+    assert list(destination.iterdir()) == [destination / "second"]
+    assert (destination / "second").samefile(root / "second")
+    assert "link busy" in str(caught.value.__notes__)
+
+
 def test_partial_link_failure_rolls_back_only_new_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = sources(tmp_path)
     third = root / "third"

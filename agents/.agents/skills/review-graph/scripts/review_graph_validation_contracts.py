@@ -116,9 +116,9 @@ class CheckContract:
             raise ValueError(msg)
         for path in (*self.implementation_paths, *self.input_prefixes):
             repository_path(path)
-        if any(directory != "." and repository_path(directory) != directory for directory in self.working_directories):
-            msg = "contract working directories must be repository-relative"
-            raise ValueError(msg)
+        for directory in self.working_directories:
+            if directory != ".":
+                repository_path(directory)
         if not isinstance(self.input_scope, InputScope) or bool(self.input_prefixes) != (self.input_scope == InputScope.PREFIXES):
             msg = "prefix input scope requires nonempty input prefixes; repository scope requires none"
             raise ValueError(msg)

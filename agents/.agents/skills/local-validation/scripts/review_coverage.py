@@ -116,7 +116,7 @@ class Selection:
             return {}
 
     def save(self, covered: dict[str, int]) -> None:
-        """Persist digests only, outside the reviewed tree."""
+        """Store finding counts by file identity with base provenance outside the reviewed tree."""
         receipt = Evidence(deterministic_json(covered), SCHEMA, (("base", self.source),))
         publish_evidence(receipt, self.directory / "coverage.json", self.directory / "manifest.json")
 

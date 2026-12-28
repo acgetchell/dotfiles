@@ -283,7 +283,8 @@ def _wrappers(tree: ast.AST, inherited: dict[str, tuple[int, str]]) -> dict[str,
 def _selected(node: ast.expr, decisions: dict[ast.expr, bool]) -> ast.expr:
     """Apply the same branch decision throughout a command or a constructed path."""
     if isinstance(node, ast.IfExp):
-        return _selected(node.body if decisions[node.test] else node.orelse, decisions)
+        condition = bool(node.test.value) if isinstance(node.test, ast.Constant) else decisions[node.test]
+        return _selected(node.body if condition else node.orelse, decisions)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div | ast.Add):
         left, right = _selected(node.left, decisions), _selected(node.right, decisions)
         if isinstance(node.op, ast.Add) and isinstance(left, ast.List | ast.Tuple) and isinstance(right, type(left)):
@@ -348,12 +349,16 @@ class PythonDriver(ast.NodeVisitor):
                 node = node.func.value
             else:
                 break
+        if isinstance(node, ast.IfExp):
+            return ast.copy_location(ast.IfExp(test=node.test, body=self.resolve(node.body), orelse=self.resolve(node.orelse)), node)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div | ast.Add):
             return ast.copy_location(ast.BinOp(left=self.resolve(node.left), op=node.op, right=self.resolve(node.right)), node)
         return self.values.get(node.id, node) if isinstance(node, ast.Name) else node
 
     def _binding(self, node: ast.expr) -> ast.expr:
         """Capture elements when a sequence is built. An alias already has its original elements."""
+        if isinstance(node, ast.IfExp):
+            return ast.copy_location(ast.IfExp(test=node.test, body=self._binding(node.body), orelse=self._binding(node.orelse)), node)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             return ast.copy_location(ast.BinOp(left=self._binding(node.left), op=node.op, right=self._binding(node.right)), node)
         if isinstance(node, ast.List | ast.Tuple):

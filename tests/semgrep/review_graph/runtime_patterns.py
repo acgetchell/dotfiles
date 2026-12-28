@@ -28,6 +28,18 @@ def compile_independent_review() -> dict[str, str]:
     return normalized
 
 
+def _compile_review() -> dict[str, str]:
+    """Exercise the private compiler boundary."""
+    # ruleid: dotfiles.review-graph.compiler-uses-canonical-normalizer
+    return {"record_type": "review"}
+
+
+def _compile_independent_native() -> dict[str, str]:
+    """Exercise the native independent compiler boundary."""
+    # ruleid: dotfiles.review-graph.compiler-uses-canonical-normalizer
+    return {"record_type": "independent_review"}
+
+
 def compile_review() -> dict[str, str]:
     """Use the canonical normalizer from a compiler."""
     # ok: dotfiles.review-graph.compiler-uses-canonical-normalizer

@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from bibliography_context import Doi, SoftwareCitation
 from validate_reference_dois import AuditStatus, DoiEntry, extract_entries, fetch_csl_json, json_report, validate_entries
@@ -36,9 +37,9 @@ class DoiInputs:
 
     def __post_init__(self) -> None:
         """Disallow relative and overlapping input files even on a direct construction."""
-        _path(self.markdown)
+        object.__setattr__(self, "markdown", str(Path(_path(self.markdown))))
         if self.citation_cff is not None:
-            _path(self.citation_cff)
+            object.__setattr__(self, "citation_cff", str(Path(_path(self.citation_cff))))
         paths = self.paths
         if any(".." in path.parts for path in paths):
             msg = "DOI inputs cannot contain parent traversal"
@@ -88,6 +89,9 @@ class DoiRequest:
         """Validate serialized paths without following a link or reopening a historical file."""
         inputs = self.inputs
         report = Path(_path(self.report))
+        object.__setattr__(self, "markdown", inputs.markdown)
+        object.__setattr__(self, "citation_cff", inputs.citation_cff)
+        object.__setattr__(self, "report", str(report))
         if not report.is_absolute() or ".." in report.parts or report in inputs.paths:
             msg = "DOI inputs and report must have distinct absolute paths"
             raise ValueError(msg)
@@ -109,7 +113,11 @@ class DoiRequest:
         if not isinstance(raw, dict) or set(raw) != {"markdown", "citation_cff", "report"}:
             msg = "invalid DOI request"
             raise ValueError(msg)
-        return cls(**raw)
+        request = cls(**raw)
+        if asdict(request) != raw:
+            msg = "serialized DOI request requires canonical paths"
+            raise ValueError(msg)
+        return request
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,7 +211,7 @@ class DoiPlan:
             not isinstance(self.occurrences, tuple)
             or not self.occurrences
             or any(not _immutable_occurrence(item) for item in self.occurrences)
-            or any(line < 1 or Doi.parse(doi).identity != doi for doi, line in self.occurrences)
+            or any(line < 1 or Doi(quote(doi, safe="/", errors="surrogateescape")).identity != doi for doi, line in self.occurrences)
             or len(set(self.occurrences)) != len(self.occurrences)
         ):
             msg = "DOI plan requires unique bibliography occurrences"

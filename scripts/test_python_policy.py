@@ -346,7 +346,17 @@ def test_worker_cleans_implicit_temp_directories_on_session_exit(tmp_path: Path,
     result = subprocess.run(  # noqa: S603 - run only the local scratch fixture and repository conftest.
         [sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-p", "no:cacheprovider", f"{policy_cases}::test_scratch"],
         cwd=REPOSITORY_ROOT,
-        env={**os.environ, "PYTEST_ADDOPTS": "", "TMPDIR": str(base), "TEMP": str(base), "TMP": str(base), "SCRATCH_FAILURE": str(int(failure))},
+        env={
+            **os.environ,
+            "PYTEST_ADDOPTS": "",
+            "TMPDIR": str(base),
+            "TEMP": str(base),
+            "TMP": str(base),
+            "SCRATCH_FAILURE": str(int(failure)),
+            "REVIEW_GRAPH_USAGE_LEDGER": str(sibling),
+            "CHILD_PID": str(sibling),
+            "REPAIR_MARKER": str(sibling),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -354,6 +364,7 @@ def test_worker_cleans_implicit_temp_directories_on_session_exit(tmp_path: Path,
     )
     assert result.returncode == int(failure), result.stdout + result.stderr
     assert list(base.iterdir()) == [sibling]
+    assert not sibling.read_bytes()
     for directory in json.loads(policy_cases.with_suffix(".json").read_bytes()):
         assert Path(directory).is_relative_to(base)
         assert not Path(directory).exists()

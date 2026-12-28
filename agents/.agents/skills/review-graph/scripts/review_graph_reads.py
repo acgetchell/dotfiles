@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, assert_never
 from review_graph_handoffs import literal_command_words
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
 PACKET_COMPLETENESS_QUERY = ".excerpts[] | {path, complete}"
 PACKET_EXCERPTS_QUERY = ".excerpts[]"
@@ -211,11 +211,31 @@ def source_read_operands(command: str) -> tuple[str, ...] | None:
     return tuple(path for item in operands if item is not None for path in item)
 
 
+def scanner_argv(command: str) -> list[str] | None:
+    """Parse literal scanner syntax only. The compiler must still authenticate every input."""
+    if "embedded_" not in command or "\n" in command or "\r" in command:
+        return None
+    try:
+        words = literal_command_words(command)
+    except ValueError:
+        return None
+    if len(words) < 5 or words[1:4:2] != ["-I", "--"] or Path(words[2]).name not in {"embedded_python.py", "embedded_rust.py"}:
+        return None
+    return words
+
+
 def bound_read_operands(command: str, protocol_commands: tuple[str, ...] | list[str]) -> tuple[str, ...]:
     """Retain reader dependencies inside an entirely compiler-classified execution."""
     if command not in protocol_commands:
         return source_read_operands(command) or ()
+    if (argv := scanner_argv(command)) is not None:
+        return tuple(argv[4:])
     return tuple(path for line in ledger_commands(command) for path in _single_source_read_operands(line) or ())
+
+
+def command_read_paths(commands: Iterable[str], protocol_commands: tuple[str, ...] | list[str]) -> set[str]:
+    """Collect the source operands recognized by the compiler for a command ledger."""
+    return {path for command in commands for path in bound_read_operands(command, protocol_commands)}
 
 
 def _single_source_read_operands(command: str) -> tuple[str, ...] | None:  # noqa: C901, PLR0912, PLR0911 - finite command grammars fail closed.

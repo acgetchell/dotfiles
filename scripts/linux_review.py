@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
 from profile_rust import pinned_rust_version
-from skills_install import inspect_links, link_skills, locked_versions, uv_pin
+from skills_install import INCOMPLETE_LINK, inspect_links, link_skills, locked_versions, uv_pin
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -154,12 +155,18 @@ def gitlinks(git: str, repository: Path) -> dict[bytes, bytes]:
 
 def _source_content(path: Path, *, gitlink: bytes | None, include_untracked: bool) -> tuple[bytes, bytes]:
     """Read one worktree entry, preserving links and checked-out submodule state."""
-    if path.is_symlink():
+    try:
+        mode = path.stat(follow_symlinks=False).st_mode
+    except FileNotFoundError, NotADirectoryError:
+        mode = None
+    if mode is None:
+        kind, content = b"missing", b""
+    elif stat.S_ISLNK(mode):
         kind, content = b"symlink", os.fsencode(os.readlink(path))  # noqa: PTH115 - Path.readlink normalizes literal target bytes.
-    elif path.is_file():
-        kind = b"executable" if path.stat().st_mode & 0o111 else b"regular"
+    elif stat.S_ISREG(mode):
+        kind = b"executable" if mode & 0o111 else b"regular"
         content = path.read_bytes()
-    elif path.is_dir() and gitlink is not None:
+    elif stat.S_ISDIR(mode) and gitlink is not None:
         if (path / ".git").exists():
             nested = source_identity(path, include_untracked=include_untracked)
             kind, content = b"submodule", (nested["commit"] + "\0" + nested["content_digest"]).encode()
@@ -168,11 +175,9 @@ def _source_content(path: Path, *, gitlink: bytes | None, include_untracked: boo
         else:
             msg = f"Source identity unavailable; nonempty submodule has no repository metadata: {path.name!r}"
             raise ValueError(msg)
-    elif path.exists():
+    else:
         msg = f"Source identity unavailable; unsupported file kind: {path.name!r}"
         raise ValueError(msg)
-    else:
-        kind, content = b"missing", b""
     if gitlink is not None:
         kind, content = b"gitlink-" + kind, gitlink + content
     return kind, content
@@ -508,6 +513,15 @@ def _require_tools(environment: EnvironmentInventory) -> None:
         raise ValueError(msg)
 
 
+def _unavailable_diagnostic(error: OSError | ValueError) -> str:
+    """Preserve cleanup warnings without disclosing arbitrary OS errors or private link paths."""
+    if INCOMPLETE_LINK in getattr(error, "__notes__", ()):
+        return INCOMPLETE_LINK
+    if isinstance(error, ValueError):
+        return str(error)
+    return "environment or skill directory unavailable; check tool pins and skill collisions, then rerun setup."
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Configure the process for pinned tools without Rust auto-install, then run the selected mode."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -549,14 +563,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 code = run_timed([sys.executable, str(SMOKE), "--output", str(output / "graph")], output)
         report["status"] = "passed" if code == 0 else "failed"
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         report["status"] = "unavailable"
-        report["diagnostic"] = str(error)
-        print(f"linux-review: {error}", file=sys.stderr)
-    except OSError:
-        # Do not publish arbitrary exception strings from tools or paths.
-        report["status"] = "unavailable"
-        print("linux-review: environment or skill directory unavailable; check tool pins and skill collisions, then rerun setup.", file=sys.stderr)
+        report["diagnostic"] = diagnostic = _unavailable_diagnostic(error)
+        print(f"linux-review: {diagnostic}", file=sys.stderr)
     report["exit_code"] = code
     receipt = output / "environment.json"
     try:

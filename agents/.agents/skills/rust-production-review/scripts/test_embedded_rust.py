@@ -31,14 +31,33 @@ Command::new("rustc").arg("./copy.rs").status()?;
 
 
 @pytest.mark.parametrize(
-    ("command", "count"), [('["rustc", path]', 1), ('["rustc"] + ["generated.rs"]', 1), ('("rustc",) + (path,)', 1), ('["echo"] + [path]', 0)]
+    ("command", "count"),
+    [
+        ('["rustc", path]', 1),
+        ('["rustc", path if flag else "fixture.rs"]', 1),
+        ('["rustc", path] if flag else ["helper"]', 1),
+        ('["rustc", path] if False else ["echo"]', 0),
+        ('["rustc", "fixture.rs" if True else path]', 0),
+        ('["rustc", path] if True else ["echo"]', 1),
+        ('["rustc"] + ["generated.rs"]', 1),
+        ('("rustc",) + (path,)', 1),
+        ('["echo"] + [path]', 0),
+    ],
 )
 def test_concatenated_compiler_arguments(command: str, count: int) -> None:
     source = f'path = Path("generated.rs")\npath.write_text(code)\nsubprocess.run({command})'
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 3, "rustc", dynamic=True)] * count
 
 
-@pytest.mark.parametrize("assignment", ['argv = ["rustc", path]', 'argv: tuple = ("rustc", str(path))'])
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        'argv = ["rustc", path]',
+        'argv = ["rustc", path] if flag else ["helper"]',
+        'argv = ["rustc", "fixture.rs" if flag else path]',
+        'argv: tuple = ("rustc", str(path))',
+    ],
+)
 def test_saved_argv_keeps_generated_input_after_path_rebinding(assignment: str) -> None:
     source = f"""\
 path = Path("generated.rs")
@@ -50,7 +69,7 @@ subprocess.run(argv)
     assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 5, "rustc", dynamic=True)]
 
 
-@pytest.mark.parametrize("assignment", ['argv = ("rustc", path)', 'argv: list = ["rustc", str(path)]'])
+@pytest.mark.parametrize("assignment", ['argv = ("rustc", path)', 'argv = ["rustc", path if flag else "fixture.rs"]', 'argv: list = ["rustc", str(path)]'])
 def test_saved_argv_does_not_pick_up_rebound_generated_input(assignment: str) -> None:
     source = f"""\
 Path("generated.rs").write_text(code)

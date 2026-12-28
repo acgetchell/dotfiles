@@ -342,6 +342,21 @@ def staged_path_identity(snapshot: StagedIndexSnapshot, path: str, *, live_index
     return "absent"
 
 
+def staged_inspection_bytes(snapshot: StagedIndexSnapshot, path: str) -> bytes | None:
+    """Load only regular files from the verified stage-zero index, never the worktree."""
+    identity = staged_path_identity(snapshot, path, live_index=False)
+    if identity == "absent":
+        return None
+    entry = GitPathIdentity.parse(identity)
+    if entry.mode not in {"100644", "100755"}:
+        return None
+    data = _git_bytes(Path(snapshot.repository_root), "cat-file", "blob", entry.object_id)
+    if git_object_id("blob", data, entry.algorithm) != entry.object_id:
+        msg = "staged source differs from the captured blob"
+        raise ValueError(msg)
+    return data
+
+
 def _check_archive_size(size: int) -> None:
     """Reject an archive whose stored size exceeds the input byte budget."""
     if size > ARCHIVE_LIMITS.archive_bytes:

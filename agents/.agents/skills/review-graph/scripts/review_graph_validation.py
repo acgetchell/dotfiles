@@ -10,7 +10,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
-from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes, parse_sha256_digest
+from review_graph_doi import replay_doi_lookup_complete
+from review_graph_integrity import SHA256_DIGEST_RE, digest_bytes, digest_json, parse_sha256_digest
 from review_graph_plan import (
     VALIDATION_ARTIFACT_DIGEST_MODES,
     ValidationEvidence,
@@ -22,6 +23,7 @@ from review_graph_plan import (
     validation_environment_digest,
     validation_execution_result_blockers,
 )
+from review_graph_provenance import canonical_worker_payload
 from review_graph_results import parse_json_object
 from review_graph_reuse import WORKTREE_SELECTION_ALGORITHM, ExternalMetadataTransition, ReviewSourceSnapshot, source_snapshot
 from review_graph_schema import require_schema
@@ -392,6 +394,12 @@ class ValidationPayload:
         )
 
 
+def _payload_fields(data: dict[str, object]) -> dict[str, object]:
+    """Select worker fields from the compiler's normalized report."""
+    fields = {"schema_version", "status", "executions", "limitations", "git_dependencies", "failure_kind", "native_ci", "artifacts"}
+    return {key: value for key, value in data.items() if key in fields}
+
+
 @dataclass(frozen=True, slots=True)
 class ValidationRecord:
     """Trusted format of a compiler-bound validation handoff, independent of reuse."""
@@ -452,13 +460,7 @@ class ValidationRecord:
         if len(state) != 3:
             msg = "validation source_state requires three fingerprints"
             raise ValueError(msg)
-        payload = ValidationPayload.from_raw(
-            {
-                key: value
-                for key, value in data.items()
-                if key in {"schema_version", "status", "executions", "limitations", "git_dependencies", "failure_kind", "native_ci", "artifacts"}
-            }
-        )
+        payload = ValidationPayload.from_raw(_payload_fields(data))
         inputs = data.get("source_inputs")
         return cls(
             _text(data.get("node_id"), "validation node_id"),
@@ -509,9 +511,25 @@ class VerifiedValidationRecord:
         if not isinstance(self.expectation, ValidationEvidenceExpectation) or not isinstance(self.evidence, ValidationEvidence):
             msg = "verified validation requires typed record, expectation and evidence"
             raise TypeError(msg)
-        record = ValidationRecord.from_raw(parse_json_object(self.report_json))
+        document = parse_json_object(self.report_json)
+        record = ValidationRecord.from_raw(document)
         if not isinstance(self.artifact_bytes, bytes) or digest_bytes(self.artifact_bytes) != record.artifact_digest:
             msg = "verified validation artifact bytes differ from the recorded digest"
+            raise ValueError(msg)
+        # Compilation adds an empty artifact list when the worker omitted it.
+        sealed = {"artifacts": [], **canonical_worker_payload(self.artifact_bytes)}
+        plan = self.expectation.validation_unit.doi_plan
+        if plan is not None and sealed.get("failure_kind") == FailureKind.SOURCE:
+            # The compiler downgrades unresolved lookups. Verify the same rows
+            # before accepting that change, even for in-memory replacements.
+            complete = replay_doi_lookup_complete({**document, **sealed}, plan)
+            if document.get("doi_lookup_complete") is not complete:
+                msg = "validation report differs from the bound DOI lookup result"
+                raise ValueError(msg)
+            if not complete:
+                sealed["failure_kind"] = FailureKind.INCONCLUSIVE.value
+        if digest_json(sealed) != digest_json(_payload_fields(document)):
+            msg = "validation report differs from its canonical worker payload"
             raise ValueError(msg)
         if blockers := _validation_native_result_blockers(self.artifact_bytes, self.expectation, self.evidence):
             raise ValueError("validation native evidence failed verification: " + "; ".join(blockers))
@@ -823,15 +841,75 @@ def _shell_command_string(shell: str, arguments: tuple[str, ...]) -> str | None:
     return arguments[index] if command_mode and index < len(arguments) else None
 
 
+def _shell_escape(command: str, index: int, quote: str, ignored: set[int]) -> int:
+    """Mark escapes consumed before a nested shell receives its command string."""
+    # POSIX shlex retains these backslashes inside double quotes.
+    if quote == '"' and command.startswith(("$", "`"), index):
+        ignored.add(index - 1)
+    return index + 1
+
+
+def _shell_substitutions(command: str) -> tuple[list[str], set[int]] | None:
+    """Retain executable substitutions and prepare the words passed to a nested shell."""
+    bodies: list[str] = []
+    ignored: set[int] = set()
+    # Restore the enclosing quote after each nested command or subshell.
+    stack: list[tuple[str, str, int]] = []
+    quote = ""
+    index = 0
+    word_start = True
+    while index < len(command):
+        char = command[index]
+        index += 1
+        if char == "#" and word_start and not quote:
+            # Discard the comment in both passes. The next line can still execute.
+            end = command.find("\n", index)
+            end = len(command) if end < 0 else end
+            ignored.update(range(index - 1, end))
+            index = end
+            continue
+        word_start = not quote and char in " \t\n;&|<>("
+        if char == "\\" and quote != "'":
+            index = _shell_escape(command, index, quote, ignored)
+        elif char in {"'", '"'} and quote in {"", char}:
+            quote = "" if quote else char
+        elif quote != "'":
+            if not quote and stack and char == stack[-1][0]:
+                _, quote, start = stack.pop()
+                if not stack:
+                    bodies.append(command[start : index - 1])
+            elif char == "`" or (char == "$" and command.startswith("(", index)):
+                index += int(char == "$")
+                stack.append(("`" if char == "`" else ")", quote, index))
+                quote = ""
+                word_start = True
+            elif stack and not quote and char == "(":
+                stack.append((")", quote, index))
+    return None if stack else (bodies, ignored)
+
+
+def _shell_words(command: str, ignored: set[int]) -> tuple[str, ...]:
+    """Omit comments and the quoting backslashes that shlex would preserve incorrectly."""
+    if ignored:
+        command = "".join(char for i, char in enumerate(command) if i not in ignored)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return tuple(lexer)
+
+
 def _command_requires_git_declaration(command: str) -> bool:
     """Classify shell words, including the command supplied to a POSIX shell's -c."""
     scripts = [command]
     while scripts:
-        lexer = shlex.shlex(scripts.pop(), posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
+        command_text = scripts.pop()
+        parsed = _shell_substitutions(command_text)
+        if parsed is None:
+            return True
+        substitutions, ignored = parsed
+        scripts.extend(substitutions)
         try:
-            words = tuple(lexer)
+            words = _shell_words(command_text, ignored)
         except ValueError:
             return True
         for index, word in enumerate(words):

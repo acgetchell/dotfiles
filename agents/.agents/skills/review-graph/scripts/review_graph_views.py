@@ -74,8 +74,10 @@ def audit_coverage_guidance(context: dict[str, Any] | None) -> str:
             'Use dependency_uncertainty="" for known boundaries and [] for empty findings or dependencies. '
             "Omit coverage_units to retain one conservative whole-audit unit."
         )
+    pending = [unit["unit_id"] for unit in context["units"] if unit["disposition"] == "recheck"]
     guidance = (
-        " Follow coverage_reuse.units. Inspect pending units, retain findings from reused units with their original evidence IDs, "
+        f" Put only the owned_paths of recheck units {pending!r} and any units requiring new inspection in files_inspected. "
+        "Follow coverage_reuse.units. Inspect pending units, retain findings from reused units with their original evidence IDs, "
         "and reconcile inherited validations and handoffs. Never claim fresh reads of reused paths. The full proof is at proof_reference."
     )
     if any(unit["disposition"] == "instruction-review" for unit in context["units"]):
@@ -96,6 +98,11 @@ def _dispatch_read_instructions(dispatch: dict[str, Any]) -> str:
         "Resolve conditional references relative to this copy and record this exact path when reporting the read. "
         "A separate catalog lookup is unnecessary."
     )
+    if dispatch.get("skill_id") in {"python-style-hygiene", "rust-style-hygiene"} and dispatch.get("source_discovery"):
+        instructions += (
+            " For scanner reuse, run source_discovery.command[0] as the interpreter with -I, the absolute embedded scanner from reference_paths, "
+            "-- and every applicable pending owned file once. Use one separate literal invocation on captured worktree bytes."
+        )
     if packet := dispatch.get("shared_inspection_evidence"):
         path = packet["source_packet_path"]
         instructions += (
@@ -179,7 +186,8 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "Record exact text for each actual shell execution in commands_executed, including newlines; prose is not command provenance. "
             "Independent bounded cat/sed/rg reads run together may occupy one newline-separated entry; never split or infer past executions. "
             "Exact generated instruction, capture and discovery operations may share newline-separated entries with bounded reads. "
-            "On own protocol inputs, jq accepts keys, '.dispatch | keys' or up to 16 comma-separated literal field paths "
+            "Use bounded cat/sed/rg for repository files. Only on own protocol inputs, "
+            "jq accepts keys, '.dispatch | keys' or up to 16 comma-separated literal field paths "
             "of at most eight components each. Limit the whole query to 1,024 characters. "
             "Inspect publication reuse_eligibility diagnostics before acceptance; unknown commands and unbound external reads prevent reuse. "
             "Record truthful limitations. Command policy is authoritative; delegate validator-owned checks. "
@@ -260,7 +268,8 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
     if "audit_observations" in dispatch:
         view["dispatch"].pop("state_verification_command", None)
         view["instructions"] += (
-            " Before source inspection, run audit_observations.before.capture_command and require its completed compact receipt. "
+            " Run capture commands verbatim, without shell prefixes or exports. "
+            "Before inspection, run audit_observations.before.capture_command and require its completed compact receipt. "
             "After inspection, run audit_observations.after.capture_command. These commands persist complete immutable captures and receipts; "
             "compile-node requires those exact files. Never copy expected fingerprints into a capture or reconstruct a missing before observation."
         )

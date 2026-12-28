@@ -43,7 +43,12 @@ Fresh Bash and Zsh sessions on Linux use the managed formatter store at
 `RESEARCH_REPO_TOOLS_HOME` takes precedence. Keep custom paths consistent
 between setup and validation. To use the provisioned Python environment
 as well, run `bash bin/linux-review.sh exec just check` during development
-or `bash bin/linux-review.sh check` for the full portable suite.
+or point the full portable suite at the skills installed by the machine profile.
+
+```sh
+DOTFILES_REVIEW_SKILLS_DIR="${DOTFILES_REVIEW_SKILLS_DIR:-$HOME/.agents/skills}" \
+  bash bin/linux-review.sh check
+```
 
 Linux setup reads the Rust compiler version from the checkout's
 `rust-toolchain.toml`. It reuses a rustup installation or an administrator's

@@ -32,7 +32,8 @@ if [[ "$mode" == doctor ]]; then
 fi
 # Refuse shell/Git collisions before downloading or changing links.
 stow --simulate --no-folding -d "$repository" -t "$HOME" -S git zsh bash
-bash bin/linux-review.sh setup
+# Use the checkout until helper setup and skill validation allow publication.
+DOTFILES_REVIEW_SKILLS_DIR="$repository/agents/.agents/skills" bash bin/linux-review.sh setup
 if [[ -d "$DOTFILES_REVIEW_PREFIX/cargo/bin" ]]; then
   export RUSTUP_HOME="$DOTFILES_REVIEW_PREFIX/rustup" CARGO_HOME="$DOTFILES_REVIEW_PREFIX/cargo"
   export PATH="$CARGO_HOME/bin:$PATH"

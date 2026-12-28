@@ -498,12 +498,12 @@ shell-check:
     for script in bin/*.sh bash/.bashrc bash/.bash_profile zsh/.dotfiles-env; do bash -n "$script" || exit; done
 
 skill-check skill: _ensure-uv
-    uv run --locked python scripts/skill_validate.py "{{ skill }}"
+    uv run --locked python scripts/skill_validate.py {{ quote(skill) }}
 
 stow-adopt package:
     #!/usr/bin/env bash
     set -euo pipefail
-    package='{{ package }}'
+    package={{ quote(package) }}
     case "$package" in git|zsh|agents) ;; *) echo "Unsupported stow package: $package" >&2; exit 2 ;; esac
     [ -d "$package" ] || { echo "Unknown stow package: $package" >&2; exit 2; }
     stow_options=(-d "$PWD" -t "$HOME")
@@ -516,7 +516,7 @@ stow-adopt package:
 stow-apply package:
     #!/usr/bin/env bash
     set -euo pipefail
-    package='{{ package }}'
+    package={{ quote(package) }}
     case "$package" in git|zsh|agents) ;; *) echo "Unsupported stow package: $package" >&2; exit 2 ;; esac
     [ -d "$package" ] || { echo "Unknown stow package: $package" >&2; exit 2; }
     stow_options=(-d "$PWD" -t "$HOME")
@@ -535,7 +535,7 @@ stow-apply-all:
 stow-check package:
     #!/usr/bin/env bash
     set -euo pipefail
-    package='{{ package }}'
+    package={{ quote(package) }}
     case "$package" in git|zsh|agents) ;; *) echo "Unsupported stow package: $package" >&2; exit 2 ;; esac
     [ -d "$package" ] || { echo "Unknown stow package: $package" >&2; exit 2; }
     stow_options=(-d "$PWD" -t "$HOME")
@@ -547,7 +547,7 @@ stow-check package:
 stow-delete package:
     #!/usr/bin/env bash
     set -euo pipefail
-    package='{{ package }}'
+    package={{ quote(package) }}
     case "$package" in git|zsh|agents) ;; *) echo "Unsupported stow package: $package" >&2; exit 2 ;; esac
     [ -d "$package" ] || { echo "Unknown stow package: $package" >&2; exit 2; }
     stow_options=(-d "$PWD" -t "$HOME")
@@ -559,7 +559,7 @@ stow-delete package:
 stow-restow package:
     #!/usr/bin/env bash
     set -euo pipefail
-    package='{{ package }}'
+    package={{ quote(package) }}
     case "$package" in git|zsh|agents) ;; *) echo "Unsupported stow package: $package" >&2; exit 2 ;; esac
     [ -d "$package" ] || { echo "Unknown stow package: $package" >&2; exit 2; }
     stow_options=(-d "$PWD" -t "$HOME")

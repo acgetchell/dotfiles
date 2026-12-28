@@ -10,14 +10,16 @@ import sys
 import tempfile
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from threading import Barrier
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+import review_graph_files as files
 import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import bootstrap_document, main as bootstrap_main
@@ -115,6 +117,9 @@ from test_support_review_graph_lifecycle import (
     _mutation_with_audit_source,
 )
 from test_support_review_graph_recovery import _interrupt_recovery_write
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 RUST_ERROR_SKILL = SKILL_ROOT / "rust-error-variants" / "SKILL.md"
 FORBIDDEN_DISPATCH_KEYS = frozenset(
@@ -588,6 +593,49 @@ def test_bootstrap_capture_overrides_template_and_defaults_fill_missing_fields()
     assert plan["release_readiness"] is True
     assert plan["scope_mode"] == "baseline"
     assert "routing_overrides" not in plan
+
+
+def test_next_ready_replays_in_bootstrap_proof_root_and_preserves_control(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _git, _repository, template, capture = _baseline_planning_inputs(tmp_path)
+    proof = tmp_path / "proof"
+    proof.mkdir()
+    bundle = proof / "bootstrap.json"
+    template_path = proof / "template.json"
+    capture_path = proof / "capture.json"
+    template_path.write_text(json.dumps(template), encoding="utf-8")
+    capture_path.write_text(json.dumps(capture), encoding="utf-8")
+    assert bootstrap_main(["--capture", str(capture_path), "--input", str(template_path), "--output", str(bundle)]) == 0
+    assert main(json.loads(capsys.readouterr().out)["next_command"][2:]) == 0
+    dispatches = json.loads(capsys.readouterr().out)["output"]["path"]
+    control = bundle.with_suffix(".control")
+    original = {path: path.read_bytes() for path in control.iterdir()}
+    assert control / "identity.json" in original
+    args = [
+        "next-ready",
+        "--input",
+        str(bundle),
+        "--dispatches",
+        dispatches,
+        "--journal",
+        str(proof / "events.jsonl"),
+        "--current-capture",
+        str(capture_path),
+        "--output-dir",
+    ]
+    marker = control / "user-stop.json"
+    assert main([*args, str(marker / "nested")]) == 2
+    assert "shared control markers" in capsys.readouterr().err
+    assert not marker.exists()
+    assert main([*args, str(proof)]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    path = Path(receipt["output"]["path"])
+    assert path.parent == proof
+    assert path.name.startswith("next-ready.000000.")
+    assert receipt["output_generation"] == 0
+    assert json.loads(path.read_bytes())["ready_dispatches"]
+    assert main([*args, str(proof)]) == 0
+    assert json.loads(capsys.readouterr().out)["output"] == receipt["output"]
+    assert {path: path.read_bytes() for path in control.iterdir()} == original
 
 
 def test_bootstrap_binds_capture_and_validation_fingerprints_without_field_renaming(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1130,6 +1178,15 @@ def test_compile_review_rejects_non_catalog_handoff_identity(binding: dict[str, 
         )
 
 
+@pytest.mark.parametrize("field", ["dependency_policy", "execution_strategy"])
+def test_restored_unit_rejects_unrecognized_policy(field: str) -> None:
+    plan = _json_plan(_sparse_plan())
+    units = cast("list[dict[str, Any]]", plan["coalesced_validation_units"])
+    units[0][field] = "unknown"
+    with pytest.raises(ValueError, match=r"policy|strategy"):
+        _graph_plan(plan)
+
+
 def test_runtime_cli_writes_verified_review_artifacts(tmp_path: Path) -> None:
     request = tmp_path / "request.json"
     artifact = tmp_path / "review.md"
@@ -1156,6 +1213,11 @@ def test_runtime_cli_writes_verified_review_artifacts(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    metadata.write_bytes(b"prior")
+    assert main(["compile-review", "--input", str(request), "--artifact", str(artifact), "--metadata", str(metadata)]) == 2
+    assert metadata.read_bytes() == b"prior"
+    assert not artifact.exists()
+    metadata.unlink()
     result = main(["compile-review", "--input", str(request), "--artifact", str(artifact), "--metadata", str(metadata)])
 
     assert result == 0
@@ -1811,7 +1873,7 @@ def test_mixed_lockfile_fixture_preserves_explicit_semantic_choices_and_coalesce
     assert alias_node in next(node for node in plan.actual_worker_nodes if node.node_id == "repository-synthesis").predecessors
 
 
-def test_validation_coalescing_ignores_narrative_differences_without_losing_provenance() -> None:
+def test_validation_coalescing_ignores_narrative_differences_without_losing_provenance(monkeypatch: pytest.MonkeyPatch) -> None:
     document = _sparse_plan_document()
     requirements = cast("list[dict[str, Any]]", document["validation_requirements"])
     second = deepcopy(requirements[0])
@@ -1830,6 +1892,15 @@ def test_validation_coalescing_ignores_narrative_differences_without_losing_prov
     assert len(plan.coalesced_validation_units) == 1
     unit = plan.coalesced_validation_units[0]
     assert unit.requirement_ids == ("baseline-validation", "routed-validation")
+    digests: list[str] = []
+
+    def observe_digest(candidate: ValidationUnit) -> str:
+        digests.append(candidate.node_id)
+        return _planned_validation_digest(candidate)
+
+    monkeypatch.setattr(runtime, "_planned_validation_digest", observe_digest)
+    _validation_reconciliation(plan, [])
+    assert digests == [unit.node_id]
     assert unit.meaningful_skips == ("network-only integration check",)
     assert unit.requirement_requests == (
         ("baseline-validation", "validate compact routing fixture"),
@@ -1999,9 +2070,279 @@ def test_compile_node_destination_error_cannot_publish_evidence_or_acceptance(tm
     assert not tuple(Path(entry["worker_payload_path"]).parent.glob("*.sealed.json"))
 
 
-def test_compile_node_partial_journal_failure_rolls_back_outputs_and_retries(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ledger_must_not_write_through_a_hard_link(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    original = repository / "empty"
+    original.touch()
+    ledger = tmp_path / "usage.jsonl"
+    ledger.hardlink_to(original)
+    with pytest.raises(ValueError, match="single link"):
+        runtime.measure_call(lambda: 0, ledger, stage="test", scope_digest="scope", repository_root=repository)
+    assert original.read_bytes() == b""
+
+
+def test_materialization_with_sibling_result_rolls_back_sync_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl  # noqa: PLC0415 - coordinator uses POSIX directory locks.
+
+    store, output = tmp_path / "proof", tmp_path / "result"
+    lock = fcntl.flock
+    sync = runtime._fsync_directory
+
+    def nonblocking(descriptor: int, operation: int) -> None:
+        lock(descriptor, operation | fcntl.LOCK_NB)
+
+    def fail_after_rename(path: Path) -> None:
+        if path == tmp_path and store.exists():
+            assert output.is_file()
+            msg = "store sync failed"
+            raise OSError(msg)
+        sync(path)
+
+    monkeypatch.setattr(fcntl, "flock", nonblocking)
+    monkeypatch.setattr(runtime, "_fsync_directory", fail_after_rename)
+    with pytest.raises(OSError, match="store sync failed"):
+        runtime._publish_materialization_with_result(store, {store / "receipt": (b"ours", 0o444)}, output, {})
+    assert not store.exists()
+    assert not output.exists()
+    monkeypatch.undo()
+    runtime._publish_materialization_with_result(store, {store / "receipt": (b"ours", 0o444)}, output, {})
+    assert (store / "receipt").read_bytes() == b"ours"
+    assert json.loads(output.read_bytes()) == {}
+
+
+def test_materialization_failure_releasing_publication_lock_allows_corrected_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, output = tmp_path / "proof", tmp_path / "result"
+    receipt = store / "receipt"
+    lock = files._publication_lock
+
+    @contextmanager
+    def fail_after_release(parent: Path) -> Generator[None]:
+        with lock(parent):
+            yield
+        if parent == tmp_path and receipt.exists():
+            msg = "publication lock release failed"
+            raise OSError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(files, "_publication_lock", fail_after_release)
+        with pytest.raises(OSError, match="publication lock release failed"):
+            runtime._publish_materialization_with_result(store, {receipt: (b"ours", 0o444)}, output, {})
+    assert not store.exists()
+    assert not output.exists()
+    runtime._publish_materialization_with_result(store, {receipt: (b"corrected", 0o444)}, output, {"retry": True})
+    assert receipt.read_bytes() == b"corrected"
+    assert json.loads(output.read_bytes()) == {"retry": True}
+
+
+def test_replay_cannot_accept_a_store_pending_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, output = tmp_path / "proof", tmp_path / "result"
+    pending = {store / "receipt": (b"ours", 0o444)}
+    lock = files._publication_lock
+    replays: list[str] = []
+
+    @contextmanager
+    def overlap_after_release(parent: Path) -> Generator[None]:
+        with lock(parent):
+            yield
+        if parent == tmp_path and store.exists() and not replays:
+            replays.append("started")
+            try:
+                runtime._publish_materialization_with_result(store, pending, output, {})
+            except BlockingIOError:
+                replays.append("busy")
+            else:
+                replays.append("accepted")
+            msg = "failed release"
+            raise OSError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(files, "_publication_lock", overlap_after_release)
+        with pytest.raises(OSError, match="failed release"):
+            runtime._publish_materialization_with_result(store, pending, output, {})
+    assert replays == ["started", "busy"]
+    assert not store.exists()
+    assert not output.exists()
+    for _ in range(2):
+        runtime._publish_materialization_with_result(store, pending, output, {})
+        assert (store / "receipt").read_bytes() == b"ours"
+        assert json.loads(output.read_bytes()) == {}
+
+
+def test_final_guard_cleanup_preserves_an_accepted_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    store, output = tmp_path / "proof", tmp_path / "result"
+    pending = {store / "receipt": (b"ours", 0o444)}
+    lock = runtime.directory_lock
+    accepted: list[bytes] = []
+
+    @contextmanager
+    def fail_after_replay(path: Path, *, probe: bool = False) -> Generator[None]:
+        with lock(path, probe=probe):
+            yield
+        if not probe:
+            with monkeypatch.context() as replay:
+                replay.setattr(runtime, "directory_lock", lock)
+                runtime._publish_materialization_with_result(store, pending, output, {})
+                accepted.append(output.read_bytes())
+            msg = "guard close failed"
+            raise OSError(msg)
+
+    monkeypatch.setattr(runtime, "directory_lock", fail_after_replay)
+    runtime._publish_materialization_with_result(store, pending, output, {})
+    assert "guard close failed" in capsys.readouterr().err
+    assert accepted == [output.read_bytes()]
+    assert (store / "receipt").read_bytes() == b"ours"
+
+
+def test_store_cleanup_preserves_member_replaced_after_detaching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "proof"
+    receipt = store / "receipt"
+    publication = runtime._publish_materialized_writes(store, {receipt: (b"ours", 0o444)})
+    assert publication is not None
+    replacement = tmp_path / "other"
+    replacement.write_bytes(b"other writer")
+    unchanged = files._unchanged_publication
+
+    def replace_after_check(path: Path, identity: os.stat_result, expected: bytes) -> bool:
+        result = unchanged(path, identity, expected)
+        if path.name == "receipt" and path.parent != store and replacement.exists():
+            replacement.replace(path)
+        return result
+
+    monkeypatch.setattr(files, "_unchanged_publication", replace_after_check)
+    failure = OSError("publication failed")
+    files.rollback_store(store, *publication, failure)
+    assert not replacement.exists()
+    assert [path.read_bytes() for path in tmp_path.rglob("receipt")] == [b"other writer"]
+    assert any("retained" in note for note in failure.__notes__)
+
+
+def test_materialization_interrupted_rename_rolls_back_store_and_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, output = tmp_path / "proof", tmp_path / "result"
+    pending = {store / "receipt": (b"ours", 0o444)}
+    rename = Path.rename
+
+    def interrupt_after_rename(source: Path, target: Path) -> Path:
+        destination = rename(source, target)
+        if destination == store:
+            raise KeyboardInterrupt
+        return destination
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupt_after_rename)
+        with pytest.raises(KeyboardInterrupt):
+            runtime._publish_materialization_with_result(store, pending, output, {})
+    assert not output.exists()
+    assert not store.exists()
+    runtime._publish_materialization_with_result(store, pending, output, {})
+    assert (store / "receipt").read_bytes() == b"ours"
+    assert json.loads(output.read_bytes()) == {}
+
+
+def test_failed_store_sync_preserves_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "store"
+    sync = runtime._fsync_directory
+
+    def replace_during_sync(path: Path) -> None:
+        if path == tmp_path:
+            store.rename(tmp_path / "original")
+            store.mkdir()
+            (store / "receipt").write_bytes(b"concurrent")
+            msg = "store sync failed"
+            raise OSError(msg)
+        sync(path)
+
+    monkeypatch.setattr(runtime, "_fsync_directory", replace_during_sync)
+    with pytest.raises(OSError, match="store sync failed") as failure:
+        runtime._publish_materialized_writes(store, {store / "receipt": (b"ours", 0o444)})
+    assert (store / "receipt").read_bytes() == b"concurrent"
+    assert any("Preserved" in note for note in failure.value.__notes__)
+
+
+@pytest.mark.parametrize("changed", ["result", "member", "store"])
+def test_review_control_rollback_preserves_identical_replacements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str) -> None:
+    args = Namespace(journal=tmp_path / "journal", dispatches=tmp_path / "dispatches", current_capture=tmp_path / "capture")
+    result, store, marker = tmp_path / "result", tmp_path / "store", tmp_path / "marker"
+    member = store / "receipt"
+    target = {"result": result, "member": member, "store": store}[changed]
+    replacement = tmp_path / "replacement"
+    sync = runtime._fsync_directory
+    replaced = []
+
+    def replace_during_sync(path: Path) -> None:
+        if path == tmp_path and target.exists() and not replaced:
+            if target == store:
+                target.rename(tmp_path / "original")
+                replacement.mkdir()
+                (replacement / "receipt").write_bytes(b"ours")
+            else:
+                replacement.write_bytes(target.read_bytes())
+            replaced.append(replacement.stat())
+            replacement.replace(target)
+        sync(path)
+
+    write = runtime._write_bytes_atomically_once
+
+    def fail_marker(path: Path, content: bytes, **kwargs: Any) -> bool:
+        if path == marker:
+            msg = "marker unavailable"
+            raise OSError(msg)
+        return write(path, content, **kwargs)
+
+    monkeypatch.setattr(runtime, "_fsync_directory", replace_during_sync)
+    monkeypatch.setattr(runtime, "_write_bytes_atomically_once", fail_marker)
+    with pytest.raises(OSError, match="marker unavailable"):
+        runtime._publish_review_control_transaction(
+            args,
+            store,
+            {member: (b"ours", 0o444)},
+            {"status": "stopped"},
+            marker_content=None,
+            operation_output_path=result,
+            control_marker=marker,
+            control_marker_content=b"stop",
+        )
+    assert os.path.samestat(target.stat(), replaced[0])
+    assert not (store if changed == "result" else result).exists()
+
+
+@pytest.mark.parametrize("changed", ["result", "store", "member"])
+def test_review_control_rollback_keeps_concurrent_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str) -> None:
+    args = Namespace(journal=tmp_path / "journal", dispatches=tmp_path / "dispatches", current_capture=tmp_path / "capture")
+    result, store, marker = tmp_path / "result", tmp_path / "store", tmp_path / "marker"
+    member = store / "receipt"
+    write = runtime._write_bytes_atomically_once
+
+    def fail_marker(path: Path, content: bytes, **kwargs: Any) -> bool:
+        if path != marker:
+            return write(path, content, **kwargs)
+        if changed == "store":
+            store.rename(tmp_path / "original")
+            store.mkdir()
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"concurrent")
+        replacement.replace(result if changed == "result" else member)
+        msg = "marker unavailable"
+        raise OSError(msg)
+
+    monkeypatch.setattr(runtime, "_write_bytes_atomically_once", fail_marker)
+    with pytest.raises(OSError, match="marker unavailable") as failed:
+        runtime._publish_review_control_transaction(
+            args,
+            store,
+            {member: (b"ours", 0o444)},
+            {"status": "stopped"},
+            marker_content=None,
+            operation_output_path=result,
+            control_marker=marker,
+            control_marker_content=b"stop",
+        )
+    assert (result if changed == "result" else member).read_bytes() == b"concurrent"
+    assert not (store if changed == "result" else result).exists()
+    assert any("Preserved" in note for note in failed.value.__notes__)
+
+
+def _compile_attempt(tmp_path: Path) -> tuple[dict[str, Any], Path, Path, list[str]]:
     document, dispatches = _worker_input_fixture(tmp_path)
     entry = next(item for item in dispatches["dispatches"] if item["result_contract"] == "compact-review")
     _publish_worker_bytes(entry, json.dumps(_compact_audit_payload(entry)).encode())
@@ -2025,6 +2366,116 @@ def test_compile_node_partial_journal_failure_rolls_back_outputs_and_retries(
         "--output",
         str(output_path),
     ]
+
+    return entry, journal, output_path, arguments
+
+
+def test_compile_node_reserves_shared_stop_marker(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    entry, journal, _output, arguments = _compile_attempt(tmp_path)
+    document = json.loads(Path(arguments[2]).read_bytes())
+    binding = runtime._graph_plan(document["plan"]).review_lifecycle.run_control
+    assert binding is not None
+    user, _budget = runtime.control_marker_paths(binding)
+    assert main([*arguments[:-1], str(user)]) == 2
+    assert "control" in capsys.readouterr().err
+    assert not user.exists()
+    assert not journal.exists()
+    assert not Path(entry["artifact_path"]).exists()
+    assert main(arguments) == 0
+
+
+@pytest.mark.parametrize("destination", ["output", "artifact_path", "metadata_path"])
+def test_compile_node_rejects_dangling_destinations(tmp_path: Path, destination: str) -> None:
+    entry, journal, output, arguments = _compile_attempt(tmp_path)
+    link = output if destination == "output" else Path(entry[destination])
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "outside" / "result"
+    link.symlink_to(target)
+    assert main(arguments) == 2
+    assert link.readlink() == target
+    assert not target.parent.exists()
+    assert not journal.exists()
+
+
+@pytest.mark.parametrize("swap_journal", [False, True])
+def test_compile_node_rollback_preserves_replacements(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, *, swap_journal: bool
+) -> None:
+    entry, journal, output, arguments = _compile_attempt(tmp_path)
+    persist = runtime._persist_journal_event
+
+    def replace_after_append(stream: Any, path: Path, event: dict[str, Any], *, existing_size: int) -> None:
+        persist(stream, path, event, existing_size=existing_size)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"other result")
+        replacement.replace(output)
+        if swap_journal:
+            replacement.write_bytes(b"other journal")
+            replacement.replace(journal)
+        msg = "failure after append"
+        raise OSError(msg)
+
+    monkeypatch.setattr(runtime, "_persist_journal_event", replace_after_append)
+    assert main(arguments) == 2
+    error = capsys.readouterr().err
+    assert "failure after append" in error
+    assert output.read_bytes() == b"other result"
+    assert str(output) in error
+    if swap_journal:
+        assert journal.read_bytes() == b"other journal"
+        assert str(journal) in error
+    else:
+        assert not journal.exists()
+    assert not Path(entry["artifact_path"]).exists()
+    assert not Path(entry["metadata_path"]).exists()
+
+
+def test_compile_node_rejects_hard_linked_journal_before_append(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    entry, journal, output_path, arguments = _compile_attempt(tmp_path)
+    original = tmp_path / "empty.txt"
+    original.touch()
+    journal.hardlink_to(original)
+
+    assert main(arguments) == 2
+    assert "single link" in capsys.readouterr().err
+    assert original.read_bytes() == b""
+    assert journal.samefile(original)
+    assert not output_path.exists()
+    assert not Path(entry["artifact_path"]).exists()
+    assert not Path(entry["metadata_path"]).exists()
+    assert not tuple(Path(entry["worker_payload_path"]).parent.glob("*.sealed.json"))
+
+    journal.unlink()
+    assert main(arguments) == 0
+    assert len(journal.read_bytes().splitlines()) == 1
+    assert original.read_bytes() == b""
+
+
+def test_standalone_journal_cannot_append_through_an_external_hard_link(tmp_path: Path) -> None:
+    git, root, _template, _capture = _baseline_planning_inputs(tmp_path)
+    original = root / "empty.txt"
+    original.touch()
+    _run_test_git(git, "-C", str(root), "add", original.name)
+    journal = tmp_path / "execution.jsonl"
+    journal.hardlink_to(original)
+    plan = _sparse_plan()
+    document = {"plan": _json_plan(plan), "source_state": ["scope", "worktree", "repository"]}
+    request = next(JournalEventRequest(node.node_id, "in-flight") for node in plan.actual_worker_nodes if not node.predecessors)
+    with pytest.raises(ValueError, match="single link"):
+        append_journal_event(journal, document, request)
+    assert original.read_bytes() == b""
+    assert journal.samefile(original)
+
+    journal.unlink()
+    append_journal_event(journal, document, request)
+    assert len(journal.read_bytes().splitlines()) == 1
+    assert original.read_bytes() == b""
+
+
+def test_compile_node_partial_journal_failure_rolls_back_outputs_and_retries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry, journal, output_path, arguments = _compile_attempt(tmp_path)
 
     def fail_during_append(stream: Any, _path: Path, _event: dict[str, Any], *, existing_size: int) -> None:
         """Flush a truncated JSON record after the old journal boundary before raising the write fault."""
@@ -2168,6 +2619,22 @@ def test_materialize_cli_output_failure_leaves_no_store_and_corrected_retry_succ
     assert main(["materialize-dispatches", "--input", str(input_path), "--output", str(output_path)]) == 0
     assert json.loads(output_path.read_text(encoding="utf-8"))["dispatches"]
     assert artifact_store.is_dir()
+
+
+def test_store_failure_preserves_replaced_operation_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = tmp_path / "result.json"
+
+    def interrupt(*_args: object) -> None:
+        replacement = tmp_path / "other"
+        replacement.write_bytes(b"other writer")
+        replacement.replace(output)
+        msg = "store failure"
+        raise OSError(msg)
+
+    monkeypatch.setattr(runtime, "_commit_materialization", interrupt)
+    with pytest.raises(OSError, match="store failure"):
+        runtime._publish_materialization_with_result(tmp_path / "proof", {}, output, {})
+    assert output.read_bytes() == b"other writer"
 
 
 def test_materialize_cli_store_failure_rolls_back_new_operation_result(tmp_path: Path) -> None:
@@ -4247,6 +4714,13 @@ def test_fallback_preserves_accepted_bindings_and_finishes_without_replaying_ci(
     request_path = tmp_path / "fallback-request.json"
     request_path.write_text(json.dumps(request), encoding="utf-8")
     output = tmp_path / "fallback.json"
+    binding = _graph_plan(lifecycle["plan"]).review_lifecycle.run_control
+    assert binding is not None
+    user, _budget = runtime.control_marker_paths(binding)
+    args = Namespace(journal=paths["journal"], dispatches=paths["dispatches"], current_capture=paths["current-capture"], output=output)
+    with pytest.raises(ValueError, match="shared control markers"):
+        runtime.fallback_to_coordinator({**request, "artifact_store": str(user)}, args)
+    assert not user.exists()
     assert (
         main(
             [

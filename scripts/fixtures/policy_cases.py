@@ -33,8 +33,12 @@ def test_case(case: int) -> None:
     assert case != 3, "intentional parallel regression"  # noqa: S101 - nested pytest case
 
 
+_INHERITED_CONTROLS = {"REVIEW_GRAPH_USAGE_LEDGER", "CHILD_PID", "REPAIR_MARKER"}
+
+
 def test_scratch() -> None:
     """Report both directories before optional failure and teardown."""
+    assert _INHERITED_CONTROLS.isdisjoint(os.environ)  # noqa: S101 - nested pytest case
     local = tempfile.mkdtemp(prefix="review-graph-control-")
     child = subprocess.check_output([sys.executable, __file__], text=True, timeout=10).strip()  # noqa: S603 - local child
     assert Path(local).is_dir()  # noqa: S101 - nested pytest case
@@ -44,4 +48,7 @@ def test_scratch() -> None:
 
 
 if __name__ == "__main__":
+    if not _INHERITED_CONTROLS.isdisjoint(os.environ):
+        msg = "unexpected inherited test controls"
+        raise SystemExit(msg)
     print(tempfile.mkdtemp())

@@ -68,9 +68,9 @@ It measures planning, first replay, warmed replay, and whole-process costs,
 retains raw samples outside the checkout, verifies source stability and all
 four seeded findings, and rejects a build that cannot honor the requested JIT
 mode. Planner setup is outside operation timing. Initial control-file creation
-remains part of the normal planner operation. The four canonical replays exercise
-materialization, publication, retry, and compilation; they do not measure live
-validators or model review. Run `just python315-benchmark 9 40` for more repeats
+remains part of the normal planner operation. Each of the four replays measures materialization,
+first-attempt publication and compilation. Retry costs, live validators and model
+review are outside these measurements. Run `just python315-benchmark 9 40` for more repeats
 and a larger fixture. This is an optional performance command, separate from CI.
 
 Report schema 2 records the actual mode order for every pair and summarizes
@@ -141,8 +141,11 @@ The subsequent implementation comparisons used the updated locked environment
 the existing worktree, including prior graph changes. Startup measurements
 have nine alternating pairs after one excluded paired warmup. Planner comparisons
 have seven subprocess pairs and twenty internal samples after one excluded
-warmup. The JIT benchmark uses the same seven-pair protocol; full replays verify
-finding preservation. Measurements ran sequentially without concurrent CI.
+warmup. The JIT benchmark used the same seven-pair protocol. Its historical
+check verified the expected summaries and severity and compared full findings
+across replays. Identical changes to evidence in every replay could pass.
+The current harness also compares each compiled finding with its original
+seed. Measurements ran sequentially without concurrent CI.
 
 | Workload | Before or JIT off, ms (MAD) | After or JIT on, ms (MAD) | Interpretation |
 | --- | ---: | ---: | --- |

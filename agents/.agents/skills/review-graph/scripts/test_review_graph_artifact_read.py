@@ -15,6 +15,7 @@ from subprocess import TimeoutExpired
 from typing import Any, cast
 
 import pytest
+import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from research_repo_tools.archives import ArchiveLimits
 from research_repo_tools.process import run_command_bytes
@@ -35,6 +36,7 @@ from review_graph_coverage import coverage_decisions, merge_artifact_reads
 from review_graph_discovery import bind_discovery
 from review_graph_eligibility import reuse_eligibility
 from review_graph_git import metadata_audit_blockers
+from review_graph_handoffs import capture_request
 from review_graph_integrity import digest_bytes
 from review_graph_plan import plan_from_document
 from review_graph_read_provenance import bind_runtime_reads
@@ -46,10 +48,10 @@ from review_graph_reuse import (
     snapshot_fingerprint,
     source_snapshot,
 )
-from review_graph_runtime import advance_after_mutation, materialize_dispatches, resume_after_external_metadata
+from review_graph_runtime import _inspection_groups, advance_after_mutation, materialize_dispatches, resume_after_external_metadata
 from review_graph_scope import capture_summary
 from review_graph_views import execution_view_bytes
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git
+from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, _complete_structural_fixture_routing, _materialize, _run_test_git, _sparse_plan
 from test_support_review_graph_evidence import _accept, _payload
 from test_support_review_graph_handoffs import _staging_fixture
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _baseline_repository
@@ -463,6 +465,73 @@ def test_packet_queries_require_the_original_dispatch_owned_input(tmp_path: Path
     packet.write_bytes(b"{}")
     for query in ("keys", ".excerpts[] | {path, complete}", ".excerpts[]"):
         assert not bind_runtime_reads(dispatch, {"commands_executed": [shlex.join(["jq", query, str(packet)])]}).commands
+
+
+@pytest.mark.parametrize("mode", ["baseline", "worktree", "branch"])
+def test_inspection_rejects_transient_source_during_packet_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    git, root = _baseline_repository(tmp_path)
+    source = root / "tool.py"
+    expected = b"value = 'selected'\n"
+    source.write_bytes(expected)
+    capture = _scope_data(git, root, mode, "HEAD" if mode == "branch" else None, ())
+    snapshot = source_snapshot(capture)
+    plan = _sparse_plan(repository=root)
+    node = next(node for node in plan.actual_worker_nodes if node.mode == "audit")
+    plan = replace(plan, actual_worker_nodes=(replace(node, coverage=(source.name,)),), capture_request=capture_request(capture))
+    read = runtime._inspection_content
+
+    def transient_edit(repository: Path, path: str, identities: dict[str, str] | None) -> bytes | None:
+        source.write_bytes(b"value = 'temporary'\n")
+        try:
+            return read(repository, path, identities)
+        finally:
+            source.write_bytes(expected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_inspection_content", transient_edit)
+        with pytest.raises(ValueError, match="inspection bytes differ"):
+            _inspection_groups(plan, snapshot.source_state, tmp_path / "proof", root)
+    assert source.read_bytes() == expected
+    packet = _inspection_groups(plan, snapshot.source_state, tmp_path / "proof", root)[node.node_id]["source_packet"]
+    assert isinstance(packet, dict)
+    excerpt = packet["excerpts"][0]
+    assert excerpt["complete"] is True
+    assert excerpt["text"].encode() == expected
+    assert excerpt["content_digest"] == digest_bytes(expected)
+
+
+def test_initial_materialization_rejects_stale_capture_and_retries(tmp_path: Path) -> None:
+    _git, root, template, capture = _baseline_planning_inputs(tmp_path)
+    plan = plan_from_document(bootstrap_document(capture, template), catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=root)
+    source = root / "tool.py"
+    original = source.read_bytes()
+    source.write_bytes(b"value = 2\n")
+    with pytest.raises(ValueError, match="recapture the actual state"):
+        _materialize(tmp_path, capture, plan)
+    assert not (tmp_path / "old").exists()
+    source.write_bytes(original)
+    _, entries, _ = _materialize(tmp_path, capture, plan)
+    assert any(item["dispatch"].get("shared_inspection_evidence") for item in entries["dispatches"])
+
+
+def test_staged_inspection_packet_uses_only_the_index(tmp_path: Path) -> None:
+    git, root = _baseline_repository(tmp_path)
+    source = root / "tool.py"
+    source.write_bytes(b"value = 'staged'\n")
+    _run_test_git(git, "-C", str(root), "add", source.name)
+    source.write_bytes(b"value = 'later'\n")
+    snapshot = source_snapshot(_scope_data(git, root, "staged", None, ()))
+    plan = _sparse_plan(repository=root)
+    node = next(node for node in plan.actual_worker_nodes if node.mode == "audit")
+    staged = replace(
+        plan, actual_worker_nodes=(replace(node, coverage=(source.name,)),), capture_request={"capture_mode": "staged", "requested_paths": [], "base_ref": None}
+    )
+    groups = _inspection_groups(staged, snapshot.source_state, tmp_path / "proof", root)
+    packet = groups[node.node_id]["source_packet"]
+    assert isinstance(packet, dict)
+    excerpt = packet["excerpts"][0]
+    assert excerpt["text"] == "value = 'staged'\n"
+    assert excerpt["content_digest"] == digest_bytes(b"value = 'staged'\n")
 
 
 def test_staged_archive_cli_and_replay_read_only_the_captured_index(tmp_path: Path) -> None:

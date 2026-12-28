@@ -77,10 +77,10 @@ def _check_uv_policy(  # noqa: PLR0913 - explicit policy components, no ambient 
 ) -> None:
     """Require a pinned project, locked execution, and an approved writable external cache for a uv runner."""
     if executable.stem == "uv":
-        if "run" not in argv or "--locked" not in argv or not {directory / "uv.lock", directory / "pyproject.toml"} <= set(paths):
+        options = tuple(takewhile(lambda arg: arg.startswith("-") and arg != "--", argv[argv.index("run") + 1 :])) if "run" in argv else ()
+        if "--locked" not in options or not {directory / "uv.lock", directory / "pyproject.toml"} <= set(paths):
             msg = "uv runner requires run --locked and both project/lock identities"
             raise ValueError(msg)
-        options = takewhile(lambda arg: arg.startswith("-") and arg != "--", argv[argv.index("run") + 1 :])
         if "--no-sync" not in options:
             msg = "uv runner requires --no-sync before the command or option values to prevent synchronization during the probe"
             raise ValueError(msg)

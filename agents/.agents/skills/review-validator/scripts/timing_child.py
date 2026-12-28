@@ -50,6 +50,15 @@ if __name__ == "__main__":
                 time.sleep(0.01)
         case "terminate":
             os.kill(os.getpid(), signal.SIGTERM)
+        case "tree" | "formatter" if os.name == "posix":
+            if os.fork() == 0:
+                if sys.argv[1] == "tree":
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    Path("descendant").write_text(str(os.getpid()))
+                    Path("ready").touch()
+                else:
+                    os.write(2, str(os.getpid()).encode())
+            time.sleep(30)
         case "ready" | "sleep":
             if sys.argv[1] == "ready":
                 Path("ready").touch()

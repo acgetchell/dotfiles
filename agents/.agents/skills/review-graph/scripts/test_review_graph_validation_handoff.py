@@ -137,6 +137,9 @@ def test_validation_payload_checks_nested_wire_fields_before_returning_evidence(
 @pytest.mark.parametrize(
     "command",
     [
+        "python -m pytest # $(example",
+        "python -m pytest;# git status",
+        "sh -c 'just check # $(example'",
         "just git-config-check",
         "just git-config",
         "python scripts/git.py",
@@ -144,6 +147,9 @@ def test_validation_payload_checks_nested_wire_fields_before_returning_evidence(
         "python scripts/HEAD.py",
         "python scripts/GIT_CONFIG.py",
         "sh -c 'just git-config-check'",
+        """printf '%s' '$(git status)'""",
+        'test -n "$(printf data)"',
+        r"""sh -c 'test -n "\$(git status)"'""",
         "bash -eo pipefail check.sh -c 'git status'",
         "bash +o pipefail -- -c 'git status'",
         "bash -o pipefail -c 'just check' -c 'git status'",
@@ -163,6 +169,11 @@ def test_source_only_validation_accepts_recipe_and_path_words(command: str) -> N
         "'/path with spaces/git' status",
         "git.exe status",
         "true&&git status",
+        "true # harmless\ngit status",
+        'echo "# $(git status)"',
+        "echo path#$(git status)",
+        r"echo path\ #$(git status)",
+        "echo $(printf ok)#$(git status)",
         "sh -c 'git diff --cached --quiet'",
         "bash -o pipefail -c 'git status'",
         "bash +o pipefail -c 'git status'",
@@ -172,6 +183,12 @@ def test_source_only_validation_accepts_recipe_and_path_words(command: str) -> N
         "zsh -opipefail -c 'git status'",
         "ksh -co pipefail 'git status'",
         "true && /bin/bash -l -ec \"sh -c 'git status'\"",
+        'test -z "$(git diff --cached --name-only)"',
+        'test -z "`git diff --cached --name-only`"',
+        r'sh -c "test -z \"\$(git diff --cached --name-only)\""',
+        r'sh -c "test -z \"\`git status\`\""',
+        """sh -c 'test -z "$(git diff --cached --name-only)"'""",
+        'test -z "$(printf "%s" "$(/usr/bin/git status)")"',
         "just check HEAD",
         "GIT_CONFIG_COUNT=0 just check",
         "env GIT_INDEX_FILE=/tmp/index just check",
@@ -726,7 +743,13 @@ def test_historical_gate_never_waives_changed_or_unproven_validation_inputs(tmp_
         path = "tool.py" if change == "source" else "AGENTS.md"
         assert path in capture["captured_scope_paths"]
         (repository / path).write_text("Changed review input\n")
-    assert not _verified(entry).historical_source_gate(source_snapshot(_scope_data(git, repository, "baseline", None, ())))
+    verified = _verified(entry)
+    assert not verified.historical_source_gate(source_snapshot(_scope_data(git, repository, "baseline", None, ())))
+    if change == "git-dependency":
+        report = verified.to_document()
+        report["git_dependencies"] = []
+        with pytest.raises(ValueError, match="canonical worker payload"):
+            replace(verified, report_json=json.dumps(report))
 
 
 def test_accepted_journal_collection_loads_each_incoming_record_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -71,6 +71,12 @@ def _worker_requirements(document: dict[str, Any], entries: dict[str, dict[str, 
     return requirements
 
 
+def needs_fresh_judgment(dispatch: dict[str, Any]) -> bool:
+    """Only fresh workers can reconcile changed instructions or reassess validation."""
+    context = dispatch.get("coverage_reuse", {})
+    return bool(context.get("validation_reassessment")) or any(unit["disposition"] == "instruction-review" for unit in context.get("units", ()))
+
+
 def select_execution_lanes(  # noqa: C901, PLR0912, PLR0915 - selection preserves reservations, capacity, freshness and serialization together.
     document: dict[str, Any], *, modes: dict[str, str], entries: dict[str, dict[str, Any]], ready: dict[str, Any]
 ) -> dict[str, Any]:
@@ -109,10 +115,7 @@ def select_execution_lanes(  # noqa: C901, PLR0912, PLR0915 - selection preserve
     serial_busy = any(modes[node_id] not in PARALLEL_MODES for node_id in (*in_flight, *reserved))
     candidates = [node_id for node_id in ready_ids if node_id not in reserved and node_id not in held_ids]
     fresh_required = required_workers | {
-        node_id
-        for node_id in candidates
-        if modes[node_id] == "independent-review"
-        or any(unit["disposition"] == "instruction-review" for unit in entries[node_id]["dispatch"].get("coverage_reuse", {}).get("units", []))
+        node_id for node_id in candidates if modes[node_id] == "independent-review" or needs_fresh_judgment(entries[node_id]["dispatch"])
     }
     creation_blockers = []
     if failure is not None and failed_id in fresh_required and action == "coordinator-fallback":
@@ -167,7 +170,7 @@ def select_execution_lanes(  # noqa: C901, PLR0912, PLR0915 - selection preserve
     capacity_blockers = [
         f"{node_id} requires a fresh worker. Resume with an updated capacity observation when a worker slot is available."
         for node_id in candidates
-        if modes[node_id] == "independent-review" and node_id != failed_id and node_id not in workers and not free_workers
+        if node_id in fresh_required and node_id != failed_id and node_id not in workers and not free_workers
     ]
     return {
         "capacity_state": capacity_state,

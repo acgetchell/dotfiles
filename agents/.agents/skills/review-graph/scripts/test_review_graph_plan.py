@@ -1196,10 +1196,14 @@ def test_reuse_preserves_independent_order_and_canonicalizes_audit_inputs() -> N
 def test_journal_replays_independent_exact_reuse_only_for_its_routed_target(rust_capture: dict[str, Any], tmp_path: Path) -> None:
     repository = Path(rust_capture["repository_root"])
     document = _exhaustive_rust_document(rust_capture)
+    captured = runtime.source_snapshot(rust_capture).source_state
+    state = list(captured)
+    (baseline,) = cast("list[dict[str, Any]]", document["validation_requirements"])
+    baseline["source_state"] = state
     selected = plan_from_document(document, repository_root=repository)
     request = _worker_input_document(tmp_path / "initial-proof", selected, repository=repository)
+    request["source_state"] = state
     entry = next(item for item in runtime.materialize_dispatches(request)["dispatches"] if item["dispatch"]["mode"] == "independent-review")
-    state = request["source_state"]
     dispatch = {**entry["dispatch"], "before_state": state, "after_state": state}
     payload = {**_compact_independent_payload(dispatch), "before_state": state, "after_state": state}
     content, metadata = runtime.compile_independent_payload({"dispatch": dispatch, "payload": payload})
@@ -1210,23 +1214,24 @@ def test_journal_replays_independent_exact_reuse_only_for_its_routed_target(rust
     decision.update(disposition="exact-evidence-reused", evidence_id=dispatch["evidence_id"])
     plan = plan_from_document(document, repository_root=repository)
     reused = _worker_input_document(tmp_path / "reuse-proof", plan, repository=repository)
+    reused["source_state"] = state
     dispatches = runtime.materialize_dispatches({**reused, "sources": [source]})
-    entries = runtime._dispatches_by_node(dispatches, plan=plan, source_state=tuple(state))
-    journal = runtime._accepted_journal_sources(plan, tuple(state), (), entries)
+    entries = runtime._dispatches_by_node(dispatches, plan=plan, source_state=captured)
+    journal = runtime._accepted_journal_sources(plan, captured, (), entries)
     assert journal.sources[entry["node_id"]] == source
     assert [runtime._record_document(record)["evidence_id"] for record in journal.records] == [dispatch["evidence_id"]]
 
     (identity,) = plan.reused_review_identities
     other_target = replace(plan, reused_review_identities=(replace(identity, change_target="different captured edit"),))
     with pytest.raises(ValueError, match="independent review target"):
-        runtime._explicit_synthesis_reuse_sources(other_target, tuple(state), entries)
+        runtime._explicit_synthesis_reuse_sources(other_target, captured, entries)
     unowned = replace(
         plan,
         exact_reused_review_evidence=(("other-requirement", identity.evidence_id),),
         reused_review_identities=(replace(identity, requirement_id="other-requirement"),),
     )
     with pytest.raises(ValueError, match="does not own"):
-        runtime._explicit_synthesis_reuse_sources(unowned, tuple(state), entries)
+        runtime._explicit_synthesis_reuse_sources(unowned, captured, entries)
     with pytest.raises(ValueError, match="same source state"):
         runtime._explicit_synthesis_reuse_sources(plan, ("other", "worktree", "repository"), entries)
 

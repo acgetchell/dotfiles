@@ -81,6 +81,23 @@ def inspect_links(source: Path, destination: Path, *, installed: bool) -> tuple[
     return sources
 
 
+INCOMPLETE_LINK = "Check the skills directory for an incomplete skill link before retrying."
+
+
+def _rollback_links(created: list[tuple[Path, Path, os.stat_result]], error: BaseException) -> None:
+    """Keep unrelated replacements and report cleanup failures without masking the cause."""
+    for target, expected, original in reversed(created):
+        try:
+            current = target.lstat()
+            if os.path.samestat(current, original) and current.st_ctime_ns == original.st_ctime_ns and target.readlink() == expected:
+                target.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as failure:
+            error.add_note(INCOMPLETE_LINK)
+            error.add_note(f"Could not roll back {target}: {failure}")
+
+
 def link_skills(source: Path, destination: Path) -> None:
     """Create missing skill directory links after checking the whole destination.
 
@@ -89,23 +106,24 @@ def link_skills(source: Path, destination: Path) -> None:
     """
     sources = inspect_links(source, destination, installed=False)
     destination.mkdir(parents=True, exist_ok=True)
-    created: list[Path] = []
+    created: list[tuple[Path, Path, os.stat_result]] = []
     try:
         for path in sources:
             target = destination / path.name
             expected = path.resolve()
             try:
                 target.symlink_to(expected, target_is_directory=True)
+                created.append((target, expected, target.lstat()))
             except FileExistsError:
                 if not target.is_symlink() or target.resolve() != expected:
                     raise ValueError(f"Skill collision: {target}; preserve existing content and resolve it manually") from None
-            else:
-                created.append(target)
-    except OSError, ValueError:
-        # Roll back only links this invocation created; preserve all existing data.
-        for target in reversed(created):
-            if target.is_symlink() and target.resolve() == (source / target.name).resolve():
-                target.unlink()
+            except BaseException as failure:
+                # Never remove a pathname whose ownership we could not record.
+                failure.add_note(INCOMPLETE_LINK)
+                failure.add_note(f"Check for an incomplete skill link at {target}")
+                raise
+    except BaseException as error:
+        _rollback_links(created, error)
         raise
 
 
@@ -253,6 +271,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"skills: {error}", file=sys.stderr)
+        for note in getattr(error, "__notes__", ()):
+            print(note, file=sys.stderr)
         return 2
 
 

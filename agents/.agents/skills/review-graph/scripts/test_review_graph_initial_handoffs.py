@@ -911,7 +911,13 @@ def test_runner_rejects_interpreter_mismatch(tmp_path: Path, monkeypatch: pytest
 
 
 @pytest.mark.parametrize(
-    "arguments", [["run", "--locked", "python"], ["run", "--locked", "python", "--no-sync"], ["run", "--locked", "--", "--no-sync", "python"]]
+    "arguments",
+    [
+        ["run", "--locked", "python"],
+        ["run", "--locked", "python", "--no-sync"],
+        ["run", "--locked", "--", "--no-sync", "python"],
+        ["run", "--no-sync", "wrapper", "--locked"],
+    ],
 )
 def test_uv_runner_rejects_sync_before_executing_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str]) -> None:
     uv = shutil.which("uv")
@@ -923,7 +929,7 @@ def test_uv_runner_rejects_sync_before_executing_probe(tmp_path: Path, monkeypat
         pytest.fail("synchronizing runner reached the interpreter probe")
 
     monkeypatch.setattr(subprocess, "run", unexpected_probe)
-    with pytest.raises(ValueError, match="requires --no-sync"):
+    with pytest.raises(ValueError, match="requires run --locked" if "wrapper" in arguments else "requires --no-sync"):
         capture_execution_context(
             {
                 "argv": [uv, *arguments],

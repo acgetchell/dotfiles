@@ -91,8 +91,8 @@ def discovery_context(dispatch: dict[str, Any], *, current_state: tuple[str, str
     }
 
 
-def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...], globs: tuple[str, ...]) -> tuple[SourceDiscovery, str]:
-    """Validate the captured source identity and return exact selection inputs."""
+def load_reader_snapshot(capture: Path, state: tuple[str, ...]) -> tuple[ReviewSourceSnapshot, str]:
+    """Verify the retained capture and the source state named by a reader."""
     from review_graph_read_provenance import file_identity  # noqa: PLC0415 - shared no-symlink identity, cyclic only at module initialization.
     from review_graph_reuse import source_snapshot  # noqa: PLC0415 - source identity also stores discovery dependencies.
 
@@ -105,6 +105,12 @@ def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...]
     if snapshot.source_state != state:
         msg = "source discovery capture differs from the dispatched source state"
         raise ValueError(msg)
+    return snapshot, digest
+
+
+def load_discovery(capture: Path, state: tuple[str, ...], paths: tuple[str, ...], globs: tuple[str, ...]) -> tuple[SourceDiscovery, str]:
+    """Validate the captured source identity and return exact selection inputs."""
+    snapshot, digest = load_reader_snapshot(capture, state)
     query = SourceDiscovery(paths or (".",), globs, ())
     return SourceDiscovery(query.paths, query.globs, query.select(snapshot)), digest
 

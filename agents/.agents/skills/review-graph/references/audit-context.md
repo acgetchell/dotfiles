@@ -62,6 +62,17 @@ Globs use case-sensitive `fnmatchcase` over the whole POSIX path (`*` can cross
 paths. Empty results are retained. Listing a path does not establish inspection:
 read the selected files and record actual content dependencies separately.
 
+For embedded-source scans, use the interpreter in `source_discovery.command[0]`,
+`-I`, the frozen scanner path in `reference_paths`, then `--` and the literal
+repository-relative files. Run one separate command after the before capture.
+Python style scans all pending owned `.py` and `.pyi` files. Rust style scans
+all pending owned `.rs` and `.py` files. List each once and record the files
+you inspected. Omit inherited coverage. Reuse requires the reviewed scanner
+digest, the original interpreter and regular worktree files matching the
+capture. Staged scans, custom flags, wrappers and other scripts remain
+unclassified. Review any change to a scanner's inputs before updating its
+digest in `review_graph_read_provenance.py`.
+
 For a captured file up to 32 MiB, append `inventory -- docs/figure.png` or
 `inventory -- docs/measurements.json` to `artifact_read_command`. Each invocation
 reports the SHA-256 and byte count, recognizes PNG, JPEG and GIF signatures,
@@ -76,6 +87,16 @@ Use one literal absolute input path. For example,
 `jq '.worker_prompt, .result_contract, .dispatch.worker_payload_persistence' /proof/a.worker-input.json`
 reads the worker's own instructions. Spaces and tabs around commas are allowed.
 The query limit is 1,024 characters. Expressions and indirect inputs stay unclassified.
+
+Run generated capture commands verbatim. Set any required process environment
+through the declared execution context. Shell assignments, exports and wrappers
+change the command and may prevent reuse. Read repository JSON with bounded
+`cat`, `sed` or `rg`. The protocol queries above apply only to the node's own inputs.
+
+Run required embedded-source scanners even when they prevent reuse. Record
+the exact interpreter, scanner and arguments. An unclassified scanner call
+requires a fresh audit because the scanner can read additional dependencies.
+Keep that diagnostic with the original ledger.
 
 The compiler binds the capture identity, complete query and selected membership.
 Reuse requires the same query to select the same paths in both captures, so a

@@ -20,7 +20,7 @@ import time
 import tomllib
 import unicodedata
 from collections import ChainMap, Counter
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields, replace
@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, assert_never, cast
 
 from capture_scope import captured_head_changes, live_index_fingerprint
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command_bytes
-from review_graph_artifact_read import ArtifactRead, artifact_command
+from review_graph_artifact_read import ArtifactRead, artifact_command, staged_inspection_bytes
 from review_graph_bench import benchmark_identity, benchmark_recipes, equivalent_recipe
 from review_graph_bootstrap import bootstrap_document, recapture_selection
 from review_graph_citations import DoiInputs, DoiPlan, DoiRequest, ParsedBibliography, require_fresh_doi_report
@@ -85,12 +85,18 @@ from review_graph_doi_gate import SoftwareDoiRecheck, journal_resolutions, resol
 from review_graph_eligibility import compact_eligibility, reuse_eligibility
 from review_graph_executor import executor_permissions, remedied_features
 from review_graph_files import (
+    Publications,
+    directory_lock,
     fsync_directory as _fsync_directory,
     locked_file,
     note_cleanup_failure,
     open_regular_file,
     publish_bytes_once,
+    publish_files_once,
     require_coordinator_host,
+    rollback_locked_store,
+    rollback_publications,
+    rollback_store,
     sync_artifact_tree,
 )
 from review_graph_git import (
@@ -207,7 +213,7 @@ from review_graph_plan import (
     validation_requirements_from_document,
 )
 from review_graph_preflight import inspect_executor_executables, outputs_overlap, recipe_guidance, shared_cache_warnings, unclaimed_caches, validation_warnings
-from review_graph_provenance import INSPECTED_PATHS_POINTER, independent_scope_body, metadata_transition_reference, review_scope_body, worker_payload_reference
+from review_graph_provenance import INSPECTED_PATHS_POINTER, canonical_worker_payload, independent_scope_body, metadata_transition_reference, review_scope_body
 from review_graph_read_provenance import (
     MissingReadProvenanceError,
     bind_publication_inputs,
@@ -226,9 +232,15 @@ from review_graph_read_provenance import (
     rejected_read_ledgers,
     stdin_rejections,
 )
-from review_graph_reads import bound_read_operands
-from review_graph_receipts import artifact_reference, stage_receipt
-from review_graph_repair_followup import repair_origin, verify_followup_finding, verify_followup_origin
+from review_graph_reads import command_read_paths
+from review_graph_receipts import artifact_reference, launch_manifest, stage_receipt
+from review_graph_repair_followup import (
+    finding_read_paths as _finding_read_paths,
+    finding_source_path as _finding_source_path,
+    repair_origin,
+    verify_followup_finding,
+    verify_followup_origin,
+)
 from review_graph_requirement_delta import reassessment_candidates, reconcile_requirements, verify_reassessment_candidates
 from review_graph_results import (
     EvaluationBoundaryError,
@@ -253,13 +265,13 @@ from review_graph_reuse import (
     ReuseInputError,
     ScopedSourceChange,
     StagedExternalSourceTransition,
+    StagedIndexSnapshot,
     metadata_states,
     metadata_transition,
-    repository_relative_read_path,
     source_snapshot,
     verify_reuse_inputs,
 )
-from review_graph_scheduling import select_execution_lanes
+from review_graph_scheduling import needs_fresh_judgment, select_execution_lanes
 from review_graph_schema import (
     SchemaDiagnostic,
     SchemaValidationError,
@@ -460,13 +472,15 @@ def _write_text_once(path: Path, content: str) -> None:
     _write_bytes_once(path, content.encode("utf-8"))
 
 
-def _write_bytes_atomically_once(path: Path, content: bytes, *, mode: int, before_link: Callable[[], None] | None = None) -> bool:
+def _write_bytes_atomically_once(
+    path: Path, content: bytes, *, mode: int, before_link: Callable[[], None] | None = None, tracked: Publications | None = None
+) -> bool:
     """Publish new bytes atomically and return True if this call created the file.
 
     Return False for an existing regular file with identical bytes. Different
     bytes raise ValueError. The requested mode applies only to a new file.
     """
-    with publish_bytes_once(path, content, mode=mode, before_link=before_link) as created:
+    with publish_bytes_once(path, content, mode=mode, before_link=before_link, tracked=tracked) as created:
         if created:
             _fsync_directory(path.parent)
         elif _read_regular_file_no_follow(path) != content:
@@ -493,68 +507,130 @@ def _materialization_relative_path(path: Path, store: Path) -> Path:
     return path.relative_to(store)
 
 
-def _publish_materialized_writes(artifact_store: Path, pending: dict[Path, tuple[bytes, int]], *, before_publish: Callable[[], None] | None = None) -> bool:
-    """Stage a complete materialization and report whether a new store was published."""
+def _store_publications(store: Path, pending: dict[Path, tuple[bytes, int]], source: Path) -> Publications:
+    """Bind final names to the identities of their staged files."""
+    return [(path, (source / path.relative_to(store)).lstat(), hashlib.sha256(data).digest()) for path, (data, _mode) in pending.items()]
+
+
+type _StorePublication = tuple[os.stat_result, Publications]
+
+
+def _commit_materialization(staging: Path, store: Path, pending: dict[Path, tuple[bytes, int]]) -> _StorePublication:
+    """Undo a rename or sync interrupted after the staged directory became visible."""
+    identity = staging.lstat()
+    members = _store_publications(store, pending, staging)
+    try:
+        staging.rename(store)
+        _fsync_directory(store.parent)
+        return identity, members
+    except BaseException as error:
+        with note_cleanup_failure(error, f"Could not roll back materialization {store}"):
+            if store.exists(follow_symlinks=False):
+                rollback_locked_store(store, identity, members, error)
+        raise
+
+
+def _verify_materialization_store(store: Path, pending: dict[Path, tuple[bytes, int]]) -> None:
+    """Check existing artifacts before committing a store or accepting a replay."""
+    if not store.exists():
+        return
+    if not store.is_dir():
+        msg = f"artifact_store is not a directory: {store}"
+        raise ValueError(msg)
+    # The parent is locked. Never wait here for a publisher that may need
+    # this same parent to roll back a failed lock release.
+    with directory_lock(store, probe=True):
+        for path, (content, _mode) in pending.items():
+            if path.exists() and _read_regular_file_no_follow(path) != content:
+                msg = f"refusing to overwrite non-identical immutable artifact: {path}"
+                raise ValueError(msg)
+
+
+def _publish_materialized_writes(
+    artifact_store: Path, pending: dict[Path, tuple[bytes, int]], *, before_publish: Callable[[], None] | None = None, results: dict[Path, bytes] | None = None
+) -> _StorePublication | None:
+    """Return staged identities for a newly committed store, or None for a verified replay."""
     artifact_store.parent.mkdir(parents=True, exist_ok=True)
     staging_root = Path(tempfile.mkdtemp(prefix=f".{artifact_store.name}.materialize.", dir=artifact_store.parent))
+    staging_identity = staging_root.lstat()
     try:
         for final_path, (content, mode) in pending.items():
             staged_path = staging_root / _materialization_relative_path(final_path, artifact_store)
             staged_path.parent.mkdir(parents=True, exist_ok=True)
             _write_bytes_atomically_once(staged_path, content, mode=mode)
 
-        if artifact_store.exists() and not artifact_store.is_dir():
-            msg = f"artifact_store is not a directory: {artifact_store}"
-            raise ValueError(msg)
-        # Check every conflict before publishing any new immutable output. This
-        # keeps corrected retries safe even when a prior store already exists.
-        for final_path, (content, _mode) in pending.items():
-            if final_path.exists() and _read_regular_file_no_follow(final_path) != content:
-                msg = f"refusing to overwrite non-identical immutable artifact: {final_path}"
-                raise ValueError(msg)
-
-        if before_publish is not None:
-            before_publish()
-        if not artifact_store.exists() or not any(artifact_store.iterdir()):
-            if artifact_store.exists():
-                artifact_store.rmdir()
-            staging_root.rename(artifact_store)
+        # The staging inode follows the rename. Hold it through the parent
+        # lock release and any rollback of the newly linked results.
+        with ExitStack() as guard:
+            guard.enter_context(directory_lock(staging_root))
             try:
-                _fsync_directory(artifact_store.parent)
+                publication = _publish_staged_store(staging_root, artifact_store, pending, before_publish, results)
             except BaseException as error:
-                with note_cleanup_failure(error, f"Could not restore staging directory {staging_root}"):
-                    artifact_store.rename(staging_root)
+                with note_cleanup_failure(error, "Failed to release the materialization guard"):
+                    guard.close()
                 raise
-            return True
-        missing = tuple(final_path for final_path in pending if not final_path.exists())
-        if missing:
-            msg = "existing materialization store is incomplete; refusing a partial immutable publish: " + ", ".join(map(str, missing))
-            raise ValueError(msg)
-        return False
+            # Publication is committed. Once the guard releases, another
+            # caller may accept these bytes, even if close reports an error.
+            try:
+                guard.close()
+            except OSError as cleanup:
+                with suppress(OSError):
+                    print(f"Materialization committed but guard cleanup failed: {cleanup}", file=sys.stderr)
+            return publication
     finally:
-        shutil.rmtree(staging_root, ignore_errors=True)
+        with suppress(OSError):
+            if os.path.samestat(staging_root.lstat(), staging_identity):
+                shutil.rmtree(staging_root, ignore_errors=True)
+
+
+def _publish_staged_store(
+    staging_root: Path,
+    artifact_store: Path,
+    pending: dict[Path, tuple[bytes, int]],
+    before_publish: Callable[[], None] | None,
+    results: dict[Path, bytes] | None,
+) -> _StorePublication | None:
+    """Accept a complete replay or commit the staged tree and its result links."""
+    committed: _StorePublication | None = None
+    created: Publications = []
+    try:
+        with publish_files_once(results or {}, mode=0o444, description="materialization result", lock_parents=(artifact_store.parent,)) as links:
+            _verify_materialization_store(artifact_store, pending)
+            if before_publish is not None:
+                before_publish()
+            if not artifact_store.exists() or not any(artifact_store.iterdir()):
+                if artifact_store.exists():
+                    artifact_store.rmdir()
+                committed = _commit_materialization(staging_root, artifact_store, pending)
+            elif missing := tuple(final_path for final_path in pending if not final_path.exists()):
+                msg = "existing materialization store is incomplete; refusing a partial immutable publish: " + ", ".join(map(str, missing))
+                raise ValueError(msg)
+            created = links
+        return committed
+    except BaseException as error:
+        # A context manager can fail while releasing a lock, after its links
+        # have committed. Reacquire locks only after the full stack unwinds.
+        if committed is not None:
+            with note_cleanup_failure(error, f"Could not roll back materialization {artifact_store}"):
+                rollback_store(artifact_store, *committed, error)
+                _fsync_directory(artifact_store.parent)
+        rollback_publications(created, error)
+        raise
 
 
 def _publish_materialization_with_result(
-    artifact_store: Path, pending: dict[Path, tuple[bytes, int]], operation_output_path: Path, output: dict[str, Any]
+    artifact_store: Path, pending: dict[Path, tuple[bytes, int]], operation_output_path: Path, output: dict[str, Any], cli: argparse.Namespace | None = None
 ) -> None:
     """Publish a CLI result and its immutable store as one rollback-safe operation."""
     output_path = operation_output_path.absolute()
-    output_bytes = _json_bytes(output)
-    _preflight_compile_destination(output_path, output_bytes)
     resolved_output_path = output_path.resolve()
     if resolved_output_path == artifact_store or resolved_output_path.is_relative_to(artifact_store):
         msg = "materialize-dispatches operation-result path must be outside the artifact store"
         raise ValueError(msg)
-    output_created = _write_bytes_atomically_once(output_path, output_bytes, mode=0o444)
-    materialization_completed = False
-    try:
-        _publish_materialized_writes(artifact_store, pending)
-        materialization_completed = True
-    finally:
-        if not materialization_completed and output_created:
-            output_path.unlink()
-            _fsync_directory(output_path.parent)
+    outputs = _launch_outputs(cli, output_path, output, pending)
+    for path, content in outputs.items():
+        _preflight_compile_destination(path, content)
+    _publish_materialized_writes(artifact_store, pending, results=outputs)
 
 
 def _single_line(value: str) -> bool:
@@ -1371,11 +1447,6 @@ def _review_scope_coverage_blockers(dispatch: dict[str, Any], payload: dict[str,
     return tuple(blockers)
 
 
-def _command_read_paths(record: dict[str, Any], protocol_commands: tuple[str, ...] | list[str]) -> set[str]:
-    """Collect source operands recognized by the compiler's command grammar."""
-    return {path for command in record.get("commands_executed", ()) for path in bound_read_operands(command, protocol_commands)}
-
-
 def _compiled_audit_inputs(dispatch: dict[str, Any], payload: dict[str, Any]) -> AuditInputIdentity | None:
     """Assemble direct, inherited, and discovered read evidence for an audit or independent review."""
     if dispatch["mode"] not in {"audit", "independent-review"}:
@@ -1406,7 +1477,7 @@ def _compiled_audit_inputs(dispatch: dict[str, Any], payload: dict[str, Any]) ->
         retained_input_texts(Path(dispatch["repository_root"]), instruction_paths, payload) if "repository_root" in dispatch else (),
         runtime_inputs,
         protocol_commands,
-        tuple(sorted(_command_read_paths(payload, protocol_commands))),
+        tuple(sorted(command_read_paths(payload.get("commands_executed", ()), protocol_commands))),
         inherited,
         reused_dependency_paths(context),
         discoveries,
@@ -3770,24 +3841,8 @@ def _operation_document(document: dict[str, Any], operation: str) -> dict[str, A
 
 
 def _canonical_worker_payload(content: bytes, *, expectation: ReviewEvidenceExpectation | None = None) -> dict[str, Any]:
-    """Recover the embedded or referenced worker payload and check it against the expected canonical payload when supplied."""
-    prefix = b"- Canonical worker payload: "
-    matches = [line.removeprefix(prefix) for line in content.splitlines() if line.startswith(prefix)]
-    reference_prefix = b"- Worker payload reference: "
-    references = [line.removeprefix(reference_prefix) for line in content.splitlines() if line.startswith(reference_prefix)]
-    bound_payload = expectation.canonical_worker_payload if expectation else None
-    if references or bound_payload is not None:
-        if len(references) != 1 or matches or bound_payload is None:
-            msg = "compiled artifact must contain exactly one reference to its bound canonical worker payload"
-            raise ValueError(msg)
-        if parse_json_object(references[0]) != worker_payload_reference(bound_payload):
-            msg = "canonical worker payload reference differs from its bound metadata"
-            raise ValueError(msg)
-        return bound_payload
-    if len(matches) != 1:
-        msg = "compiled artifact must contain exactly one canonical worker payload"
-        raise ValueError(msg)
-    return parse_json_object(matches[0])
+    """Resolve the payload using the dispatch's optional canonical reference."""
+    return canonical_worker_payload(content, bound_payload=expectation.canonical_worker_payload if expectation else None)
 
 
 def _verify_independent_payload_binding(
@@ -4245,9 +4300,18 @@ def _validation_requirement_unit(
     return next(iter(matches.values()), None) if len(matches) == 1 else None
 
 
+def _planned_unit_index(plan: GraphPlan) -> dict[str, tuple[ValidationUnit, str]]:
+    """Share one execution identity among the requirements of each coalesced unit."""
+    units: dict[str, tuple[ValidationUnit, str]] = {}
+    for unit in plan.coalesced_validation_units:
+        identity = (unit, _planned_validation_digest(unit))
+        units.update(dict.fromkeys(unit.requirement_ids, identity))
+    return units
+
+
 def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord]) -> dict[str, Any]:
     """Bind discovered needs to exact command plans, never to a generic CI pass."""
-    units = {requirement: (unit, _planned_validation_digest(unit)) for unit in plan.coalesced_validation_units for requirement in unit.requirement_ids}
+    units = _planned_unit_index(plan)
     bindings = _validation_binding_map(plan)
     exclusions = {(item.originating_evidence_id, item.requirement_id, item.requirement_digest): item for item in plan.validation_exclusions}
     results: list[dict[str, Any]] = []
@@ -4684,9 +4748,9 @@ def _independent_adversarial_checks(paths: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _inspection_content(root: Path, path: str, captured_paths: dict[str, str] | None) -> bytes | None:
-    """Read a regular source file and, for a continuation, verify the bytes used for its excerpt."""
-    candidate = (root / path).resolve()
-    if not candidate.is_relative_to(root) or not candidate.is_file():
+    """Check the bytes used for an excerpt against the selected Git blob when bound."""
+    candidate = root / path
+    if candidate.resolve() != candidate or not candidate.is_file():
         return None
     if captured_paths is None:
         return candidate.read_bytes()
@@ -4703,10 +4767,31 @@ def _inspection_content(root: Path, path: str, captured_paths: dict[str, str] | 
     return content
 
 
+def _inspection_sources(
+    plan: GraphPlan, source_state: tuple[str, str, str], repository_root: Path, captured_paths: dict[str, str] | None
+) -> tuple[StagedIndexSnapshot | None, dict[str, str] | None]:
+    """Bind packet reads to the selected index or to the captured repository bytes."""
+    if plan.capture_request.get("capture_mode") == "staged" and plan.capture_request.keys() & {"requested_paths", "selection"}:
+        snapshot = recapture_request(repository_root, plan.capture_request)
+        if not isinstance(snapshot, StagedIndexSnapshot) or snapshot.source_state != source_state:
+            msg = "staged inspection requires the original captured index and source state"
+            raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)
+        return snapshot, None
+    if captured_paths is None and "repository_state_format" in plan.capture_request:
+        # Initial plans have a capture request but no transition carrying the blob identities.
+        snapshot = recapture_request(repository_root, plan.capture_request)
+        if snapshot.source_state != source_state:
+            msg = "inspection source differs from the plan; recapture the actual state"
+            raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)
+        captured_paths = dict(snapshot.repository_path_fingerprints)
+    return None, captured_paths
+
+
 def _inspection_groups(
     plan: GraphPlan, source_state: tuple[str, str, str], artifact_store: Path, repository_root: Path, captured_paths: dict[str, str] | None = None
 ) -> dict[str, dict[str, object]]:
     """Identify audits sharing coverage and prepare their common inspection data from observed repository files."""
+    staged, captured_paths = _inspection_sources(plan, source_state, repository_root, captured_paths)
     groups: dict[tuple[str, ...], list[str]] = {}
     for node in plan.actual_worker_nodes:
         if node.mode == "audit" and node.coverage:
@@ -4717,7 +4802,7 @@ def _inspection_groups(
         excerpts: list[dict[str, object]] = []
         remaining_bytes = 65536
         for index, path in enumerate(paths):
-            content = _inspection_content(repository_root, path, captured_paths)
+            content = staged_inspection_bytes(staged, path) if staged is not None else _inspection_content(repository_root, path, captured_paths)
             if content is None:
                 observations = []
                 break
@@ -5156,7 +5241,7 @@ def _validate_worker_payload_bytes(contract_document: dict[str, Any], payload_by
             if blockers:
                 msg = "worker payload failed execution-result validation: " + "; ".join(blockers)
                 raise ValueError(msg)
-            ValidationPayload.from_raw(payload)
+            # The immediately following preflight binds the parsed payload to the fresh dispatch.
         return payload
     msg = f"unsupported worker payload result contract: {contract}"
     raise ValueError(msg)
@@ -5504,13 +5589,15 @@ class _InterleavedInputs(NamedTuple):
     guidance: tuple[str, ...]
 
 
-def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
+def materialize_dispatches(  # noqa: C901, PLR0912, PLR0913, PLR0915
     document: dict[str, Any],
     *,
     preserved_entries: dict[str, dict[str, Any]] | None = None,
     publication: _ContinuationOutputs | None = None,
     operation_output_path: Path | None = None,
+    cli: argparse.Namespace | None = None,
     interleaved: _InterleavedInputs | None = None,
+    pending_staging: ExternalMetadataTransition | None = None,
 ) -> dict[str, Any]:
     """Publish per-node dispatch files to document["artifact_store"] and return the dispatch set.
 
@@ -5556,7 +5643,13 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
         msg = "fix nodes require review-and-fix authorization"
         raise ValueError(msg)
     state_command = _required_text(document, "state_verification_command")
-    artifact_store = Path(_required_text(document, "artifact_store")).resolve()
+    artifact_store = _publication_path(document)
+    if operation_output_path is not None:
+        _reserve_control_paths(plan.review_lifecycle, (operation_output_path,))
+    if publication is not None:
+        _reserve_control_paths(plan.review_lifecycle, publication.files)
+        if publication.result is not None:
+            _reserve_control_paths(plan.review_lifecycle, (publication.result,))
     if artifact_store.exists() and not artifact_store.is_dir():
         msg = f"artifact_store is not a directory: {artifact_store}"
         raise ValueError(msg)
@@ -5610,6 +5703,17 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     }
     line_bounds = dict(plan.captured_path_line_bounds)
     captured_paths = dict(transitions[-1].after.repository_path_fingerprints) if transitions else None
+    if pending_staging is not None:
+        # The intermediate repair owns the pre-staging identity. Only the verified
+        # metadata change may separate that capture from the live inspection.
+        pending_staging.verify()
+        if (
+            pending_staging.before.source_state != current_state
+            or recapture_request(repository_root_path.resolve(), plan.capture_request) != pending_staging.after
+        ):
+            msg = "post-repair staging differs from the live inspection source"
+            raise EvaluationBoundaryError(RejectionKind.STALE_CAPTURE, msg)
+        captured_paths = dict(pending_staging.before.repository_path_fingerprints)
     inspection_groups = (
         _inspection_groups(plan, current_state, artifact_store, repository_root_path.resolve(), captured_paths)
         if inspection_profile == "shared-read-only"
@@ -5809,6 +5913,9 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
             proof_path = artifact_store / f"{node.node_id}.coverage-proof.json"
             _queue_materialized_write(pending_writes, proof_path, proof_bytes, mode=0o444)
             common["coverage_reuse"] = coverage_execution_view(deltas[0], {"path": str(proof_path), "digest": digest_bytes(proof_bytes)})
+            if location == "coordinator" and needs_fresh_judgment(common):
+                msg = "coverage reconciliation requires a fresh worker"
+                raise ValueError(msg)
         elif plan.captured_path_inventory and node.mode == "audit" and node.skill_id == "rust-style-hygiene":
             common["coverage_unit_candidates"] = {
                 "groups": rust_style_candidates(node.coverage),
@@ -6047,7 +6154,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0915
     if operation_output_path is not None:
         if interleaved is not None:
             verify_live_source(interleaved.capture)
-        _publish_materialization_with_result(artifact_store, pending_writes, operation_output_path, output)
+        _publish_materialization_with_result(artifact_store, pending_writes, operation_output_path, output, cli)
     elif interleaved is not None:
         _publish_materialized_writes(artifact_store, pending_writes, before_publish=lambda: verify_live_source(interleaved.capture))
     else:
@@ -7114,6 +7221,7 @@ def _metadata_barrier_history(
     plan: GraphPlan, events: tuple[dict[str, Any], ...], preserved: dict[str, dict[str, Any]]
 ) -> tuple[bytes, list[JournalEventRequest]]:
     """Retain the verified history that admitted preserved audits, including prior resets."""
+    plan_digest = graph_plan_digest(plan)
     keep = set(plan.pre_review_validation_nodes) | set(preserved)
     migrated: list[dict[str, Any]] = []
     state: dict[str, str] = {}
@@ -7123,7 +7231,7 @@ def _metadata_barrier_history(
         event = {
             **original,
             "affected_node_ids": list(_apply_journal_transition(plan, state, node_id=original["node_id"], status=original["status"])),
-            "plan_digest": graph_plan_digest(plan),
+            "plan_digest": plan_digest,
             "previous_event_digest": migrated[-1]["event_digest"] if migrated else None,
             "sequence": len(migrated) + 1,
         }
@@ -7362,7 +7470,7 @@ def _prepare_commit_handoff(  # noqa: PLR0913 - the continuation binds the compl
         "preserved_evidence": {},
         "native_ci": document["native_ci"],
         "previous_native_units": {unit.node_id: asdict(unit) for unit in plan.coalesced_validation_units if unit.node_id in document["native_ci"]},
-        "source_records": {_record_document(record)["evidence_id"]: digest_json(_record_document(record)) for record in records.values()},
+        "source_records": {report["evidence_id"]: digest_json(report) for report in map(_record_document, records.values())},
     }
     transition = replace(transition, commit_handoff=proof)
     verify_commit_identity(transition)
@@ -7373,6 +7481,7 @@ def _prepare_commit_handoff(  # noqa: PLR0913 - the continuation binds the compl
         msg = "commit handoff artifact store must be outside the repository"
         raise ValueError(msg)
     history = root / "commit-history"
+    _reserve_control_paths(plan.review_lifecycle, (history,))
     if history.resolve() != history:
         msg = "commit handoff history directory must not traverse symlinks"
         raise ValueError(msg)
@@ -7660,6 +7769,9 @@ def _metadata_proof_store(document: dict[str, Any], transition: MetadataTransiti
     if Path(document["journal_path"]).resolve() == (root / "execution.jsonl").resolve():
         msg = "metadata continuation requires a new journal separate from its parent"
         raise ValueError(msg)
+    _reserve_control_paths(
+        lifecycle_from_document(document["plan"].get("review_lifecycle")), (*_ContinuationPaths.at(root).reserved, root / "validation-log-history")
+    )
     return root
 
 
@@ -7822,36 +7934,6 @@ def _history_resolution(
             else {}
         ),
     }
-
-
-def _finding_source_path(location: str, known: set[str], repository_root: PurePath | None = None) -> str | None:
-    """Match the longest inspected filename followed by an optional diagnostic position or range."""
-    if (literal := repository_relative_read_path(location, repository_root)) in known:
-        return literal
-    if location.startswith("`") and location.endswith("`"):
-        location = location[1:-1]
-    parts = location.rsplit(":", 3)  # line:column-end_line:end_column has three separators after the filename.
-    for split in range(len(parts), 0, -1):
-        if split < len(parts) and not re.fullmatch(r"[1-9]\d*(?::\d+)?(?:-[1-9]\d*(?::\d+)?)?", ":".join(parts[split:])):
-            continue
-        candidate = ":".join(parts[:split])
-        if (literal := repository_relative_read_path(candidate, repository_root)) in known:
-            return literal
-        if candidate.startswith("`") and candidate.endswith("`") and (unquoted := repository_relative_read_path(candidate[1:-1], repository_root)) in known:
-            return unquoted
-    return None
-
-
-def _finding_read_paths(record: dict[str, Any], repository_root: PurePath | None) -> tuple[set[str], set[str]]:
-    """Separate this review's reads from paths backed by its compiler-verified reuse proof."""
-    direct = _command_read_paths(record, record.get("protocol_commands", ()))
-    direct.update(record.get("files_inspected", ()), record.get("nearby_contract_owners", ()))
-    context = record.get("coverage_reuse")
-    inherited = {*reused_paths(context), *reused_dependency_paths(context)}
-    omitted = {repository_relative_read_path(item["path"], repository_root) for item in record.get("scope_limitations", ())}
-    return {repository_relative_read_path(path, repository_root) for path in direct} - omitted, {
-        repository_relative_read_path(path, repository_root) for path in inherited
-    } - omitted
 
 
 def _historical_finding_paths(record: dict[str, Any], repository_root: PurePath | None) -> list[str | None]:
@@ -8510,6 +8592,35 @@ def _require_running_review(document: dict[str, Any], journal: Path | None = Non
         raise ValueError(msg)
 
 
+_AUDIT_REPLACEMENT_PREFIX = "audit-replacement-"
+
+
+def _reserve_control_paths(lifecycle: ReviewLifecycle, paths: Iterable[Path]) -> None:
+    """Keep ordinary publications distinct from run authority, including absent markers."""
+    binding = lifecycle.run_control
+    if binding is None:
+        return
+    identity = Path(binding.identity.path)
+    generation = Path(binding.generation.path)
+    admission = identity.with_name("admission.lock")
+    reserved = ReviewInputs((identity, admission, generation, *control_marker_paths(binding), generation.with_suffix(".extension.json")))
+    # Every plan in this run owns a different replacement marker beside the identity.
+    replacement_prefix = report_path_key(identity.with_name(_AUDIT_REPLACEMENT_PREFIX))
+    for path in paths:
+        conflicts = reserved.overlaps(path)
+        if conflicts or report_path_key(path.resolve()).startswith(replacement_prefix):
+            owner = "the run admission lock" if admission in conflicts else "shared control markers"
+            msg = f"review publication must be distinct from {owner}: {path}"
+            raise ValueError(msg)
+
+
+def _publication_path(document: dict[str, Any], name: str = "") -> Path:
+    """Reserve the concrete publication, allowing a shared proof root to contain control files."""
+    target = Path(_required_text(document, "artifact_store")).resolve() / name
+    _reserve_control_paths(lifecycle_from_document(document["plan"].get("review_lifecycle")), (target,))
+    return target
+
+
 def _review_control_inputs(document: dict[str, Any], args: argparse.Namespace) -> tuple[GraphPlan, dict[str, dict[str, Any]], dict[str, Any], Path]:
     """Bind captures and every prospective write to the signed repository boundary."""
     plan = _graph_plan(document["plan"])
@@ -8525,7 +8636,9 @@ def _review_control_inputs(document: dict[str, Any], args: argparse.Namespace) -
     if Path(snapshot.repository_root).resolve() != repository:
         msg = "review control capture repository_root differs from the materialized dispatches"
         raise ValueError(msg)
-    paths = (Path(document["artifact_store"]), args.journal, journal_lock_path(args.journal), _journal_stop_path(args.journal), args.output)
+    journal_paths = (args.journal, journal_lock_path(args.journal), _journal_stop_path(args.journal))
+    _reserve_control_paths(plan.review_lifecycle, journal_paths)
+    paths = (Path(document["artifact_store"]), *journal_paths, args.output)
     for path in paths:
         resolved = path.resolve()
         if resolved.is_relative_to(repository) or (path == Path(document["artifact_store"]) and repository.is_relative_to(resolved)):
@@ -8607,6 +8720,7 @@ def _continuation_entries(
     """Reserve a CLI result against the original grants before a continuation or replay."""
     entries = _dispatches_by_node(read_json_object(dispatches), plan=plan, source_state=source_state)
     if output is not None:
+        _reserve_control_paths(plan.review_lifecycle, (output,))
         ReviewInputs((dispatches, journal, journal_lock_path(journal), _journal_stop_path(journal))).require_distinct(output)
         _reserve_publication_paths(plan, entries, (output,))
     return entries
@@ -8633,6 +8747,7 @@ def review_control(document: dict[str, Any], args: argparse.Namespace, *, operat
             msg = "review control operation-result must be outside the reviewed repository"
             raise ValueError(msg)
         operation_output_path = _review_control_output_destination(args, operation_output_path)
+        _reserve_control_paths(plan.review_lifecycle, (operation_output_path,))
         _reserve_publication_paths(plan, entries, (operation_output_path,))
     with run_control_lock(plan.review_lifecycle.run_control, journal=args.journal):
         return _review_control_locked(
@@ -8865,7 +8980,10 @@ def _publish_review_control(  # noqa: PLR0913
     operation_output_path: Path | None,
 ) -> dict[str, Any]:
     """Rebind only lifecycle identity; retain every dispatch and evidence byte."""
-    store = (Path(document["artifact_store"]).resolve() / f"control-{graph_plan_digest(plan)[7:23]}").resolve()
+    plan_digest = graph_plan_digest(plan)
+    store = (Path(document["artifact_store"]).resolve() / f"control-{plan_digest[7:23]}").resolve()
+    _reserve_control_paths(lifecycle_from_document(document["plan"]["review_lifecycle"]), (store,))
+    _reserve_control_paths(plan.review_lifecycle, (store,))
     if store.is_relative_to(repository) or repository.is_relative_to(store):
         msg = "review control artifact store must be outside the repository"
         raise ValueError(msg)
@@ -8873,7 +8991,7 @@ def _publish_review_control(  # noqa: PLR0913
     lifecycle["plan"] = json.loads(canonical_json(asdict(plan)))
     migrated = []
     for original in events:
-        event = {**original, "plan_digest": graph_plan_digest(plan), "previous_event_digest": migrated[-1]["event_digest"] if migrated else None}
+        event = {**original, "plan_digest": plan_digest, "previous_event_digest": migrated[-1]["event_digest"] if migrated else None}
         event.pop("event_digest")
         event["event_digest"] = digest_json(event)
         migrated.append(event)
@@ -8954,6 +9072,13 @@ def _publish_review_control(  # noqa: PLR0913
     return result
 
 
+def _control_marker_committed(marker: Path, expected: bytes | None) -> bool:
+    """Only the exact terminal record makes a failed publication durable."""
+    with suppress(OSError, ValueError):
+        return expected is not None and read_control_file(marker) == expected
+    return False
+
+
 def _publish_review_control_transaction(  # noqa: PLR0913
     args: argparse.Namespace,
     store: Path,
@@ -8969,27 +9094,25 @@ def _publish_review_control_transaction(  # noqa: PLR0913
     marker = _journal_stop_path(args.journal)
     if control_marker_content is not None:
         _preflight_compile_destination(control_marker, control_marker_content)
-    output_created = store_created = False
+    outputs: Publications = []
+    publication = None
     try:
         if operation_output_path is not None:
             output = _review_control_output_destination(args, operation_output_path, store=store)
-            output_created = _write_bytes_atomically_once(output, _json_bytes(result), mode=0o444)
-        store_created = _publish_materialized_writes(store, pending)
+            _write_bytes_atomically_once(output, _json_bytes(result), mode=0o444, tracked=outputs)
+        publication = _publish_materialized_writes(store, pending)
         if control_marker_content is not None:
             _write_bytes_atomically_once(control_marker, control_marker_content, mode=0o444)
     except BaseException as error:
         # The admission lock covers this transaction. An interrupt can arrive
         # after the shared marker commits but before its writer returns.
-        if control_marker_content is not None and control_marker.exists(follow_symlinks=False):
+        if _control_marker_committed(control_marker, control_marker_content):
             raise
-        if store_created:
+        if publication is not None:
             with note_cleanup_failure(error, f"Could not roll back control store {store}"):
-                shutil.rmtree(store)
+                rollback_store(store, *publication, error)
                 _fsync_directory(store.parent)
-        if output_created and operation_output_path is not None:
-            with note_cleanup_failure(error, f"Could not roll back control output {operation_output_path}"):
-                operation_output_path.unlink()
-                _fsync_directory(operation_output_path.parent)
+        rollback_publications(outputs, error)
         raise
     if marker_content is not None:
         # Shared terminal authority and its complete retained receipt have
@@ -9008,7 +9131,8 @@ def _exhausted_mutation(document: dict[str, Any], plan: GraphPlan) -> dict[str, 
 def _exhausted_mutation_locked(document: dict[str, Any], plan: GraphPlan) -> dict[str, Any]:
     """Retain a partial result even when a caller edits past the pre-mutation gate."""
     reason = "repair-budget-exhausted: explicit user extension required"
-    store = Path(_required_text(document, "artifact_store")).resolve()
+    stop_path = _publication_path(document, "repair-budget-exhausted.json")
+    store = stop_path.parent
     repository = Path(document["previous_capture"]["repository_root"]).resolve()
     verify_run_control(plan.review_lifecycle.run_control, repository=repository)
     if store.is_relative_to(repository) or repository.is_relative_to(store):
@@ -9034,7 +9158,6 @@ def _exhausted_mutation_locked(document: dict[str, Any], plan: GraphPlan) -> dic
         result["handoff_journal_head"] = journal_head
     else:
         result["handoff_source_digests"] = {node_id: digest_json(record) for node_id, (_source, record) in sources.items()}
-    stop_path = store / "repair-budget-exhausted.json"
     result.update(stop_path=str(stop_path), control_result_path=str(stop_path))
     request_identity = digest_json(document)
     result_identity = digest_json(result)
@@ -9250,6 +9373,11 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
         msg = "advance-after-mutation requires plan, previous_capture, new_capture, and planning_template objects"
         raise TypeError(msg)
     old_plan = _graph_plan(raw_plan)
+    if operation_output_path is not None:
+        _reserve_control_paths(old_plan.review_lifecycle, (operation_output_path,))
+    if document.get("journal_path"):
+        journal = Path(document["journal_path"])
+        _reserve_control_paths(old_plan.review_lifecycle, (journal, journal_lock_path(journal), _journal_stop_path(journal)))
     _require_running_review(document)
     old_source_state = _state(document, "source_state")
     if any(unit.source_state != old_source_state for unit in old_plan.coalesced_validation_units):
@@ -9278,6 +9406,9 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
     changed_paths = _mutation_path_delta(document, previous_capture, new_capture, interleaved)
     guidance = _interleaved_guidance(document, old_plan, interleaved) if interleaved is not None else {}
     metadata = metadata_transition({"before": new_capture, "after": document["post_repair_capture"]}) if "post_repair_capture" in document else None
+    if metadata is not None and not isinstance(metadata, ExternalMetadataTransition):
+        msg = "post-repair staging requires a metadata-only transition"
+        raise ValueError(msg)
     captured_paths = _text_list(new_capture, "captured_scope_paths")
     sources, _head = _mutation_evidence_sources(document, old_plan, include_blocked=True)
     if followup is not None:
@@ -9340,7 +9471,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
     new_plan, coverage_reviews = _plan_delta_audits(reuse_document, old_plan, new_plan, delta_sources)
     suffix = "-verification" if followup is not None else ""
     new_plan = _epoch_scoped_plan(new_plan, epoch, suffix=suffix)
-    artifact_store = Path(_required_text(document, "artifact_store")).resolve() / f"repair-epoch-{epoch:03d}{suffix}"
+    artifact_store = _publication_path(document, f"repair-epoch-{epoch:03d}{suffix}")
     observations = []
     for decision in reuse_decisions:
         if decision["disposition"] == "not-reused" and decision["node_id"] in sources:
@@ -9385,6 +9516,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
         },
         publication=_ContinuationOutputs(tuple(publications), operation_output_path, repair_history),
         interleaved=_InterleavedInputs(new_capture, tuple(guidance)) if interleaved is not None else None,
+        pending_staging=metadata,
     )
     if repair_history:
         history_ref, content = repair_history
@@ -9945,31 +10077,36 @@ def _persist_journal_event(stream: Any, path: Path, event: dict[str, Any], *, ex
 
 
 @contextmanager
-def _journal_append(path: Path, *, existed: bool, created_paths: list[Path] | None = None) -> Generator[Callable[[dict[str, Any], int], None]]:
+def _journal_append(path: Path, *, existed: bool, created_paths: Publications | None = None) -> Generator[Callable[[dict[str, Any], int], None]]:
     """Commit the locked append and its evidence together after the final source checks."""
-    rollback_size: int | None = None
+    rollback: tuple[BinaryIO, int] | None = None
 
     def append(event: dict[str, Any], existing_size: int) -> None:
-        nonlocal rollback_size
-        with path.open("ab" if existed else "xb") as stream:
-            if stream.seek(0, os.SEEK_END) != existing_size:
-                msg = f"execution journal changed during append: {path}"
-                raise ValueError(msg)
-            rollback_size = existing_size
-            _persist_journal_event(stream, path, event, existing_size=existing_size)
+        nonlocal rollback
+        stream = resources.enter_context(path.open("ab" if existed else "xb"))
+        destination = os.fstat(stream.fileno())
+        if not stat.S_ISREG(destination.st_mode) or destination.st_nlink != 1:
+            msg = f"execution journal requires a regular file with a single link: {path}"
+            raise ValueError(msg)
+        if stream.seek(0, os.SEEK_END) != existing_size:
+            msg = f"execution journal changed during append: {path}"
+            raise ValueError(msg)
+        rollback = stream, existing_size
+        _persist_journal_event(stream, path, event, existing_size=existing_size)
         if not existed:
             _fsync_directory(path.parent)
 
-    try:
-        yield append
-    except BaseException as error:
-        with note_cleanup_failure(error, f"Could not roll back execution journal {path} and its evidence"):
-            if rollback_size is not None:
-                _rollback_journal_append(path, existing_size=rollback_size, remove_after_truncate=not existed)
-            # A failed rollback can leave the event live. Keep its evidence in that case.
-            if created_paths is not None:
-                _remove_attempt_created_files(created_paths)
-        raise
+    with ExitStack() as resources:
+        try:
+            yield append
+        except BaseException as error:
+            with note_cleanup_failure(error, f"Could not roll back execution journal {path} and its evidence"):
+                if rollback is not None:
+                    _rollback_journal_append(path, *rollback, remove_after_truncate=not existed, error=error)
+                # A failed rollback can leave the event live. Keep its evidence in that case.
+                if created_paths is not None:
+                    rollback_publications(created_paths, error)
+            raise
 
 
 def _admission_gates(plan: GraphPlan, latest: dict[str, dict[str, Any]]) -> list[EvidenceRecord]:
@@ -10040,6 +10177,7 @@ def append_journal_event(path: Path, document: dict[str, Any], request: JournalE
         raise TypeError(msg)
     plan = _graph_plan(raw_plan)
     source_state = _state(document, "source_state")
+    _reserve_control_paths(plan.review_lifecycle, (path, journal_lock_path(path)))
     if not path.parent.is_dir():
         msg = f"execution journal parent directory does not exist: {path.parent}"
         raise ValueError(msg)
@@ -10372,6 +10510,9 @@ def next_ready_nodes(document: dict[str, Any], *, journal_events: tuple[dict[str
 
 def _coordinator_lane_entry(original: dict[str, Any], store: Path, pending: dict[Path, tuple[bytes, int]]) -> dict[str, Any]:
     """Rebind an unstarted adaptive node and its preflight, preserving outputs."""
+    if needs_fresh_judgment(original["dispatch"]):
+        msg = "coverage reconciliation requires a fresh worker"
+        raise ValueError(msg)
     if original["dispatch"]["mode"] == "independent-review":
         msg = "independent review requires a fresh worker. Wait for available worker capacity and resume the current dispatch."
         raise ValueError(msg)
@@ -10406,6 +10547,7 @@ def _coordinator_lane_entry(original: dict[str, Any], store: Path, pending: dict
 
 def schedule_ready(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     """Publish one capacity-aware adaptive schedule and immutable continuation."""
+    _reserve_operation_paths(document, args)
     binding = _graph_plan(document["plan"]).review_lifecycle.run_control
     with run_control_lock(binding, journal=args.journal):
         return _schedule_ready_locked(document, args)
@@ -10424,8 +10566,8 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
     ready = next_ready_nodes(current, journal_events=events, dispatch_set=dispatch_set)
     if ready["stop_reason"] is not None:
         result = {**ready, "status": "stopped", "worker_node_ids": [], "coordinator_node_id": None, "cancel_node_ids": ready["lifecycle"]["in_flight_node_ids"]}
-        _write_bytes_atomically_once(args.output, _json_bytes(result), mode=0o444)
-        return result
+        with publish_files_once(_launch_outputs(args, args.output, result, {}), mode=0o444, description="terminal schedule"):
+            return result
     entries = {entry["node_id"]: entry for entry in dispatch_set["dispatches"]}
     selection = select_execution_lanes(document, modes={node.node_id: node.mode for node in plan.actual_worker_nodes}, entries=entries, ready=ready)
     lineage = {
@@ -10437,7 +10579,7 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
     source_paths = {"journal_path": str(args.journal.resolve()), "current_capture_path": str(args.current_capture.resolve())}
     # Timing preparation can change lane selection without advancing the journal.
     identity = digest_json({"lineage": lineage, **source_paths, "selection": selection})
-    store = Path(_required_text(document, "artifact_store")).resolve() / f"schedule-{identity[7:23]}"
+    store = _publication_path(document, f"schedule-{identity[7:23]}")
     pending: dict[Path, tuple[bytes, int]] = {}
     coordinator_id = selection["coordinator_node_id"]
     if coordinator_id is not None and entries[coordinator_id]["dispatch"]["execution_location"] == "worker":
@@ -10488,12 +10630,13 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
         ("continuation.json", {**paths, **selection, "lineage": lineage}),
     ):
         _queue_materialized_write(pending, store / filename, _json_bytes(content), mode=0o444)
-    _publish_materialization_with_result(store, pending, args.output, result)
+    _publish_materialization_with_result(store, pending, args.output, result, args)
     return result
 
 
 def fallback_to_coordinator(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     """Publish one unstarted adaptive fallback while preserving the current journal."""
+    _reserve_operation_paths(document, args)
     binding = _graph_plan(document["plan"]).review_lifecycle.run_control
     with run_control_lock(binding, journal=args.journal):
         return _fallback_to_coordinator_locked(document, args)
@@ -10531,7 +10674,7 @@ def _fallback_to_coordinator_locked(document: dict[str, Any], args: argparse.Nam
         msg = f"fallback node is not assigned to a worker: {node_id}"
         raise ValueError(msg)
     identity = digest_json({"dispatch_set_digest": dispatch_set["dispatch_set_digest"], "node_id": node_id, "journal_head": head})
-    store = Path(_required_text(document, "artifact_store")).resolve() / f"fallback-{identity[7:23]}"
+    store = _publication_path(document, f"fallback-{identity[7:23]}")
     pending: dict[Path, tuple[bytes, int]] = {}
     entry = _coordinator_lane_entry(original, store, pending)
     updated = {**dispatch_set, "dispatches": [entry if item["node_id"] == node_id else item for item in dispatch_set["dispatches"]]}
@@ -10730,7 +10873,8 @@ def _expanded_validation_plan(
     bindings = _expanded_validation_bindings(document, plan, discoveries, addition_ids)
     resolved = [{**item, "requirement_id": bindings[key].planned_requirement_id} if key in bindings else item for key, item in discoveries.items()]
     additions = _parse_validation_additions(document, repository_root, resolved)
-    rechecks = _software_doi_recheck_ids(document, [_record_document(record) for record in records], additions)
+    reports = [_record_document(record) for record in records]
+    rechecks = _software_doi_recheck_ids(document, reports, additions)
     existing = {requirement for unit in plan.coalesced_validation_units for requirement in unit.requirement_ids}
     discovered = {item["requirement_id"] for item in resolved if item["resolution"] != "planned"}
     source_state = _state(document, "source_state")
@@ -10744,7 +10888,7 @@ def _expanded_validation_plan(
             raise ValueError(msg)
     units, mappings = coalesce_validation_requirements(additions, reserved_node_ids=tuple(node.node_id for node in plan.actual_worker_nodes))
     retained = set(plan.retained_review_paths)
-    retained.update(path for record in records for path, _ in _record_document(record).get("runtime_inputs", ()))
+    retained.update(path for report in reports for path, _ in report.get("runtime_inputs", ()))
     output_errors = plan_validation_outputs(
         {unit.node_id: unit for unit in (*plan.coalesced_validation_units, *units)}, repository_root, retained=retained
     ).blockers
@@ -10879,6 +11023,7 @@ def _migrate_validation_journal(
     plan: GraphPlan, source_state: tuple[str, str, str], events: tuple[dict[str, Any], ...], retained: set[str], *, replaced_node_id: str | None
 ) -> tuple[dict[str, Any], ...]:
     """Preserve admission history in order while leaving replaced validation owed."""
+    plan_digest = graph_plan_digest(plan)
     keep = retained | set(plan.pre_review_validation_nodes)
     migrated: list[dict[str, Any]] = []
     state: dict[str, str] = {}
@@ -10888,7 +11033,7 @@ def _migrate_validation_journal(
         event = {
             **original,
             "affected_node_ids": list(_apply_journal_transition(plan, state, node_id=original["node_id"], status=original["status"])),
-            "plan_digest": graph_plan_digest(plan),
+            "plan_digest": plan_digest,
             "previous_event_digest": migrated[-1]["event_digest"] if migrated else None,
             "sequence": len(migrated) + 1,
         }
@@ -10975,7 +11120,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
         msg = "validation continuation requires an existing dispatch"
         raise ValueError(msg)
     sample = first_entry["dispatch"]
-    store = Path(_required_text(document, "artifact_store")).resolve() / f"validation-{status}-{graph_plan_digest(expanded)[7:23]}"
+    store = _publication_path(document, f"validation-{status}-{graph_plan_digest(expanded)[7:23]}")
     continuation_path = reservation.path if reservation else store / "continuation.json"
     replay = reservation is not None and continuation_path.exists(follow_symlinks=False)
     if replay:
@@ -11047,7 +11192,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
 def _audit_replacement_marker(plan: GraphPlan) -> Path:
     """Locate the replacement marker beside the bound control identity, keyed by the current plan digest."""
     binding = require_run_control(plan.review_lifecycle.run_control)
-    return Path(binding.identity.path).parent / f"audit-replacement-{graph_plan_digest(plan)[7:]}.json"
+    return Path(binding.identity.path).parent / f"{_AUDIT_REPLACEMENT_PREFIX}{graph_plan_digest(plan)[7:]}.json"
 
 
 def _validate_continuation_exclusions(exclusions: tuple[dict[str, str], ...], inputs: AuditInputIdentity, evidence: ReviewEvidence) -> None:
@@ -11302,7 +11447,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     identity = digest_json(identity_input)[7:23]
     record["replacement_node_ids"] = {old: f"{old}-replacement-{identity}" for old in sorted(affected)}
     repository = Path(entries[node_id]["dispatch"]["repository_root"]).resolve()
-    history = Path(_required_text(document, "artifact_store")).resolve() / f"audit-history-{identity}"
+    history = _publication_path(document, f"audit-history-{identity}")
     if history.resolve() != history:
         msg = "audit replacement history directory must not traverse symlinks"
         raise ValueError(msg)
@@ -12002,7 +12147,7 @@ def _recover_validation_locked(document: dict[str, Any], args: argparse.Namespac
     identity = digest_json(recovery)[7:23]
     recovery["attempt_id"] = f"validation-recovery:{identity}"
     history_kind = "execution" if checks_started else "launch"
-    history = Path(_required_text(document, "artifact_store")).resolve() / f"{history_kind}-history-{identity}"
+    history = _publication_path(document, f"{history_kind}-history-{identity}")
     history.mkdir(parents=True, exist_ok=True)
     preserved: list[dict[str, str]] = []
     # Snapshot the journal: future appends must not invalidate historical evidence.
@@ -13115,25 +13260,25 @@ def _preflight_compile_destination(path: Path, content: bytes) -> None:
         raise ValueError(msg)
 
 
-def _rollback_journal_append(path: Path, *, existing_size: int, remove_after_truncate: bool) -> None:
-    """Remove a failed append while preserving the pre-attempt journal prefix."""
-    with path.open("r+b") as stream:
-        stream.truncate(existing_size)
-        stream.flush()
-        os.fsync(stream.fileno())
-    if remove_after_truncate:
+def _rollback_journal_append(path: Path, stream: BinaryIO, existing_size: int, *, remove_after_truncate: bool, error: BaseException) -> None:
+    """Undo the append on its original descriptor, never through a replacement name."""
+    stream.flush()
+    identity = os.fstat(stream.fileno())
+    if identity.st_size != stream.tell() or identity.st_size < existing_size:
+        msg = f"execution journal size changed during rollback: {path}"
+        raise OSError(msg)
+    stream.truncate(existing_size)
+    os.fsync(stream.fileno())
+    if not path.exists(follow_symlinks=False) or not os.path.samestat(identity, path.lstat()):
+        error.add_note(f"Preserved replacement journal during rollback: {path}")
+    elif remove_after_truncate:
         path.unlink()
         _fsync_directory(path.parent)
 
 
-def _remove_attempt_created_files(paths: list[Path]) -> None:
-    """Remove only immutable files published by the current failed attempt."""
-    parents: set[Path] = set()
-    for path in reversed(paths):
-        path.unlink(missing_ok=True)
-        parents.add(path.parent)
-    for parent in parents:
-        _fsync_directory(parent)
+def _compile_destination(path: Path) -> Path:
+    """Normalize parent aliases without following any link at the assigned name."""
+    return path.parent.resolve() / path.name
 
 
 def _read_source_observation(dispatch: dict[str, Any], phase: str, path: Path) -> dict[str, Any]:
@@ -13157,7 +13302,8 @@ def _read_source_observation(dispatch: dict[str, Any], phase: str, path: Path) -
         "captured_worktree_fingerprint": snapshot.captured_worktree_fingerprint,
         "repository_state_fingerprint": snapshot.repository_state_fingerprint,
     }
-    if parse_json_object(_read_regular_file_no_follow(Path(observation["receipt_path"]))) != expected:
+    receipt = parse_json_object(_read_regular_file_no_follow(Path(observation["receipt_path"])))
+    if type(receipt.get("schema_version")) is not int or receipt != expected:
         msg = f"{mode} {phase} capture receipt does not match its durable observation"
         raise ValueError(msg)
     return capture
@@ -13329,8 +13475,8 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
     if raw_dispatch["mode"] in {"audit", "independent-review"}:
         bind_publication_inputs(raw_dispatch, payload, payload_bytes)
 
-    artifact_path = Path(_required_text(entry, "artifact_path")).resolve()
-    metadata_path = Path(_required_text(entry, "metadata_path")).resolve()
+    artifact_path = _compile_destination(Path(_required_text(entry, "artifact_path")))
+    metadata_path = _compile_destination(Path(_required_text(entry, "metadata_path")))
     sealed_payload_path, metadata = _sealed_worker_metadata(metadata, payload_path, payload_bytes)
     metadata_bytes = _json_bytes(metadata)
     evidence = metadata.get("evidence")
@@ -13340,13 +13486,14 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
     evidence_status = _required_text(evidence, "status")
     journal_status = "blocked" if evidence_status in {"blocked", "not-applicable"} else "accepted"
     source = {"artifact_path": str(artifact_path), "metadata_path": str(metadata_path)}
-    operation_output_path = args.output.resolve()
+    operation_output_path = _compile_destination(args.output)
     destinations = {
         "compiled artifact": artifact_path,
         "compiled metadata": metadata_path,
         "operation result": operation_output_path,
         "sealed worker payload": sealed_payload_path,
     }
+    _reserve_control_paths(plan.review_lifecycle, (*destinations.values(), journal, journal_lock_path(journal)))
     if len(set(destinations.values())) != len(destinations):
         aliases = ", ".join(f"{label}={path}" for label, path in destinations.items())
         msg = f"compile-node destinations must be distinct; --output is the operation-result path: {aliases}"
@@ -13374,11 +13521,10 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
         normalized = metadata.get("normalized_record")
         journal_limitations = _review_limitation_reasons(normalized) if isinstance(normalized, dict) else ()
         _new_journal_reason(request, journal_limitations)
-        created_paths: list[Path] = []
+        created_paths: Publications = []
         with _journal_append(journal, existed=journal_existed, created_paths=created_paths) as append:
             for path, output_bytes in ((sealed_payload_path, payload_bytes), (artifact_path, content), (metadata_path, metadata_bytes)):
-                if _write_bytes_atomically_once(path, output_bytes, mode=0o444):
-                    created_paths.append(path)
+                _write_bytes_atomically_once(path, output_bytes, mode=0o444, tracked=created_paths)
             event, existing_size = _prepare_journal_event(
                 journal, plan=plan, source_state=source_state, request=request, content=journal_content, admission=document
             )
@@ -13392,8 +13538,7 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
                 **({"reuse_eligibility": compact_eligibility(metadata["reuse_eligibility"])} if "reuse_eligibility" in metadata else {}),
             }
             result_bytes = _json_bytes(result)
-            if _write_bytes_atomically_once(operation_output_path, result_bytes, mode=0o444):
-                created_paths.append(operation_output_path)
+            _write_bytes_atomically_once(operation_output_path, result_bytes, mode=0o444, tracked=created_paths)
             _check_validation_index(dispatch, captured_index)
             verify_source = contract == "compact-validation" and (
                 "repository_state_format" in dispatch["source_capture"] or (archived_workspace is not None and "next_action" in archived_workspace)
@@ -13957,9 +14102,19 @@ def _run_worker_payload_operation(document: dict[str, Any], args: argparse.Names
     return 0
 
 
-def _print_operation_result(args: argparse.Namespace, output_path: Path, output: dict[str, Any]) -> None:
-    """Emit the compact stage receipt by default or the full result when requested."""
-    receipt = stage_receipt(args.operation, output_path, output)
+def _launch_outputs(args: argparse.Namespace | None, path: Path, result: dict[str, Any], pending: dict[Path, tuple[bytes, int]]) -> dict[Path, bytes]:
+    """Prepare the launch handoff before publishing any part of the result."""
+    outputs = {path: _json_bytes(result)}
+    if args is not None and getattr(args, "operation", None) in {"materialize-dispatches", "schedule-ready"}:
+        manifest = launch_manifest(result, pending)
+        receipt = {"launch_manifest": manifest, "next_operation_inputs": manifest.get("next_operation_inputs", {})}
+        _complete_launch(args, path, result, receipt)
+        outputs[path.with_suffix(".launch.json")] = (canonical_json(manifest) + "\n").encode()
+    return outputs
+
+
+def _complete_launch(args: argparse.Namespace, output_path: Path, output: dict[str, Any], receipt: dict[str, Any]) -> None:
+    """Use the same launch commands for staged manifests and printed receipts."""
     if args.operation in {"schedule-ready", "next-ready"}:
         summaries = receipt["launch_manifest"]["nodes"] if args.operation == "schedule-ready" else receipt["ready_dispatches"]
         for summary, entry in zip(summaries, output["ready_dispatches"], strict=True):
@@ -14016,12 +14171,19 @@ def _print_operation_result(args: argparse.Namespace, output_path: Path, output:
         manifest["next_operation_inputs"] = receipt.get("next_operation_inputs", {})
         if receipt.get("next_command"):
             manifest["next_command"] = receipt["next_command"]
-        if args.operation != "next-ready":
-            manifest_path = output_path.with_suffix(".launch.json")
-            _write_bytes_atomically_once(manifest_path, (canonical_json(manifest) + "\n").encode(), mode=0o444)
-            receipt["launch_manifest_reference"] = artifact_reference(manifest_path)
-            if args.operation in {"materialize-dispatches", "schedule-ready"}:
-                del receipt["launch_manifest"]
+
+
+def _print_operation_result(args: argparse.Namespace, output_path: Path, output: dict[str, Any]) -> None:
+    """Emit the compact stage receipt by default or the full result when requested."""
+    receipt = stage_receipt(args.operation, output_path, output)
+    _complete_launch(args, output_path, output, receipt)
+    if "launch_manifest" in receipt and args.operation != "next-ready":
+        manifest_path = output_path.with_suffix(".launch.json")
+        if args.operation in {"materialize-dispatches", "schedule-ready"}:
+            del receipt["launch_manifest"]
+        else:
+            _write_bytes_atomically_once(manifest_path, (canonical_json(receipt["launch_manifest"]) + "\n").encode(), mode=0o444)
+        receipt["launch_manifest_reference"] = artifact_reference(manifest_path)
     print(canonical_json(output if args.full_output else receipt))
 
 
@@ -14065,8 +14227,30 @@ def _write_json_operation_result(args: argparse.Namespace, output_path: Path, ou
         raise ValueError(msg) from error
 
 
+def _reserve_operation_paths(document: dict[str, Any], args: argparse.Namespace) -> None:
+    """Protect control files before any CLI operation creates a result or journal."""
+    if isinstance(plan := document.get("plan"), dict):
+        paths = [path for name in ("output", "journal") if isinstance(path := getattr(args, name, None), Path)]
+        if getattr(args, "operation", None) in {"materialize-dispatches", "schedule-ready"} and isinstance(args.output, Path):
+            paths.append(args.output.with_suffix(".launch.json"))
+        _reserve_control_paths(lifecycle_from_document(plan.get("review_lifecycle")), paths)
+
+
+def _next_ready_output(document: dict[str, Any], directory: Path, output: dict[str, Any]) -> Path:
+    """Check the generated receipt before creating even its parent directory."""
+    generation = _required_int(cast("dict[str, Any]", output["journal"]), "event_count")
+    identity = digest_json(output).removeprefix("sha256:")[:16]
+    output_path = directory.resolve() / f"next-ready.{generation:06d}.{identity}.json"
+    _reserve_control_paths(lifecycle_from_document(document["plan"].get("review_lifecycle")), (output_path,))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output["output_generation"] = generation
+    output["output_path"] = str(output_path)
+    return output_path
+
+
 def _run_operation(document: dict[str, Any], args: argparse.Namespace) -> int:  # noqa: C901, PLR0912, PLR0911
     """Execute the selected protocol operation and return the CLI status, including incomplete certification."""
+    _reserve_operation_paths(document, args)
     if args.operation == "prepare-validation-timing":
         return _prepare_validation_timing(document, args)
     if args.operation in {"persist-worker-payload", "review-worker-payload-write", "publish-worker-payload"}:
@@ -14082,8 +14266,11 @@ def _run_operation(document: dict[str, Any], args: argparse.Namespace) -> int:  
             content, metadata = compile_validation(document)
         else:
             content, metadata = compile_independent_payload(document)
-        _write_bytes_once(args.artifact, content)
-        _write_text_once(args.metadata, json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+        if args.artifact.resolve() == args.metadata.resolve():
+            msg = "compiled artifact and metadata require distinct output paths"
+            raise ValueError(msg)
+        with publish_files_once({args.artifact: content, args.metadata: _json_bytes(metadata)}, mode=0o600, description="immutable artifact"):
+            pass
         _print_operation_result(
             args,
             args.metadata,
@@ -14100,7 +14287,7 @@ def _run_operation(document: dict[str, Any], args: argparse.Namespace) -> int:  
         return 0
     if args.operation in {"materialize-dispatches", "schedule-ready", "review-control"}:
         if args.operation == "materialize-dispatches":
-            output = materialize_dispatches(document, operation_output_path=args.output)
+            output = materialize_dispatches(document, operation_output_path=args.output, cli=args)
         elif args.operation == "review-control":
             output = review_control(document, args, operation_output_path=args.output)
         else:
@@ -14110,16 +14297,7 @@ def _run_operation(document: dict[str, Any], args: argparse.Namespace) -> int:  
     output = _json_operation_output(document, args)
     output_path = args.output
     if args.operation == "next-ready" and args.output_dir is not None:
-        output_directory = args.output_dir.resolve()
-        output_directory.mkdir(parents=True, exist_ok=True)
-        if not output_directory.is_dir():
-            msg = f"next-ready output path is not a directory: {output_directory}"
-            raise ValueError(msg)
-        generation = _required_int(cast("dict[str, Any]", output["journal"]), "event_count")
-        identity = digest_json(output).removeprefix("sha256:")[:16]
-        output_path = output_directory / f"next-ready.{generation:06d}.{identity}.json"
-        output["output_generation"] = generation
-        output["output_path"] = str(output_path)
+        output_path = _next_ready_output(document, args.output_dir, output)
     _write_json_operation_result(args, output_path, output)
     _print_operation_result(args, output_path, output)
     return 2 if args.operation == "finalize-proof" and output["status"] != "complete" else 0
@@ -14184,6 +14362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     document: object = None
     try:
         require_coordinator_host()
+        verify_current_snapshot()
         if binding := frozen_user_instruction():
             verified_user_instruction(binding["path"])
         document = read_json_object(args.input)
@@ -14199,7 +14378,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return _run_operation(operation_document, args)
     except (ExecutableNotFoundError, OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, subprocess.SubprocessError) as error:
-        notes = getattr(error, "__notes__", []) if args.operation in {"publish-worker-payload", "persist-worker-payload"} else []
+        notes = getattr(error, "__notes__", [])
         if isinstance(error, IsolationPublicationError):
             print(canonical_json(error.receipt), file=sys.stderr)
         elif isinstance(error, WorkerPayloadWriteError):
@@ -14235,7 +14414,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    from review_graph_session import verify_current_snapshot
-
-    verify_current_snapshot()
     raise SystemExit(main())

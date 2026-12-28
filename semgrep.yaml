@@ -112,13 +112,40 @@ rules:
       ^[ \t]*
       (?:-[ \t]+)?
       (?:run:[ \t]*)?
+      (?:@|\*\)[ \t]+|if[ \t]+\(\s*cd[ \t]+"\$DOTFILES_DIR"[ \t]+&&[ \t]+)?
+      (?:(?:exec[ \t]+)?bash[ \t]+bin/linux-review\.sh[ \t]+)?
       (?:
         [A-Za-z_][A-Za-z0-9_]*=
         (?:"[^"\n]*"|'[^'\n]*'|[^\s\n]+)
         \s+
       )*
-      uv\s+(?:run|sync)\b
-      (?![^\n]*\s--locked(?:\s|$))
+      (?:exec[ \t]+)?(?:uv|"\$uv_executable")\s+(?:run|sync)\b
+      # Match literal options in this invocation only. Keep quotes, escapes
+      # and balanced shell expansions together, including in redirect targets.
+      (?(DEFINE)
+        (?<escape> \\[^\n] )
+        (?<substitution>
+            \$(?![({])
+          | \$\{ (?: [^}"'\n\\$`] | (?&quoted) | (?&substitution) )* \}
+          | \$(?&parens)
+          | `(?:[^`\\\n]|(?&escape))*`
+        )
+        (?<parens> \( (?: [^()"'\n\\$`] | (?&quoted) | (?&substitution) | (?&parens) )* \) )
+        (?<quoted>
+            (?&escape)
+          | '[^'\n]*'
+          | "(?:[^"\\\n$`]|(?&escape)|(?&substitution))*"
+        )
+        (?<word> (?: [^ \t\n;&|()<>"'\\$`] | (?&quoted) | (?&substitution) )++ )
+      )
+      (?!
+        (?:
+            (?&word)
+          | [ \t](?!\#)
+          | (?> &>>? | <<< | <<-? | <> | >> | >\| | [<>]&? ) [ \t]*+ (?!\#) (?&word)
+        )*
+        [ \t](?:--locked|"--locked"|'--locked')(?:[\s;&|()<>]|$)
+      )
       [^\n]*$
 
   - id: dotfiles.python315.no-global-lazy-imports
@@ -322,7 +349,7 @@ rules:
             ...
       - metavariable-regex:
           metavariable: $COMPILER
-          regex: "^compile_(?:review|independent_review|validation)$"
+          regex: "^(?:compile_(?:review|independent_review|validation)|_compile_(?:review|independent_native))$"
       - pattern: '{..., "record_type": $RECORD_TYPE, ...}'
 
   - id: dotfiles.review-graph.recovery-publication-must-be-atomic

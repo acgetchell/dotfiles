@@ -19,6 +19,9 @@ def pytest_configure(config: pytest.Config) -> None:
     config.add_cleanup(directory.cleanup)
     environment = pytest.MonkeyPatch()
     config.add_cleanup(environment.undo)
+    # Only tests that explicitly opt in may direct fixture writes to a file.
+    for name in ("REVIEW_GRAPH_USAGE_LEDGER", "CHILD_PID", "REPAIR_MARKER"):
+        environment.delenv(name, raising=False)
     environment.setattr(tempfile, "tempdir", directory.name)
     # Keep absolute fixture names short in captured dispatches. Respect xdist
     # worker directories and any explicit --basetemp supplied by the caller.

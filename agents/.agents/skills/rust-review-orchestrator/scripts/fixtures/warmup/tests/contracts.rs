@@ -13,13 +13,15 @@ impl Proposal for Fixed {
 fn transition_and_boundary_contracts() {
     assert!(matches!(WarmupSteps::new(0), Err(InvalidSteps(0))));
     assert!(matches!(WarmupSteps::new(1001), Err(InvalidSteps(1001))));
-    let steps = WarmupSteps::new(100).unwrap();
-    for accepted in [true, false] {
-        for delayed in [true, false] {
-            let mut chain = Chain::new(Fixed(accepted));
-            let count = if delayed { chain.warmup_delayed(&steps) } else { chain.warmup_mut(&steps) };
-            assert_eq!(count, if accepted { 100 } else { 0 });
-            assert_eq!(chain.state, count as i64);
+    for length in [1, 100, 1000] {
+        let steps = WarmupSteps::new(length).unwrap();
+        for accepted in [true, false] {
+            for delayed in [true, false] {
+                let mut chain = Chain::new(Fixed(accepted));
+                let count = if delayed { chain.warmup_delayed(&steps) } else { chain.warmup_mut(&steps) };
+                assert_eq!(count, if accepted { length } else { 0 });
+                assert_eq!(chain.state, count as i64);
+            }
         }
     }
 }
