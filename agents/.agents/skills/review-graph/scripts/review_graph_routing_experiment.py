@@ -248,7 +248,7 @@ def _consume_response(body: bytes, request: dict[str, Any], result: dict[str, An
     usage.update(cost_usd=None, cost_basis="unavailable")
     if returned_model == PRICE["model"] and usage["input_tokens"] is not None:
         usage.update(cost_usd=usage["input_tokens"] * PRICE["input_usd_per_million"] / 1_000_000, cost_basis="estimated")
-        result["rate_card"] = PRICE
+        result["rate_card"] = PRICE.copy()
     if isinstance(payload.get("answers"), dict) and set(payload["answers"]) != set(request["questions"]):
         result.setdefault("error", "partial-response")
     model, probabilities, _ = _validate_response(payload, set(request["questions"]))
@@ -594,7 +594,7 @@ def budget_manifest(*, cases: int, max_requests: int, max_retries: int, max_inpu
         "reserved_input_tokens": tokens,
         "reserved_cost_usd": cost,
         "published_request_token_limit": PUBLISHED_REQUEST_TOKEN_LIMIT,
-        "rate_card": PRICE,
+        "rate_card": PRICE.copy(),
         "reservation_basis": "Published per-request input limit, not a byte-to-token estimate; failed/interrupted attempts retain their full reservation.",
     }
 

@@ -200,6 +200,7 @@ def test_live_request_counts_usage_without_leaking_secret(packet: dict[str, Any]
             )
 
     monkeypatch.setattr(experiment, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(experiment, "PRICE", experiment.PRICE.copy())
     ledger = tmp_path / "usage.jsonl"
     result = experiment.call_jev(packet, ledger)
     assert result["status"] == "succeeded"
@@ -207,6 +208,10 @@ def test_live_request_counts_usage_without_leaking_secret(packet: dict[str, Any]
     assert result["usage"]["cost_usd"] == pytest.approx(0.000042)
     assert result["usage"]["cost_basis"] == "estimated"
     assert secret not in ledger.read_text() + json.dumps(result)
+    result["rate_card"]["input_usd_per_million"] = 0.0
+    later = experiment.call_jev(packet, ledger)
+    assert later["usage"]["cost_usd"] == pytest.approx(0.000042)
+    assert later["rate_card"]["input_usd_per_million"] == 0.042
 
 
 def test_stale_request_cannot_start_an_attempt(packet: dict[str, Any], tmp_path: Path) -> None:
@@ -731,6 +736,18 @@ def test_budget_reserves_all_attempts_including_unknown_failures(limit: dict[str
     budget = experiment.budget_manifest(**policy)
     assert budget["reserved_requests"] == 2
     assert budget["reserved_cost_usd"] == pytest.approx(0.005376)
+
+
+def test_returned_budget_cannot_change_later_reservations(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(experiment, "PRICE", experiment.PRICE.copy())
+    policy = {"cases": 2, "max_requests": 2, "max_retries": 0, "max_input_tokens": 128_000}
+    budget = experiment.budget_manifest(**policy, max_cost_usd=1.0)
+    budget["rate_card"]["input_usd_per_million"] = 0.0
+    with pytest.raises(ValueError, match="cost budget"):
+        experiment.budget_manifest(**policy, max_cost_usd=0.005)
+    later = experiment.budget_manifest(**policy, max_cost_usd=1.0)
+    assert later["reserved_cost_usd"] == pytest.approx(0.005376)
+    assert later["rate_card"]["input_usd_per_million"] == 0.042
 
 
 def test_retry_is_bounded_and_each_attempt_is_retained(case: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

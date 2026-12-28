@@ -67,11 +67,24 @@ def test_release_sync_upgrades_pins_and_preserves_historical_examples(tmp_path: 
     release.sync(tmp_path, check=True)
     release.sync(tmp_path)
     _check_parser_constraints(tmp_path, tmp_path / environment)
+    _check_local_parser_pin(tmp_path, tmp_path / environment)
     edited = (tmp_path / benchmark).read_bytes().replace(f"/blob/v{target}/".encode(), b"/blob/v1.2.3/")
     (tmp_path / benchmark).write_bytes(edited)
     with pytest.raises(ValueError, match=r"benchmark-review\.md"):
         release.sync(tmp_path, check=True)
     assert (tmp_path / benchmark).read_bytes() == edited
+
+
+def _check_local_parser_pin(tmp_path: Path, guide: Path) -> None:
+    """A local parser build must survive both drift detection and a second sync."""
+    lock = tmp_path / "uv.lock"
+    lock.write_bytes(lock.read_bytes().replace(b'"5.0.1"', b'"4.4.0+site.1"'))
+    release.sync(tmp_path)
+    synced = guide.read_bytes()
+    assert synced.count(b"markdown-it-py==4.4.0+site.1") == 3
+    release.sync(tmp_path, check=True)
+    release.sync(tmp_path)
+    assert guide.read_bytes() == synced
 
 
 def _check_parser_constraints(tmp_path: Path, guide: Path) -> None:
@@ -84,7 +97,7 @@ def _check_parser_constraints(tmp_path: Path, guide: Path) -> None:
     assert guide.read_text(encoding="utf-8") == stale
     release.sync(tmp_path)
     assert "markdown-it-py == 5.0.1" in guide.read_text(encoding="utf-8")
-    for bad in ("markdown-it-py==4.*", "markdown-it-py>=4", "other-package==5.0.1"):
+    for bad in ("markdown-it-py==4.*", "markdown-it-py>=4", "other-package==5.0.1", "markdown-it-py==4.4.0+site..1", "markdown-it-py==4.4.0+site.01"):
         edited_guide = pinned.replace("markdown-it-py==5.0.1", bad, 1)
         guide.write_text(edited_guide, encoding="utf-8")
         with pytest.raises(ValueError, match=r"python-environment\.md"):

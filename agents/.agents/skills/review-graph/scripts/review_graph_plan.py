@@ -2716,7 +2716,7 @@ def plan_graph(  # noqa: PLR0913
         routing_completion_blockers=routing_assessment.completion_blocking_catalog_ids if routing_assessment is not None else (),
         dispatch_allowed=routing_assessment.feasible if routing_assessment is not None else True,
         blockers=routing_assessment.blockers if routing_assessment is not None else (),
-        captured_path_inventory=path_inventory or {},
+        captured_path_inventory=deepcopy(path_inventory) if path_inventory is not None else {},
         pre_review_validation_nodes=early,
         review_lifecycle=review_lifecycle or ReviewLifecycle(),
         delivery_profile=delivery_profile,

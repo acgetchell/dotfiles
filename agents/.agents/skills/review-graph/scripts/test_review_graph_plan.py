@@ -13,6 +13,7 @@ import review_graph_runtime as runtime
 from capture_scope import _scope_data
 from review_graph_bootstrap import PLANNING_SCHEMA, bootstrap_document
 from review_graph_integrity import canonical_json
+from review_graph_path_inventory import captured_path_inventory
 from review_graph_plan import (
     EVIDENCE_SCHEMA_VERSION,
     NATIVE_EVIDENCE_BLOCK_CLOSE,
@@ -1785,6 +1786,21 @@ def test_plan_owns_its_capture_selection() -> None:
     digest = runtime.graph_plan_digest(plan)
     request["requested_paths"][0] = "other.rs"
     assert plan.capture_request["requested_paths"] == ["state.rs"]
+    assert runtime.graph_plan_digest(plan) == digest
+
+
+def test_plan_snapshots_nested_path_inventory() -> None:
+    inventory = captured_path_inventory(
+        ("state.rs", "Cargo.toml"),
+        {"rust.build": ("state.rs",)},
+        {"rust.build"},
+        [{"paths": ["Cargo.toml"], "disposition": "dependency", "catalog_ids": ["rust.build"], "reason": "Defines crate features"}],
+    )
+    plan = plan_graph((_review_requirement(1),), (_validation_requirement("V01", baseline=True),), (_synthesis(),), path_inventory=inventory)
+    assert asdict(plan)["captured_path_inventory"] == inventory
+    digest = runtime.graph_plan_digest(plan)
+    inventory["dispositions"][0]["paths"].append("other.rs")
+    inventory["dispositions"][0]["catalog_ids"].clear()
     assert runtime.graph_plan_digest(plan) == digest
 
 

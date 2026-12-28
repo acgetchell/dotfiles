@@ -2273,8 +2273,6 @@ def author_citation(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[dic
     local = author if corporate else "Shewchuk, Jonathan Richard"
     markdown = reports / "README.md"
     content = (f'9. <a name="ref-9"></a> {local}. "{title}." {publication}\n   [DOI](https://doi.org/{doi})\n   {annotation}\n').encode()
-    capture["repository_path_fingerprints"]["README.md"] = regular_file_fingerprint("README.md", content)
-    capture["repository_state_fingerprint"] = snapshot_fingerprint(capture)
     source = {"path": str(markdown), "digest": fixture_digest(content), "content_base64": base64.b64encode(content).decode()}
     metadata: dict[str, Any] = {"title": title}
     if not corporate:
@@ -2285,11 +2283,12 @@ def author_citation(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[dic
     assert row["local_years"] == years
     assert row["status"] == ("INSUFFICIENT_CONTEXT" if corporate else "MISMATCH")
     assert row["mismatched_fields"] == ([] if corporate else ["authors"])
-    report = Path(original["artifacts"][0]["path"])
-    original["observed_source_state"] = list(source_snapshot(capture).source_state)
-    original["artifacts"] = [_save_report(report, [row])]
-    _bind_plan(original, row["source"], report)
-    original.update(_accept_report(original, capture))
+    _save_captured_report(original, capture, [row], content)
+    for failure_kind in ("source", "inconclusive"):
+        original["failure_kind"] = failure_kind
+        original.update(_accept_report(original, capture))
+        assert original["doi_lookup_complete"] is not corporate
+        assert original["failure_kind"] == ("inconclusive" if corporate else failure_kind)
     occurrence = resolution["checks"][0]["occurrences"][0]
     primary = occurrence["primary_record"]
     primary.update(url=primary_url, doi=doi, title=title, authors=[author], publication_year=year, authority="standards-body" if corporate else "author")
@@ -2323,7 +2322,9 @@ def test_routine_author_disposition(tmp_path: Path, author_citation: tuple[dict[
     report = _routine_report(command, submission, tmp_path / "resolved.json")
     assert report["repository_readiness"] == "verification-complete"
     assert report["graph_proof_status"] == "not-certified"
+    assert report["local_validation"][0]["status"] == "failed"
     check = report["local_validation"][0]["scholarly_doi"]["checks"][0]
+    assert check["exit_code"] == 1
     assert check["accepted_dispositions"] == resolution["checks"][0]["occurrences"]
     assert check["unresolved_occurrences"] == []
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
@@ -2334,6 +2335,40 @@ def test_routine_author_disposition(tmp_path: Path, author_citation: tuple[dict[
     rejected = _routine_report(command, submission, tmp_path / "blocked.json")
     assert rejected["repository_readiness"] == "blocked"
     assert rejected["local_validation"][0]["scholarly_doi"]["checks"][0]["accepted_dispositions"] == []
+
+
+@pytest.mark.parametrize("extra", ["repeat", "transport", "missing-year", "missing-authors"])
+def test_author_disposition_cannot_cover_another_occurrence(
+    tmp_path: Path, author_citation: tuple[dict[str, Any], dict[str, Any], dict[str, Any]], extra: str
+) -> None:
+    original, resolution, row = author_citation
+    original["artifact_digest"] = fixture_digest(b"failed")
+    source = row["source"]
+    content = base64.b64decode(source["content_base64"])
+    second = content if extra == "repeat" else b'10. Lee, A. "A different work." (2000).\n    [DOI](https://doi.org/10.1234/other)\n'
+    line = content.count(b"\n") + 3
+    content += b"\n" + second
+    source.update(content_base64=base64.b64encode(content).decode(), digest=fixture_digest(content))
+    if extra == "repeat":
+        other = {**row, "line": line}
+    else:
+        observation: dict[str, Any] = {"title": "A different work"}
+        if extra == "missing-year":
+            observation["author"] = [{"family": "Lee"}]
+        if extra == "missing-authors":
+            observation["issued"] = {"date-parts": [[2000]]}
+        other = _observed_row(source, line, TimeoutError("resolver unavailable") if extra == "transport" else observation)
+    capture = _source_capture(tmp_path / "reports")
+    _save_captured_report(original, capture, [row, other], content)
+    original.update(_accept_report(original, capture))
+    assert not delivery_doi_review(original, resolution, {})["reconciled"]
+    with pytest.raises(ValueError, match="DOI reconciliation"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+    if extra == "repeat":
+        occurrences = resolution["checks"][0]["occurrences"]
+        occurrences.append({**occurrences[0], "line": line})
+        validate_scholarly_doi_resolution(resolution, original, {})
+        assert delivery_doi_review(original, resolution, {})["reconciled"]
 
 
 def test_primary_author_disposition_is_bound_to_original_citation(author_citation: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> None:

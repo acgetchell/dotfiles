@@ -154,8 +154,27 @@ after the DOI does not qualify the cited work. This includes an autolink and
 a named research report such as `Full version: INRIA Research Report RR-6823, <https://example.org/report>`.
 
 Book reports retain the publisher and format identifiers in `resolved_publisher`
-and `resolved_isbns`. The journal container stays separate. A simple imprint
-with a registered ISBN can confirm the publisher or its uppercase initials.
+and `resolved_isbns`. The journal container stays separate. After the complete
+title, a simple imprint can give the full deposited publisher and year, with
+an optional place such as `Genève:`. Periods within a publisher's name are
+part of the imprint. Publisher initials require a registered ISBN.
+An adjacent appendix link can point to a page within that edition. A journal
+reference can use `16.4 (1971): 360–361` and a separate linked `Full text`
+label after the DOI. Keep edition claims, extra titles and other qualifiers
+visible for comparison.
+
+If the title agrees but the imprint remains unconfirmed, open the institutional
+catalog record linked from the DOI. Compare the byline, complete title, place,
+publisher and year with the digitized title page. Check the appendix link
+against that same edition. Retain the catalog URL, record identifier and the
+relevant pages. For example, the [ETH Zürich record](https://www.e-rara.ch/zut/content/titleinfo/1233318)
+identifies the copy and links to its scan. Use the
+[book evidence requirements](../../review-graph/references/scholarly-doi-reconciliation.md#structured-publication-records)
+when the pages support a documented disposition. If the deposit lacks a
+publisher or conflicts with the catalog, record the unresolved imprint and
+request verification from the holding institution. An identical title alone
+cannot verify the edition or justify a title correction.
+
 Named proceedings introduced by `In` or `In:` after a quoted chapter title
 are venue claims. Keep complete titles, series and print dates when requesting
 [publisher review](../../review-graph/references/scholarly-doi-reconciliation.md#structured-publication-records).
@@ -218,7 +237,10 @@ nonzero result. In review-graph, preserve both reports as declared validation
 artifacts and follow
 [software DOI reconciliation](../../review-graph/references/software-doi-reconciliation.md)
 to reconcile readiness without deleting badges or duplicating citation metadata.
-For year-only scholarly disagreements supported by primary publication records,
+For a standard missing both issuer and year, keep the failed report as
+`inconclusive`. A reviewer needs the issuing body's publication date and
+an exact link between the standard's edition and DOI for every occurrence.
+For this case and scholarly disagreements supported by primary publication records,
 use [scholarly DOI reconciliation](../../review-graph/references/scholarly-doi-reconciliation.md).
 
 Network access is required. If the environment blocks network calls, request

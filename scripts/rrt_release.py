@@ -37,14 +37,14 @@ def supplier_version(policy: str) -> str:
 
 def projections(root: Path, version: str, just: str, markdown: str) -> tuple[dict[Path, bytes], dict[Path, bytes]]:
     """Prepare matching input snapshots and their versioned replacements."""
-    from research_repo_tools import tool_pins, workflow_uses  # noqa: PLC0415 - the version query uses only the standard library.
+    from research_repo_tools import dependency_sources, tool_pins, workflow_uses  # noqa: PLC0415 - the version query uses only the standard library.
 
     notebook = SKILLS / "jupyter-notebook-review/references/shared-notebooks.md"
     environment = SKILLS / "review-graph/references/python-environment.md"
     # Preserve historical release citations in the tooling guide.
     references = {
         HELPER: (rf'(?m)^(STANDALONE_HELPER_VERSION = "){VERSION}(?=")', version),
-        environment: (rf"""((['"])markdown-it-py[ \t]*==[ \t]*){_RELEASE.pattern}(?=\2)""", markdown),
+        environment: (rf"""((['"])markdown-it-py[ \t]*==[ \t]*)(?P<parser>{VERSION})(?=\2)""", markdown),
         notebook: (rf"({re.escape(UPSTREAM)}/(?:blob|tree)/v|research-repo-tools(?:\[[a-z0-9,-]+\])?==){VERSION}", version),
         SKILLS / "local-validation/references/benchmark-review.md": (TAG_LINK + r"(?=/)", version),
         Path("docs/shared-tooling.md"): (TAG_LINK + r"(?=/docs/files-api\.md)", version),
@@ -54,7 +54,15 @@ def projections(root: Path, version: str, just: str, markdown: str) -> tuple[dic
     for path, (pattern, pin) in references.items():
         path = root / path
         originals[path] = path.read_bytes()
-        text, count = re.subn(pattern, rf"\g<1>{pin}", originals[path].decode("utf-8"))
+        original = originals[path].decode("utf-8")
+        if path == root / environment:
+            # Parser pins follow locked_versions, including canonical local labels.
+            for match in re.finditer(pattern, original):
+                try:
+                    dependency_sources.exact_version("python", match["parser"], local=True)
+                except ValueError as error:
+                    raise ValueError(f"Invalid markdown-it-py version in {path}: {match['parser']!r}") from error
+        text, count = re.subn(pattern, rf"\g<1>{pin}", original)
         # The standalone guide installs the parser via uv add, uv run and uv pip.
         if path == root / environment and count != 3:
             raise ValueError(f"Expected three quoted exact markdown-it-py requirements in {path}")

@@ -15,6 +15,11 @@ the exit code. Existing reports are never overwritten. An input change or
 output collision stops the check before any network request. Use the
 operation ID from the dispatch as the execution ledger key.
 
+Report an incomplete lookup as `inconclusive`, including a standard missing
+both issuer and year. Keep the failed execution and report so the reviewer
+can [verify the issuer and edition](../../review-graph/references/scholarly-doi-reconciliation.md#checks-and-primary-records)
+for each occurrence. A transport failure requires a new lookup.
+
 ## Prepare A Process Launch
 
 The review graph binds a `write_paths` object to each process launch and
