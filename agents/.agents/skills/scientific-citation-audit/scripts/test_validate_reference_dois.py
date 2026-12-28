@@ -2821,6 +2821,7 @@ def test_book_imprint_and_appendix_replay(title: str, imprint: str, locator: str
         (f"Genève: {_CRAMER_PRESS}", None, False),
         (f"Genève: {_CRAMER_PRESS}", "Another publisher", False),
         (f"Another Press, {_CRAMER_PRESS}", _CRAMER_PRESS, False),
+        (f"Elsevier, {_CRAMER_PRESS}", _CRAMER_PRESS, False),
         (f"A sequel: {_CRAMER_PRESS}", _CRAMER_PRESS, False),
     ],
 )

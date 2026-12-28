@@ -245,16 +245,18 @@ class BookDeposit:
 
 def _compare_imprint(clause: str, match: PublicationMatch, metadata: CslMetadata, years: CitationYears) -> PublicationMatch:
     """Account for the entire imprint, including periods within the publisher's name."""
-    # Only a simple place label may precede the publisher. Unparsed words
-    # could instead be a subtitle, a series or a second publisher.
-    place = re.match(r"([^\W\d_]+(?:[-'\u2019][^\W\d_]+)*)\s*[:,]\s+(?=[^\W\d_])", clause)
+    # A colon marks the place slot. Keep comma-separated names in the
+    # imprint because they may identify another publisher.
+    place = re.match(r"([^\W\d_]+(?:[-'\u2019][^\W\d_]+)*)\s*:\s+(?=[^\W\d_])", clause)
     if place and not place[1][0].isupper():
         place = None
     imprint = clause[place.end() :] if place else clause
     deposit = metadata.book
     printed = re.fullmatch(r"(.+),\s*([12]\d{3})\b(.*)", imprint)
-    has_imprint = place is not None or (deposit is not None and clause.startswith(deposit.publisher + ","))
-    if not printed or not has_imprint:
+    if not printed:
+        return match
+    named_publisher = deposit is not None and (clause.startswith(deposit.publisher + ",") or printed[1].endswith(", " + deposit.publisher))
+    if place is None and not named_publisher:
         return match
     if deposit is None or metadata.reported_doi is None:
         problem = "resolver publisher or DOI is missing"
