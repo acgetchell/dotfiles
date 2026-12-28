@@ -2,14 +2,20 @@
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from instruction_receipt import MAX_CHUNK_BYTES, deliver_instructions, digest
+from research_repo_tools.process import resolve_executable
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 SCRIPT = Path(__file__).resolve().parent
 SKILLS = SCRIPT.parents[1]
@@ -57,9 +63,32 @@ REFERENCES = {
 }
 
 
-def run(command: list[str], cwd: Path) -> str:
+def run(command: list[str], cwd: Path, *, env: dict[str, str] | None = None) -> str:
     """Capture machine-readable stdout and leave diagnostics on stderr."""
-    return subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, check=True, timeout=120).stdout  # noqa: S603
+    return subprocess.run(command, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, check=True, timeout=120).stdout  # noqa: S603
+
+
+@dataclass(frozen=True)
+class Toolchain:
+    """Bundled tools selected in the checkout, independent of the fixture cwd."""
+
+    cargo: str
+    rustc: str
+    rustdoc: str
+
+
+def checkout_toolchain() -> Toolchain:
+    """Use the active compiler's sysroot for both rustup and site installations."""
+    sysroot = Path(run(["rustc", "--print", "sysroot"], SKILLS).rstrip("\r\n"))
+    if not sysroot.is_absolute():
+        msg = "Expected an absolute Rust sysroot"
+        raise ValueError(msg)
+    binaries = sysroot / "bin"
+    return Toolchain(
+        cargo=str(resolve_executable(binaries / "cargo")),
+        rustc=str(resolve_executable(binaries / "rustc")),
+        rustdoc=str(resolve_executable(binaries / "rustdoc")),
+    )
 
 
 def instruction_paths(skill: str) -> list[str]:
@@ -124,7 +153,7 @@ def measure(root: Path, output: Path) -> dict[str, Any]:
     }
 
 
-def measure_resumable_delivery(root: Path, output: Path, *, original_source: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def measure_resumable_delivery(root: Path, output: Path, *, original_source: str, tools: Toolchain | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Replay the oversized review and test source evidence identity across a repair."""
     skill_id = "api-state-errors-and-borrowing"
     text, ledger, first = receive_view(root, OVERSIZED_VIEW, None, skill_id=skill_id, interrupt=True)
@@ -133,7 +162,7 @@ def measure_resumable_delivery(root: Path, output: Path, *, original_source: str
     repaired = output / "repaired"
     repaired.mkdir()
     prepare_repaired_source(repaired / "source")
-    repaired_source = validate_source(repaired, repaired / "source")
+    repaired_source = validate_source(repaired, repaired / "source", tools=tools)
     _, _, after_repair = receive_view(root, OVERSIZED_VIEW, ledger, skill_id=skill_id)
     repaired_fingerprint = repaired_source["source_sha256"]
     interrupted = first.pop("interrupted")
@@ -155,9 +184,29 @@ def measure_resumable_delivery(root: Path, output: Path, *, original_source: str
     return report, repaired_source
 
 
+def _source_files(source: Path) -> Iterator[Path]:
+    """Inventory the controlled crate, pruning only its root Cargo output."""
+    for entry in sorted(source.iterdir()):
+        if entry.name == "target":
+            continue
+        if entry.is_dir():
+            yield from (path for path in sorted(entry.rglob("*")) if path.is_file())
+        else:
+            yield entry
+
+
+def _copy_source(destination: Path) -> None:
+    original = SCRIPT / "fixtures/warmup"
+    destination.mkdir()
+    for path in _source_files(original):
+        copy = destination / path.relative_to(original)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, copy)
+
+
 def prepare_repaired_source(source: Path) -> None:
     """Copy the controlled fixture and remove the two discarded callback calls."""
-    shutil.copytree(SCRIPT / "fixtures/warmup", source)
+    _copy_source(source)
     shutil.copyfile(SCRIPT / "fixtures/repaired/adaptive.rs", source / "src/adaptive.rs")
 
 
@@ -193,26 +242,26 @@ def library_artifact(cargo_output: str) -> Path:
     return libraries[0]
 
 
-def validate_source(output: Path, source: Path = SCRIPT / "fixtures/warmup") -> dict[str, Any]:
+def validate_source(output: Path, source: Path = SCRIPT / "fixtures/warmup", *, tools: Toolchain | None = None) -> dict[str, Any]:
     """Run shared source validation and the independent downstream callback probe."""
     fingerprints = {}
     source_bytes = 0
-    for path in sorted(source.rglob("*")):
-        if path.is_file():
-            content = path.read_bytes()
-            fingerprints[path.relative_to(source).as_posix()] = digest(content)
-            source_bytes += len(content)
+    for path in _source_files(source):
+        content = path.read_bytes()
+        fingerprints[path.relative_to(source).as_posix()] = digest(content)
+        source_bytes += len(content)
     target = output / "target"
-    toolchain = run(["rustc", "-vV"], source)
+    tools = tools or checkout_toolchain()
+    toolchain = run([tools.rustc, "-vV"], source)
     (host,) = (line.removeprefix("host: ") for line in toolchain.splitlines() if line.startswith("host: "))
     # Both the tests and the separately compiled probe execute on this host.
-    command = ["cargo", "test", "--locked", "--offline", "--target", host, "--target-dir", str(target), "--message-format=json"]
-    tests = run(command, source)
+    command = [tools.cargo, "test", "--locked", "--offline", "--target", host, "--target-dir", str(target), "--message-format=json"]
+    tests = run(command, source, env={**os.environ, "RUSTC": tools.rustc, "RUSTDOC": tools.rustdoc})
     (output / "validation.txt").write_text(tests)
     library = library_artifact(tests)
     probe = SCRIPT / "fixtures/callback_probe.rs"
     executable = output / "callback-probe"
-    run(["rustc", "--edition=2024", "--target", host, str(probe), "--extern", f"warmup_fixture={library}", "-o", str(executable)], source)
+    run([tools.rustc, "--edition=2024", "--target", host, str(probe), "--extern", f"warmup_fixture={library}", "-o", str(executable)], source)
     callbacks = run([str(executable)], source)
     (output / "callbacks.txt").write_text(callbacks)
     return {
@@ -243,16 +292,17 @@ def main() -> None:
     output.mkdir(exist_ok=True)
     if any(output.iterdir()):
         raise ValueError("Use an empty output directory")  # noqa: EM101
-    source = validate_source(output)
+    tools = checkout_toolchain()
+    source = validate_source(output, tools=tools)
     destination = output / "instructions"
     destination.mkdir()
     instructions = measure(SKILLS, destination)
     report = {"selected": SELECTED, "skipped": SKIPPED, "source": source, "instructions": instructions}
-    delivery, repaired_source = measure_resumable_delivery(SKILLS, output, original_source=source["source_sha256"])
+    delivery, repaired_source = measure_resumable_delivery(SKILLS, output, original_source=source["source_sha256"], tools=tools)
     report["resumable_delivery"] = delivery
     report["repaired_source"] = repaired_source
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    shutil.copytree(SCRIPT / "fixtures/warmup", output / "source")
+    _copy_source(output / "source")
     handoff = {
         "scope": SCOPE,
         "source_files": source["files"],

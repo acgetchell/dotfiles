@@ -126,8 +126,11 @@ Choose the scope when asking an agent to help.
 
 The Brewfile installs the [CodeRabbit CLI](https://docs.coderabbit.ai/cli) on
 macOS. Install it separately on Linux and authenticate before running
-`just review`. The default comparison base is verified `origin/main`. Follow
-the [PR push and paid-review policy](agents/.agents/AGENTS.md#required-pr-push-gates).
+`just review`. The default comparison base is verified `origin/main`. After
+staging or committing, run `just review-coverage` against the same base to
+check retained file coverage offline. If paths are missing, hold the push and
+follow the [included-review recovery steps](agents/.agents/skills/local-validation/SKILL.md#verify-retained-coverage)
+and [paid-review policy](agents/.agents/AGENTS.md#coderabbit-paid-review-consent).
 
 Run `just` or `just help` to list recipes. After pulling a change to the
 formatter or scanner pins, refresh the environment you use for validation.

@@ -13,12 +13,14 @@ from review_graph_bootstrap import bootstrap_document
 from review_graph_plan import (
     EVIDENCE_SCHEMA_VERSION,
     NATIVE_EVIDENCE_BLOCK_OPEN,
+    classify_repository_paths,
     expand_compact_routing,
     load_routing_catalog,
     plan_from_document,
     validate_routing_ledger,
 )
 from review_graph_runtime import build_routing_projection_document
+from review_graph_starter import prepare_release
 from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, VALIDATOR_CONTRACT, VALIDATOR_SKILL, _assessed_fixture_candidates, _sparse_plan_document
 from test_support_review_graph_capture import _capture, _commit_all, _git, _init_repo
 
@@ -314,6 +316,49 @@ def test_partial_assessment_reports_the_remaining_candidate(path: str, router: s
 def test_markdown_distinguishes_python_examples_from_literal_fences(example: str, literal: str) -> None:
     assert _contains_python_fence(BytesIO(example.encode()))
     assert not _contains_python_fence(BytesIO(literal.encode()))
+
+
+@pytest.mark.parametrize("path", [".cargo/config.toml", ".cargo/config", "config.toml"])
+def test_cargo_configuration_only_discovery(tmp_path: Path, path: str) -> None:
+    """Classify the captured config before asking for any specialist decisions."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / path).parent.mkdir(exist_ok=True)
+    (repo / path).write_bytes(b"[build]\njobs = 2\n")
+    _commit_all(repo)
+    capture = _capture(repo, "baseline")
+    assert capture["captured_scope_paths"] == [path]
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    choices, discovery = prepare_release(capture, artifacts)
+    signals = classify_repository_paths([path])
+    routers = choices["consulted_routers"]
+    matches = {entry["catalog_id"]: entry["matched_paths"] for entry in discovery["routing_projection"]["entries"]}
+    if path == "config.toml":
+        assert "rust" not in signals
+        assert "rust-review-orchestrator" not in routers
+        assert "rust.build" not in matches
+        return
+    assert "rust" in signals
+    assert "rust-review-orchestrator" in routers
+    assert matches["repo.rust"] == matches["rust.build"] == [path]
+
+
+@pytest.mark.parametrize("path", [".cargo/config.toml", ".cargo/config"])
+def test_compact_routing_requires_cargo_build_assessment(path: str) -> None:
+    catalog = load_routing_catalog(ROUTING_CATALOG, skill_roots=(SKILL_ROOT,))
+    routers = ["review-graph", "rust-review-orchestrator"]
+    overrides = _assessed_fixture_candidates([path], routers, {})
+    build = next(entry for entry in overrides if entry["catalog_id"] == "rust.build")
+    others = [entry for entry in overrides if entry != build]
+    with pytest.raises(ValueError, match=r"semantic applicability decisions required.*rust\.build"):
+        expand_compact_routing(catalog, consulted_routers=routers, captured_paths=[path], overrides=others)
+    with pytest.raises(ValueError, match="reason must be a nonblank string"):
+        expand_compact_routing(catalog, consulted_routers=routers, captured_paths=[path], overrides=[*others, {**build, "reason": " "}])
+    decisions = expand_compact_routing(catalog, consulted_routers=routers, captured_paths=[path], overrides=overrides)
+    decision = next(entry for entry in decisions if entry.catalog_id == "rust.build")
+    assert decision.disposition == "not-applicable"
+    assert decision.reason == build["reason"]
 
 
 def test_markdown_only_capture_routes_fenced_python_to_style_review(tmp_path: Path) -> None:

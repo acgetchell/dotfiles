@@ -9,9 +9,10 @@ just rust-review-fixture
 The recipe reads the current checkout's skill files and writes the report and
 fixture artifacts to a fresh temporary directory.
 
-The tests and callback probe build explicitly for rustc's host target because
-they execute locally, overriding Cargo target defaults. The library path comes
-from Cargo's artifact messages rather than an assumed target-directory layout.
+The harness resolves Cargo, rustc and rustdoc once from the checkout compiler's
+sysroot. Tests and probes run in each crate directory and explicitly target the
+host. The library path comes from Cargo's artifact messages. Both source
+snapshots and their fingerprints omit the crate's root `target/` directory.
 
 ## Geometry Validator Routing
 

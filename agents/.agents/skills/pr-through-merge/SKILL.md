@@ -39,6 +39,8 @@ on any failed, missing, stale or incomplete gate.
 
 Stage and commit only authorized changes. Inspect the final outgoing diff,
 including file modes and new files. Compare it with the validated content.
+Where available, [recheck retained review coverage](../local-validation/SKILL.md#verify-retained-coverage)
+with `just review-coverage <base>` before pushing.
 Committing identical content preserves the result. Any difference, including
 a hook edit, conflict resolution or changed base, requires fresh validation.
 For a correction, refresh all hosted results and threads immediately before
