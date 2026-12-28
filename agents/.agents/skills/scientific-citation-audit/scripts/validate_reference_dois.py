@@ -24,6 +24,7 @@ from bibliography_context import (
     CSL_TAG,
     DOI_CASE,
     DOI_URL,
+    TITLE_CONTINUATION,
     BookImprint,
     BylineMatch,
     CitationYears,
@@ -242,16 +243,47 @@ class BookDeposit:
         return imprint.publisher == self.publisher or (len(initials) >= 4 and imprint.publisher == initials)
 
 
+def _compare_imprint(clause: str, match: PublicationMatch, metadata: CslMetadata, years: CitationYears) -> PublicationMatch:
+    """Account for the entire imprint, including periods within the publisher's name."""
+    # Only a simple place label may precede the publisher. Unparsed words
+    # could instead be a subtitle, a series or a second publisher.
+    place = re.match(r"([^\W\d_]+(?:[-'\u2019][^\W\d_]+)*)\s*[:,]\s+(?=[^\W\d_])", clause)
+    if place and not place[1][0].isupper():
+        place = None
+    imprint = clause[place.end() :] if place else clause
+    deposit = metadata.book
+    printed = re.fullmatch(r"(.+),\s*([12]\d{3})\b(.*)", imprint)
+    has_imprint = place is not None or (deposit is not None and clause.startswith(deposit.publisher + ","))
+    if not printed or not has_imprint:
+        return match
+    if deposit is None or metadata.reported_doi is None:
+        problem = "resolver publisher or DOI is missing"
+    elif printed[1].strip() != deposit.publisher:
+        problem = "printed publisher differs from the deposit"
+    elif printed[3].strip():
+        problem = "unrecognized text following the imprint"
+    elif printed[2] != metadata.year:
+        problem = "imprint year is unconfirmed"
+    else:
+        return replace(match, title_problem=None, unconfirmed_venue=False, publication_matches=years.eligible == (printed[2],))
+    return replace(match, title_problem=None, unconfirmed_venue=True, publication_matches=False, imprint_problem=problem)
+
+
 def _assess_identity(entry: DoiEntry, metadata: CslMetadata, citation: ParsedCitation | None, years: CitationYears) -> PublicationMatch | None:
     if citation is None:
         return None
     identity = _publication_identity(metadata, years.eligible[0] if len(years.eligible) == 1 else metadata.year or "")
     match = identity.assess(citation, years)
-    if metadata.book and metadata.container is None and metadata.reported_doi is not None:
+    if metadata.container is not None or title_identity(citation.title) != title_identity(metadata.full_title):
+        return match
+    if metadata.book and metadata.reported_doi is not None:
         imprint = citation.publication(entry.doi)
         if isinstance(imprint, BookImprint) and imprint.year == metadata.year and metadata.book.identifies(imprint):
             return replace(match, unconfirmed_venue=False, publication_matches=years.eligible == (imprint.year,))
-    return match
+        if citation.details.lstrip().startswith(":"):
+            return replace(match, title_problem=TITLE_CONTINUATION)
+    clause = citation.imprint_clause(entry.doi)
+    return _compare_imprint(clause, match, metadata, years) if clause is not None else match
 
 
 @dataclass(frozen=True, slots=True)
@@ -880,11 +912,15 @@ def _identity_conflicts(
         match
         and match.unconfirmed_venue
         and metadata.authors_complete
-        and match.byline is BylineMatch.COMPLETE
+        and (match.byline is BylineMatch.COMPLETE or metadata.book is not None or match.imprint_problem is not None)
         and not match.publication_matches
         and author_problem is None
     ):
-        conflicts["venue"] = "verify the venue or imprint against the publisher listing"
+        conflicts["venue"] = (
+            f"{match.imprint_problem}. Verify the imprint against the institutional catalog for this DOI and edition"
+            if match.imprint_problem is not None
+            else "verify the venue or imprint against the publisher listing"
+        )
     if match and match.edition:
         conflicts["edition"] = "verify the cited edition or version independently of its publication date"
     elif year_mismatch and metadata.editions and citation and not citation.edition_claims:

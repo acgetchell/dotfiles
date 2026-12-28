@@ -14,9 +14,17 @@ A completed exit-1 report with a print-year disagreement is a `source`
 failure. A failed lookup, such as a resolver connection error, is
 `inconclusive`. If a completed report was already sealed as `inconclusive`,
 routine delivery and final proof both verify the classification from the
-captured bibliography and the bound JSON report. Every occurrence needs
-a successful lookup with a title, authors and year. Routine delivery
-records the verified classification in `verified_failure_kind`.
+captured bibliography and the bound JSON report. Routine delivery records
+`verified_failure_kind: source` only when every lookup supplied a title,
+authors and an unambiguous publication year.
+
+For a standard missing both issuer and year, the lookup stays
+`inconclusive` and `doi_lookup_complete` stays false. Submit
+[`retain-local-issuer-year`](#checks-and-primary-records) for each affected DOI
+and line, including repeated citations. The verifier checks the issuer,
+publication date and exact edition for each occurrence. Missing just one
+field, conflicting dates, an unsupported edition or a transport error
+still blocks delivery and final proof.
 The original failure, exit code, digests and journal remain unchanged.
 Each disagreement still needs its own verified disposition.
 

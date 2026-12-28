@@ -2765,6 +2765,153 @@ def test_quoted_book_imprint_preserves_doi(title: str, printed: str) -> None:
     assert citation.publication(MODULE.Doi.parse("10.1234/other")) is None
 
 
+_CRAMER_TITLE = "Introduction à l'analyse des lignes courbes algébriques"
+_CRAMER_PRESS = "chez les Frères Cramer & Cl. Philibert"
+_APPENDIX = "[Appendix](https://www.e-rara.ch/download/pdf/1666252.pdf#page=3). "
+
+
+@pytest.mark.parametrize(
+    ("title", "imprint", "locator", "field"),
+    [
+        (f"*{_CRAMER_TITLE}*.", f"Genève: {_CRAMER_PRESS}", _APPENDIX, None),
+        (f"*{_CRAMER_TITLE}*.", f"Genève: {_CRAMER_PRESS}", "", None),
+        (f"{_CRAMER_TITLE}.", f"Genève: {_CRAMER_PRESS}", _APPENDIX, None),
+        (f"_{_CRAMER_TITLE}._", f"Genève : {_CRAMER_PRESS}", _APPENDIX, None),
+        (f'"{_CRAMER_TITLE}."', _CRAMER_PRESS, _APPENDIX, None),
+        (f"*{_CRAMER_TITLE}*.", "Genève: Another Press", _APPENDIX, "venue"),
+        (f"*{_CRAMER_TITLE}*.", f"Genève: {_CRAMER_PRESS}", "Unknown series. ", "venue"),
+        (f"*{_CRAMER_TITLE}: Nouvelle méthode*.", f"Genève: {_CRAMER_PRESS}", _APPENDIX, "title"),
+        (f"*{_CRAMER_TITLE}*. A different work.", f"Genève: {_CRAMER_PRESS}", _APPENDIX, "title"),
+        (f"*{_CRAMER_TITLE}*. 2nd ed.", f"Genève: {_CRAMER_PRESS}", _APPENDIX, "edition"),
+    ],
+)
+def test_book_imprint_and_appendix_replay(title: str, imprint: str, locator: str, field: str | None) -> None:
+    doi = "10.3931/e-rara-4048"
+    raw = {
+        "type": "book",
+        "title": _CRAMER_TITLE,
+        "author": [{"family": "Cramer", "given": "Gabriel"}],
+        "publisher": _CRAMER_PRESS,
+        "issued": {"date-parts": [[1750]]},
+        "DOI": doi,
+    }
+    (entry,) = MODULE.extract_entries(f"Cramer, Gabriel. {title} {imprint}, 1750. {locator}[DOI](https://doi.org/{doi})")
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    row = result.to_json_object()
+    assert row["resolved_publisher"] == _CRAMER_PRESS
+    assert row["resolved_container"] is None
+    assert MODULE.verify_report_result(entry, row, None) == result
+    if field is not None:
+        assert result.status != "OK"
+        assert field in result.mismatched_fields
+        if field == "venue":
+            assert "imprint" in result.message
+            assert "catalog" in result.message
+            assert ("following the imprint" if locator == "Unknown series. " else "publisher differs") in result.message
+            assert "title" not in result.mismatched_fields
+    else:
+        assert result.status == "OK", result.message
+        assert result.local_years == ("1750",)
+
+
+@pytest.mark.parametrize(
+    ("details", "publisher", "matches"),
+    [
+        (f"Genève: {_CRAMER_PRESS}", _CRAMER_PRESS, True),
+        (f"Genève: {_CRAMER_PRESS}", None, False),
+        (f"Genève: {_CRAMER_PRESS}", "Another publisher", False),
+        (f"Another Press, {_CRAMER_PRESS}", _CRAMER_PRESS, False),
+        (f"A sequel: {_CRAMER_PRESS}", _CRAMER_PRESS, False),
+    ],
+)
+def test_catalog_imprint_requires_the_deposited_publisher(details: str, publisher: str | None, *, matches: bool) -> None:
+    raw = {
+        "title": _CRAMER_TITLE,
+        "type": "book",
+        "publisher": publisher,
+        "author": [{"literal": "Cramer, Gabriel"}],
+        "DOI": "10.3931/E-RARA-4048",
+        "issued": {"date-parts": [[1750]]},
+    }
+    text = f"Cramer, Gabriel. *{_CRAMER_TITLE}*. {details}, 1750. {_APPENDIX}DOI: [10.3931/e-rara-4048](https://doi.org/10.3931/e-rara-4048)"
+    (entry,) = MODULE.extract_entries(text)
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
+    assert (result.status == "OK") is matches
+    if publisher is None:
+        assert result.mismatched_fields == ("venue",)
+        assert "catalog" in result.message
+        assert "missing" in result.message
+
+
+@pytest.mark.parametrize("publication", [f"{_CRAMER_TITLE}. Genève: Another Press", f'"{_CRAMER_TITLE}." Another Press'])
+def test_surname_only_deposit_cannot_hide_a_publisher_conflict(publication: str) -> None:
+    raw = {
+        "type": "book",
+        "author": [{"family": "Cramer"}],
+        "title": _CRAMER_TITLE,
+        "DOI": "10.3931/e-rara-4048",
+        "publisher": _CRAMER_PRESS,
+        "issued": {"date-parts": [[1750]]},
+    }
+    (entry,) = MODULE.extract_entries(f"Cramer, Gabriel. {publication}, 1750. [DOI](https://doi.org/10.3931/e-rara-4048)")
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert result.author_score == 1.0
+    assert result.status == "MISMATCH"
+    assert result.mismatched_fields == ("venue",)
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
+
+
+def test_unconfirmed_series_is_not_a_publisher_claim() -> None:
+    raw = {
+        "type": "book",
+        "author": [{"family": "Lee"}],
+        "title": "A study",
+        "DOI": "10.1234/book",
+        "publisher": "Example Press",
+        "issued": {"date-parts": [[2020]]},
+    }
+    (entry,) = MODULE.extract_entries('Lee. "A study." Annals of Mathematics Studies, 2020. [DOI](https://doi.org/10.1234/book)')
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert result.mismatched_fields == ("venue",)
+    assert "publisher differs" not in result.message
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
+
+
+_FULL_TEXT = " | [Full text](https://eudml.org/doc/132040)"
+
+
+@pytest.mark.parametrize(
+    ("journal", "coordinates", "tail", "matches"),
+    [
+        ("*Numerische Mathematik*", "16.4 (1971): 360\u2013361", _FULL_TEXT, True),
+        ("*Numerische Mathematik*", "16.4 (1971): 360\u2013361", "", True),
+        ("Numerische Mathematik", "16.4 (1971): 360\u2013361", _FULL_TEXT, True),
+        ("_Numerische Mathematik_", "16, no. 4 (1971): 360-361", _FULL_TEXT, True),
+        ("Numerische Mathematik", "16(4) (1971): 360\u2013361", " · [Full text](https://eudml.org/doc/132040)", True),
+        ("Numerische Mathematik", "16.4 (1971): 360\u2013361", " | [2nd edition](https://example.org/other)", False),
+        ("Another Journal", "16.4 (1971): 360\u2013361", _FULL_TEXT, False),
+        ("Numerische Mathematik", "16.4 (1972): 360\u2013361", _FULL_TEXT, False),
+        ("Numerische Mathematik", "16.4 (1971): 360\u2013361", " | [Full text of another work](https://example.org/other)", False),
+    ],
+)
+def test_journal_locator_and_secondary_link_replay(journal: str, coordinates: str, tail: str, *, matches: bool) -> None:
+    doi = "10.1007/BF02165006"
+    title = "Monitoring the numerical stability of Gaussian elimination"
+    raw = {
+        "title": title,
+        "author": [{"family": "Businger", "given": "P. A."}],
+        "container-title": "Numerische Mathematik",
+        "publisher": "Springer Science and Business Media LLC",
+        "issued": {"date-parts": [[1971, 1]]},
+        "DOI": doi,
+    }
+    (entry,) = MODULE.extract_entries(f'Businger, P. A. "{title}." {journal} {coordinates}. [DOI](https://doi.org/{doi}){tail}')
+    result = MODULE.validate_entry(entry, 1, lambda *_: raw)
+    assert MODULE.verify_report_result(entry, result.to_json_object(), None) == result
+    assert (result.status == "OK") is matches, result.message
+
+
 def test_malformed_book_label_preserves_the_completed_audit(tmp_path: Path) -> None:
     paper = tmp_path / "references.md"
     citation = 'Lee, A. "Book name." Example Press, 2005. DOI: [https://doi.org/{}](https://doi.org/10.1234/good) ISBN: 9780521793094'

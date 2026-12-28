@@ -903,11 +903,18 @@ def _primary_excerpt(primary: dict[str, Any], *, row: ResolvedDoi, field: str, o
     _reject(f"primary excerpt does not support {missing} for {row.doi}")
 
 
-def _scholarly_occurrences(check: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
-    """Index dispositions by the same DOI identity and source line as the report."""
+def _scholarly_occurrences(check: dict[str, Any], rows: _ReportRows) -> dict[tuple[str, int], dict[str, Any]]:
+    """Require an issuer disposition for each incomplete lookup before checking its primary evidence."""
     occurrences = {(bibliography.Doi(item["doi"]).identity, item["line"]): item for item in check["occurrences"]}
     if len(occurrences) != len(check["occurrences"]):
         _reject("scholarly resolution repeats an occurrence")
+    for key, row in rows.items():
+        if row.complete_lookup:
+            continue
+        if isinstance(row, ResolvedDoi) and row.metadata.ambiguous_publication_date:
+            _reject("ambiguous resolver publication date requires complete resolver metadata")
+        if key not in occurrences or occurrences[key]["field"] != "issuer-year":
+            _reject("DOI check lacks complete resolver metadata or an issuer-year disposition")
     return occurrences
 
 
@@ -933,18 +940,14 @@ def _require_scholarly_lookup(resolution: dict[str, Any], original: dict[str, An
     if kind not in {"source", "inconclusive"} or not resolution["reason"].strip():
         _reject("requires a completed source check and a reviewer rationale")
     _require_complete_executions(resolution, original)
-    reports = [inspect_manual_doi_check(original, check["execution_index"], check["original_report"]) for check in resolution["checks"]]
-    if kind == "inconclusive":
-        for report in reports:
-            _verify_completed_lookup(report.rows)
-    return reports
+    return [inspect_manual_doi_check(original, check["execution_index"], check["original_report"]) for check in resolution["checks"]]
 
 
 def _verify_dispositions(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]], reports: list[_Report]) -> None:
     """Check occurrence coverage and primary evidence after classifying the lookup."""
     for check, report in zip(resolution["checks"], reports, strict=True):
         rows = report.rows
-        occurrences = _scholarly_occurrences(check)
+        occurrences = _scholarly_occurrences(check, rows)
         scholarly = set(occurrences)
         if not scholarly or any(key not in rows or rows[key].status is AuditStatus.OK for key in scholarly):
             _reject("supply scholarly DOI and line occurrences present in the original report")
@@ -1059,12 +1062,6 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
     return results
 
 
-def _verify_completed_lookup(rows: _ReportRows) -> None:
-    """An inconclusive lookup can be reclassified only with complete metadata."""
-    if not all(row.complete_lookup for row in rows.values()):
-        _reject("inconclusive DOI check lacks complete resolver metadata")
-
-
 def delivery_doi_review(original: dict[str, Any], resolution: dict[str, Any] | None, records: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Only the full synthesis verifier can discharge a failed local DOI check."""
     review = {"evidence_id": original["evidence_id"], "artifact_digest": original["artifact_digest"], "reconciled": False}
@@ -1074,7 +1071,9 @@ def delivery_doi_review(original: dict[str, Any], resolution: dict[str, Any] | N
         review["reason"] = resolution["reason"]
         try:
             reports = _require_scholarly_lookup(resolution, original)
-            if original.get("failure_kind") == "inconclusive":
+            # Independent issuer evidence reconciles readiness without
+            # reclassifying a genuinely incomplete resolver observation.
+            if original.get("failure_kind") == "inconclusive" and all(row.complete_lookup for report in reports for row in report.rows.values()):
                 review["verified_failure_kind"] = "source"
             _verify_dispositions(resolution, original, records, reports)
             return {**review, "reconciled": True, "checks": _delivery_doi_checks(original, checks, reconciled=True)}

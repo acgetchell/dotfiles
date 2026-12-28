@@ -276,6 +276,19 @@ class ParsedCitation:
         """Separate editions and electronic locators from date and title comparisons."""
         return _publication_text(self.work_details)
 
+    def imprint_clause(self, doi: Doi) -> str | None:
+        """Consume a terminating DOI label or printed name after a closed book title."""
+        details = self.publication_details.strip()
+        if not self.quoted and not details.startswith("."):
+            return None
+        details = details.removeprefix(".").strip()
+        if printed := next(displayed_dois(details, trim=True), None):
+            token, name = printed
+            if name.identity != doi.identity or details[token.end() :].strip(" .>⟩"):
+                return None
+            details = details[: token.start()].rstrip(" <⟨")
+        return re.sub(r"\bDOI\s*:?\s*\.?$", "", details, flags=re.IGNORECASE).rstrip(" .|·")
+
     def publication(self, doi: Doi) -> Publication | None:
         """Consume a complete quoted citation suffix, including the exact DOI and optional ISBN."""
         if not self.quoted:
@@ -724,6 +737,7 @@ class PublicationMatch:
     edition: bool
     publication_matches: bool
     unconfirmed_venue: bool
+    imprint_problem: str | None = None
 
     @property
     def title_conflict(self) -> str | None:
@@ -1724,7 +1738,7 @@ def collect_claims(lines: Sequence[str], doi_idx: int, parsed: tuple[ReferenceDe
             return _MARKDOWN_ESCAPE.sub(_decode_escape, definition.title)
     text = masked_entry if masked_entry is not None else mask_images(collect_entry(lines, doi_idx, parsed), parsed, include_links=True)
     rendered = _render_inline(text, inline_links(text, parsed, paragraph=True), parsed)
-    return rendered.visible.text.replace("\n", " ")
+    return rendered.citation_text().replace("\n", " ")
 
 
 def _normalize_month_dates(text: str) -> str:
@@ -1875,6 +1889,24 @@ class _RenderedInline:
     visible: VisibleLabel
     spans: tuple[_RenderedLink, ...]
     literal_urls: tuple[tuple[int, str], ...]
+
+    def citation_text(self) -> str:
+        """Separate linked locators next to the DOI from the work's printed claims."""
+        text = self.visible.text
+        separators = " \t\n.,;|·\u2013\u2014"
+        for span in reversed(self.spans):
+            if span.target is not None or not re.match(r"https?://", span.link.destination, re.IGNORECASE):
+                continue
+            label = text[span.start : span.end].strip()
+            if not re.fullmatch(r"Full text|Appendix(?:\s+[A-Z0-9])?(?:,\s*pp?\.\s*\d+(?:[-\u2013]\d+)?)?", label, re.IGNORECASE):
+                continue
+            before, after = text[: span.start].rstrip(separators), text[span.end :].lstrip(separators)
+            printed = DISPLAYED_DOI.search(before)
+            if not after and (re.search(r"\bDOI$", before, re.IGNORECASE) or (printed and printed.end() == len(before))):
+                return before
+            if before[-1:].isdigit() and (re.match(r"DOI\b", after, re.IGNORECASE) or DISPLAYED_DOI.match(after)):
+                return f"{before}. {after}"
+        return text
 
 
 def _render_inline(text: str, links: tuple[InlineLink, ...], parsed: tuple[ReferenceDefinition, ...]) -> _RenderedInline:
