@@ -136,7 +136,8 @@ rules:
           | '[^'\n]*'
           | "(?:[^"\\\n$`]|(?&escape)|(?&substitution))*"
         )
-        (?<word> (?: [^ \t\n;&|()<>"'\\$`] | (?&quoted) | (?&substitution) )++ )
+        # A process substitution belongs to its shell word, even as a redirect target.
+        (?<word> (?: [^ \t\n;&|()<>"'\\$`] | (?&quoted) | (?&substitution) | [<>](?&parens) )++ )
       )
       (?!
         (?:
@@ -144,7 +145,7 @@ rules:
           | [ \t](?!\#)
           | (?> &>>? | <<< | <<-? | <> | >> | >\| | [<>]&? ) [ \t]*+ (?!\#) (?&word)
         )*
-        [ \t](?:--locked|"--locked"|'--locked')(?:[\s;&|()<>]|$)
+        [ \t](?:--locked|"--locked"|'--locked')(?:[\s;&|()]|[<>](?!\()|$)
       )
       [^\n]*$
 

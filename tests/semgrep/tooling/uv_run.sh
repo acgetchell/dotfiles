@@ -6,6 +6,12 @@ uv run pytest
 # ok: dotfiles.tooling.uv-run-locked
 uv run --locked pytest
 
+# ok: dotfiles.tooling.uv-run-locked
+uv run > >(cat) --locked python task.py
+
+# ok: dotfiles.tooling.uv-run-locked
+uv run --env-file <(printf 'NAME=value') --locked python task.py
+
 # ruleid: dotfiles.tooling.uv-run-locked
 UV_CACHE_DIR=.uv-cache uv run ruff check .
 

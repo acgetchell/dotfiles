@@ -93,6 +93,11 @@ FullLoader("")
 """
     option_cases = {
         "uv run >run.log --locked python task.py": 0,
+        "uv run > >(cat) --locked python task.py": 0,
+        "uv run --env-file <(printf 'NAME=value') --locked python task.py": 0,
+        "uv run > >(printf --locked) python task.py": 1,
+        "uv run --env-file <(printf --locked) python task.py": 1,
+        "uv run --locked>(cat) python task.py": 1,
         "uv run 2>&1 --locked python task.py": 0,
         'uv run < "input & data" --locked python task.py': 0,
         "uv run > --locked python task.py": 1,
@@ -157,9 +162,9 @@ exec bash bin/linux-review.sh exec uv run --locked --no-sync python scripts/prof
         f"{owned}/review_graph_frontmatter.py": [1, 3, 0, 0],
         f"{owned}/test_runtime.py": [0, 0, 0, 0],
         "docs/runtime.py": [0, 0, 0, 0],
-        "justfile": [0, 0, 2, 21],
-        "bin/check.sh": [0, 0, 0, 21],
-        ".github/workflows/check.yml": [0, 0, 0, 21],
+        "justfile": [0, 0, 2, 24],
+        "bin/check.sh": [0, 0, 0, 24],
+        ".github/workflows/check.yml": [0, 0, 0, 24],
         "docs/example.sh": [0, 0, 0, 0],
     }
     for name in expected:
