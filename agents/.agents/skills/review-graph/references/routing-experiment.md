@@ -113,9 +113,10 @@ provisional. Later independent labels must retain their provenance separately
 instead of rewriting the original evidence or claiming held-out accuracy.
 
 Quality counts separately compare Jev, the supplied baseline, and deterministic
-path projection alone against available labels. Unresolved required labels reduce
-the reported recall lower bound. These are partial-label pilot metrics; the path
-projection is only one component of the ordinary selector, not its full judgment.
+path projection alone against available labels. Unknown expected labels are excluded.
+A missing prediction for a known positive stays in the denominator and lowers
+the recall bound when there are true positives. These pilot metrics cover only
+available labels. Path projection is one component of the ordinary selector.
 
 ## Evaluate A Coordinator Assessment Band
 

@@ -954,8 +954,10 @@ def _load_cff(content: bytes) -> object:
         finally:
             loader.dispose()
     except yaml.YAMLError as exc:
-        msg = f"invalid CITATION.cff YAML: {exc}"
-        raise ValueError(msg) from exc
+        mark = getattr(exc, "problem_mark", None)
+        position = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        msg = f"invalid CITATION.cff YAML{position}"
+        raise ValueError(msg) from None
 
 
 def _release_date(value: object) -> date:

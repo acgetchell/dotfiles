@@ -307,6 +307,16 @@ def _partition_payload(entry: dict[str, Any], payload: dict[str, Any]) -> bool:
     return True
 
 
+def _verified_findings(metadata: dict[str, Any], content: bytes) -> list[dict[str, Any]]:
+    """Compare each compiled field against the unmodified seed bytes."""
+    compiled = metadata["normalized_record"]["findings"]
+    seeds = json.loads(content)["findings"]
+    if len(compiled) != len(seeds) or any(any(finding.get(key) != value for key, value in seed.items()) for finding, seed in zip(compiled, seeds, strict=True)):
+        msg = "benchmark changed the seeded findings during compilation"
+        raise ValueError(msg)
+    return compiled
+
+
 def replay_trial(document: dict[str, Any], store: Path) -> dict[str, Any]:
     """Replay the fixture with the current runtime and return the benchmark manifest.
 
@@ -350,7 +360,7 @@ def replay_trial(document: dict[str, Any], store: Path) -> dict[str, Any]:
             raise ValueError(msg)
         Path(entry["artifact_path"]).write_bytes(native)
         Path(entry["metadata_path"]).write_text(json.dumps(metadata), encoding="utf-8")
-        findings.extend(metadata["normalized_record"]["findings"])
+        findings.extend(_verified_findings(metadata, content))
         operations += 1
     independent = [item for item in entries if item["dispatch"].get("mode") == "independent-review"]
     if len(independent) != 1 or "shared_inspection_evidence" in independent[0]["dispatch"]:

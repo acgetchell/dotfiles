@@ -186,7 +186,7 @@ def test_epoch_number_cannot_reset_skip_or_coerce_budget(ordinal: int) -> None:
 
 def test_mutation_transition_cannot_bypass_exhausted_budget(tmp_path: Path) -> None:
     result, _args = _two_repairs(tmp_path)
-    request = {
+    request: dict[str, Any] = {
         **result["lifecycle_input"],
         "previous_capture": result["capture"],
         "new_capture": {**result["capture"], "scope_fingerprint": "changed"},
@@ -196,6 +196,13 @@ def test_mutation_transition_cannot_bypass_exhausted_budget(tmp_path: Path) -> N
         "repair_epoch": 3,
         "artifact_store": str(tmp_path / "exhausted"),
     }
+    binding = runtime._graph_plan(request["plan"]).review_lifecycle.run_control
+    assert binding is not None
+    user, budget = runtime.control_marker_paths(binding)
+    with pytest.raises(ValueError, match="shared control markers"):
+        runtime.advance_after_mutation({**request, "artifact_store": str(user)})
+    assert not user.exists()
+    assert not budget.exists()
     stopped = runtime.advance_after_mutation(request)
     assert stopped["status"] == "stopped"
     assert stopped["graph_proof_status"] == "partial"
@@ -379,6 +386,69 @@ def test_control_rejects_repository_write_destinations_before_mutation(tmp_path:
     assert not Path(request["artifact_store"]).exists()
 
 
+@pytest.mark.parametrize("destination", ["user", "budget", "extension"])
+def test_control_output_reserves_shared_markers(tmp_path: Path, destination: str) -> None:
+    request, args, _repository = _control_fixture(tmp_path)
+    binding = runtime._graph_plan(request["plan"]).review_lifecycle.run_control
+    assert binding is not None
+    user, budget = runtime.control_marker_paths(binding)
+    extension = Path(binding.generation.path).with_suffix(".extension.json")
+    output = {"user": user, "budget": budget, "extension": extension}[destination]
+    with pytest.raises(ValueError, match="control"):
+        runtime.review_control(request, args, operation_output_path=output)
+    assert not any(path.exists() for path in (user, budget, extension))
+    assert runtime.review_control(request, args, operation_output_path=args.output)["status"] == "stopped"
+
+
+@pytest.mark.parametrize("destination", ["materialize-store", "materialize-result", "schedule-store", "schedule-result", "schedule-replacement"])
+def test_publication_rejects_control_collisions_before_writing(tmp_path: Path, destination: str) -> None:
+    _git, repository, _template, capture, plan = _baseline_mutation_fixture(tmp_path)
+    lifecycle, _entries, dispatches = _materialize(tmp_path, capture, plan)
+    capture_path = tmp_path / "capture.json"
+    capture_path.write_text(json.dumps(capture), encoding="utf-8")
+    binding = plan.review_lifecycle.run_control
+    assert binding is not None
+    user, _budget = runtime.control_marker_paths(binding)
+    alias = tmp_path / "alias"
+    alias.symlink_to(user.parent, target_is_directory=True)
+    marker = alias / user.name
+    store = marker if destination.endswith("-store") else tmp_path / "new"
+    output = marker / "result.json" if destination.endswith("-result") else tmp_path / "result.json"
+    if destination == "schedule-replacement":
+        output = alias / runtime._audit_replacement_marker(plan).name
+    args = Namespace(journal=tmp_path / "execution.jsonl", dispatches=dispatches, current_capture=capture_path, output=output)
+    request = {**lifecycle, "artifact_store": str(store)}
+    if destination.startswith("materialize"):
+        request.update(repository_root=str(repository), authorization="review-only", state_verification_command="capture_scope.py --mode baseline")
+        with pytest.raises(ValueError, match="shared control markers"):
+            runtime.materialize_dispatches(request, operation_output_path=output)
+    else:
+        capacity = {"source": "test", "concurrent_worker_limit": 3, "active_workers": 0}
+        with pytest.raises(ValueError, match="shared control markers"):
+            runtime.schedule_ready({**request, "worker_capacity": capacity}, args)
+    assert not user.exists()
+    assert not output.exists()
+    assert not store.exists()
+    args.output = tmp_path / "stop.json"
+    stop = {**lifecycle, "action": "stop", "reason": "Finish this review.", "artifact_store": str(tmp_path)}
+    with pytest.raises(ValueError, match="outside the reviewed repository"):
+        runtime.review_control(stop, args, operation_output_path=args.output)
+    stop["artifact_store"] = str(tmp_path / "control")
+    assert runtime.review_control(stop, args, operation_output_path=args.output)["status"] == "stopped"
+    assert user.is_file()
+
+
+def test_control_store_reserves_shared_stop_marker(tmp_path: Path) -> None:
+    request, args, _repository = _control_fixture(tmp_path)
+    binding = runtime._graph_plan(request["plan"]).review_lifecycle.run_control
+    assert binding is not None
+    user, _budget = runtime.control_marker_paths(binding)
+    with pytest.raises(ValueError, match="control"):
+        runtime.review_control({**request, "artifact_store": str(user)}, args)
+    assert not user.exists()
+    assert runtime.review_control(request, args)["status"] == "stopped"
+
+
 def test_control_stop_accepts_verified_changed_source_and_preserves_direct_api_output(tmp_path: Path) -> None:
     request, args, repository = _control_fixture(tmp_path)
     (repository / "tool.py").write_text("value = 99\n")
@@ -418,12 +488,12 @@ def test_control_cli_publication_failure_preserves_state_and_allows_corrected_re
     else:
         write = runtime._write_bytes_atomically_once
 
-        def refuse_marker(path: Path, content: bytes, *, mode: int) -> bool:
+        def refuse_marker(path: Path, content: bytes, **kwargs: Any) -> bool:
             """Fail just the control marker write while preserving ordinary writes for the retry scenario."""
             if path == marker:
                 msg = "marker publication failed"
                 raise OSError(msg)
-            return write(path, content, mode=mode)
+            return write(path, content, **kwargs)
 
         monkeypatch.setattr(runtime, "_write_bytes_atomically_once", refuse_marker)
     assert _control_cli(request, args, tmp_path) == 2

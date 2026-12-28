@@ -274,6 +274,17 @@ def test_owner_warning_is_advisory_and_allows_shared_validators(materialized: di
     assert json.loads(Path(entry["worker_payload_path"]).read_bytes()) == payload
 
 
+def _check_receipt_versions(dispatch: dict[str, Any], capture: Path) -> None:
+    receipt_path = Path(dispatch["validation_observations"]["after"]["receipt_path"])
+    retained = receipt_path.read_bytes()
+    receipt_path.unlink()
+    for version in (True, 1.0):
+        receipt_path.write_text(json.dumps({**json.loads(retained), "schema_version": version}))
+        with pytest.raises(ValueError, match="capture receipt does not match"):
+            runtime._read_source_observation(dispatch, "after", capture)
+    receipt_path.write_bytes(retained)
+
+
 @pytest.mark.parametrize(("operation", "compact"), [("next-ready", False), ("next-ready", True), ("schedule-ready", False)])
 def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Path, capsys: pytest.CaptureFixture[str], operation: str, compact: bool) -> None:
     document, dispatches, _ = _command_fixture(tmp_path, ("true",))
@@ -319,6 +330,7 @@ def test_validator_ready_compile_command_accepts_saved_observations(tmp_path: Pa
         assert runtime.main(command[command.index("compile-node") :]) == 2
         assert "validation after capture receipt does not match" in capsys.readouterr().err
         capture.write_bytes(original)
+        _check_receipt_versions(entry["dispatch"], capture)
     assert runtime.main(command[command.index("compile-node") :]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "accepted"

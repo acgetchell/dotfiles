@@ -140,16 +140,7 @@ def test_planned_validation_reference_survives_two_repairs_with_fresh_validation
     request, original, original_source = _mutation_with_audit_source(tmp_path, reference_planned_validation=True)
     original_bytes = {Path(path): Path(path).read_bytes() for path in original_source.values()}
     original_requirement = json.loads(Path(original_source["metadata_path"]).read_bytes())["normalized_record"]["validation_requirements"][0]
-    old_dispatches = runtime.materialize_dispatches(
-        {
-            "plan": request["plan"],
-            "source_state": request["source_state"],
-            "artifact_store": str(tmp_path / "old-evidence"),
-            "authorization": "review-only",
-            "repository_root": request["previous_capture"]["repository_root"],
-            "state_verification_command": request["state_verification_command"],
-        }
-    )
+    old_dispatches = json.loads((tmp_path / "old-dispatches.json").read_bytes())
     old_validator = next(item for item in old_dispatches["dispatches"] if item["result_contract"] == "compact-validation")
     old_validation_source = _compile_repair_fixture_entry(old_validator, request, tmp_path / "old.jsonl")
     request["sources"].append(old_validation_source)

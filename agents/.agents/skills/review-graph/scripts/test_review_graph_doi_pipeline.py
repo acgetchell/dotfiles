@@ -809,6 +809,10 @@ def _assert_doi_staging(lifecycle: dict[str, Any], entry: dict[str, Any], report
     assert record.evidence.fingerprints.before != target.source_state
     assert (record.record.source_state == target.source_state) is (outcome == "staged-source")
     graph = runtime._graph_plan(lifecycle["plan"])
+    if outcome == "misclassified":
+        forged = {**record.to_document(), "failure_kind": "source", "doi_lookup_complete": True}
+        with pytest.raises(ValueError, match="bound DOI lookup result"):
+            replace(record, report_json=json.dumps(forged))
     if outcome in {"inconclusive", "misclassified"}:
         assert record.record.payload.failure_kind == "inconclusive"
         assert runtime.validation_applicability(record, target=target, current_unit=record.expectation.validation_unit)

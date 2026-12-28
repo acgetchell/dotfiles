@@ -235,7 +235,7 @@ def test_stop_racing_publication_blocks_the_returned_continuation(tmp_path: Path
     publish = runtime._publish_materialized_writes
     stopped: list[dict[str, Any]] = []
 
-    def stop_before_publish(store: Path, pending: dict[Path, tuple[bytes, int]]) -> bool:
+    def stop_before_publish(store: Path, pending: dict[Path, tuple[bytes, int]]) -> runtime._StorePublication | None:
         """Apply the stop exactly once, immediately before allowing the pending files to publish."""
         if not stopped:
             stopped.append({})
@@ -305,7 +305,7 @@ def _interrupt_stop(request: dict[str, Any], args: Namespace, monkeypatch: pytes
     interruption = KeyboardInterrupt()
     previous: bytes | None = None
 
-    def interrupt_marker(path: Path, content: bytes, *, mode: int) -> bool:
+    def interrupt_marker(path: Path, content: bytes, *, mode: int, **kwargs: Any) -> bool:
         nonlocal previous
         if path == args.output and phase == "prior-output":
             # An identical output owned by a previous attempt is reused, never rolled back.
@@ -315,7 +315,7 @@ def _interrupt_stop(request: dict[str, Any], args: Namespace, monkeypatch: pytes
             if phase == "after":
                 publish(path, content, mode=mode)
             raise interruption
-        return publish(path, content, mode=mode)
+        return publish(path, content, mode=mode, **kwargs)
 
     def fail_rollback_sync(path: Path) -> None:
         if path == root and not any(root.iterdir()):
@@ -371,12 +371,12 @@ def test_journal_marker_failure_keeps_shared_stop_and_replay_receipt(
     journal_marker = args.journal.with_name(args.journal.name + ".stop.json")
     publish = runtime._write_bytes_atomically_once
 
-    def fail_journal_copy(path: Path, content: bytes, *, mode: int) -> bool:
+    def fail_journal_copy(path: Path, content: bytes, **kwargs: Any) -> bool:
         """Reject the journal marker write while allowing the shared stop marker to publish."""
         if path == journal_marker:
             msg = "journal marker storage failed"
             raise OSError(msg)
-        return publish(path, content, mode=mode)
+        return publish(path, content, **kwargs)
 
     monkeypatch.setattr(runtime, "_write_bytes_atomically_once", fail_journal_copy)
     assert _control_cli(request, args, tmp_path) == 0

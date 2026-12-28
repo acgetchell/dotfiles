@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 from review_graph_coverage import coverage_reference
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
+from review_graph_results import parse_json_object
 from review_graph_reuse import audit_inputs_document
 
 if TYPE_CHECKING:
@@ -47,6 +48,26 @@ def metadata_transition_reference(transitions: tuple[MetadataTransition, ...]) -
         "first_source_state": list(transitions[0].before.source_state),
         "last_source_state": list(transitions[-1].after.source_state),
     }
+
+
+def canonical_worker_payload(content: bytes, *, bound_payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Recover the embedded or referenced worker payload and check it against the expected canonical payload when supplied."""
+    prefix = b"- Canonical worker payload: "
+    matches = [line.removeprefix(prefix) for line in content.splitlines() if line.startswith(prefix)]
+    reference_prefix = b"- Worker payload reference: "
+    references = [line.removeprefix(reference_prefix) for line in content.splitlines() if line.startswith(reference_prefix)]
+    if references or bound_payload is not None:
+        if len(references) != 1 or matches or bound_payload is None:
+            msg = "compiled artifact must contain exactly one reference to its bound canonical worker payload"
+            raise ValueError(msg)
+        if parse_json_object(references[0]) != worker_payload_reference(bound_payload):
+            msg = "canonical worker payload reference differs from its bound metadata"
+            raise ValueError(msg)
+        return bound_payload
+    if len(matches) != 1:
+        msg = "compiled artifact must contain exactly one canonical worker payload"
+        raise ValueError(msg)
+    return parse_json_object(matches[0])
 
 
 def worker_payload_reference(payload: dict[str, Any]) -> dict[str, Any]:

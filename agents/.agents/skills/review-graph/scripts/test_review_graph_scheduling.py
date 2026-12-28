@@ -513,6 +513,13 @@ def test_schedule_replay_is_idempotent_and_output_conflict_leaves_store_retryabl
     assert output.read_text() == "immutable prior output"
     assert not (tmp_path / "schedules").exists()
     output.unlink()
+    manifest = output.with_suffix(".launch.json")
+    manifest.write_text("retained manifest")
+    assert main(args) == 2
+    assert manifest.read_text() == "retained manifest"
+    assert not output.exists()
+    assert not (tmp_path / "schedules").exists()
+    manifest.unlink()
     assert main(args) == 0
     first = output.read_bytes()
     assert main(args) == 0

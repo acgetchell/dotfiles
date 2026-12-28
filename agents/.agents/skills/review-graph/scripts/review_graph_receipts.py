@@ -6,10 +6,13 @@ from typing import Any
 
 from review_graph_integrity import digest_bytes
 
+type PendingFiles = dict[Path, tuple[bytes, int]]
 
-def artifact_reference(path: Path) -> dict[str, str]:
-    """Bind a displayed artifact path to its actual saved bytes."""
-    return {"path": str(path.resolve()), "digest": digest_bytes(path.read_bytes())}
+
+def artifact_reference(path: Path, pending: PendingFiles | None = None) -> dict[str, str]:
+    """Bind a displayed path to its staged bytes or its already published artifact."""
+    content = pending[path][0] if pending is not None and path in pending else path.read_bytes()
+    return {"path": str(path.resolve()), "digest": digest_bytes(content)}
 
 
 def dispatch_summary(entry: dict[str, Any]) -> dict[str, Any]:
@@ -27,7 +30,7 @@ def dispatch_summary(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _continuation_receipt(output: dict[str, Any]) -> dict[str, Any]:
+def _continuation_receipt(output: dict[str, Any], pending: PendingFiles | None = None) -> dict[str, Any]:
     """Include the retained paths the coordinator needs for the next continuation step."""
     receipt: dict[str, Any] = {}
     next_inputs = {
@@ -46,23 +49,23 @@ def _continuation_receipt(output: dict[str, Any]) -> dict[str, Any]:
     if next_inputs:
         receipt["next_operation_inputs"] = next_inputs
     if "continuation_path" in output:
-        receipt["continuation"] = artifact_reference(Path(output["continuation_path"]))
+        receipt["continuation"] = artifact_reference(Path(output["continuation_path"]), pending)
     if "control_result_path" in output:
         receipt["control_result"] = artifact_reference(Path(output["control_result_path"]))
     return receipt
 
 
-def launch_manifest(output: dict[str, Any]) -> dict[str, Any]:
+def launch_manifest(output: dict[str, Any], pending: PendingFiles | None = None) -> dict[str, Any]:
     """Project launch identities and continuations without nested dispatch contracts."""
     requirements = {item["node_id"]: item for item in output.get("worker_requirements", [])}
     return {
         "schema_version": 1,
-        "nodes": [_launch_node(entry, requirements) for entry in output.get("ready_dispatches", output.get("dispatches", []))],
-        **_continuation_receipt(output),
+        "nodes": [_launch_node(entry, requirements, pending) for entry in output.get("ready_dispatches", output.get("dispatches", []))],
+        **_continuation_receipt(output, pending),
     }
 
 
-def _launch_node(entry: dict[str, Any], requirements: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _launch_node(entry: dict[str, Any], requirements: dict[str, dict[str, Any]], pending: PendingFiles | None) -> dict[str, Any]:
     """Project a current dispatch into its worker launch receipt."""
     dispatch = entry["dispatch"]
     return {
@@ -72,7 +75,7 @@ def _launch_node(entry: dict[str, Any], requirements: dict[str, dict[str, Any]])
         "mode": dispatch["mode"],
         "result_contract": entry["result_contract"],
         "execution_location": dispatch["execution_location"],
-        "execution_view": artifact_reference(Path(entry["worker_execution_path"])),
+        "execution_view": artifact_reference(Path(entry["worker_execution_path"]), pending),
         **{key: dispatch[key] for key in ("executor_requirements", "timing_prerequisite") if key in dispatch},
         **({"worker_requirement": requirements[entry["node_id"]]} if entry["node_id"] in requirements else {}),
     }

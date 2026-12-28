@@ -198,10 +198,11 @@ A resolver year alone is insufficient grounds to change a bibliography. For exam
 [Hopkins Press](https://www.press.jhu.edu/books/title/10678/matrix-computations)
 records 2013 for 10.56021/9781421407944.
 
-A badge-only paragraph or bare DOI link reports `INSUFFICIENT_CONTEXT` when its DOI resolves:
-missing author/title/year context is not contradictory metadata. Compare the
-resolved identity with `CITATION.cff` or primary metadata. This outcome retains
-exit status 1 (manual verification needed), not a successful bibliographic match.
+A resolved badge or bare DOI link without a conflict or enough canonical
+evidence reports `INSUFFICIENT_CONTEXT` and exits with status 1. Compare the
+resolved identity with primary metadata. Matching `CITATION.cff` evidence
+can establish `OK` for a software link. Conflicting resolver dates or DOI
+values require investigation and remain `MISMATCH` even with a matching project record.
 A failed lookup records the original diagnostic in `lookup_error`. The checker derives
 `FAIL` and any visible label conflicts from that observation and the captured source.
 Contradictory reference text on a completed lookup produces `MISMATCH`.

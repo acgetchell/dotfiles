@@ -118,7 +118,7 @@ unset RUSTUP_TOOLCHAIN
 bash "$repository/bin/linux-rust.sh" "$rust_mode"
 if [[ -d "$DOTFILES_REVIEW_PREFIX/cargo/bin" ]]; then
   export RUSTUP_HOME="$DOTFILES_REVIEW_PREFIX/rustup" CARGO_HOME="$DOTFILES_REVIEW_PREFIX/cargo"
-  export PATH="$CARGO_HOME/bin:$PATH"
+  export PATH="$DOTFILES_REVIEW_PREFIX/bin:$CARGO_HOME/bin:$PATH"
 fi
 export RUSTUP_AUTO_INSTALL=0
 just_version="$(bash bin/resolve-just-version.sh justfile)"

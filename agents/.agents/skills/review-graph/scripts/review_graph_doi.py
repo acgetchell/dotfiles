@@ -162,6 +162,15 @@ def _replay(record: dict[str, Any], plan: DoiPlan, artifact: dict[str, Any]) -> 
     return rows
 
 
+def replay_doi_lookup_complete(record: dict[str, Any], plan: DoiPlan) -> bool:
+    """Recompute lookup completeness from the report bound to the sealed execution."""
+    (execution,) = record["executions"]
+    artifact = _bound_report(record, execution, plan)
+    if artifact is None or execution["command"] != plan.operation_id:
+        _reject("DOI failure requires a bound report")
+    return all(row.complete_lookup for row in _replay(record, plan, artifact).values())
+
+
 def _read_report(record: dict[str, Any], plan: DoiPlan, artifact: dict[str, Any]) -> tuple[_ReportRows, dict[str, bytes]]:
     """Verify the bound artifact and replay its judgments from the retained inputs."""
     path = artifact["path"]

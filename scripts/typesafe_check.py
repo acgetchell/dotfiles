@@ -66,7 +66,7 @@ def main() -> int:
     except (URLError, OSError, HTTPException):  # fmt: skip
         print("Could not connect to TypeSafe; check network access, certificates, and proxy settings.", file=sys.stderr)
         return 1
-    except TypeError, ValueError:
+    except (TypeError, ValueError, RecursionError):  # fmt: skip
         print("TypeSafe returned an invalid model-list response; response details withheld.", file=sys.stderr)
         return 1
 

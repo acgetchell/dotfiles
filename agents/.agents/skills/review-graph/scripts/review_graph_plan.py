@@ -566,6 +566,9 @@ class ValidationUnit:
         if any(type(flag) is not bool for flag in (self.required, self.baseline, self.requires_isolation)):
             msg = "validation unit required, baseline, and requires_isolation flags must be booleans"
             raise ValueError(msg)
+        if self.dependency_policy not in ("stop-on-failure", "continue-independent") or self.execution_strategy not in ("sequential", "parallel-independent"):
+            msg = "invalid validation dependency policy or execution strategy"
+            raise ValueError(msg)
         if not isinstance(self.requirement_plans, tuple) or not all(map(_valid_requirement_plan, self.requirement_plans)):
             msg = "validation unit requirement_plans must contain six strings and an optional evidence ID"
             raise ValueError(msg)
@@ -6665,6 +6668,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repository-root", type=Path, help="trusted repository root used to recapture independent-review source")
     args = parser.parse_args(argv)
     try:
+        from review_graph_session import verify_current_snapshot  # noqa: PLC0415 - verify before loading plan inputs.
+
+        verify_current_snapshot()
         document = read_json_object(args.input)
         bundle_fields = {"lifecycle_input", "materialization_input", "plan", "planning_input", "schema_version"}
         if bundle_fields <= set(document):
@@ -6712,7 +6718,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    from review_graph_session import verify_current_snapshot
-
-    verify_current_snapshot()
     raise SystemExit(main())

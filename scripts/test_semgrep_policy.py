@@ -38,6 +38,12 @@ def test_production_path_filters_cover_every_owned_rule(tmp_path: Path, monkeypa
     source = """def compile_review():
     return {"record_type": "review"}
 
+def _compile_review():
+    return {"record_type": "review"}
+
+def _compile_independent_native():
+    return {"record_type": "review"}
+
 def recover_validation_launch(path, value):
     path.write_text(value)
 
@@ -46,7 +52,7 @@ def parse(value, items):
 """
     owned = "agents/.agents/skills/review-graph/scripts"
     expected = {
-        f"{owned}/review_graph_runtime.py": [1, 1, 1, 1, 0],
+        f"{owned}/review_graph_runtime.py": [1, 3, 1, 1, 0],
         f"{owned}/test_runtime.py": [0, 0, 0, 0, 0],
         f"{owned}/other.py": [1, 0, 0, 1, 0],
         "scripts/review_graph_runtime.py": [0, 0, 0, 0, 0],
@@ -85,13 +91,67 @@ parser.CFullLoader("")
 getattr(parser, "CLoader", parser.SafeLoader)("")
 FullLoader("")
 """
-    commands = """export PYTHON_JIT := "1"
+    option_cases = {
+        "uv run >run.log --locked python task.py": 0,
+        "uv run > >(cat) --locked python task.py": 0,
+        "uv run --env-file <(printf 'NAME=value') --locked python task.py": 0,
+        "uv run > >(printf --locked) python task.py": 1,
+        "uv run --env-file <(printf --locked) python task.py": 1,
+        "uv run --locked>(cat) python task.py": 1,
+        "uv run 2>&1 --locked python task.py": 0,
+        'uv run < "input & data" --locked python task.py': 0,
+        "uv run > --locked python task.py": 1,
+        "uv run >output.log python task.py && uv sync --locked": 1,
+        'uv run "--locked" python': 0,
+        "uv sync '--locked'": 0,
+        'uv run > "--locked" python': 1,
+        "uv run --project $(pwd) --locked python": 0,
+        'uv run --project "$(pwd)" --locked python': 0,
+        "uv run --project $(pwd) python": 1,
+        'uv run --project $(dirname "$(pwd)") --locked python': 0,
+        "uv run --project $(printf --locked) python": 1,
+        "uv run ${UV_ARGS:- --locked } python": 1,
+        "uv run ${UV_ARGS:- --no-sync } --locked python": 0,
+        "uv run $UV_ARGS --locked python": 0,
+        'uv run --project "${PROJECT//{/}" --locked python task.py': 0,
+        'uv run --python "3.$((14 + 1))" --locked python -V': 0,
+        'uv run --python "3.$((14 + (2 - 1)))" --locked python -V': 0,
+        'uv run --python "3.$((14 + (2 - 1)))" python -V': 1,
+        "uv run ${UV_ARGS:-$(: } --locked)} python": 1,
+        "uv run ${UV_ARGS:-$(: } --locked)} --locked python": 0,
+        "uv run `printf --locked` python": 1,
+    }
+    commands = f"""export PYTHON_JIT := "1"
 export PYTHON_JIT := '1' # enable JIT
 export PYTHON_JIT := "0" # keep the default
 uv sync
 uv run pytest
 PYTHON_JIT=1 uv sync --locked
 UV_CACHE_DIR="cache" uv run --locked pytest
+exec uv run pytest
+exec uv run --locked pytest
+"$uv_executable" run pytest
+"$uv_executable" run --locked pytest
+@uv sync
+@uv sync --locked
+*) exec uv run python program.py ;;
+*) exec uv run --locked python program.py ;;
+if (cd "$DOTFILES_DIR" && DOTFILES_DIR="$DOTFILES_DIR" uv run python scripts/stow_verify.py); then
+if (cd "$DOTFILES_DIR" && DOTFILES_DIR="$DOTFILES_DIR" uv run --locked python scripts/stow_verify.py); then
+if (cd "$DOTFILES_DIR" && uv sync --locked); then
+uv run --locked&& echo done
+uv sync --locked; echo done
+uv sync --locked|cat
+uv run python task.py && uv sync --locked;
+uv sync # documented --locked
+uv run python task.py 'literal --locked text'
+uv run --with "foo;bar" --locked python task.py
+uv run --with 'foo&&bar' --locked python task.py
+{"\n".join(option_cases)}
+bash bin/linux-review.sh exec uv run python scripts/profile_doctor.py
+bash bin/linux-review.sh exec uv run --locked python scripts/profile_doctor.py
+exec bash bin/linux-review.sh exec uv run --no-sync python scripts/profile_doctor.py
+exec bash bin/linux-review.sh exec uv run --locked --no-sync python scripts/profile_doctor.py
 """
     owned = "agents/.agents/skills/review-graph/scripts"
     expected = {
@@ -102,15 +162,20 @@ UV_CACHE_DIR="cache" uv run --locked pytest
         f"{owned}/review_graph_frontmatter.py": [1, 3, 0, 0],
         f"{owned}/test_runtime.py": [0, 0, 0, 0],
         "docs/runtime.py": [0, 0, 0, 0],
-        "justfile": [0, 0, 2, 2],
-        "bin/check.sh": [0, 0, 0, 2],
-        ".github/workflows/check.yml": [0, 0, 0, 2],
+        "justfile": [0, 0, 2, 24],
+        "bin/check.sh": [0, 0, 0, 24],
+        ".github/workflows/check.yml": [0, 0, 0, 24],
         "docs/example.sh": [0, 0, 0, 0],
     }
     for name in expected:
         path = tmp_path / "inputs" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(python if path.suffix == ".py" else commands)
+    # Separate fixtures prevent a false positive from offsetting a missed command.
+    for index, (command, count) in enumerate(option_cases.items()):
+        name = f"bin/option-{index}.sh"
+        (tmp_path / "inputs" / name).write_text(command + "\n")
+        expected[name] = [0, 0, 0, count]
     _check_paths(tmp_path, ids, expected, monkeypatch)
 
 

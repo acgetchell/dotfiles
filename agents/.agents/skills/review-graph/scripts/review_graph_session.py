@@ -1,6 +1,7 @@
 """Freeze executable review resources and recover a run without editing evidence."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -275,7 +276,9 @@ def freeze_runtime(  # noqa: PLR0913 - optional operator bindings are independen
             path.chmod(0o444)
         try:
             staged.rename(destination)
-        except FileExistsError:
+        except OSError as error:
+            if not isinstance(error, FileExistsError) and error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
+                raise
             saved = _read_reference(reference_path)
             verify_snapshot(saved)
             _check_retained_context(destination, execution_context)
@@ -291,6 +294,9 @@ def verify_current_snapshot() -> dict[str, str] | None:
     root = _SCRIPT_ROOT.parents[2]
     path = root / _REFERENCE
     if not path.is_file():
+        if any((root / name).exists(follow_symlinks=False) for name in (_MANIFEST, ORIGIN_FILE, _REFERENCE, CONTEXT_FILE)):
+            msg = "incomplete frozen runtime: missing or invalid runtime-reference.json"
+            raise ValueError(msg)
         return None
     reference = _read_reference(path)
     if root not in _VERIFIED:

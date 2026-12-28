@@ -37,6 +37,21 @@ def test_wave_projection_serializes_revalidation_alongside_ready_audits() -> Non
     assert sorted(waves) == [["A", "B"], ["R"]]
 
 
+def test_replay_rejects_consistent_corruption_of_seeded_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = runtime.compile_review
+
+    def corrupt(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
+        content, metadata = original(document)
+        for finding in metadata["normalized_record"]["findings"]:
+            finding["evidence"] = "Consistent corruption."
+        return content, metadata
+
+    monkeypatch.setattr(runtime, "compile_review", corrupt)
+    document = benchmark_fixture(tmp_path / "repository")
+    with pytest.raises(ValueError, match="seeded findings"):
+        replay_trial(document, tmp_path / "trial")
+
+
 def test_benchmark_preserves_catalog_independence_findings_and_measures_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     document = benchmark_fixture(Path("repository"))

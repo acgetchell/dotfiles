@@ -20,15 +20,15 @@ def _external_log(path: Path) -> ValidationArtifact:
 
 
 def test_repair_log_relocation_retains_source_audit_and_requires_fresh_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    original_request = fixtures._mutation_request
+    original_request = fixtures._baseline_repair_request
     log_root = tmp_path / "validation"
     log_root.mkdir()
     original_log, replacement_log = log_root / "ci.log", log_root / "ci-repair-1.log"
     original_log.write_text("immutable original execution\n")
 
-    def request_with_log(directory: Path, *, instructions: bool = False) -> dict[str, Any]:
+    def request_with_log(directory: Path, *, instructions: bool = False) -> tuple[str, Path, dict[str, Any]]:
         """Bind the original validation command and its declared output to the same external log."""
-        request = original_request(directory, instructions=instructions)
+        git, repository, request = original_request(directory, instructions=instructions)
         plan = runtime._graph_plan(request["plan"])
         unit = replace(
             plan.coalesced_validation_units[0],
@@ -49,9 +49,9 @@ def test_repair_log_relocation_retains_source_audit_and_requires_fresh_validatio
             isolation_root=str(log_root),
         )
         request["planning_template"]["pre_review_validation_requirement_ids"] = list(unit.requirement_ids)
-        return request
+        return git, repository, request
 
-    monkeypatch.setattr(fixtures, "_mutation_request", request_with_log)
+    monkeypatch.setattr(fixtures, "_baseline_repair_request", request_with_log)
     request, entry, source = fixtures._mutation_with_audit_source(tmp_path, reference_planned_validation=True)
     originals = {Path(path): Path(path).read_bytes() for path in source.values()}
     result = runtime.advance_after_mutation(request)

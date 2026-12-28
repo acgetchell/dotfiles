@@ -692,3 +692,20 @@ def test_successful_early_evidence_is_stale_after_content_mutation(tmp_path: Pat
     )
     assert early["dispatch"]["evidence_id"] in second["stale_evidence_ids"]
     assert _ready(second)["ready_node_ids"] == list(second["new_plan"]["pre_review_validation_nodes"])
+
+
+def test_followup_uses_inspected_location_and_excludes_inherited_findings(tmp_path: Path) -> None:
+    capture = {"repository_root": str(tmp_path), "scope_fingerprint": "s", "captured_worktree_fingerprint": "w", "repository_state_fingerprint": "r"}
+    request = {"finding_evidence_id": "review:one"}
+    record = {"mode": "audit", "evidence_id": "review:one", "status": "completed", "observed_source_state": ["s", "w", "r"]}
+    for path, location in (("state.rs", "`state.rs:1`"), ("state.rs", f"{tmp_path}/state.rs:2-4"), ("a:b.rs", "a:b.rs:3")):
+        previous = {"capture": capture, "repair_epoch": {"changed_paths": [path]}}
+        current = {**record, "files_inspected": [path], "findings": [{"location": location}]}
+        assert verify_followup_finding(previous, request, [current]) == [path]
+        command_only = {**current, "files_inspected": [], "commands_executed": [f"cat -- {path}"]}
+        assert verify_followup_finding(previous, request, [command_only]) == [path]
+        with pytest.raises(ValueError, match="current completed review"):
+            verify_followup_finding(previous, request, [{**command_only, "scope_limitations": [{"path": path}]}])
+        inherited = {**current, "findings": [{"location": location, "source_findings": ["prior"]}]}
+        with pytest.raises(ValueError, match="current completed review"):
+            verify_followup_finding(previous, request, [inherited])

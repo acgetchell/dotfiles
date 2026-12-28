@@ -1,5 +1,6 @@
 """Frozen CLI recovery, compact worker integrity and delivery without certification."""
 
+import errno
 import json
 import shlex
 import shutil
@@ -10,12 +11,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
+import capture_scope
 import pytest
+import review_graph_plan
 import review_graph_runtime as runtime
 import review_graph_session as session
 import review_graph_views as views
 from capture_scope import _scope_data
-from review_graph_bootstrap import bootstrap_document
+from review_graph_bootstrap import _write_once, bootstrap_document
 from review_graph_execution import capture_execution_context
 from review_graph_plan import plan_from_document
 from review_graph_read_provenance import _protocol_input_bindings
@@ -176,7 +179,51 @@ def test_runtime_rejects_repository_store_and_unpinned_interpreter(tmp_path: Pat
         verify_snapshot({**reference, "digest": "sha256:" + "0" * 64})
 
 
-@pytest.mark.parametrize("winner", ["same", "different", "missing"])
+def test_bootstrap_does_not_publish_on_sync_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = tmp_path / "bundle.json"
+
+    def fail(_fd: int) -> None:
+        msg = "interrupted bootstrap"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("os.fsync", fail)
+        with pytest.raises(OSError, match="interrupted bootstrap"):
+            _write_once(output, {"ready": True})
+    assert not output.exists()
+    _write_once(output, {"ready": True})
+    assert json.loads(output.read_bytes()) == {"ready": True}
+
+
+def test_frozen_snapshot_requires_published_reference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script_root = tmp_path / "skills/review-graph/scripts"
+    script_root.mkdir(parents=True)
+    monkeypatch.setattr(session, "_SCRIPT_ROOT", script_root)
+    assert session.verify_current_snapshot() is None
+    (tmp_path / "runtime-manifest.json").write_text("{}")
+    with pytest.raises(ValueError, match="runtime-reference"):
+        session.verify_current_snapshot()
+
+
+def test_runtime_reports_snapshot_verification_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def wrong_directory() -> None:
+        msg = "runner working_directory mismatch"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(runtime, "verify_current_snapshot", wrong_directory)
+    assert runtime.main(["routing-projection", "--input", str(tmp_path / "input"), "--output", str(tmp_path / "output")]) == 2
+    assert "working_directory mismatch" in json.loads(capsys.readouterr().err)["message"]
+    monkeypatch.setattr(session, "verify_current_snapshot", wrong_directory)
+    monkeypatch.setattr(sys, "argv", ["capture_scope.py", "--mode", "baseline", "--timings"])
+    assert capture_scope.main() == 2
+    error = capsys.readouterr().err
+    assert "working_directory mismatch" in error
+    assert "Traceback" not in error
+    assert review_graph_plan.main(["--input", str(tmp_path / "input")]) == 2
+    assert "working_directory mismatch" in json.loads(capsys.readouterr().err)["message"]
+
+
+@pytest.mark.parametrize("winner", ["same", "different", "missing", "nonempty"])
 def test_concurrent_freeze_checks_the_winning_runner_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winner: str) -> None:
     repository, skills, destination = tmp_path / "repository", tmp_path / "skills", tmp_path / "runtime"
     repository.mkdir()
@@ -202,6 +249,8 @@ def test_concurrent_freeze_checks_the_winning_runner_context(tmp_path: Path, mon
             won = True
             winning_reference.update(freeze_runtime(skills, destination, repository=repository, execution_context=retained))
             msg = "another bootstrap published first"
+            if winner == "nonempty":
+                raise OSError(errno.ENOTEMPTY, msg)
             raise FileExistsError(msg)
         return rename(staged, target)
 

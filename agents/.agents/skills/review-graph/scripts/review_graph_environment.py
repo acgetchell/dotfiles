@@ -144,7 +144,7 @@ def check_retained_origin(destination: Path, helper_version: str | None) -> None
 
 
 def main() -> int:
-    """Print a read-only provenance probe without importing graph runtime dependencies."""
+    """Check the installed helper imports and print the Python environment provenance."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--print-helper-version", action="version", version=STANDALONE_HELPER_VERSION, help="print this skill's standalone RRT pin and exit")
     parser.add_argument("--repository", type=Path, required=True)

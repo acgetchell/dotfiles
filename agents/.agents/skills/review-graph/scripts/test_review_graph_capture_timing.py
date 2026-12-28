@@ -73,12 +73,13 @@ def test_runtime_verification_failure_is_measured(tmp_path: Path, monkeypatch: p
 
     monkeypatch.setattr(review_graph_session, "verify_current_snapshot", changed)
     monkeypatch.setattr(sys, "argv", ["capture_scope.py", "--timings"])
-    with pytest.raises(ValueError, match="frozen runtime resource changed"):
-        capture_scope.main()
+    assert capture_scope.main() == 2
     result = capsys.readouterr()
     assert not result.out
-    timing = json.loads(result.err)
-    assert timing["exit_code"] == 1
+    diagnostic, report = result.err.splitlines()
+    assert diagnostic == "capture_scope.py: frozen runtime resource changed"
+    timing = json.loads(report)
+    assert timing["exit_code"] == 2
     assert timing["phases"]["runtime_verification"]["failed_calls"] == 1
     assert "scope_capture" not in timing["phases"]
 

@@ -13,20 +13,9 @@ from test_support_review_graph_lifecycle import _mutation_with_audit_source
 def _accepted_mutation(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
     """Persist the dispatches and journal for a mutation with accepted audit evidence."""
     request, entry, source = _mutation_with_audit_source(tmp_path)
-    dispatches = runtime.materialize_dispatches(
-        {
-            "artifact_store": str(tmp_path / "old-evidence"),
-            "authorization": "review-only",
-            "plan": request["plan"],
-            "repository_root": request["previous_capture"]["repository_root"],
-            "source_state": request["source_state"],
-            "state_verification_command": request["state_verification_command"],
-        }
-    )
+    dispatch_path = tmp_path / "old-dispatches.json"
     journal = tmp_path / "journal.jsonl"
     runtime.append_journal_event(journal, request, runtime.JournalEventRequest(entry["node_id"], "accepted", source=source))
-    dispatch_path = tmp_path / "dispatches.json"
-    dispatch_path.write_text(json.dumps(dispatches))
     request.update(journal_path=str(journal), dispatches_path=str(dispatch_path))
     return request, entry, source
 

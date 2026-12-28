@@ -10,11 +10,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from review_graph_artifact_read import ArtifactRead, bind_artifact_read
-from review_graph_discovery import SourceDiscovery, bind_discovery
+from review_graph_control import read_control_file
+from review_graph_discovery import SourceDiscovery, bind_discovery, load_reader_snapshot, reader_state
+from review_graph_execution import interpreter_identity
 from review_graph_files import open_regular_file
+from review_graph_git_objects import GitPathIdentity, git_object_id
 from review_graph_handoffs import literal_command_words
 from review_graph_integrity import canonical_json, digest_bytes, digest_json
-from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, excerpt_query, ledger_commands, shell_words, source_read_operands
+from review_graph_reads import PACKET_COMPLETENESS_QUERY, PACKET_EXCERPTS_QUERY, excerpt_query, ledger_commands, scanner_argv, shell_words, source_read_operands
 from review_graph_results import EvaluationBoundaryError, parse_json_object, read_json_object
 from review_graph_schema import SchemaDiagnostic, SchemaValidationError, load_schema, resolve_schema_ref, schema_diagnostics
 from review_graph_selection import CaptureSelection
@@ -664,7 +667,9 @@ def _json_read(command: str, dispatch: dict[str, Any]) -> dict[str, str] | None:
     return {path: packet["source_packet_digest"]}
 
 
-def _operation_inputs(command: str, dispatch: dict[str, Any]) -> tuple[dict[str, str], SourceDiscovery | ArtifactRead | None] | None:
+def _operation_inputs(
+    command: str, dispatch: dict[str, Any], scanner_payload: dict[str, Any] | None, allowed: dict[str, str]
+) -> tuple[dict[str, str], SourceDiscovery | ArtifactRead | None] | None:
     """Bind a recognized inspection to its inputs and optional discovery query."""
     if (inputs := _instruction_read(command, dispatch) or _json_read(command, dispatch)) is not None:
         return inputs, None
@@ -684,6 +689,8 @@ def _operation_inputs(command: str, dispatch: dict[str, Any]) -> tuple[dict[str,
                 msg = "protocol capture receipt differs from its captured bytes"
                 raise ValueError(msg)
         return inputs, None
+    if scanner_payload is not None and (scanner := _scanner_inputs(command, dispatch, scanner_payload, allowed)) is not None:
+        return scanner, None
     if (discovered := bind_discovery(command, dispatch)) is not None:
         query, binding = discovered
         return dict([binding]), query
@@ -733,6 +740,77 @@ def _protocol_input_bindings(dispatch: dict[str, Any]) -> dict[str, str]:
     return bindings
 
 
+# An installed scanner can be changed *before* freezing. Review its read boundary
+# again before updating the digest. Unknown versions still run without reuse.
+_SCANNERS = {
+    "python-style-hygiene": (
+        "python-production-review/scripts/embedded_python.py",
+        "sha256:32295c8e5dbc63fec5b852a2010d2c6ed56e817a698b80f805077cad5f9a4438",
+        (".py", ".pyi"),
+    ),
+    "rust-style-hygiene": (
+        "rust-production-review/scripts/embedded_rust.py",
+        "sha256:43e19084e77d1ba38c76bf1ca8647c1112805bfc4f01929269b417dca0cbade5",
+        (".rs", ".py"),
+    ),
+}
+
+
+def _scanner_capture(dispatch: dict[str, Any], paths: set[str]) -> dict[str, str] | None:
+    """Check the live files actually opened by a scanner against the pre-audit capture."""
+    discovery = dispatch["source_discovery"]
+    capture = discovery["capture_path"]
+    state = reader_state(dispatch, discovery["command"][-1])
+    snapshot, digest = load_reader_snapshot(Path(capture), state)
+    if snapshot.capture_mode == "staged" or snapshot.repository_root != dispatch["repository_root"] or not paths.issubset(snapshot.captured_scope_paths):
+        return None
+    identities = dict(snapshot.repository_path_fingerprints)
+    root = Path(snapshot.repository_root)
+    for path in paths:
+        identity = identities.get(path, "")
+        if not identity.startswith("git:") or path in snapshot.repository_symlink_paths:
+            return None
+        entry = GitPathIdentity.parse(identity)
+        if entry.mode not in {"100644", "100755"} or git_object_id("blob", read_control_file(root / path), entry.algorithm) != entry.object_id:
+            return None
+    return {capture: digest}
+
+
+def _scanner_inputs(command: str, dispatch: dict[str, Any], payload: dict[str, Any], allowed: dict[str, str]) -> dict[str, str] | None:
+    """Accept only a complete, isolated scan by the assigned frozen style reviewer."""
+    scanner = _SCANNERS.get(dispatch.get("skill_id", ""))
+    reference = dispatch.get("runtime_snapshot")
+    discovery = dispatch.get("source_discovery")
+    if not scanner or not reference or not discovery or dispatch.get("mode") != "audit" or (argv := scanner_argv(command)) is None:
+        return None
+    relative, digest, suffixes = scanner
+    script = str(Path(reference["path"]).parent / "skills" / relative)
+    if script not in dispatch["reference_paths"] or allowed.get(script) != digest or dict(dispatch["runtime_input_digests"]).get(script) != digest:
+        return None
+    interpreter = interpreter_identity()
+    issued = discovery["command"][0]
+    if (
+        argv[:4] != [issued, "-I", script, "--"]
+        or not Path(issued).is_absolute()
+        or str(Path(issued).resolve()) != interpreter["path"]
+        or Path(interpreter["path"]).is_relative_to(dispatch["repository_root"])
+    ):
+        return None
+    from review_graph_coverage import reused_paths  # noqa: PLC0415 - coverage also consumes normalized read provenance.
+
+    pending = set(dispatch["owned_paths"]).difference(reused_paths(dispatch.get("coverage_reuse")))
+    paths = {path for path in pending if path.endswith(suffixes)}
+    if len(paths) != len(argv[4:]) or paths != set(argv[4:]) or not paths.issubset(payload.get("files_inspected", ())):
+        return None
+    try:
+        capture = _scanner_capture(dispatch, paths)
+    except OSError, ValueError:
+        capture = None
+    if capture is None:
+        return None
+    return {script: digest, reference["path"]: reference["digest"], interpreter["path"]: interpreter["digest"], **capture}
+
+
 def _runtime_input_digests(dispatch: dict[str, Any]) -> dict[str, str]:
     """Collect available dispatch inputs independently of which ones the worker read."""
     allowed: dict[str, str] = dict(dispatch.get("runtime_input_digests", []))
@@ -768,7 +846,7 @@ def bind_runtime_reads(dispatch: dict[str, Any], payload: dict[str, Any]) -> Bou
         lines = ledger_commands(command)
         classified, has_protocol = bool(lines), False
         for line in lines:
-            if (operation := _operation_inputs(line, dispatch)) is not None:
+            if (operation := _operation_inputs(line, dispatch, payload if line == command else None, allowed)) is not None:
                 inputs, query = operation
                 allowed.update(inputs)
                 reads.update(inputs)

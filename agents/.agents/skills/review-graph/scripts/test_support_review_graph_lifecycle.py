@@ -87,16 +87,14 @@ def _baseline_mutation_fixture(tmp_path: Path, *, instructions: bool = False) ->
     return git, repository, template, capture, plan
 
 
-def _mutation_request(tmp_path: Path, *, instructions: bool = False) -> dict[str, Any]:
-    """Capture a fixture source edit and bind both source states to a repair request."""
+def _baseline_repair_request(tmp_path: Path, *, instructions: bool) -> tuple[str, Path, dict[str, Any]]:
+    """Keep the baseline live until any pre-mutation evidence has been compiled."""
     git, repository, template, previous_capture, plan = _baseline_mutation_fixture(tmp_path, instructions=instructions)
-    (repository / "state.rs").write_text("pub fn state() { assert!(true); }\n", encoding="utf-8")
-    return {
+    request = {
         "artifact_store": str(tmp_path / "proof-store"),
         "authorization_after": "review-and-fix",
         "authorization_before": "review-only",
         "changed_paths": ["state.rs"],
-        "new_capture": _scope_data(git, repository, "baseline", None, ()),
         "plan": _json_plan(plan),
         "planning_template": template,
         "previous_capture": previous_capture,
@@ -104,6 +102,18 @@ def _mutation_request(tmp_path: Path, *, instructions: bool = False) -> dict[str
         "source_state": [previous_capture[field] for field in ("scope_fingerprint", "captured_worktree_fingerprint", "repository_state_fingerprint")],
         "state_verification_command": "capture_scope.py --mode baseline",
     }
+    return git, repository, request
+
+
+def _apply_fixture_mutation(git: str, repository: Path, request: dict[str, Any]) -> dict[str, Any]:
+    """Apply the same source edit with or without prior audit evidence."""
+    (repository / "state.rs").write_text("pub fn state() { assert!(true); }\n", encoding="utf-8")
+    return {**request, "new_capture": _scope_data(git, repository, "baseline", None, ())}
+
+
+def _mutation_request(tmp_path: Path, *, instructions: bool = False) -> dict[str, Any]:
+    """Capture a fixture source edit and bind both source states to a repair request."""
+    return _apply_fixture_mutation(*_baseline_repair_request(tmp_path, instructions=instructions))
 
 
 def _mutation_with_audit_source(
@@ -115,17 +125,16 @@ def _mutation_with_audit_source(
     instructions: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
     """Attach a compiled audit to the mutation request as its source of evidence."""
-    request = _mutation_request(tmp_path, instructions=instructions)
-    materialized = materialize_dispatches(
-        {
-            "artifact_store": str(tmp_path / "old-evidence"),
-            "authorization": "review-only",
-            "plan": request["plan"],
-            "repository_root": request["previous_capture"]["repository_root"],
-            "source_state": request["source_state"],
-            "state_verification_command": request["state_verification_command"],
-        }
-    )
+    git, repository, request = _baseline_repair_request(tmp_path, instructions=instructions)
+    initial = {
+        "artifact_store": str(tmp_path / "old-evidence"),
+        "authorization": "review-only",
+        "plan": request["plan"],
+        "repository_root": request["previous_capture"]["repository_root"],
+        "source_state": request["source_state"],
+        "state_verification_command": request["state_verification_command"],
+    }
+    materialized = materialize_dispatches(initial)
     entry = next(item for item in materialized["dispatches"] if item["dispatch"].get("mode") == "audit" and item["dispatch"]["owned_paths"] == ["tool.py"])
     dispatch = {**entry["dispatch"], "before_state": request["source_state"], "after_state": request["source_state"]}
     payload = {
@@ -160,7 +169,10 @@ def _mutation_with_audit_source(
     metadata_path.write_bytes(metadata_bytes)
     source = {"artifact_path": str(artifact_path), "metadata_path": str(metadata_path)}
     request["sources"] = [source]
-    return request, entry, source
+    # Replay against the original source, then retain its dispatches across the mutation.
+    assert materialize_dispatches(initial) == materialized
+    (tmp_path / "old-dispatches.json").write_text(json.dumps(materialized), encoding="utf-8")
+    return _apply_fixture_mutation(git, repository, request), entry, source
 
 
 def _compile_repair_fixture_entry(entry: dict[str, Any], lifecycle: dict[str, Any], journal: Path) -> dict[str, str]:

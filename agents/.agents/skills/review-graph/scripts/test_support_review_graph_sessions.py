@@ -81,20 +81,12 @@ def _additional_validation_outputs(requirement: dict[str, Any], isolation: Path,
         requirement["allowed_artifacts"].append({"path": str(output), "kind": "report", "repository_status": "outside-repository"})
 
 
-def _frozen_run(  # noqa: PLR0913 - independent execution, logging and repository fixture choices.
-    tmp_path: Path,
-    *,
-    early: bool,
-    input_selection: bool = False,
-    custom_capture: bool = False,
-    log_kind: str = "file",
-    second_command: bool = False,
-    report: bool = False,
-    exit_code: int = 0,
-    checkout: Literal["minimal", "large", "with-instructions"] = "minimal",
-) -> tuple[str, Path, dict[str, Any], dict[str, Any], Path, Path]:
-    """Prepare a Git repository and materialize its workers with a frozen copy of the runtime."""
-    git, repository, template, capture = _baseline_planning_inputs(tmp_path, instructions=checkout == "with-instructions")
+def _fixture_checkout(tmp_path: Path, checkout: str) -> tuple[str, Path, dict[str, Any], dict[str, Any]]:
+    """Create the source inventory and the corresponding worker assignments."""
+    git, repository, template, capture = _baseline_planning_inputs(tmp_path, instructions=checkout in {"with-instructions", "scanners"})
+    if checkout == "scanners":
+        style = next(item for item in template["routing_overrides"] if item["catalog_id"] == "rust.style")
+        style.update(disposition="selected", reason="Inspect both Rust and its Python driver", review_surface=["state.rs", "tool.py"])
     if checkout == "large":
         for index in range(200):
             (repository / f"long_baseline_document_name_{index:04d}.txt").write_text("unchanged baseline evidence\n")
@@ -110,6 +102,23 @@ def _frozen_run(  # noqa: PLR0913 - independent execution, logging and repositor
         _run_test_git(git, "-C", str(repository), "commit", "-m", "large baseline")
         capture = _scope_data(git, repository, "baseline", None, ())
         _complete_structural_fixture_routing(template, list(source_snapshot(capture).captured_scope_paths))
+    return git, repository, template, capture
+
+
+def _frozen_run(  # noqa: PLR0913 - independent execution, logging and repository fixture choices.
+    tmp_path: Path,
+    *,
+    early: bool,
+    input_selection: bool = False,
+    custom_capture: bool = False,
+    log_kind: str = "file",
+    second_command: bool = False,
+    report: bool = False,
+    exit_code: int = 0,
+    checkout: Literal["minimal", "large", "with-instructions", "scanners"] = "minimal",
+) -> tuple[str, Path, dict[str, Any], dict[str, Any], Path, Path]:
+    """Prepare a Git repository and materialize its workers with a frozen copy of the runtime."""
+    git, repository, template, capture = _fixture_checkout(tmp_path, checkout)
     requirement = template["validation_requirements"][0]
     isolation = tmp_path / "validator"
     isolation.mkdir()

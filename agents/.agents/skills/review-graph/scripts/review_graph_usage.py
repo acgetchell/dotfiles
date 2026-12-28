@@ -46,8 +46,8 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _finite_json_number(raw: str) -> float:
     """Keep the accounting parser's diagnostic free of caller-supplied values."""
     value = float(raw)
-    if not math.isfinite(value):
-        msg = "Out of range float values are not JSON compliant (non-finite numbers are unsupported)"
+    if not math.isfinite(value) or (value == 0 and any(c in "123456789" for c in raw.lower().partition("e")[0])):
+        msg = "Out of range float values are not JSON compliant (non-finite numbers and underflow are unsupported)"
         raise AccountingInputError(msg)
     return value
 

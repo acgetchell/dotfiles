@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from hashlib import sha256
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from typing import TYPE_CHECKING, Any, override
 from urllib.parse import quote, unquote
 
@@ -551,6 +551,23 @@ def extract_entries(markdown: str) -> list[DoiEntry]:
     return entries
 
 
+_MAX_CSL_BYTES = 4 * 1024 * 1024
+
+
+def _check_csl_depth(payload: object) -> None:
+    """Bound container depth independently of interpreter-specific JSON recursion limits."""
+    pending = [(payload, 0)]
+    while pending:
+        value, depth = pending.pop()
+        if not isinstance(value, (dict, list)):
+            continue
+        if depth >= 64:
+            msg = "DOI metadata exceeds the nesting limit"
+            raise ValueError(msg)
+        children = value.values() if isinstance(value, dict) else value
+        pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+
+
 def fetch_csl_json(doi: Doi, timeout: float) -> object:
     """Decode the resolver response for CslMetadata.parse using a socket timeout in seconds."""
     _positive_timeout(timeout)
@@ -560,8 +577,21 @@ def fetch_csl_json(doi: Doi, timeout: float) -> object:
     )
     context = ssl.create_default_context()
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:  # noqa: S310
-        payload = response.read().decode("utf-8")
-    return json.loads(payload, object_pairs_hook=_unique_csl_fields, parse_constant=_reject_csl_constant)
+        declared = getattr(response, "headers", {}).get("Content-Length")
+        payload = response.read(_MAX_CSL_BYTES + 1)
+    if len(payload) > _MAX_CSL_BYTES:
+        msg = "DOI metadata response too large (maximum 4 MiB)"
+        raise ValueError(msg)
+    if declared is not None and (expected := int(declared)) > len(payload):
+        # With a size bound HTTPResponse.read can return a short, valid JSON prefix.
+        raise IncompleteRead(payload, expected - len(payload))
+    try:
+        result = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_csl_fields, parse_constant=_reject_csl_constant)
+    except RecursionError as error:
+        msg = "DOI metadata exceeds the nesting limit"
+        raise ValueError(msg) from error
+    _check_csl_depth(result)
+    return result
 
 
 def _reject_csl_constant(token: str) -> Never:

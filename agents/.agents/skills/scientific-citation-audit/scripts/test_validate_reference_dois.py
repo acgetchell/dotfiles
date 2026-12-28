@@ -1303,6 +1303,70 @@ def test_scholarly_results_require_a_well_formed_resolver_doi_when_present(resol
         assert result.mismatched_fields == ("doi",)
 
 
+def test_malformed_cff_reports_position_without_source(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"invalid CITATION\.cff YAML") as caught:
+        SoftwareCitation.from_bytes(tmp_path / "CITATION.cff", b"title: [private-sentinel, }\n")
+    assert "private-sentinel" not in str(caught.value)
+    assert "line 1" in str(caught.value)
+
+
+def test_doi_plan_preserves_decoded_identity(tmp_path: Path) -> None:
+    source = tmp_path / "refs.md"
+    source.write_bytes(b"[10.1234/other](https://doi.org/10.1234/paper&#32;tail)")
+    parsed = _parse_files(source)
+    request = DoiRequest.reserve(parsed.inputs, store=tmp_path, node_id="audit", requirement_id="refs")
+    plan = DoiPlan.build(request, parsed)
+    assert plan.occurrences == (("10.1234/paper tail", 1),)
+    assert DoiPlan.from_document(plan.to_document()) == plan
+    assert execute_doi(plan, fetcher=lambda *_: metadata("Example")).exit_code == 1
+    assert "displayed DOI 10.1234/other" in Path(request.report).read_text()
+
+
+def test_doi_paths_are_canonical_before_sealing(tmp_path: Path) -> None:
+    source = tmp_path / "refs.md"
+    source.write_bytes(b"DOI: https://doi.org/10.1234/test")
+    inputs = DoiInputs(f"{tmp_path}/./refs.md", None)
+    request = DoiRequest(inputs.markdown, None, f"{tmp_path}/./report.json")
+    assert inputs == DoiInputs.parse({"markdown": "refs.md"}, tmp_path)
+    assert request.report == str(tmp_path / "report.json")
+    plan = DoiPlan.build(request, ParsedBibliography.read(inputs))
+    DoiPlan.from_document(plan.to_document()).verify_snapshot(_parse_files(source))
+
+
+@pytest.mark.parametrize("kind", ["oversize", "deep"])
+def test_bad_response_does_not_prevent_later_results(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    entries = MODULE.extract_entries(
+        "Shewchuk. Robust predicates. (1997). DOI: https://doi.org/10.1234/first\n\nShewchuk. Robust predicates. (1997). DOI: https://doi.org/10.1234/second"
+    )
+    valid = json.dumps(metadata("Robust predicates")).encode()
+    bad = valid + b" " * 4_194_304 if kind == "oversize" else b"[" * 5000 + b"]" * 5000
+    replies = iter((bad, valid))
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(next(replies)))
+    first, second = MODULE.validate_entries(entries, 1.0)
+    assert first.status == MODULE.AuditStatus.FAIL
+    assert ("too large" if kind == "oversize" else "nesting") in first.message
+    assert second.status == MODULE.AuditStatus.OK
+
+
+def test_short_response_with_valid_json_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = MODULE.extract_entries("Shewchuk. Robust predicates. (1997). DOI: https://doi.org/10.1234/test")[0]
+    payload = json.dumps(metadata("Robust predicates")).encode()
+    lengths = iter((len(payload) + 7, len(payload)))
+
+    class Response(io.BytesIO):
+        """Serve the same valid body first short and then complete."""
+
+        def __init__(self) -> None:
+            super().__init__(payload)
+            self.headers = {"Content-Length": str(next(lengths))}
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", lambda *_args, **_kwargs: Response())
+    first, second = MODULE.validate_entries([entry, entry], 1.0)
+    assert first.status == MODULE.AuditStatus.FAIL
+    assert "IncompleteRead" in first.message
+    assert second.status == MODULE.AuditStatus.OK
+
+
 def test_resolver_rejects_invalid_utf8_before_comparing_the_title(monkeypatch: pytest.MonkeyPatch) -> None:
     entry = MODULE.extract_entries("Shewchuk. Robust predicates. (1997). DOI: https://doi.org/10.1234/test")[0]
     payload = json.dumps(metadata("Robust predicates")).encode().replace(b"Robust", b"\xffRobust")

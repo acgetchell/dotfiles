@@ -83,7 +83,8 @@ def validate_skill(skill_path: Path | str) -> tuple[bool, str]:
     """Check SKILL.md and agents/openai.yaml, returning success or the first diagnostic.
 
     The boolean indicates validity. The message is suitable for display in either case.
-    File read and decoding errors propagate to the caller.
+    Invalid UTF-8 in agents/openai.yaml returns a diagnostic. Decoding failures
+    in SKILL.md and file read errors propagate to the caller.
     """
     skill_dir = Path(skill_path)
     frontmatter, message = load_frontmatter(skill_dir)

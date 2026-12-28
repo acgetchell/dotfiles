@@ -4,9 +4,11 @@ import argparse
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from hashlib import sha256
@@ -14,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, assert_type
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
     from typing import TextIO
 
     from doi_pipeline import DoiEvidence, DoiPlan
@@ -139,17 +141,35 @@ def _record(stream: TextIO, event: dict[str, object]) -> None:
     os.fsync(stream.fileno())
 
 
-def _stop(process: subprocess.Popen[bytes]) -> int:
-    """Terminate a running child, escalate to a kill after five seconds, and reap its exit status."""
-    if (code := process.poll()) is not None:
-        return code
-    with contextlib.suppress(ProcessLookupError):
-        process.terminate()
+def _signal_tree(process: subprocess.Popen[bytes], *, force: bool) -> None:
+    """Signal only the private POSIX group, even if its leader has already exited."""
+    if os.name == "posix":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+            return
+    if process.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+
+
+def _stop(process: subprocess.Popen[bytes], *, interrupted: bool = False) -> int:
+    """Reap the launcher and stop surviving descendants before closing the receipt."""
+    # A reaped POSIX launcher can leave workers holding a log open, even on normal exit.
+    if not interrupted and isinstance(process.returncode, int):
+        if os.name == "posix":
+            _signal_tree(process, force=True)
+        return process.returncode
+    _signal_tree(process, force=False)
     try:
-        return process.wait(timeout=5)
+        process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        process.kill()
-        return process.wait()
+        pass
+    finally:
+        _signal_tree(process, force=True)
+    return process.wait()
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,13 +193,54 @@ class _Interrupted:
     """The child status is unknown if interrupted during the launch handshake."""
 
     exit_code: int | None
+    status: int = 130
+
+
+def _interrupt_status(error: KeyboardInterrupt) -> int:
+    """Distinguish the CLI's SIGTERM from a regular keyboard interrupt."""
+    return 128 + signal.SIGTERM if error.args == (signal.SIGTERM,) else 130
+
+
+def _reap_abandoned(process: subprocess.Popen[bytes]) -> None:
+    """Handle failed handoffs without signalling an already cleaned group a second time."""
+    if process.returncode is None:
+        _stop(process)
+
+
+@contextlib.contextmanager
+def _defer_launch_interrupts() -> Generator[None]:
+    """Deliver timer interrupts once the new child has an owner, without masking signals in the child."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    pending: int | None = None
+
+    def remember(signum: int, _frame: object) -> None:
+        nonlocal pending
+        pending = pending or signum
+
+    def deliver() -> None:
+        if pending is not None:
+            raise KeyboardInterrupt(pending)
+
+    with contextlib.ExitStack() as handlers:
+        # Run last, after restoring both handlers, including when Popen raises.
+        handlers.callback(deliver)
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(signum)
+            if previous is signal.default_int_handler or previous is _terminate:
+                handlers.callback(signal.signal, signum, previous)
+                signal.signal(signum, remember)
+        yield
 
 
 def _spawn(launch: Launch, resources: contextlib.ExitStack) -> subprocess.Popen[bytes]:
     """Apply graph grants in a fresh child, keeping the timing process and receipt outside them."""
     if launch.write_paths is None:
-        child = subprocess.Popen(launch.argv, cwd=launch.working_directory)  # noqa: S603 -- standalone native argv
-        resources.callback(_stop, child)
+        with _defer_launch_interrupts():
+            child = subprocess.Popen(launch.argv, cwd=launch.working_directory, start_new_session=os.name == "posix")  # noqa: S603 -- standalone native argv
+            resources.callback(_reap_abandoned, child)
         return child
     if os.name != "posix":
         msg = "graph command isolation requires macOS or Linux"
@@ -204,12 +265,14 @@ def _start_confined(launch: Launch, grants: dict[str, str], environment: dict[st
     """Commit prepared outputs only after the helper reports a successful exec."""
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd, "rb") as reader:
-        with os.fdopen(write_fd, "wb"):
+        with os.fdopen(write_fd, "wb"), _defer_launch_interrupts():
             helper = Path(__file__).with_name("confine_writes.py")
             args = (sys.executable, "-I", "-S", "-B", str(helper), str(write_fd), json.dumps(grants), *launch.argv)
-            child = subprocess.Popen(args, cwd=launch.working_directory, env=environment, pass_fds=(write_fd,))  # noqa: S603 -- trusted helper and approved arguments
+            child = subprocess.Popen(  # noqa: S603 -- trusted helper and approved arguments
+                args, cwd=launch.working_directory, env=environment, pass_fds=(write_fd,), start_new_session=True
+            )
             # Reap before removing outputs or scratch, including during the handoff to wait().
-            resources.callback(_stop, child)
+            resources.callback(_reap_abandoned, child)
         result = reader.read()
     if result != b"ready":
         child.wait()
@@ -224,20 +287,21 @@ def _run(launch: Launch) -> int | _LaunchFailed | _Interrupted:
     try:
         try:
             process = _spawn(launch, resources)
-        except KeyboardInterrupt:
-            return _Interrupted(None)
+        except KeyboardInterrupt as interrupt:
+            return _Interrupted(None, _interrupt_status(interrupt))
         except (OSError, UnicodeEncodeError) as error:
             return _LaunchFailed(type(error).__name__, error.errno if isinstance(error, OSError) else None)
 
         try:
-            return process.wait()
-        except KeyboardInterrupt:
+            process.wait()
+            return _stop(process)
+        except KeyboardInterrupt as interrupt:
             try:
-                code = _stop(process)
+                code = _stop(process, interrupted=True)
             except KeyboardInterrupt:
-                process.kill()
+                _signal_tree(process, force=True)
                 code = process.wait()
-            return _Interrupted(code)
+            return _Interrupted(code, _interrupt_status(interrupt))
     finally:
         try:
             resources.close()
@@ -255,8 +319,9 @@ def _run_doi(launch: DoiLaunch) -> DoiEvidence | _DoiFailure | _Interrupted:
         diagnostic = f"{type(error).__name__}: {error}" if isinstance(error, (OSError, ValueError)) else type(error).__name__
         print(f"DOI execution failed: {diagnostic}", file=sys.stderr)
         return _DoiFailure(diagnostic, error.errno if isinstance(error, OSError) else None)
-    except KeyboardInterrupt:
-        return _Interrupted(130)
+    except KeyboardInterrupt as interrupt:
+        status = _interrupt_status(interrupt)
+        return _Interrupted(status, status)
 
 
 def execute(launch: Launch | DoiLaunch, stream: TextIO) -> int:
@@ -284,9 +349,8 @@ def execute(launch: Launch | DoiLaunch, stream: TextIO) -> int:
         case _DoiFailure(diagnostic, errno):
             event.update(status="completed", command_started=True, exit_code=2, failure={"diagnostic": diagnostic, "errno": errno})
             status = 2
-        case _Interrupted(code):
+        case _Interrupted(code, status):
             event.update(status="interrupted", command_started=True if code is not None else None, exit_code=code)
-            status = 130
         case report:
             # Keep the standalone shell timer independent of the citation skill.
             assert_type(report, "DoiEvidence")
@@ -329,5 +393,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 74
 
 
+def _terminate(signum: int, _frame: object) -> None:
+    """Use the interrupt cleanup path for POSIX termination of this CLI."""
+    raise KeyboardInterrupt(signum)
+
+
 if __name__ == "__main__":
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, _terminate)
     raise SystemExit(main())

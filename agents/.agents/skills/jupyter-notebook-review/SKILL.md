@@ -15,10 +15,10 @@ For notebook tooling exercised through [runtime-generated notebook fixtures](ref
 2. Follow [shared inspection](references/shared-notebooks.md) with `notebooks inspect` or the graph's `notebook-inspect` operation.
 3. Read code through previews or `jq`, avoiding large outputs. Use `inspect --no-preview` to omit source text.
 4. Review fresh-kernel order, paths, inputs, outputs, secrets, environments, and generated artifacts.
-5. Edit with the consumer's notebook tools or `nbformat`, preserving existing IDs.
-6. Run structured lint after changes. Execute only when runtime behavior or a generated artifact is in scope.
-7. Give every code, markdown, and raw cell a unique, stable, descriptive ID following repository rules or lowercase kebab-case.
-8. Clear outputs and execution counts unless the repository intentionally tracks rendered results.
+5. Stop for read-only reviews. Use project tools or `nbformat` for authorized edits.
+6. Preserve valid IDs. Give code, markdown, and raw cells unique, stable, descriptive IDs following repository rules or lowercase kebab-case.
+7. Clear outputs and execution counts unless intentionally tracked. Run structured lint.
+8. Execute only for authorized runtime or artifact checks. Repeat cleanup and lint afterward.
 
 ## Conditional References
 

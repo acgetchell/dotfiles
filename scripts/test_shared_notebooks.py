@@ -72,11 +72,15 @@ def test_skill_inspection_supports_repair_without_changing_identity(tmp_path: Pa
     assert all("preview" not in cell for cell in entries)
     assert "private_source" not in inventory.stdout
     assert "private_output" not in inventory.stdout
+    assert "private_source" not in inventory.stderr
+    assert "private_output" not in inventory.stderr
     compact = run_shared(tmp_path, "inspect")
     assert compact.returncode == 0, compact.stderr
     assert "keep-this-id" in compact.stdout
     assert "private_source = 1" in compact.stdout
     assert "private_output" not in compact.stdout
+    assert "private_output" not in compact.stderr
+    assert "private_source" not in compact.stderr
     assert len(compact.stdout.splitlines()) < 20
     assert run_shared(tmp_path, "check").returncode == 1
     assert notebook.read_bytes() == original
@@ -110,6 +114,8 @@ def test_skill_policy_reports_warnings_with_optional_strict_failure(tmp_path: Pa
         "BLE001",
         "TID251",
         "Prefer Polars",
+        "Prefer Polars unless pandas is required by this consumer",
+        "Prefer Polars for dataframe-shaped CSV analysis",
         "subprocess-timeout",
     ):
         assert message in warning.stderr

@@ -230,8 +230,7 @@ def test_formatter_timeout_stops_descendants_before_returning(monkeypatch: pytes
 def test_formatter_timeout_closes_real_descendant_pipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if os.name != "posix":
         pytest.skip("requires a POSIX process group")
-    installer = tmp_path / "installer.py"
-    installer.write_text("import os, time\nif os.fork() == 0:\n    os.write(2, str(os.getpid()).encode())\ntime.sleep(30)\n", encoding="utf-8")
+    installer = Path(__file__).resolve().parents[1] / "agents/.agents/skills/review-validator/scripts/timing_child.py"
     communicate = subprocess.Popen.communicate
     with selectors.DefaultSelector() as selector:
         reader: int | None = None
@@ -253,7 +252,7 @@ def test_formatter_timeout_closes_real_descendant_pipe(tmp_path: Path, monkeypat
         monkeypatch.setattr(subprocess.Popen, "communicate", timeout_after_ready)
         try:
             with pytest.raises(subprocess.TimeoutExpired):
-                linux_review._run_formatter_sync([sys.executable, "-I", str(installer)])
+                linux_review._run_formatter_sync([sys.executable, "-I", str(installer), "formatter"])
             assert reader is not None
             assert selector.select(timeout=5), "descendant still owns the pipe after timeout"
             assert os.read(reader, 1) == b""
@@ -349,11 +348,34 @@ def test_fresh_setup_and_rerun_use_pins_custom_storage_and_no_shell_changes(linu
         assert Path(tool["executable"]).is_relative_to(prefix / "research-repo-tools")
 
 
+def test_inaccessible_source_is_not_a_deletion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "tracked"
+    path.write_bytes(b"content")
+    original = Path.stat
+
+    def denied(entry: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if entry == path:
+            msg = "permission denied"
+            raise PermissionError(msg)
+        return original(entry, follow_symlinks=follow_symlinks)
+
+    # On Python 3.15 these predicates all return False when stat is denied.
+    monkeypatch.setattr(Path, "stat", denied)
+    for predicate in ("is_file", "is_dir", "is_symlink", "exists"):
+        monkeypatch.setattr(Path, predicate, lambda _entry: False)
+    with pytest.raises(PermissionError, match="permission denied"):
+        linux_review._source_content(path, gitlink=None, include_untracked=False)
+
+
 def test_uv_environment_does_not_shadow_provisioned_tools(linux_boundary: dict[str, str]) -> None:
     prefix = Path(linux_boundary["DOTFILES_REVIEW_PREFIX"])
     venv_bin = prefix / "venv/bin"
     venv_bin.mkdir(parents=True, exist_ok=True)
     executable(venv_bin / "just", output="just 0.0.0")
+    private_bin = prefix / "cargo/bin"
+    private_bin.mkdir(parents=True, exist_ok=True)
+    for tool in ("just", "uv"):
+        executable(private_bin / tool, output=f"{tool} 0.0.0", status=17)
     for mode in ("setup", "check"):
         result = run_installer(linux_boundary, mode)
         assert result.returncode == 0, result.stderr
@@ -657,7 +679,7 @@ def test_executor_keeps_scanner_stack_finite_and_respects_caller_limit(
     """Exercise the real pinned scanner's preexec policy inside the installer boundary."""
     # Read the actual parent environment before the simulated installer replaces
     # its prefix. Its fake uv deliberately does not provision a second scanner.
-    expected_environment = Path(os.environ.get("UV_PROJECT_ENVIRONMENT", REPOSITORY / ".venv"))
+    expected_environment = REPOSITORY / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
     scanner_target = expected_environment
     alias_target = None
     if environment_spelling != "default":
@@ -668,11 +690,16 @@ def test_executor_keeps_scanner_stack_finite_and_respects_caller_limit(
         monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(alias))
     setup = run_installer(linux_boundary)
     assert setup.returncode == 0, setup.stderr
-    scanner_python = Path(os.environ.get("UV_PROJECT_ENVIRONMENT", REPOSITORY / ".venv")) / "bin/python"
+    scanner_python = expected_environment / "bin/python"
     probe = REPOSITORY / "scripts/import_probe.py"
     argv = ["/bin/bash", str(REPOSITORY / "bin/linux-review.sh"), "exec", str(scanner_python), str(probe), "scanner-stack", environment_spelling]
     if caller_limit_kib is not None:
-        argv = ["/bin/bash", "-c", 'ulimit -HS -s "$1"; shift; exec "$@"', "scanner-stack-boundary", str(caller_limit_kib), *argv]
+        import resource  # noqa: PLC0415 - POSIX scanner boundary only.
+
+        hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+        if hard != resource.RLIM_INFINITY:
+            caller_limit_kib = min(caller_limit_kib, hard // 1024)
+        argv = ["/bin/bash", "-c", 'ulimit -HS -s "$1" && shift && exec "$@"', "scanner-stack-boundary", str(caller_limit_kib), *argv]
     result = subprocess.run(argv, env=linux_boundary, capture_output=True, text=True, check=False, timeout=30)  # noqa: S603 - fixed isolated boundary probe.
     assert result.returncode == 0, result.stderr
     limits = json.loads(result.stdout)
@@ -767,6 +794,36 @@ def test_source_skills_need_no_installation_links(tmp_path: Path, monkeypatch: p
     assert not skill.is_symlink()
     assert marker.read_text() == "original source"
     assert list(source.iterdir()) == [skill]
+
+
+def test_setup_reports_unverified_link_without_disclosing_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    source = tmp_path / "private-location"
+    skill = source / "example"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("fixture")
+    destination = tmp_path / "private-installation"
+    monkeypatch.setattr(linux_review, "SKILLS", source)
+    monkeypatch.setattr(linux_review, "_configure_tools", lambda: None)
+    monkeypatch.setattr(linux_review, "_sync_formatters", lambda: None)
+    monkeypatch.setattr(linux_review, "inventory", dict)
+    monkeypatch.setattr(linux_review, "_require_tools", lambda _inventory: None)
+    monkeypatch.setenv("DOTFILES_REVIEW_ARTIFACTS", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("DOTFILES_REVIEW_SKILLS_DIR", str(destination))
+    lstat = Path.lstat
+
+    def fail_stat(path: Path) -> os.stat_result:
+        if path == destination / "example" and path.is_symlink():
+            raise OSError(f"private failure {path}")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_stat)
+    assert linux_review.main(["setup"]) == 2
+    error = capsys.readouterr().err
+    receipt = next((tmp_path / "artifacts").glob("setup-*/environment.json")).read_text()
+    assert (destination / "example").readlink() == skill.resolve()
+    assert "incomplete skill link" in error
+    assert "incomplete skill link" in json.loads(receipt)["diagnostic"]
+    assert "private-installation" not in error + receipt
 
 
 def test_skill_links_are_idempotent_and_collisions_preserve_existing_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

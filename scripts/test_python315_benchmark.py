@@ -317,9 +317,11 @@ def test_successful_report_records_pairs_identity_and_equal_process_weight(
     values = iter([0.0, 10.0, 20.0, 40.0, 50.0, 90.0, 100.0, 180.0])
     monkeypatch.setattr(benchmark.time, "perf_counter", lambda: next(values))
     monkeypatch.setattr(benchmark, "source_identity", lambda: "unchanged")
+    monkeypatch.setenv("REVIEW_GRAPH_USAGE_LEDGER", str(tmp_path / "real-review.jsonl"))
 
     def subprocess_result(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         """Give each process a different number of samples to expose accidental weighting by sample count."""
+        assert "REVIEW_GRAPH_USAGE_LEDGER" not in kwargs["env"]
         enabled = kwargs["env"]["PYTHON_JIT"] == "1"
         order.append("on" if enabled else "off")
         pair = (len(order) - 1) // 2

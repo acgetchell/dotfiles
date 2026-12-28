@@ -313,7 +313,7 @@ def main() -> None:
         "required_references": {skill: instruction_paths(skill)[1:] for skill in SELECTED},
         "fingerprint_format": "SHA-256 of UTF-8 json.dumps(source_files, sort_keys=True), with Python's default separators",
         "validation": {key: source[key] for key in ("toolchain", "command", "cwd", "features", "profile", "result", "exit_code", "validation_artifact")},
-        "validation_note": "Reuse the passed transition/boundary tests and doctests for unchanged source; add only uncovered evidence",
+        "validation_note": "Reuse the passing transition and boundary tests for unchanged source. Add only uncovered evidence.",
     }
     (output / "handoff.json").write_text(json.dumps(handoff, indent=2) + "\n")
     print(json.dumps({"output": str(output), "instructions": {key: value for key, value in instructions.items() if key != "events"}}))

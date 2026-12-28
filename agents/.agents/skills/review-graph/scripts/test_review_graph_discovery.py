@@ -12,7 +12,8 @@ import pytest
 from capture_scope import _scope_data
 from review_graph_discovery import SourceDiscovery, bind_discovery, changed_discovery
 from review_graph_eligibility import reuse_eligibility
-from review_graph_read_provenance import bind_runtime_reads
+from review_graph_read_provenance import bind_runtime_reads, verify_runtime_inputs
+from review_graph_reads import bound_read_operands, source_read_operands
 from review_graph_reuse import source_snapshot
 from review_graph_runtime import compile_review
 from test_support_review_graph_evidence import _compact_audit_payload
@@ -39,23 +40,51 @@ def _instruction_commands(dispatch: dict[str, Any]) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("change", ["unrelated", "selected-path-added", "dependency"])
-def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Path, change: str) -> None:
-    git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(tmp_path, early=False, checkout="with-instructions")
-    audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"].get("skill_id") == "python-cli-review")
+def _scanner_argv(dispatch: dict[str, Any]) -> list[str]:
+    """Run the prescribed isolated scanner using only this worker's frozen resources."""
+    language = dispatch["skill_id"].split("-")[0]
+    script = next(path for path in dispatch["reference_paths"] if path.endswith(f"/scripts/embedded_{language}.py"))
+    return [dispatch["source_discovery"]["command"][0], "-I", script, "--", *dispatch["owned_paths"]]
+
+
+def _execute_audit_reads(audit: dict[str, Any], repository: Path, payload: dict[str, Any], *, scanning: bool) -> tuple[list[str], list[str], str]:
+    """Run the actual instruction, discovery, optional scanner and capture commands."""
     dispatch = audit["dispatch"]
-    payload = _compact_audit_payload(audit)
     execution = json.loads(Path(audit["worker_execution_path"]).read_bytes())["dispatch"]
-    commands = ["\n".join([*_instruction_commands(execution), dispatch["audit_observations"]["before"]["capture_command"]])]
+    commands: list[str] = ["\n".join([*_instruction_commands(execution), dispatch["audit_observations"]["before"]["capture_command"]])]
     assert _shell(commands[0], repository).startswith((repository / "AGENTS.md").read_bytes())
     globs = ["line one\nline two", "*.py"]
     discovery = shlex.join([*dispatch["source_discovery"]["command"], "--path", ".", "--glob", globs[0], "--glob", globs[1]])
     observed = json.loads(_shell(discovery, repository))
     assert observed["selected_paths"] == ["tool.py"]
     commands.append(discovery)
-    reads = shlex.join(["cat", "--", *payload["files_inspected"], *payload["nearby_contract_owners"]])
+    if scanning:
+        scan = shlex.join(_scanner_argv(dispatch))
+        assert _shell(scan, repository) == b""
+        commands.append(scan)
+    reads = shlex.join(["cat", "--", *([] if scanning else payload["files_inspected"]), *payload["nearby_contract_owners"]])
     commands.append(reads + "\n" + dispatch["audit_observations"]["after"]["capture_command"])
     _shell(commands[-1], repository)
+    return commands, globs, discovery
+
+
+@pytest.mark.parametrize(
+    ("change", "skill"),
+    [
+        ("unrelated", "python-cli-review"),
+        ("selected-path-added", "python-cli-review"),
+        ("dependency", "python-cli-review"),
+        ("unrelated", "python-style-hygiene"),
+        ("dependency", "rust-style-hygiene"),
+    ],
+)
+def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Path, change: str, skill: str) -> None:
+    scanning = skill.endswith("-style-hygiene")
+    git, repository, bundle, dispatches, frozen, dispatch_path = _frozen_run(tmp_path, early=False, checkout="scanners" if scanning else "with-instructions")
+    audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"].get("skill_id") == skill)
+    dispatch = audit["dispatch"]
+    payload = _compact_audit_payload(audit)
+    commands, globs, discovery = _execute_audit_reads(audit, repository, payload, scanning=scanning)
     own = shlex.join(["cat", audit["worker_payload_path"]])
     publish = dispatch["worker_payload_persistence"]["publish_command"]
     payload["publication_inputs"] = [{"operation": "publish", "path": audit["worker_payload_path"]}]
@@ -89,6 +118,10 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
     metadata = json.loads(Path(audit["metadata_path"]).read_bytes())
     assert metadata["normalized_record"]["commands_executed"] == payload["commands_executed"]
     assert metadata["expectation"]["audit_input_identity"]["source_discoveries"] == [{"paths": ["."], "globs": globs, "selected_paths": ["tool.py"]}]
+    if scanning:
+        identity = metadata["expectation"]["audit_input_identity"]
+        assert set(dispatch["owned_paths"]) <= set(identity["command_read_paths"])
+        assert _scanner_argv(dispatch)[2] in dict(identity["runtime_inputs"])
     protected = {Path(audit[key]): Path(audit[key]).read_bytes() for key in ("worker_payload_path", "artifact_path", "metadata_path")}
     changed = "new.py" if change == "selected-path-added" else "tool.py" if change == "dependency" else "state.rs"
     (repository / changed).write_text("value = 2\n" if changed.endswith(".py") else "pub fn state() { let value = 2; }\n")
@@ -121,6 +154,44 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
     result = json.loads(output.read_bytes())
     assert (dispatch["evidence_id"] in result["reused_evidence_ids"]) is (change == "unrelated")
     assert all(path.read_bytes() == content for path, content in protected.items())
+
+
+def test_scanner_requires_exact_frozen_command_and_complete_captured_inputs(tmp_path: Path) -> None:
+    _git, repository, _bundle, dispatches, _frozen, _path = _frozen_run(tmp_path, early=False, checkout="scanners")
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"].get("skill_id") == "rust-style-hygiene")
+    dispatch = entry["dispatch"]
+    _shell(dispatch["audit_observations"]["before"]["capture_command"], repository)
+    argv = _scanner_argv(dispatch)
+    command = shlex.join(argv)
+    assert set(argv[4:]) == {"state.rs", "tool.py"}
+    assert source_read_operands(command) is None
+    payload = _compact_audit_payload(entry, commands=(command,))
+    bound = bind_runtime_reads(dispatch, payload)
+    assert bound.commands == (command,)
+    assert bound_read_operands(command, bound.commands) == tuple(argv[4:])
+    copy = tmp_path / "embedded_rust.py"
+    scanner = Path(argv[2])
+    shutil.copyfile(scanner, copy)
+    for altered in (
+        shlex.join(["python", *argv[1:]]),
+        shlex.join([argv[0], *argv[2:]]),
+        shlex.join([*argv[:2], str(copy), *argv[3:]]),
+        shlex.join(argv[:-1]),
+        shlex.join([*argv, argv[-1]]),
+        shlex.join([*argv, "../outside.py"]),
+        command + " && true",
+        "ENV=1 " + command,
+    ):
+        assert not bind_runtime_reads(dispatch, {**payload, "commands_executed": [altered]}).commands
+    assert not bind_runtime_reads(dispatch, {**payload, "files_inspected": argv[4:-1]}).commands
+    (repository / "tool.py").write_text("value = 2\n")
+    assert not bind_runtime_reads(dispatch, payload).commands
+    scanner.chmod(0o644)
+    scanner.write_text("pass\n")
+    with pytest.raises(ValueError, match="runtime read identity changed"):
+        verify_runtime_inputs(bound.inputs, str(repository))
+    with pytest.raises(ValueError, match="frozen runtime resource changed"):
+        bind_runtime_reads(dispatch, payload)
 
 
 def _prepare_audit(tmp_path: Path) -> DiscoveryAudit:

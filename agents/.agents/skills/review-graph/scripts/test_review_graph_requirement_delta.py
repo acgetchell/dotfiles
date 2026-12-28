@@ -21,6 +21,23 @@ def _judgment(candidate: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def test_reassessment_never_falls_back_to_coordinator(tmp_path: Path) -> None:
+    _, partial, _, _ = _proof_fixture(tmp_path, validation_change="commandless")
+    node = partial["node_id"]
+    ready = {"ready_node_ids": [node], "lifecycle": {"in_flight_node_ids": []}}
+    for active in (0, 1):
+        capacity = {"source": "fixture", "concurrent_worker_limit": 1, "active_workers": active}
+        lanes = runtime.select_execution_lanes({"worker_capacity": capacity}, modes={node: "audit"}, entries={node: partial}, ready=ready)
+        assert lanes["coordinator_node_id"] is None
+        assert lanes["worker_node_ids"] == ([node] if active == 0 else [])
+        if active:
+            assert any(node in reason and "fresh worker" in reason for reason in lanes["capacity_blockers"])
+        else:
+            assert not lanes["capacity_blockers"]
+    with pytest.raises(ValueError, match="fresh worker"):
+        runtime._coordinator_lane_entry(partial, tmp_path, {})
+
+
 def test_commandless_recipe_requires_fresh_reassessment_before_accepting_source_reuse(tmp_path: Path) -> None:
     fresh, partial, result, payload = _proof_fixture(tmp_path, validation_change="commandless")
     context = partial["dispatch"].get("coverage_reuse")
