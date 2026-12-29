@@ -747,8 +747,17 @@ def _rebound_names(node: ast.Assign | ast.Delete | ast.AnnAssign | ast.AugAssign
     """Include unpacked targets, leaving bare annotations and attribute owners intact."""
     if isinstance(node, ast.AnnAssign) and node.value is None:
         return set()
-    targets = node.targets if isinstance(node, ast.Assign | ast.Delete) else [node.target]
-    return {part.id for target in targets for part in ast.walk(target) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store | ast.Del)}
+    targets = node.targets.copy() if isinstance(node, ast.Assign | ast.Delete) else [node.target]
+    names: set[str] = set()
+    while targets:
+        target = targets.pop()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, ast.Tuple | ast.List):
+            targets.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            targets.append(target.value)
+    return names
 
 
 def _module_bindings(tree: ast.Module) -> dict[str, Function | ast.alias]:

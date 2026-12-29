@@ -1608,6 +1608,8 @@ forward(folder, "print(1)")
         ("helpers.py", b"launch = lambda directory, source: None\n", 0),
         ("helpers.py", b"launch: Callable = lambda directory, source: None\n", 0),
         ("helpers.py", b"launch: Callable\n", 1),
+        ("helpers.py", b"slots = {}\nslots[tuple(launch for launch in range(1))] = None\n", 1),
+        ("helpers.py", b"(prefix, [launch, *rest]) = (0, [lambda directory, source: None])\n", 0),
         ("helpers/__init__.py", b"", 1),
         ("helpers/__init__.py", b"launch: Callable = lambda directory, source: None\n", 0),
     ],
