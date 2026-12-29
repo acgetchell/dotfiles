@@ -10,9 +10,10 @@ the final user-visible result.
    A bare request means branch scope. Honor explicit branch or pull-request
    base, staged-only, changed-worktree, whole-repository, path, and release
    scopes.
-2. Capture source state with
-   `<review-validator-dir>/../review-graph/scripts/capture_scope.py` under the
-   repository's Python policy. Retain the exact capture command, repository
+2. Select a [persistent review interpreter](../../review-graph/references/python-environment.md)
+   under the repository's Python policy. Capture source state with
+   `<review-validator-dir>/../review-graph/scripts/capture_scope.py`.
+   Retain the exact capture command, repository
    root, captured paths, and scope, worktree, and repository-state
    fingerprints.
 3. Inspect only captured path inventory, task-runner definitions, manifests,
@@ -40,9 +41,9 @@ platform. Classify target-bound evidence as native execution, focused emulation,
 or unexecuted; emulation is a distinct configuration and cannot satisfy a
 native requirement. Encode target platform and mode in the digest-covered
 environment or features before coalescing.
-Coalesce only requirements with identical source state, recipe or commands,
-working directories, environment, toolchain, features, platform, artifact
-ownership, and mutation lock. Preserve unit-to-requirement and
+Coalesce only requirements with identical source state and matching
+[operation and environment fields](result-contract.md#canonical-validation-dispatch-digests),
+including the full artifact policy and isolation root. Preserve unit-to-requirement and
 requirement-to-evidence mappings.
 
 If the captured scope is empty or no validation applies, build a zero-unit plan

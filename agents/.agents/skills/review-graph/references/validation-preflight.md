@@ -238,14 +238,66 @@ persists the hold in `preflight_blocked_nodes` without starting a timed attempt.
 Keep the first validator's accepted evidence. Removing the hold while the
 directory is unsafe triggers the same check again.
 
-For sequential validators and verification follow-ups the original gate binds its command, environment
-and cache paths. Only eligible terminal log redirects can change destination.
-Preserve earlier logs, reports, receipts and snapshots outside active write
-grants. Confirm the affected cache is disposable, run-owned and idle before
-archiving the whole directory outside the grants without following links.
-Recreate an empty private directory at the same approved path and rerun
-preflight with the unchanged gate. Never clear or move user or shared caches.
-If ownership or preservation is uncertain, keep the gate blocked.
+For sequential validators and verification follow-ups the original gate binds
+its command, environment and cache paths. Only eligible terminal log redirects
+can change destination. Preserve earlier logs, reports, receipts and snapshots
+outside active write grants. Never clear or move user or shared caches.
+
+To recover a disposable cache, keep the original directory at the same
+approved path. The [managed store](managed-storage.md) checks its device and
+inode even when the path is unchanged.
+
+1. Hold the run's lease and stop all cache users. Confirm the directory is
+   private, unaliased, owned by this run and free of retained evidence.
+2. Create a fresh private archive directory on the same filesystem outside
+   the checkout, managed store and all live write grants. Rename each
+   top-level entry into it, including hidden entries. Move links intact
+   without following them. Never replace the cache directory or overwrite
+   an archived entry.
+3. Verify the original directory is empty and its identity unchanged, then
+   rerun preflight with the unchanged gate. If a move fails or ownership or
+   preservation is uncertain, retain both locations and keep the gate blocked.
+
+## Cargo Output Relocation
+
+If the maintainer disallows a planned external Cargo build directory before
+timing preparation, stop dispatch and wait for all workers. Verify that the
+source is unchanged, the checkout has a tracked ignore rule for `target/`,
+and both output locations are safe, disposable and exclusive. Inspect nested
+recipes for overrides, undeclared writes and isolation requirements.
+
+Use [validation reconciliation](state-transitions.md) with the current
+`plan`, `source_state`, any `external_metadata_transitions`, a fresh private
+`artifact_store` and `build_directory_change`. Supply its fields as follows.
+
+- Set `node_id` to the required validator, `from` to its absolute external
+  build grant and `to` to `target`. Record the specific `maintainer_decision`.
+  Confirm `exclusive: true` and `quiescent: true` only after checking both.
+- Supply `command_policy` with the exact blocked command and its reason,
+  then the allowed replacement and reason. Change only the leading literal
+  `CARGO_TARGET_DIR` assignment to the absolute checkout `target` path.
+  Keep the command, flags, log redirect, environment and toolchain intact.
+- Include the inspected `execution_prerequisites` and `cache_paths` used for
+  preflight. Add `reinspect_node_ids` for audits whose conclusions depend
+  indirectly on the old location. Direct mentions of the path or variable
+  already trigger reinspection.
+
+This transition accepts one command at the checkout root with an exclusive
+mutation lock, no required isolation and no earlier attempt, observation or
+timing preparation. Keep other changes separate. On `relocated` follow the
+new dispatch, journal and lifecycle. The history preserves the original
+plan, capture, dispatches, journal and both preflight results. Retained audit
+requirements identify the old and new validation digests. Only the replacement
+execution can supply the required result. Rerun affected audits and any
+independent review ordered after them before synthesis. Earlier findings
+remain in delivery history and require reconciliation even when a fresh
+review reports no findings.
+
+Relocation reserves the original timing and scheduling paths before making
+the replacement available. If publication is interrupted, retry the identical
+request with the same capture, journal, dispatches and artifact store.
+Keep the reservation files in place and wait for the complete continuation
+before launching the replacement.
 
 ## Other Blockers
 

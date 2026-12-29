@@ -1,6 +1,6 @@
 # Review Graph Runtime Contract
 
-Use the [Python environment](python-environment.md). Runtime owns identities and proofs.
+Use the [review interpreter](python-environment.md). Runtime owns identities and proofs.
 
 ## Bootstrap And Route
 
@@ -19,7 +19,7 @@ See `--help`, examples, and [safety](runtime-safety.md).
 Bootstrap captured provenance:
 
 ```sh
-uv run --locked python scripts/review_graph_bootstrap.py \
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_bootstrap.py" --helper-version "$RRT_VERSION" \
   --capture <capture.json> --input <template.json> --output <planning.json>
 ```
 
@@ -82,7 +82,7 @@ throwaway workers or replay accepted work.
 reject blank records. After each event, request dependency-ready work:
 
 ```sh
-uv run --locked python scripts/review_graph_runtime.py next-ready \
+"$REVIEW_PYTHON" -E -s "$RUNTIME" next-ready \
   --input <plan-state.json> --journal <execution.jsonl> \
   --dispatches <dispatches.json> --current-capture <capture.json> \
   --output-dir <proof-store>
@@ -154,8 +154,8 @@ broken bindings before publication. The compiler renders labels, verifies canoni
 payload/provenance/line bounds, and seals exact bytes. Incomplete inspection remains
 blocked. See [structured evidence](runtime-safety.md#independent-review-format).
 
-Validators read only `review-validator/references/graph-dispatch.md` and use the
-same persistence flow. Snapshot immediately before/after commands; the runtime
+Validators follow `review-validator/references/graph-dispatch.md` and its applicable
+references. Snapshot immediately before/after commands. The runtime
 derives artifacts, digests, identities, mappings, and ledger evidence. `ignored`
 requires tracked `.gitignore` provenance. Unexpected effects fail. Source-adjacent
 intermediates and external artifacts stay under dispatched isolation roots,

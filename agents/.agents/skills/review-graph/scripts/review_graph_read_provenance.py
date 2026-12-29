@@ -745,12 +745,12 @@ def _protocol_input_bindings(dispatch: dict[str, Any]) -> dict[str, str]:
 _SCANNERS = {
     "python-style-hygiene": (
         "python-production-review/scripts/embedded_python.py",
-        "sha256:32295c8e5dbc63fec5b852a2010d2c6ed56e817a698b80f805077cad5f9a4438",
+        "sha256:5fba044b81eaf1df82c70c67f25320385b9cced48249670a03465cabe973fc9c",
         (".py", ".pyi"),
     ),
     "rust-style-hygiene": (
         "rust-production-review/scripts/embedded_rust.py",
-        "sha256:43e19084e77d1ba38c76bf1ca8647c1112805bfc4f01929269b417dca0cbade5",
+        "sha256:8027c7034c9dcec39811c85d45207e693b32689bf598e3c32b16a5909d5d717d",
         (".rs", ".py"),
     ),
 }

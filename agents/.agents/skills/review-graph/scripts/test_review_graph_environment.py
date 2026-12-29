@@ -16,8 +16,11 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 from review_graph_environment import ORIGIN_FILE, REQUIRED_APIS, STANDALONE_HELPER_VERSION, capture_python_origin
 from review_graph_session import freeze_runtime
+from test_support_review_graph import STATE_FIXTURE, _captured_rust_repository
+from test_support_review_graph_capture import _git
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -287,6 +290,56 @@ def test_bootstrap_checks_origin_before_fanout_and_preserves_flags(tmp_path: Pat
     assert rejected.returncode == 2
     assert "helper origin policy cannot change" in rejected.stderr
     assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize("private_profile", [False, True])
+def test_installed_helper_examples_review_a_branch_without_a_python_project(tmp_path: Path, *, private_profile: bool) -> None:
+    """Exercise the published POSIX commands in a Rust checkout using a private install prefix."""
+    capture = _captured_rust_repository(tmp_path, branch=True)
+    repository = Path(capture["repository_root"])
+    _git(repository, "update-ref", "refs/remotes/origin/main", capture["merge_base"])
+    prefix = tmp_path / "tool prefix"
+    prefix.mkdir()
+    helper = prefix / f"helper-{STANDALONE_HELPER_VERSION}-markdown-it-{version('markdown-it-py')}"
+    helper.symlink_to(sys.prefix, target_is_directory=True)
+    skills = tmp_path / "installed skills"
+    skills.symlink_to(SCRIPTS.parents[1], target_is_directory=True)
+    home = tmp_path / "private tools"
+    environment = {
+        "HOME": str(tmp_path),
+        "PATH": os.pathsep.join([str(Path(sys.executable).resolve().parent), os.environ["PATH"]]),
+        "DOTFILES_REVIEW_SKILLS_DIR": str(skills),
+        "DOTFILES_REVIEW_PREFIX": str(prefix),
+        "RESEARCH_REPO_TOOLS_HOME": str(home),
+        "UV_OFFLINE": "1",
+    }
+    if private_profile:
+        # A fresh Linux profile exposes uv on PATH, but keeps Python private.
+        (prefix / "venv").symlink_to(sys.prefix, target_is_directory=True)
+        tools = prefix / "bin"
+        tools.mkdir()
+        for name in ("uv", "git", "cp"):
+            executable = shutil.which(name)
+            assert executable is not None
+            (tools / name).symlink_to(executable)
+        environment["PATH"] = str(tools)
+
+    def examples(name: str) -> list[str]:
+        guide = (SCRIPTS.parent / "references" / name).read_text(encoding="utf-8")
+        return [token.content for token in MarkdownIt().parse(guide) if token.type == "fence" and token.info == "sh"]
+
+    probe = examples("python-environment.md")[0]
+    start, pause, resume, finish = examples("managed-storage.md")
+    branch = examples("bootstrap-starter.md")[0]
+    commands = f"{probe}\n{start}\n{branch}\n{pause}\n{resume}\n{finish}"
+    result = _run(["/bin/sh", "-ec", commands], repository, environment)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[0])["executable"] == str(helper / "bin/python")
+    (run,) = (home / "review-runs").iterdir()
+    assert (run / "finished.json").is_file()
+    assert json.loads((run / "proof/capture.json").read_bytes())["captured_scope_paths"] == [STATE_FIXTURE]
+    assert not (repository / ".venv").exists()
+    assert _git(repository, "status", "--porcelain") == ""
 
 
 def test_documented_helper_matches_dependency_policy_and_all_runtime_imports() -> None:

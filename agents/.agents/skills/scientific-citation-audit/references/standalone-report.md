@@ -7,8 +7,8 @@ orchestrator already own reporting when they dispatch this skill.
 Report:
 
 - citation files and active documentation inspected
-- DOI and link validation commands and results, including dead, malformed, or
-  metadata-mismatched references
+- DOI and link validation methods and results, distinguishing live lookups,
+  local evidence and unresolved checks. Omit confidential query details.
 - algorithm and data-structure claims with correct, missing, weak, or misplaced
   credit
 - files edited and why

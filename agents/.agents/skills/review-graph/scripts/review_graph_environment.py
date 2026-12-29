@@ -17,6 +17,9 @@ _PACKAGE = "research_repo_tools"
 STANDALONE_HELPER_VERSION = "0.3.8"
 REQUIRED_APIS = {
     "archives": ("ArchiveLimits",),
+    "_archive_paths": ("ArchivePaths",),
+    "toolchain_config": ("home",),
+    "review_clean": ("_head",),
     "evidence": ("sha256",),
     "git_inspect": ("git_diff_paths_bytes", "git_status_bytes"),
     "process": ("ExecutableNotFoundError", "format_exception_diagnostics", "run_command_bytes", "run_git_bytes"),

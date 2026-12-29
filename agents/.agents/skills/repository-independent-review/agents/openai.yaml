@@ -1,6 +1,6 @@
 interface:
   display_name: "Repository Independent Review"
-  short_description: "Independently review a concrete repository change"
+  short_description: "Review a change from an independent graph dispatch"
   default_prompt: >-
-    Use $repository-independent-review to inspect the supplied concrete change and source-state fingerprints without receiving specialist conclusions, then
-    report actionable findings and exact evidence.
+    Use $repository-independent-review in a fresh worker with no inherited turns to execute the supplied review-graph independent dispatch,
+    verify its captured state, inspect every planned path without specialist conclusions, and return the publication receipt.

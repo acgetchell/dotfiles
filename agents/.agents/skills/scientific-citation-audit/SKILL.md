@@ -5,28 +5,35 @@ description: "Verify scientific citations, DOI metadata, algorithm provenance, a
 
 # Scientific Citation Audit
 
-Use this skill to verify that a scientific repository credits the right work and does not cite nonexistent, malformed, or irrelevant sources. Treat citation integrity as part of scientific correctness: a DOI that resolves to the wrong paper is a finding even when the link itself is live.
+`REFERENCES.md` is the canonical repository bibliography. Check that each
+claim credits the right work. A DOI that resolves to the wrong paper is a
+finding even when the link works.
+
+## Before External Lookups
+
+Treat unpublished research as confidential until the user confirms publication.
+Check what each query or URL would disclose. Look up public citation metadata
+without including unpublished context. Keep private or uncertain identifiers,
+links and research details local unless the user explicitly authorizes their
+disclosure. Network access alone grants no such permission. Use local evidence
+and report any unresolved checks.
 
 ## Audit Workflow
 
-1. Read repository guidance first: agent instructions, documentation rules, and any paper/release guidance that says how references are owned.
-2. Inventory the literature surface:
-   - `REFERENCES.md`, `CITATION.cff`, paper manuscripts, README citation sections, active docs, and public API/module docs.
-   - Exclude archived historical docs unless the user explicitly asks for archive maintenance.
-3. Map claims to credit:
-   - Search for algorithm/data-structure/method names in code and active docs.
-   - For each implemented or advertised method, check that the nearest source/module docs mention the relevant provenance or point to `REFERENCES.md`.
-   - Check that `REFERENCES.md` has the specific source for the algorithm or data structure, not only a broad textbook when a primary paper is known and relevant.
-4. Validate references mechanically and intellectually:
-   - Verify DOI/link existence.
-   - Verify DOI metadata title/authors/venue/year match the stated citation.
-   - Verify the cited work is relevant to the claim being made.
-   - Prefer primary sources for algorithmic credit; keep secondary textbooks/manuals as background or implementation-context references.
-5. Report or fix drift:
-   - Missing credit: implementation/docs name a method but `REFERENCES.md` lacks an appropriate source.
-   - Misplaced credit: `REFERENCES.md` has a source but code/docs that implement the method do not cite or point to it.
-   - Bad citation: DOI/link dead, malformed, or resolves to unrelated metadata.
-   - Orphan reference: source exists in `REFERENCES.md` but no active code/doc cites or motivates it.
+1. Read agent, documentation, paper and release guidance. For a focused
+   request, inspect the named citations, their claims and relevant bibliography
+   entries. For a repository audit, include `REFERENCES.md`, `CITATION.cff`,
+   manuscripts, README, active documentation and public API docs. Include
+   archives only when requested.
+2. Trace each in-scope method from code or docs to its nearest provenance
+   pointer and the specific source in `REFERENCES.md`. Prefer primary sources
+   for algorithmic credit. Keep secondary sources for background or implementation
+   context. Report a missing bibliography or missing entries even when a
+   manuscript has its own bibliography.
+3. Verify links, title, authors, venue, year and whether the cited work supports
+   the claim. Distinguish missing credit, misplaced pointers and incorrect or
+   dead citations. Call a reference orphaned only after checking all relevant
+   active code and documentation.
 
 ## DOI Metadata Check
 

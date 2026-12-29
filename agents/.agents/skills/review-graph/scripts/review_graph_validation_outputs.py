@@ -29,8 +29,9 @@ def private_output_blockers(grants: dict[str, str]) -> list[str]:
             if kind == OutputKind.DIRECTORY:
                 guidance = (
                     "For a new gate, plan a fresh private directory. For a verification follow-up, preserve the prior evidence. "
-                    "Only for an idle, disposable run-owned directory, archive it outside the grants and create an empty private directory "
-                    "at the same approved path. Never move or clear user or shared caches. Rerun preflight."
+                    "Keep the original directory at the same approved path. Only for a verified private, idle, disposable run-owned directory, "
+                    "move its contents (including hidden entries) without following links to a fresh private archive on the same filesystem "
+                    "outside the grants and managed store. Never move or clear user or shared caches. Rerun preflight."
                 )
             blockers.append(f"Cannot use validator output {path}: {error.strerror} at {location}. {guidance}")
     return blockers

@@ -65,25 +65,24 @@ repository_state_fingerprint: content digest covering HEAD, branch, index,
   tracked worktree files, and nonignored untracked files
 state_verification_command: exact read-only command that recomputes all three digests
 requirement_ids: exact validation requirements owned by this unit
-unit_coalescing_basis: source state, command or canonical recipe, working
+unit_coalescing_basis: source state, operation, working
   directories, environment/toolchain, features, actual executor platform,
-  target platform, native/emulated mode, artifact ownership, and
+  target platform, native/emulated mode, approved artifacts, isolation root, ownership, and
   mutation/locking compatibility shared by those requirements
 requirement_evidence_mapping: every requirement ID mapped to this unit and its
   exact candidate ledger entry or none
-commands: ordered exact commands, including arguments
-working_directories: one exact directory for each command
+commands: ordered exact commands, including arguments, or [] for a DOI plan
+canonical_recipe: exact recipe or null
+doi_plan: complete graph-planned DOI operation or null
+working_directories: one exact directory per command or one for the DOI operation
+isolation_root: absolute isolation directory or null
 environment_configuration: toolchain, actual executor platform and runtime,
   target platform, native or emulated mode, features, target, dependency,
   instrumentation, service, and relevant environment identity; encode target
   platform and mode in the digest-covered environment or features, and leave an
   unexecuted target as a limitation rather than an execution
-command_identity_digest: canonical SHA-256 digest of the exact commands,
-  corresponding working directories, and canonical recipe
-environment_digest: canonical SHA-256 digest of the environment, toolchain,
-  features, actual executor platform, artifact owner, and mutation/locking
-  identity; environment or features carry target platform and native/emulated
-  mode
+command_identity_digest: operation digest defined below
+environment_digest: environment and output policy digest defined below
 command_mutation_classification: non-mutating, with exact definition or policy basis
 expected_evidence: what successful execution must demonstrate
 dependency_policy: stop-on-failure | continue-independent
@@ -103,15 +102,29 @@ artifact_store: persistent session-owned or external result location
 
 ### Canonical Validation Dispatch Digests
 
-Produce both dispatch digests with the graph planner's `_sha256_json`
-deterministic JSON serializer. The command-identity input is one object whose
-fields serialize in this order: `canonical_recipe`, `commands`, and
-`working_directories`. The environment input is one object whose fields
-serialize in this order: `allowed_artifacts`, `artifact_owner`, `environment`,
-`features`, `mutation_lock`, `platform`, and `toolchain`. Each element of
-`allowed_artifacts` is one object whose fields serialize in this order:
-`artifact_digest`, `artifact_digest_mode`, `artifact_id`, `kind`, `path`,
-`repository_status`, `status_rule`, and `status_source`.
+Use `validation_command_identity_digest(unit)` and
+`validation_environment_digest(unit)` from the
+[graph planner](../../review-graph/scripts/review_graph_plan.py).
+For standalone reproduction, select the following keys from the serialized
+`ValidationUnit`. Hash two separate objects with
+[`digest_json`](../../review-graph/scripts/review_graph_integrity.py).
+Choose the `doi_plan` row for a non-null DOI plan and the `commands` row
+otherwise. Always use the `environment` row for the second object.
+
+```json
+{
+  "commands": ["canonical_recipe", "commands", "working_directories"],
+  "doi_plan": ["doi_plan", "working_directories"],
+  "environment": [
+    "allowed_artifacts", "artifact_owner", "environment", "features",
+    "isolation_root", "mutation_lock", "platform", "toolchain"
+  ]
+}
+```
+
+Retain the full nested plan and artifact records, including optional fields.
+Include `isolation_root` even when null. The DOI operation ID identifies the
+execution in the ledger. Hash the complete plan for command identity.
 
 Encode target platform and native/emulated mode in `environment` or `features`
 before computing this digest. `expected_evidence` and other narrative fields may
@@ -175,19 +188,15 @@ Return every heading, using `none` when a section has no entries.
 - Requirement: <requirement-id>
   - Authority: <exact path and recipe/job/config entry or graph dispatch>
   - Selection reason: <scope coverage reason>
-  - Command: <exact command or none>
-  - Working directory: <absolute path>
+  - Command: <ordered JSON array of exact commands or DOI operation ID, or none>
+  - Working directory: <matching JSON array of absolute paths or none>
   - Configuration: <complete relevant identity>
   - Mutation classification: <non-mutating and exact definition or policy basis>
   - Expected evidence: <observable success evidence>
   - Budget: <bounded duration>
 - Coalescing basis: <complete compatibility identity for this validator unit>
-- Command identity digest: <canonical digest from the exact dispatched commands,
-  working directories, and canonical recipe>
-- Environment digest: <canonical digest from the exact dispatched environment,
-  toolchain, features, actual executor platform, artifact owner, and
-  mutation/locking identity, with target platform and native/emulated mode
-  encoded in environment or features>
+- Command identity digest: <canonical operation digest>
+- Environment digest: <canonical environment and output policy digest>
 - Requirement-to-evidence mapping:
   - <requirement-id>: <this unit and exact candidate ledger entry, or none>
 - Meaningful skips: <command and reason or none>
@@ -370,7 +379,7 @@ review-graph/references/evidence-contract.md>
 The top heading must be exactly `# Validation Result`, every shown section
 heading must appear exactly once in this order, and the Machine Evidence block
 must be the final section. Serialize its one-line JSON object between the exact
-markers from the review-graph evidence contract; do not use YAML or
+markers from the [review-graph evidence contract](../../review-graph/references/evidence-contract.md). Do not use YAML or
 frontmatter. The block must bind the artifact/evidence/node identity, validation
 status, requirement IDs, expected/before/after fingerprints, command and
 environment digests, and source/Git mutation to this native result.
@@ -414,9 +423,8 @@ Accept a result only when:
 - every requirement ID has exactly one disposition; in graph-dispatched mode,
   Requirements equals the typed ordered IDs, status-derived dispositions, and
   exact execution or reused-evidence identities
-- the coalescing basis covers source state, command or canonical recipe,
-  working directories, environment/toolchain, features, platform, artifact
-  ownership, and mutation/locking compatibility; every requirement maps
+- the coalescing basis covers source state and both sets of canonical
+  dispatch fields above. Every requirement maps
   exactly once to this unit and any candidate evidence
 - environment and execution evidence identify the actual executor platform and
   runtime; target platform and native/emulated mode are encoded in the

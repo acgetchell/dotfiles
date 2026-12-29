@@ -37,6 +37,12 @@ changes against the actual PR base. Require a passing report. Reuse an existing
 report only after verifying the same base tip, scope and content. Hold the push
 on any failed, missing, stale or incomplete gate.
 
+For linked issues, apply the [implementation and release handoff rules](../issue-planning-to-release/SKILL.md#keep-ownership-and-availability-explicit)
+to outgoing commits and the PR description. Use qualified references for
+other repositories. Keep references non-closing until implementation and
+any required handoff are complete. Once verified, add the closing reference
+to the PR description within authorization. Earlier `Refs` commits can stand.
+
 Stage and commit only authorized changes. Inspect the final outgoing diff,
 including file modes and new files. Compare it with the validated content.
 Where available, [recheck retained review coverage](../local-validation/SKILL.md#verify-retained-coverage)
@@ -60,6 +66,11 @@ PR state, `isDraft`, `baseRefName`, `headRefOid`, `autoMergeRequest` and `mergeQ
 Check the effective branch protection and rulesets on that base, including
 required checks, security results, approvals and thread resolution for each
 new head.
+
+For issues that must stay open, check Development links and closing keywords
+in the PR, commits and proposed merge or squash message. Hold the merge if
+any closure path remains or cannot be verified. Change links or messages
+only when authorized.
 
 If a previously active request disappeared, check for a merge or queue entry
 first. Inspect the latest `AutoMergeDisabledEvent`, its actor, reason and

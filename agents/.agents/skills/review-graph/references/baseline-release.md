@@ -10,15 +10,14 @@ Windows CI job and the commit it tested. See [Platform coverage and native CI](p
 
 ## Prepare And Bootstrap
 
-Use the [Python environment](python-environment.md). From the reviewed checkout:
+From the reviewed checkout, [select the interpreter](python-environment.md#select-the-review-interpreter)
+and [start a managed run](managed-storage.md) once. In the same shell, capture
+the repository and prepare the operator choices.
 
 ```sh
-SKILLS_ROOT="$HOME/.agents/skills"
-REVIEW_PROOF="$(mktemp -d "${TMPDIR:-/tmp}/release-review.XXXXXX")"
-mkdir "$REVIEW_PROOF/validation"
-uv run --locked python "$SKILLS_ROOT/review-graph/scripts/capture_scope.py" \
-  --repo "$PWD" --mode baseline > "$REVIEW_PROOF/capture.json"
-uv run --locked python "$SKILLS_ROOT/review-graph/scripts/review_graph_starter.py" \
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/capture_scope.py" \
+  --repo "$PWD" --mode baseline --output "$REVIEW_PROOF/capture.json" || exit 1
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_starter.py" \
   baseline-release --capture "$REVIEW_PROOF/capture.json" \
   --artifact-root "$REVIEW_PROOF/validation" --output "$REVIEW_PROOF/operator.json"
 ```
@@ -57,7 +56,8 @@ matches, following [routing](planning-contract.md). All applicable leaves remain
 required. Inspect `just ci` and nested recipes before allowing the exact command.
 
 ```sh
-uv run --locked python "$SKILLS_ROOT/review-graph/scripts/review_graph_bootstrap.py" \
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_bootstrap.py" \
+  --helper-version "$RRT_VERSION" \
   --capture "$REVIEW_PROOF/capture.json" --starter-config "$REVIEW_PROOF/operator.json" \
   --output "$REVIEW_PROOF/bootstrap.json"
 ```
@@ -125,8 +125,8 @@ states and changed routing require reassessment and a new immutable plan.
 | Operator field | Valid shape | Meaning |
 | --- | --- | --- |
 | `ignored_outputs` | `[{"path": ".pytest_cache", "kind": "cache"}]` | Repository-relative effects; planning verifies tracked ignore rules. |
-| `external_artifacts` | `[{"path": "/tmp/review-proof/validation/python-cache", "kind": "cache"}]` | Absolute outputs within the existing `artifact_root`. |
-| `artifact_root` | `"/tmp/review-proof/validation"` | External artifact boundary; execution stays in the checkout. |
+| `external_artifacts` | `[{"path": "/absolute/managed/run/proof/validation/python-cache", "kind": "cache"}]` | Absolute outputs within the existing `artifact_root`. |
+| `artifact_root` | `"/absolute/managed/run/proof/validation"` | Use the managed validation directory. Execution stays in the checkout. |
 
 The starter maps only `ignored_outputs` into repository-relative
 `expected_workspace_effects`. Both groups become `allowed_artifacts` with their

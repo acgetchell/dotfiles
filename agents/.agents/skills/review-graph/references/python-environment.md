@@ -6,39 +6,77 @@ It uses POSIX file locks and directory synchronization to protect review artifac
 On Windows, the [standalone validation timing helper](../../review-validator/references/execution-timing.md)
 accepts Windows paths and runs the specified command in its working directory.
 
-In dotfiles, `just skills-helper-setup` reads the tooling pins from `uv.lock`
-and prepares a versioned helper directory. For standalone use, set `SKILLS_ROOT`
-to the installed skills directory. In the same shell as the examples, use a
-trusted Python 3.15 or newer to read the RRT pin shipped with that skill copy.
-The query uses only the Python standard library.
+## Select the review interpreter
+
+For an installed skill, use the persistent helper prepared by
+`just skills-helper-setup` in dotfiles or by the `linux-cloud` profile.
+`bin/linux-review.sh setup` alone prepares the tooling environment and
+skill links. It still needs the separate helper setup.
+
+Start in the physical root of the reviewed checkout, even if it has no Python
+project files. Keep the installation's directory overrides. For a custom helper
+set `REVIEW_PYTHON` to its absolute `bin/python` path, preserving the virtual
+environment symlink. The standard library pin query uses that interpreter,
+then the profile's private Python if no helper was specified, then uv discovery.
 
 ```sh
-RRT_VERSION="$(python3 -I -S "$SKILLS_ROOT/review-graph/scripts/review_graph_environment.py" --print-helper-version)"
+SKILLS_ROOT="${SKILLS_ROOT:-${DOTFILES_REVIEW_SKILLS_DIR:-$HOME/.agents/skills}}"
+GRAPH_SCRIPTS="$SKILLS_ROOT/review-graph/scripts"
+REVIEW_PREFIX="${DOTFILES_REVIEW_PREFIX:-$HOME/.local/share/dotfiles-review}"
+if [ -n "${REVIEW_PYTHON:-}" ]; then
+  PIN_PYTHON="$REVIEW_PYTHON"
+elif [ -x "$REVIEW_PREFIX/venv/bin/python" ]; then
+  PIN_PYTHON="$REVIEW_PREFIX/venv/bin/python"
+else
+  PIN_PYTHON="$(uv python find --system --no-project --no-config --no-python-downloads 3.15)" || exit 1
+fi
+RRT_VERSION="$("$PIN_PYTHON" -I -S "$GRAPH_SCRIPTS/review_graph_environment.py" --print-helper-version)" || exit 1
+PARSER_PIN='markdown-it-py==4.4.0'
+PARSER_VERSION="${PARSER_PIN#*==}"
+REVIEW_PYTHON="${REVIEW_PYTHON:-$REVIEW_PREFIX/helper-$RRT_VERSION-markdown-it-$PARSER_VERSION/bin/python}"
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_environment.py" \
+  --repository "$PWD" --helper-version "$RRT_VERSION" --markdown-version "$PARSER_VERSION" || exit 1
 ```
 
-Markdown scope capture uses `markdown-it-py` to recognize CommonMark fences. Consuming repositories
-can declare both tooling dependencies in an environment supporting Python
-3.15. Use the consumer's migration recipes when upgrading an existing pin;
-reconcile its Python selector and requirement before adding the dependency:
+If the probe fails, resolve the missing or incompatible helper before
+[starting the managed run](managed-storage.md). With setup authorization,
+prepare it from dotfiles or use the [external environment setup](#preplan-a-runner-for-consumer-manifest-repairs)
+below and repeat the probe. Do not modify the reviewed project to run the graph.
+Keep this interpreter, the selected pins, skills path and RRT home for the
+entire run, including storage and resume. Use the receipt's exact commands
+after bootstrap. The examples assume this isolated helper. For the default
+`bootstrap.json`, its retained runtime is
+`RUNTIME="$REVIEW_PROOF/bootstrap.runtime/skills/review-graph/scripts/review_graph_runtime.py"`.
+Use the actual output stem for other bundles.
+
+## Consumer-owned Python environments
+
+When repository policy instead requires a locked consumer runner, use the
+approved wrapper for the examples, omit the isolated helper version argument
+and supply the runner policy below at bootstrap. Keep using that wrapper
+for store operations. Only add tooling dependencies for an explicitly
+authorized project setup. Follow its migration recipes and check the Python
+selector and requirement first. Markdown scope capture uses `markdown-it-py`
+to recognize CommonMark fences.
 
 ```sh
 uv add --group dev "research-repo-tools==$RRT_VERSION" 'markdown-it-py==4.4.0'
 uv run --locked python "$SKILLS_ROOT/review-graph/scripts/capture_scope.py" --help
 ```
 
-For a repository without those dependencies, supply them for the invocation:
+## Runtime requirements
 
-```sh
-uv run --python 3.15 --with "research-repo-tools==$RRT_VERSION" --with 'markdown-it-py==4.4.0' \
-  python "$SKILLS_ROOT/review-graph/scripts/review_graph_runtime.py" --help
-```
-
-The graph uses the `archives`, `evidence`, `git_inspect`, `process`, and `release_tags`
-modules from `research_repo_tools`.
-The artifact reader uses RRT's `ArchiveLimits` for captured TAR listings and
-Cargo archives. The defaults allow 256 MiB stored, 1 GiB expanded, and 100,000
-members. Expanded bytes include TAR headers and padding. An over-limit read
-returns a diagnostic and remains ineligible for reuse.
+The graph checks the installed RRT interfaces for archive paths and limits,
+managed storage, evidence, Git inspection, processes and release tags.
+Use the dispatched `artifact_read_command` with `archive-list <captured-path>`
+for a TAR or ZIP inventory. The reader verifies the captured blob and never
+extracts members. RRT's `ArchiveLimits` allow 256 MiB stored, 1 GiB expanded,
+and 100,000 members. TAR expansion includes headers and padding. ZIP checks
+the directory, local headers, member sizes, streams and checksums. It accepts
+single-disk stored or deflated regular files and directories with unambiguous
+names. Links, encrypted members, data descriptors, ZIP64 and conflicting
+paths fail inspection. Unsupported, malformed and over-limit inputs remain
+ineligible for reuse.
 
 For a removed regular Git blob, the reader verifies the full object ID and
 displays up to 64 KiB of the original bytes. Larger objects produce a base64
@@ -88,8 +126,9 @@ blocker; never silently install dependencies or substitute another runner.
 ## Preplan a runner for consumer manifest repairs
 
 When authorized work may repair `pyproject.toml`, `uv.lock`, or the Python
-selector, bootstrap from a helper environment separate from the consumer. Use
-an approved external proof store with a new helper directory:
+selector, use the installed isolated helper above. If provisioning a separate
+helper, set `PROOF_STORE` to an approved persistent directory outside the
+checkout with an unused `helper` path. It must survive run cleanup.
 
 ```sh
 (
@@ -101,15 +140,8 @@ an approved external proof store with a new helper directory:
   uv venv --no-project --no-config --python 3.15 "$PROOF_STORE/helper"
   uv pip install --no-config --python "$PROOF_STORE/helper/bin/python" \
     --link-mode copy "research-repo-tools==$RRT_VERSION" 'markdown-it-py==4.4.0'
-  "$PROOF_STORE/helper/bin/python" -E -s \
-    "$SKILLS_ROOT/review-graph/scripts/capture_scope.py" \
-    --repo "$PWD" --mode baseline --output "$PROOF_STORE/initial.capture.json"
-  "$PROOF_STORE/helper/bin/python" -E -s \
-    "$SKILLS_ROOT/review-graph/scripts/review_graph_bootstrap.py" \
-    --helper-version "$RRT_VERSION" \
-    --capture "$PROOF_STORE/initial.capture.json" --input "$PROOF_STORE/planning.json" \
-    --output "$PROOF_STORE/bootstrap.json"
-)
+) || exit 1
+REVIEW_PYTHON="$PROOF_STORE/helper/bin/python"
 ```
 
 `--no-project` alone can reuse an active or discovered `.venv`, including a
@@ -132,7 +164,7 @@ does not populate. In the same shell, read the supplier version from that
 dotfiles checkout for the helper probe and bootstrap commands.
 
 ```sh
-RRT_VERSION="$(python3 -I -S "$DOTFILES_ROOT/scripts/rrt_release.py" version)"
+RRT_VERSION="$("$PIN_PYTHON" -I -S "$DOTFILES_ROOT/scripts/rrt_release.py" version)" || exit 1
 UV_OFFLINE=1 UV_PROJECT_ENVIRONMENT="$PROOF_STORE/helper" uv sync --locked \
   --project "$DOTFILES_ROOT" --only-group tooling --no-default-groups --link-mode copy
 ```
@@ -143,13 +175,9 @@ installed distribution's SHA-256 RECORD and rejects editable or shadowed imports
 outside the consumer, and Python `-E -s`. It retains the invocation path,
 environment prefix, package location, version, and RECORD digest in the hashed
 `python-origin.json` resource. Origin failures leave no new frozen runtime or
-dispatch command. After setup, a read-only probe is:
-
-```sh
-"$PROOF_STORE/helper/bin/python" -E -s \
-  "$SKILLS_ROOT/review-graph/scripts/review_graph_environment.py" \
-  --repository "$PWD" --helper-version "$RRT_VERSION"
-```
+dispatch command. After setup repeat the [probe](#select-the-review-interpreter)
+with the selected `REVIEW_PYTHON`, then follow the
+[branch starter](bootstrap-starter.md) or [baseline starter](baseline-release.md).
 
 Omit `--python-runner` to retain that helper interpreter directly. Keep its
 environment available until the review finishes. The frozen runtime retains

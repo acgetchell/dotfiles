@@ -1297,3 +1297,168 @@ def test_literal_script_path_matches_multipart_write() -> None:
 def test_multipart_path_matches_division_at_launch() -> None:
     data = b'Path(root, "scripts", "run.py").write_text(code)\nsubprocess.run([sys.executable, root / "scripts" / "run.py"])\n'
     assert inspect_source(data, Path("driver.py")) == [Finding(1, 2, "generated script", dynamic=True)]
+
+
+@pytest.mark.parametrize("path", [b'directory / f"{name}.py"', b'Path(directory, f"{name}.py")'])
+def test_generated_interpreter_launchers(path: bytes) -> None:
+    source = rb"""
+def install(directory, name, source):
+    script = directory / f"{name}.py"
+    script.write_text(source)
+    interpreter = shlex.quote(sys.executable)
+    launcher = directory / name
+    launcher.write_text(f'#!/bin/sh\nexec {interpreter} {shlex.quote(str(script))} "$@"\n')
+    launcher.chmod(0o755)
+    (directory / f"{name}.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+def test_cli(tmp_path, value):
+    install(tmp_path, "one", "import sys\nprint(sys.argv)")
+    install(tmp_path, "two", source=f"print({value})")
+    install(tmp_path, "three", Path("fixture.py").read_text())
+    subprocess.run(["one", value])
+    subprocess.run(["two"])
+"""
+    assert inspect_source(source.replace(b'directory / f"{name}.py"', path), Path("driver.py")) == [
+        Finding(line, wrapper, "generated launcher", dynamic=dynamic) for line, dynamic in [(11, False), (12, True)] for wrapper in (7, 9)
+    ]
+
+
+def test_parameter_hides_module_launcher() -> None:
+    source = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+def collect(install):
+    install(None, "ordinary data")
+collect(lambda *_: None)
+install(directory, "print(42)")
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(8, 4, "generated launcher", dynamic=False)]
+
+
+@pytest.mark.parametrize(("signature", "callback"), [("install=install", "install"), ("*, launch=install", "launch")])
+def test_parameter_captures_launcher_default(signature: str, callback: str) -> None:
+    source = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+def collect(SIGNATURE):
+    CALLBACK(directory, "print(42)")
+collect()
+"""
+    driver = source.replace(b"SIGNATURE", signature.encode()).replace(b"CALLBACK", callback.encode())
+    assert inspect_source(driver, Path("driver.py")) == [Finding(6, 4, "generated launcher", dynamic=False)]
+
+
+def test_local_function_replaces_launcher_default() -> None:
+    source = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+def collect(launch=install):
+    def launch(directory, data):
+        pass
+    launch(directory, "ordinary data")
+def build(launch=install):
+    def launch(directory, source):
+        script = directory / "local.py"
+        script.write_text(source)
+        (directory / "local.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    launch(directory, "print(42)")
+collect()
+build()
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(14, 13, "generated launcher", dynamic=False)]
+
+
+@pytest.mark.parametrize("caller_first", [False, True])
+def test_launcher_redefined_before_caller_runs(*, caller_first: bool) -> None:
+    original = b"def install(directory, data): pass\n"
+    caller = b'def collect():\n    install(directory, "print(42)")\n'
+    launcher = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+"""
+    source = original + (caller + launcher if caller_first else launcher + caller) + b"collect()\n"
+    assert inspect_source(source, Path("driver.py")) == [Finding(3 if caller_first else 7, 7 if caller_first else 5, "generated launcher", dynamic=False)]
+
+
+def test_conftest_launcher_is_visible_without_console_script_classification(tmp_path: Path) -> None:
+    helper = tmp_path / "conftest.py"
+    helper.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    driver = tmp_path / "test_driver.py"
+    driver.write_bytes(b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    result = subprocess.run(  # noqa: S603 - the scanner parses both fixtures without executing them.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 1, result.stderr
+    assert f"{driver}:2 -> {helper}:6" in result.stdout
+    assert "generated launcher" in result.stdout
+    assert "console_scripts" not in result.stdout
+
+
+def test_offline_console_fixture_is_a_manual_lead(tmp_path: Path) -> None:
+    helper = tmp_path / "conftest.py"
+    helper.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(name, source):
+        with ZipFile(wheel, "w") as archive:
+            archive.writestr(f"{name}.py", source.encode())
+            archive.writestr("tool.dist-info/entry_points.txt", f"[console_scripts]\n{name} = {name}:main\n")
+    return install
+""")
+    driver = tmp_path / "test_driver.py"
+    driver.write_bytes(rb"""PROGRAM = "def main():\n    print('private literal')"
+def test_tool(install_tool):
+    install_tool("demo", PROGRAM)
+    subprocess.run(["demo"])
+""")
+    result = subprocess.run(  # noqa: S603 - fixed isolated scanner, fixture files are only parsed.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 1, result.stderr
+    assert f"{driver}:1 -> {helper}:5" in result.stdout
+    assert "manual" in result.stdout
+    assert "console_scripts" in result.stdout
+    assert "fixed source" in result.stdout
+    assert "private literal" not in result.stdout
+
+
+def test_inert_python_writes_have_no_launcher() -> None:
+    source = rb"""
+def save(folder, name, source):
+    script = folder / f"{name}.py"
+    script.write_text(source)
+    (folder / "example.md").write_text(f'Example: python {script}')
+    archive.writestr(f"{name}.py", source.encode())
+    subprocess.run([sys.executable, "fixture.py", script, source])
+save(tmp_path, "sample", "print(1)")
+"""
+    assert inspect_source(source, Path("driver.py")) == []
+
+
+@pytest.mark.parametrize(("entry", "expected"), [("tool", True), ("other", False)])
+def test_fixture_wheel_member_table_matches_only_console_module(entry: str, *, expected: bool) -> None:
+    source = rb"""@pytest.fixture
+def installer():
+    def install(package, source):
+        members = {
+            "tool.py": source.encode("utf-8"),
+            f"{package}.dist-info/entry_points.txt": b"[console_scripts]\ndemo = MODULE:main\n",
+        }
+        with ZipFile(path, "w") as wheel:
+            for name, payload in members.items():
+                wheel.writestr(name, payload)
+    return install
+def test_console(installer, arg):
+    installer("demo", f"def main():\n    print({arg})")
+"""
+    findings = inspect_source(source.replace(b"MODULE", entry.encode()), Path("test_tools.py"))
+    assert findings == ([Finding(13, 10, "manual review of console_scripts", dynamic=True)] if expected else [])

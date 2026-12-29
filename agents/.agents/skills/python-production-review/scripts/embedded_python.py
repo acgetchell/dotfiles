@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal, override
 
@@ -77,11 +77,13 @@ class Finding:
     execution: int
     sink: str
     dynamic: bool
+    consumer: str = ""
 
     def diagnostic(self, path: Path) -> str:
         """Give the reviewer both locations and a concrete replacement."""
         risk = "dynamic data can become code" if self.dynamic else "fixed source escapes ordinary module checks"
-        return f"{path}:{self.source} -> {path}:{self.execution} ({self.sink}): {risk}. Reuse a named script or module and pass data via argv or JSON."
+        sites = f"{path}:{self.source} -> {self.consumer or path}:{self.execution}"
+        return f"{sites} ({self.sink}): {risk}. Reuse a named script or module and pass data via argv or JSON."
 
 
 def _name(node: ast.expr) -> str:
@@ -213,6 +215,17 @@ def _path_join(left: ast.expr, right: ast.expr, site: ast.expr) -> ast.expr:
     if base is not None and name is not None:
         return ast.copy_location(ast.Constant(str(PurePosixPath(base, name))), site)
     return ast.copy_location(ast.BinOp(left=left, op=ast.Div(), right=right), site)
+
+
+def _multipart_path(site: ast.Call, parts: list[ast.expr]) -> ast.expr:
+    """Represent Path(root, name, ...) like a chain of path divisions."""
+    if len(parts) > MAX_ALTERNATIVES:
+        msg = "path components"
+        raise _AnalysisLimitError(msg, site.lineno)
+    path = parts[0]
+    for part in parts[1:]:
+        path = _path_join(path, part, site)
+    return path
 
 
 def _signed_integer(node: ast.expr) -> int | None:
@@ -519,19 +532,219 @@ def _can_return(body: list[ast.stmt]) -> bool:
     return any(isinstance(node, ast.Return) or (isinstance(node, ast.If) and (_can_return(node.body) or _can_return(node.orelse))) for node in body)
 
 
+@dataclass(frozen=True)
+class _Program:
+    """A helper parameter consumed by a script launcher or wheel entry point."""
+
+    parameter: str
+    position: int
+    path: Path
+    line: int
+    fixture: bool
+    sink: str = "generated launcher"
+
+
+def _underlying(value: ast.expr, bindings: dict[str, ast.expr]) -> ast.expr:
+    """Strip common path and encoding conversions without evaluating expressions."""
+    for _ in range(MAX_ALTERNATIVES):
+        if isinstance(value, ast.Call) and value.args and _name(value.func) in {"str", "quote", "fspath", "dedent", "Path"}:
+            if _name(value.func) == "Path" and len(value.args) > 1:
+                return _multipart_path(value, value.args)
+            value = value.args[0]
+        elif isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr in {"encode", "as_posix", "resolve"}:
+            value = value.func.value
+        elif isinstance(value, ast.Name) and value.id in bindings:
+            value = bindings[value.id]
+        else:
+            break
+    return value
+
+
+def _template(value: ast.expr, bindings: dict[str, ast.expr]) -> str:
+    """Keep literal syntax and substitute opaque tokens for interpolation sites."""
+    value = _underlying(value, bindings)
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Div):
+        value = value.right
+    if isinstance(value, ast.Call) and _name(value.func) == "with_suffix" and value.args:
+        return _literal(value.args[0]) or ""
+    if isinstance(value, ast.Constant) and isinstance(value.value, bytes):
+        return value.value.decode(errors="replace")
+    if not isinstance(value, ast.JoinedStr):
+        return _literal(value) or ""
+    return "".join("{" + _name(part.value) + "}" if isinstance(part, ast.FormattedValue) else _literal(part) or "" for part in value.values)
+
+
+def _script_operands(value: ast.expr, bindings: dict[str, ast.expr]) -> set[str]:
+    """Identify the script operand, excluding ordinary data following a named script."""
+    if not isinstance(value, ast.JoinedStr):
+        return set()
+    fields = [_underlying(part.value, bindings) for part in value.values if isinstance(part, ast.FormattedValue)]
+    tokens = iter(f"field{i}" for i in range(len(fields)))
+    template = "".join(next(tokens) if isinstance(part, ast.FormattedValue) else _literal(part) or "" for part in value.values)
+    operands = set()
+    for line in template.splitlines():
+        words = [word.strip("@\"'") for word in line.split()]
+        if words and words[0] == "exec":
+            words.pop(0)
+        if not words:
+            continue
+        program = words.pop(0)
+        if not PYTHON.fullmatch(program.replace("\\", "/").split("/")[-1]) and not any(
+            program == f"field{i}" and _python(field) for i, field in enumerate(fields)
+        ):
+            continue
+        while words and words[0] in {"-I", "-S", "-B", "-u", "-E", "-s", "--"}:
+            words.pop(0)
+        if words:
+            operands.update(ast.dump(field) for i, field in enumerate(fields) if words[0] == f"field{i}")
+    return operands
+
+
+def _local_statements(function: Function) -> list[ast.stmt]:
+    """Read calls in source order without joining independent helper bodies."""
+    pending: list[ast.AST] = list(function.body)
+    statements = []
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            continue
+        if isinstance(node, ast.stmt):
+            statements.append(node)
+        pending.extend(ast.iter_child_nodes(node))
+    return sorted(statements, key=lambda item: item.lineno)
+
+
+def _bind_helper_value(stmt: ast.stmt, bindings: dict[str, ast.expr]) -> None:
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        bindings[stmt.targets[0].id] = _underlying(stmt.value, bindings)
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+        bindings[stmt.target.id] = _underlying(stmt.value, bindings)
+
+
+def _launcher(target: ast.expr, data: ast.expr, bindings: dict[str, ast.expr]) -> bool:
+    filename = _template(target, bindings)
+    return filename.lower().endswith((".cmd", ".bat")) or _template(data, bindings).startswith(("#!/bin/sh", "#!/bin/bash", "#!/usr/bin/env "))
+
+
+def _wheel_table(loop: ast.For, bindings: dict[str, ast.expr]) -> dict[ast.Call, ast.Dict]:
+    """Follow an unmodified key/value pair directly from a member table to writestr."""
+    if not isinstance(loop.iter, ast.Call) or not isinstance(loop.iter.func, ast.Attribute) or loop.iter.func.attr != "items":
+        return {}
+    members = _underlying(loop.iter.func.value, bindings)
+    if not isinstance(members, ast.Dict) or not isinstance(loop.target, ast.Tuple) or len(loop.target.elts) != 2:
+        return {}
+    if not loop.body or not isinstance(loop.body[0], ast.Expr) or not isinstance(call := loop.body[0].value, ast.Call):
+        return {}
+    if not all(isinstance(node, ast.Name) for node in (*loop.target.elts, *call.args[:2])):
+        return {}
+    if _name(call.func) != "writestr" or list(map(_name, loop.target.elts)) != list(map(_name, call.args[:2])):
+        return {}
+    if len(members.keys) > MAX_SEQUENCE_ELEMENTS:
+        msg = "wheel member table"
+        raise _AnalysisLimitError(msg, loop.lineno, MAX_SEQUENCE_ELEMENTS)
+    return {call: members}
+
+
+@dataclass
+class _Wheel:
+    """Match source-bearing modules to console entries on this archive only."""
+
+    modules: dict[str, tuple[str, int]] = field(default_factory=dict)
+    entries: set[str] = field(default_factory=set)
+
+    def record(self, call: ast.Call, members: ast.Dict | None, bindings: dict[str, ast.expr], params: list[str]) -> None:
+        pairs = zip(members.keys, members.values, strict=True) if members else [(call.args[0], call.args[1])]
+        for name, value in pairs:
+            member = _template(name, bindings) if name is not None else ""
+            content = _underlying(value, bindings)
+            if member.endswith(".py") and isinstance(content, ast.Name) and content.id in params:
+                self.modules[member[:-3].replace("/", ".")] = (content.id, call.lineno)
+            if member.endswith("/entry_points.txt"):
+                section = _template(content, bindings).partition("[console_scripts]")[2].partition("[")[0]
+                self.entries.update(re.findall(r"=\s*([\w.{}]+)\s*:", section))
+
+
+def _programs(function: Function, path: Path, *, fixture: bool) -> list[_Program]:
+    """Require the same generated path or an entry point on the same archive."""
+    params = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs)]
+    bindings: dict[str, ast.expr] = {}
+    scripts: dict[str, str] = {}
+    wheels: dict[str, _Wheel] = {}
+    tables: dict[ast.Call, ast.Dict] = {}
+    results = []
+    for stmt in _local_statements(function):
+        _bind_helper_value(stmt, bindings)
+        if fixture and isinstance(stmt, ast.For):
+            tables.update(_wheel_table(stmt, bindings))
+        if not isinstance(stmt, ast.Expr) or not isinstance(call := stmt.value, ast.Call) or not isinstance(call.func, ast.Attribute) or not call.args:
+            continue
+        if call.func.attr not in {"writestr", "write_text", "write_bytes"}:
+            continue
+        target = _underlying(call.func.value, bindings)
+        key = ast.dump(target)
+        if fixture and call.func.attr == "writestr" and len(call.args) >= 2:
+            wheels.setdefault(key, _Wheel()).record(call, tables.get(call), bindings, params)
+        elif call.func.attr in {"write_text", "write_bytes"}:
+            data = _underlying(call.args[0], bindings)
+            filename = _template(target, bindings)
+            scripts.pop(key, None)
+            if filename.endswith(".py") and isinstance(data, ast.Name) and data.id in params:
+                scripts[key] = data.id
+            elif _launcher(target, data, bindings):
+                for script in _script_operands(data, bindings) & scripts.keys():
+                    param = scripts[script]
+                    results.append(_Program(param, params.index(param), path, call.lineno, fixture=fixture))
+    results.extend(
+        _Program(param, params.index(param), path, line, fixture=True, sink="manual review of console_scripts")
+        for wheel in wheels.values()
+        for module, (param, line) in wheel.modules.items()
+        if module in wheel.entries
+    )
+    return results
+
+
+def _helper_programs(node: Function, path: Path) -> list[_Program]:
+    """A pytest fixture exposes its returned installer under the fixture name."""
+    programs = _programs(node, path, fixture=False)
+    if any(_name(decorator.func if isinstance(decorator, ast.Call) else decorator) == "fixture" for decorator in node.decorator_list):
+        returned = {stmt.value.id for stmt in node.body if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Name)}
+        for child in node.body:
+            if isinstance(child, ast.FunctionDef) and child.name in returned:
+                programs.extend(_programs(child, path, fixture=True))
+    return programs
+
+
+def _helpers(tree: ast.Module, path: Path) -> dict[str, list[_Program]]:
+    """Collect module helpers for forward calls and explicitly supplied imports."""
+    helpers = {}
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if programs := _helper_programs(node, path):
+            helpers[node.name] = programs
+        else:
+            helpers.pop(node.name, None)
+    return helpers
+
+
 class Review(ast.NodeVisitor):
     """Follow local bindings and calls without importing or executing inspected code."""
 
-    def __init__(self, tree: ast.Module, shell_platform: ShellPlatform) -> None:
+    def __init__(self, tree: ast.Module, shell_platform: ShellPlatform, programs: dict[str, list[_Program]]) -> None:
         """Collect local process wrappers, including definitions below their callers."""
+        self.path: Path
+        self.programs = programs
+        self.function_programs: dict[ast.expr, list[_Program]] = {}
         self.shell_platform = shell_platform
         self.bindings: dict[str, ast.expr] = {}
         self.uncertain: UncertainLists = {}
         self.writes: dict[str, ast.expr] = {}
         self.findings: set[Finding] = set()
-        # Imports only nominate wrappers here. Resolve the call in its own scope.
-        self.candidates = PROCESS | {
-            alias.asname for alias in ast.walk(tree) if isinstance(alias, ast.alias) and alias.name in PROCESS and alias.asname is not None
+        # Revisit callers of generated launchers with the bindings live at
+        # the call site, just as for process wrappers. Defaults remain captured.
+        sinks = PROCESS | programs.keys()
+        self.candidates = sinks | {
+            alias.asname for alias in ast.walk(tree) if isinstance(alias, ast.alias) and alias.name in sinks and alias.asname is not None
         }
         self.wrappers: dict[str, Wrapper] = {}
         self.class_parent: Scope | None = None
@@ -566,10 +779,7 @@ class Review(ast.NodeVisitor):
         while isinstance(node, ast.Call) and node.args and _name(node.func) in {"str", "fspath", "Path", "dedent", "compile"}:
             if _name(node.func) == "Path" and len(node.args) > 1:
                 # Compare Path(root, name) with root / name without touching disk.
-                path = self.resolve(node.args[0])
-                for part in node.args[1:]:
-                    path = _path_join(path, self.resolve(part), node)
-                return path
+                return _multipart_path(node, [self.resolve(part) for part in node.args])
             node = node.args[0]
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             return _path_join(self.resolve(node.left), self.resolve(node.right), node)
@@ -893,6 +1103,18 @@ class Review(ast.NodeVisitor):
         self.bindings.pop(node.name, None)
         self.wrappers.pop(node.name, None)
 
+    def _bound_programs(self, binding: ast.expr) -> list[_Program]:
+        """A local definition, even a no-op, supersedes a same-named launcher."""
+        return self.function_programs.get(binding, self.programs.get(_name(binding), []))
+
+    def _parameter_programs(self, defaults: dict[str, ast.expr]) -> dict[str, list[_Program]]:
+        """Resolve callback defaults in the defining scope before parameters shadow their names."""
+        captured = {}
+        for name, value in defaults.items():
+            if isinstance(value, ast.Name) and (programs := self._bound_programs(self.resolve(value))):
+                captured[name] = programs
+        return captured
+
     @override
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         """Keep function-local assignments separate."""
@@ -901,31 +1123,44 @@ class Review(ast.NodeVisitor):
         self.visit(node.args)
         for decorator in node.decorator_list:
             self.visit(decorator)
+        args = node.args
+        positional = args.posonlyargs + args.args
+        pairs = zip(reversed(positional), reversed(args.defaults), strict=False)
+        defaults = {param.arg: value for param, value in pairs}
+        defaults.update({param.arg: value for param, value in zip(args.kwonlyargs, args.kw_defaults, strict=True) if value is not None})
+        captured = self._parameter_programs(defaults)
         if (wrapper := self.wrappers.get(node.name)) is not None and wrapper[0] is node:
             # Defaults capture their values at definition time. Other names stay live.
-            args = node.args
-            positional = args.posonlyargs + args.args
-            pairs = zip(reversed(positional), reversed(args.defaults), strict=False)
-            defaults = {param.arg: self._assignment(value) for param, value in pairs}
-            defaults.update({param.arg: self._assignment(value) for param, value in zip(args.kwonlyargs, args.kw_defaults, strict=True) if value is not None})
-            self.wrappers[node.name] = (wrapper[0], (bindings, inherited), defaults)
-        self.bindings.pop(node.name, None)
+            self.wrappers[node.name] = (wrapper[0], (bindings, inherited), {name: self._assignment(value) for name, value in defaults.items()})
+        # Keep the definition with the lexical binding so aliases and branch
+        # joins retain the callback they saw, even across later redefinitions.
+        binding = ast.copy_location(ast.Name(id=node.name, ctx=ast.Load()), node)
+        self.bindings[node.name] = binding
+        self.function_programs[binding] = _helper_programs(node, self.path)
         # Only calls can reach a sink. Skip path splitting in call-free bodies
         # after processing the definition and its defaults in the outer scope.
         if not any(isinstance(part, ast.Call) for statement in node.body for part in ast.walk(statement)):
             return
-        writes, shared = self.writes, self.shared
+        writes, shared, programs = self.writes, self.shared, self.programs
         self.bindings, self.wrappers, self.class_parent = bindings.copy(), inherited.copy(), None
         self.writes = writes.copy()
+        self.programs = programs.copy()
         self.shared = None if shared is None else {}
-        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+        for arg in (*positional, *args.kwonlyargs, args.vararg, args.kwarg):
+            if arg is None:
+                continue
             self.bindings.pop(arg.arg, None)
             self.wrappers.pop(arg.arg, None)
+            if arg.arg in defaults or arg is args.vararg or arg is args.kwarg:
+                self.programs.pop(arg.arg, None)
+            elif arg.arg in programs:
+                self.programs[arg.arg] = [program for program in programs[arg.arg] if program.fixture]
+        self.programs.update(captured)
         self.declare_wrappers(node.body)
         enclosing_paths, self.return_paths = self.return_paths, 1
         self.visit_block(node.body)
         self.return_paths = enclosing_paths
-        self.writes, self.shared = writes, shared
+        self.writes, self.shared, self.programs = writes, shared, programs
         self.bindings, self.wrappers, self.class_parent = outer, wrappers, parent
 
     @override
@@ -1094,13 +1329,30 @@ class Review(ast.NodeVisitor):
         pending = [self.decisions.copy()]
         for _ in range(MAX_ALTERNATIVES):
             path = _CallPath(pending.pop(), pending, self.uncertain)
-            self._dispatch(node, _name(path.select(binding)), path)
+            self._dispatch(node, path.select(binding), path)
             if not pending:
                 return
         msg = "conditional argument alternatives"
         raise _AnalysisLimitError(msg, node.lineno)
 
-    def _dispatch(self, node: ast.Call, name: str, path: _CallPath) -> None:
+    def _generated(self, node: ast.Call, binding: ast.expr, path: _CallPath) -> None:
+        for program in self._bound_programs(binding):
+            value = (
+                node.args[program.position]
+                if program.position < len(node.args)
+                else next((kw.value for kw in node.keywords if kw.arg == program.parameter), None)
+            )
+            if value is None:
+                continue
+            source = path.select(self._assignment(value))
+            if isinstance(source, ast.JoinedStr | ast.BinOp) or (isinstance(source, ast.Constant) and isinstance(source.value, str | bytes)):
+                consumer = "" if program.path == self.path else str(program.path)
+                self.findings.add(Finding(source.lineno, program.line, program.sink, not _fixed(source), consumer))
+
+    def _dispatch(self, node: ast.Call, binding: ast.expr, path: _CallPath) -> None:
+        name = _name(binding)
+        if isinstance(node.func, ast.Name):
+            self._generated(node, binding, path)
         if isinstance(node.func, ast.Name) and name in self.wrappers:
             self._wrapper(node, path, *self.wrappers[name])
             return
@@ -1130,9 +1382,31 @@ class Review(ast.NodeVisitor):
 def inspect_source(source: bytes, path: Path, *, shell_platform: ShellPlatform = "both") -> list[Finding]:
     """Return ordered execution candidates with one-based line numbers."""
     tree = ast.parse(source, filename=str(path))
-    review = Review(tree, shell_platform)
+    return _inspect(tree, path, shell_platform, _helpers(tree, path))
+
+
+def _inspect(tree: ast.Module, path: Path, shell_platform: ShellPlatform, helpers: dict[str, list[_Program]]) -> list[Finding]:
+    review = Review(tree, shell_platform, helpers)
+    review.path = path
     review.visit(tree)
     return sorted(review.findings)
+
+
+def _visible_helpers(path: Path, tree: ast.Module, summaries: dict[Path, dict[str, list[_Program]]]) -> dict[str, list[_Program]]:
+    """Use only explicit scope inputs, never import or discover sibling files."""
+    visible = {}
+    for parent in reversed(path.parents):
+        for name, programs in summaries.get(parent / "conftest.py", {}).items():
+            if fixtures := [program for program in programs if program.fixture]:
+                visible[name] = fixtures
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom) or node.module is None:
+            continue
+        suffix = tuple(node.module.split("."))
+        candidates = [helpers for source, helpers in summaries.items() if source.with_suffix("").parts[-len(suffix) :] == suffix]
+        if len(candidates) == 1:
+            visible.update({alias.name: candidates[0][alias.name] for alias in node.names if alias.name in candidates[0]})
+    return visible | summaries[path]
 
 
 def main() -> int:
@@ -1144,9 +1418,20 @@ def main() -> int:
     parser.add_argument("paths", type=Path, nargs="+")
     args = parser.parse_args()
     status = 0
+    trees = {}
+    summaries = {}
     for path in args.paths:
         try:
-            for finding in inspect_source(path.read_bytes(), path, shell_platform=args.shell_platform):
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            summaries[path] = _helpers(tree, path)
+            trees[path] = tree
+        except (OSError, SyntaxError, ValueError, RecursionError) as error:
+            print(f"{path}: incomplete review ({type(error).__name__})", file=sys.stderr)
+            status = 2
+    for path, tree in trees.items():
+        try:
+            helpers = _visible_helpers(path, tree, summaries)
+            for finding in _inspect(tree, path, args.shell_platform, helpers):
                 print(finding.diagnostic(path))
                 status = max(status, 1)
         except _AnalysisLimitError as error:

@@ -7,12 +7,15 @@ Append `--timings` to a public `capture_scope.py` command, including its frozen
 diagnostic on stderr; stdout, persisted capture bytes, receipts, and source
 fingerprints retain their normal format. Redirect stderr to an external artifact
 when retaining diagnostics. Expected capture errors emit their usual diagnostic
-followed by the timing JSON and do not publish a capture.
+followed by the timing JSON and do not publish a capture. Use the leased
+[managed run](managed-storage.md) for retained diagnostics. This example
+uses the isolated helper before bootstrap. After bootstrap, add `--timings`
+to the generated capture command and keep its frozen invocation intact.
 
 ```sh
-capture_dir="$(cd "$(mktemp -d)" && pwd -P)"
-uv run --locked python agents/.agents/skills/review-graph/scripts/capture_scope.py \
-  --repo REPOSITORY --mode baseline --timings \
+capture_dir="${REVIEW_PROOF:?Start or resume the review first}"
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/capture_scope.py" \
+  --repo "$PWD" --mode baseline --timings \
   --output "$capture_dir/review-capture.json" 2>"$capture_dir/review-capture-timing.jsonl"
 ```
 

@@ -1,6 +1,6 @@
 interface:
   display_name: "Repository Production Review"
-  short_description: "Synthesize isolated repository review evidence"
+  short_description: "Assess readiness from a verified graph synthesis bundle"
   default_prompt: >-
-    Use $repository-production-review to reconcile the supplied accepted repository-review reports, validation ledger, routing ledger, and source
-    fingerprints into one production-readiness result without performing new specialist analysis.
+    Use $repository-production-review as a fresh worker for the supplied review-graph synthesis dispatch to reconcile the compiler-produced
+    SynthesisBundle and its verified digest into a repository readiness result.

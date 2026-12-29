@@ -1482,9 +1482,27 @@
       ],
       "type": "object"
     },
+    "buildDirectoryChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "from", "to", "maintainer_decision", "exclusive", "quiescent", "command_policy", "execution_prerequisites", "cache_paths"],
+      "properties": {
+        "node_id": {"type": "string", "minLength": 1},
+        "from": {"type": "string", "minLength": 1},
+        "to": {"const": "target"},
+        "maintainer_decision": {"type": "string", "minLength": 1},
+        "exclusive": {"const": true},
+        "quiescent": {"const": true},
+        "command_policy": {"$ref": "#/$defs/preflight-validation/properties/command_policy"},
+        "execution_prerequisites": {"$ref": "#/$defs/preflight-validation/properties/execution_prerequisites"},
+        "cache_paths": {"$ref": "#/$defs/stringArray"},
+        "reinspect_node_ids": {"$ref": "#/$defs/stringArray"}
+      }
+    },
     "reconcile-validation-requirements": {
       "additionalProperties": false,
       "properties": {
+        "build_directory_change": {"$ref": "#/$defs/buildDirectoryChange"},
         "external_metadata_transitions": {
           "type": "array",
           "items": {

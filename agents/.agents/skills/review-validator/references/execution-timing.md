@@ -7,6 +7,10 @@ independently of the executor shell and polling. Do not construct a shell
 
 ## DOI validation
 
+Before launching, check the [lookup permissions](../../scientific-citation-audit/references/doi-validation.md#before-external-lookups)
+for the complete DOI inventory. If any lookup lacks clearance, block the
+operation and report the missing authorization without disclosing private data.
+
 Use the generated timing preparation arguments without a shell policy.
 The launch contains `schema_version`, `working_directory` and `doi_plan`.
 The timing helper runs the Python operation in process. It creates the

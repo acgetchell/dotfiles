@@ -23,7 +23,7 @@ the initial bootstrap handoff requires the fresh observation described above.
 This scheduling metadata does not require the isolated capability gate.
 
 ```sh
-uv run --locked python scripts/review_graph_runtime.py schedule-ready \
+"$REVIEW_PYTHON" -E -s "$RUNTIME" schedule-ready \
   --input <schedule-request.json> --journal <execution.jsonl> \
   --dispatches <dispatches.json> --current-capture <capture.json> \
   --output <schedule-result.json>

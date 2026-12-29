@@ -697,6 +697,9 @@ class LaunchRecovery(_ValidationRecovery):
 
     checks_started: Literal[False]
     prelaunch_denial: NotRequired[dict[str, str | bool]]
+    build_directory_change: NotRequired[dict[str, Any]]
+    build_directory_rule: NotRequired[str]
+    retained_audits: NotRequired[dict[str, str]]
 
 
 class ExecutionRecovery(_ValidationRecovery):
@@ -6233,15 +6236,39 @@ def _workspace_effects_field(item: Mapping[str, Any], repository_root: Path | No
     return paths
 
 
-def _validation_working_directories(item: Mapping[str, Any], repository_root: Path | None) -> tuple[str, ...]:
-    """Bind relative directories before hashing, never to a later helper's cwd."""
-    directories = _tuple_field(item, "working_directories")
-    if any(not Path(directory).is_absolute() for directory in directories):
+def validation_directory(raw: str, repository_root: Path | None, *, replay: bool = False, isolation_root: Path | None = None) -> str:
+    """Bind plain paths once. Replay must never reinterpret a subsequently changed link."""
+    directory = Path(raw)
+    if not directory.is_absolute():
         if repository_root is None or not repository_root.is_absolute():
             msg = "relative validation working directories require an explicit absolute repository root"
             raise ValueError(msg)
-        return tuple(str((repository_root / directory).resolve()) if not Path(directory).is_absolute() else directory for directory in directories)
-    return directories
+        directory = repository_root / directory
+    # An isolated plan may name its external workspace through a symlink.
+    # Only that prefix may resolve differently. The isolation checks still
+    # verify the physical root against the checkout and every working path.
+    expected = directory
+    if not replay and isolation_root is not None and directory.is_relative_to(isolation_root):
+        expected = isolation_root.resolve() / directory.relative_to(isolation_root)
+    if (
+        not raw.strip()
+        or raw != str(Path(raw))
+        or raw.startswith(("//", "~"))
+        or ntpath.splitdrive(raw)[0]
+        or ".." in directory.parts
+        or any(char in raw for char in ("\\", "\n", "\r", "\0"))
+        or (not replay and directory.resolve() != expected)
+    ):
+        msg = f"unsafe or ambiguous working_directory {raw!r}; use a canonical absolute path without symlinks or traversal"
+        raise ValueError(msg)
+    return str(directory)
+
+
+def _validation_working_directories(item: Mapping[str, Any], repository_root: Path | None) -> tuple[str, ...]:
+    """Bind relative directories before hashing, never to a later helper's cwd."""
+    isolation = _optional_bounded_text_field(item, "isolation_root") if item.get("requires_isolation") is True else None
+    root = Path(isolation) if isolation is not None else None
+    return tuple(validation_directory(directory, repository_root, isolation_root=root) for directory in _tuple_field(item, "working_directories"))
 
 
 def plan_doi_check(inputs: DoiInputs, *, store: Path, node_id: str, requirement_id: str, retained: Mapping[str, Any] | None = None) -> DoiPlan:

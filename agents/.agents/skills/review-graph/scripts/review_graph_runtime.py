@@ -207,6 +207,7 @@ from review_graph_plan import (
     review_source_state_blockers,
     validate_worker_dag,
     validation_command_field,
+    validation_directory,
     validation_evidence_expectation,
     validation_execution_result_blockers,
     validation_operation,
@@ -234,6 +235,7 @@ from review_graph_read_provenance import (
 )
 from review_graph_reads import command_read_paths
 from review_graph_receipts import artifact_reference, launch_manifest, stage_receipt
+from review_graph_relocation import RELOCATION, checked_rule, depends_on_location, relocated_unit, require_unstarted
 from review_graph_repair_followup import (
     finding_read_paths as _finding_read_paths,
     finding_source_path as _finding_source_path,
@@ -977,6 +979,7 @@ class _ReviewContributions:
         store: Path | None,
         repository_root: Path | None = None,
         retained: dict[str, Any] | None = None,
+        normalize_directories: bool = True,
         invalid_locations: list[int] | None = None,
     ) -> _ReviewContributions:
         """Bind each request to its review identity both on publication and on evidence reload."""
@@ -985,6 +988,8 @@ class _ReviewContributions:
         problems: list[SchemaDiagnostic] = []
         for index, raw in enumerate(_records(payload, "validation_requirements")):
             requirement = dict(raw)
+            if "commands" in requirement and "doi_check" not in requirement and normalize_directories:
+                requirement["working_directory"] = validation_directory(_required_text(raw, "working_directory"), repository_root, replay=retained is not None)
             if "doi_check" in requirement:
                 if store is None or "commands" in requirement:
                     msg = "doi_check requires a bound proof store and cannot override commands"
@@ -1027,12 +1032,15 @@ def _retained_contributions(
 ) -> _ReviewContributions:
     """Verify the structured snapshots against the immutable review without reopening live citations."""
     plans = _review_doi_plans(metadata["normalized_record"])
-    root = Path(_required_text(metadata, "doi_repository_root")) if "doi_repository_root" in metadata else None
-    contributions = _ReviewContributions.from_payload(payload, expectation, store=store, repository_root=root, retained=plans)
-    if plans:
+    key = "validation_repository_root" if "validation_repository_root" in metadata else "doi_repository_root"
+    root = Path(_required_text(metadata, key)) if key in metadata else None
+    contributions = _ReviewContributions.from_payload(
+        payload, expectation, store=store, repository_root=root, retained=plans, normalize_directories="validation_repository_root" in metadata
+    )
+    if plans or "validation_repository_root" in metadata:
         sections, blockers = NativeHeadings(content.decode("utf-8")).section_bodies(_REVIEW_RESULT_SECTIONS)
         if blockers or sections is None or sections["## Validation Requirements"] != _validation_body(contributions.validations):
-            msg = "retained DOI plan differs from the compiled review"
+            msg = "retained DOI plan differs from the compiled review" if plans else "retained validation directory differs from the compiled review"
             raise ValueError(msg)
     return contributions
 
@@ -1676,7 +1684,9 @@ def _compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  
         canonical_worker_payload=payload if compact_scope else None,
     )
     store = Path(dispatch["worker_payload_path"]).parent if dispatch.get("worker_payload_path") else None
-    root = Path(_required_text(dispatch, "repository_root")) if any("doi_check" in item for item in _records(payload, "validation_requirements")) else None
+    requests = _records(payload, "validation_requirements")
+    relative = any("commands" in item and not Path(str(item.get("working_directory", ""))).is_absolute() for item in requests)
+    root = Path(_required_text(dispatch, "repository_root")) if relative or any("doi_check" in item for item in requests) else None
     contributions = _ReviewContributions.from_payload(payload, expectation, store=store, repository_root=root, invalid_locations=invalid_locations)
     if status == "no-findings" and contributions.findings:
         msg = "no-findings payload cannot contain findings"
@@ -1786,7 +1796,7 @@ def _compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  
         "normalized_record": _review_normalized_record(payload, expectation, evidence, contributions),
     }
     if root is not None:
-        metadata["doi_repository_root"] = str(root)
+        metadata["validation_repository_root" if relative else "doi_repository_root"] = str(root)
     if mode == "audit":
         metadata["reuse_eligibility"] = reuse_eligibility(metadata["normalized_record"], dispatch.get("repository_root", "."))
     if mode == "synthesis" and any({"software_doi_resolution", "scholarly_doi_resolution"} & item.keys() for item in payload["validation_reconciliation"]):
@@ -3596,6 +3606,8 @@ def _validate_recovery_executors(plan: GraphPlan) -> None:
 
 def _validation_recovery_record(raw: dict[str, Any]) -> ValidationRecovery:
     """Restore a recovery under its original request contract and bind the prior attempt and its saved evidence."""
+    if raw.get("failure_kind") == RELOCATION:
+        return _relocation_record(raw)
     started = _required_bool(raw, "checks_started")
     operation = "recover-validation-execution" if started else "recover-validation-launch"
     history_keys = {"attempt_id", "preserved_files", "previous_environment", "previous_plan_digest", "previous_journal_head", "previous_features"}
@@ -4309,6 +4321,46 @@ def _planned_unit_index(plan: GraphPlan) -> dict[str, tuple[ValidationUnit, str]
     return units
 
 
+def _relocation_unit(rows: Iterable[dict[str, Any]], node_id: str, source: str) -> dict[str, Any]:
+    """Require one unambiguous match before transferring an audit obligation."""
+    matches = [row for row in rows if row["node_id"] == node_id]
+    if len(matches) != 1:
+        msg = f"relocation {source} must contain exactly one validation unit for {node_id}"
+        raise ValueError(msg)
+    return matches[0]
+
+
+def _previous_validation(plan: GraphPlan, unit: ValidationUnit | None, record: dict[str, Any]) -> tuple[ValidationUnit | None, dict[str, str] | None]:
+    """Only the retained audit bytes may reference a superseded output location."""
+    if unit is None:
+        return None, None
+    for original in plan.validation_recoveries:
+        if original["node_id"] != unit.node_id or tuple(original["source_state"]) != unit.source_state:
+            continue
+        if original["checks_started"] or original["failure_kind"] != RELOCATION:
+            return replace(unit, environment=original["previous_environment"], features=tuple(original.get("previous_features", unit.features))), None
+        digest = original["retained_audits"].get(record["evidence_id"])
+        if digest is None or digest != record.get("artifact_digest"):
+            return None, None
+        previous = parse_json_object(_probe_snapshot(original, "lifecycle.json"))["plan"]
+        prior = _validation_unit(_relocation_unit(_records(previous, "coalesced_validation_units"), unit.node_id, "preserved plan"))
+        return prior, {
+            "original_planned_validation_digest": _planned_validation_digest(prior),
+            "replacement_planned_validation_digest": _planned_validation_digest(unit),
+            "maintainer_decision": original["reason"],
+        }
+    return None, None
+
+
+def _legacy_directory(plan: GraphPlan, requirement: dict[str, Any]) -> dict[str, Any]:
+    """Preserve the original request and digest on pre-normalization audits."""
+    raw = requirement["working_directory"]
+    if Path(raw).is_absolute():
+        return requirement
+    root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+    return {**requirement, "working_directory": validation_directory("." if raw == "./" else raw, root)}
+
+
 def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord]) -> dict[str, Any]:
     """Bind discovered needs to exact command plans, never to a generic CI pass."""
     units = _planned_unit_index(plan)
@@ -4327,19 +4379,7 @@ def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord
             planned_id = binding.planned_requirement_id if binding is not None else requirement_id
             planned = _validation_requirement_unit(units, planned_id, requirement.get("planned_validation_digest"))
             unit = planned[0] if planned is not None else None
-            original = next(
-                (
-                    item
-                    for item in plan.validation_recoveries
-                    if unit is not None and item["node_id"] == unit.node_id and tuple(item["source_state"]) == unit.source_state
-                ),
-                None,
-            )
-            prior = (
-                replace(unit, environment=original["previous_environment"], features=tuple(original.get("previous_features", unit.features)))
-                if unit is not None and original is not None
-                else None
-            )
+            prior, build_binding = _previous_validation(plan, unit, record)
             compatible_digests = {planned[1]} if planned is not None else set()
             if prior is not None:
                 compatible_digests.add(_planned_validation_digest(prior))
@@ -4355,6 +4395,7 @@ def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord
                         compatible_digests.add(reuse_binding["original_planned_validation_digest"])
                 matches = requirement["planned_validation_digest"] in compatible_digests and unit is not None and unit.required
             else:
+                requirement = _legacy_directory(plan, requirement)
                 matches = unit is not None and (
                     _matches_request(
                         requirement, unit.doi_plan or unit.commands, unit.working_directories, (Path(item.path) for item in unit.allowed_artifacts)
@@ -4378,6 +4419,7 @@ def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord
                     **({"planned_requirement_id": planned_id} if binding is not None else {}),
                     **({"reuse_binding": reuse_binding} if reuse_binding is not None else {}),
                     **({"commit_handoff_binding": commit_binding} if commit_binding is not None else {}),
+                    **({"build_directory_binding": build_binding} if build_binding is not None and matches else {}),
                 }
             )
     return {"blockers": blockers, "requirements": sorted(results, key=lambda item: (item["requirement_id"], item["originating_evidence_id"]))}
@@ -5699,7 +5741,7 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0913, PLR0915
     execution_attempts = {
         item["node_id"]: item["attempt_id"].removeprefix("validation-recovery:")
         for item in plan.validation_recoveries
-        if item["checks_started"] and tuple(item["source_state"]) == source_state
+        if (item["checks_started"] or item["failure_kind"] == RELOCATION) and tuple(item["source_state"]) == source_state
     }
     line_bounds = dict(plan.captured_path_line_bounds)
     captured_paths = dict(transitions[-1].after.repository_path_fingerprints) if transitions else None
@@ -8546,7 +8588,7 @@ def _replacement_lineage(previous: GraphPlan, current: GraphPlan, sources: dict[
     ]
 
 
-def _review_stop_reason(document: dict[str, Any], journal: Path | None = None) -> str | None:
+def _review_stop_reason(document: dict[str, Any], journal: Path | None = None, *, relocation_retry: str | None = None) -> str | None:
     """Resolve shared authority even when callers omit or replace their journal."""
     lifecycle = lifecycle_from_document(document["plan"].get("review_lifecycle"))
     if (marker := _review_control_marker(lifecycle)) is not None:
@@ -8560,7 +8602,13 @@ def _review_stop_reason(document: dict[str, Any], journal: Path | None = None) -
         return lifecycle.stop_reason
     superseded = _audit_replacement_marker(_graph_plan(document["plan"]))
     if superseded.exists() or superseded.is_symlink():
-        return "audit-plan-superseded: follow " + _required_text(read_control_document(superseded), "continuation_path")
+        record = read_control_document(superseded)
+        if relocation_retry is not None and record.get("relocation_request") == relocation_retry:
+            return None
+        path = _required_text(record, "continuation_path")
+        if "relocation_request" in record and not Path(path).exists():
+            return "validation-plan-superseded: retry the original build directory change to complete publication"
+        return "audit-plan-superseded: follow " + path
     return None
 
 
@@ -8585,9 +8633,9 @@ def _review_control_marker(lifecycle: ReviewLifecycle) -> Path | None:
     return None
 
 
-def _require_running_review(document: dict[str, Any], journal: Path | None = None) -> None:
+def _require_running_review(document: dict[str, Any], journal: Path | None = None, *, relocation_retry: str | None = None) -> None:
     """Raise with the retained stop reason when policy or journal state prevents further review."""
-    if (reason := _review_stop_reason(document, journal)) is not None:
+    if (reason := _review_stop_reason(document, journal, relocation_retry=relocation_retry)) is not None:
         msg = f"review stopped: {reason}"
         raise ValueError(msg)
 
@@ -9690,7 +9738,10 @@ def _expected_evidence_id(node: WorkerNode, plan: GraphPlan) -> str:
         (
             item
             for item in plan.validation_recoveries
-            if item["node_id"] == node.node_id and item["checks_started"] and unit is not None and tuple(item["source_state"]) == unit.source_state
+            if item["node_id"] == node.node_id
+            and (item["checks_started"] or item["failure_kind"] == RELOCATION)
+            and unit is not None
+            and tuple(item["source_state"]) == unit.source_state
         ),
         None,
     )
@@ -10991,8 +11042,231 @@ def _require_validation_expansion_quiescent(
             raise ValueError(msg)
 
 
+def _relocation_record(raw: dict[str, Any]) -> ValidationRecovery:
+    """Authenticate the decision and the exact set of retained observations together."""
+    change = raw["build_directory_change"]
+    require_schema_definition(change, _RUNTIME_OPERATION_INPUT_SCHEMA, "buildDirectoryChange")
+    expected = {
+        "node_id",
+        "source_state",
+        "attempt_id",
+        "failure_kind",
+        "checks_started",
+        "reason",
+        "remedy",
+        "environment",
+        "permission_change",
+        "previous_environment",
+        "previous_plan_digest",
+        "previous_journal_head",
+        "preserved_files",
+        "build_directory_change",
+        "build_directory_rule",
+        "retained_audits",
+    }
+    if (
+        set(raw) != expected
+        or raw["checks_started"] is not False
+        or raw["permission_change"] != "none"
+        or raw["node_id"] != change["node_id"]
+        or raw["reason"] != change["maintainer_decision"]
+        or not isinstance(raw["retained_audits"], dict)
+        or raw["attempt_id"] != "validation-recovery:" + digest_json({key: value for key, value in raw.items() if key != "attempt_id"})[7:23]
+    ):
+        msg = "invalid preflight build directory decision or history"
+        raise ValueError(msg)
+    _state(raw, "source_state")
+    paths = [Path(ControlReference.from_document(row).path).name for row in _records(raw, "preserved_files")]
+    if sorted(paths) != ["capture.json", "dispatches.json", "execution.jsonl", "lifecycle.json", "preflight.json"]:
+        msg = "missing original preflight relocation inputs"
+        raise ValueError(msg)
+    return cast("ValidationRecovery", deepcopy(raw))
+
+
+def _relocation_preflight(plan: GraphPlan, change: dict[str, Any], root: Path, *, held: bool) -> dict[str, Any]:
+    """Reapply command policy and all executor and grant checks to this unit."""
+    options = {key: change[key] for key in ("command_policy", "cache_paths", "execution_prerequisites")}
+    report = preflight_validation({"plan": parse_json_object(canonical_json(asdict(plan))), "repository_root": str(root), **options})
+    result = _relocation_unit(report["units"], change["node_id"], "preflight")
+    blockers = result["blockers"]
+    # The maintainer's hold must be the sole blocker on the previous plan.
+    if (held and (len(blockers) != 1 or not blockers[0].startswith("command policy:"))) or (not held and blockers):
+        msg = "relocation failed preflight: " + "; ".join(blockers)
+        raise ValueError(msg)
+    return result
+
+
+def _relocation_audits(plan: GraphPlan, journal: _JournalEvidence, change: dict[str, Any]) -> tuple[frozenset[str], dict[str, str], list[dict[str, Any]]]:
+    """Reinspect location-dependent judgments and bind digest transfers to specific accepted audits."""
+    audits = [item for item in journal.records if isinstance(item, dict) and item.get("mode") != "synthesis"]
+    direct = {_required_text(item, "node_id") for item in audits if depends_on_location(item, change)}
+    if not direct <= journal.sources.keys() or not set(change.get("reinspect_node_ids", ())) <= direct:
+        msg = "reinspection requires a current journal-bound source judgment"
+        raise ValueError(msg)
+    affected = {child for node in direct for child in _review_descendants(plan, node)}
+    reinspect = frozenset(item["node_id"] for item in audits if item["node_id"] in affected)
+    root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+    observations = []
+    for item in audits:
+        node_id = item["node_id"]
+        if node_id in reinspect:
+            reason = {"reason_code": RELOCATION, "reason": change["maintainer_decision"]} if node_id in direct else _audit_restart_reason()
+            decision = {"disposition": "recheck", "reasons": [reason], "replacement_node_ids": [node_id]}
+            observations.append(_delivery_observation(item, journal.sources[node_id], decision, root))
+    retained = {_required_text(item, "evidence_id"): _required_text(item, "artifact_digest") for item in audits if item["node_id"] not in reinspect}
+    return reinspect, retained, observations
+
+
+def _relocation_plan(
+    plan: GraphPlan, document: dict[str, Any], journal: _JournalEvidence, entries: dict[str, dict[str, Any]], revised: ValidationUnit
+) -> tuple[GraphPlan, frozenset[str], dict[str, str], list[dict[str, Any]]]:
+    """Apply the same ordering barrier to executed and exactly reused reviews."""
+    reinspect, retained, superseded = _relocation_audits(plan, journal, document["build_directory_change"])
+    preserved = _dispatch_evidence_paths(plan, entries) | set(plan.retained_review_paths)
+    if any(item["mode"] == "audit" for item in superseded):
+        prior_paths: list[dict[str, str]] = []
+        plan, reused = _replace_independent_reuse(plan, document, journal, prior_paths)
+        superseded.extend(reused)
+        preserved.update(item["path"] for item in prior_paths)
+        for item in reused:
+            retained.pop(item["evidence_id"], None)
+    updated = replace(
+        plan,
+        audit_delta_reviews=tuple(item for item in plan.audit_delta_reviews if item["node_id"] not in reinspect),
+        coalesced_validation_units=tuple(revised if unit.node_id == revised.node_id else unit for unit in plan.coalesced_validation_units),
+        retained_review_paths=tuple(sorted(preserved)),
+    )
+    return updated, reinspect, retained, superseded
+
+
+def _relocation_history(
+    document: dict[str, Any], args: argparse.Namespace, entries: dict[str, dict[str, Any]], capture_bytes: bytes, observations: dict[str, Any]
+) -> tuple[Path, list[dict[str, str]]]:
+    """Archive immutable parent bytes before any replacement is issued."""
+    plan = _graph_plan(document["plan"])
+    root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+    history = _publication_path(document, "build-history-" + digest_json(document)[7:23])
+    if history.is_relative_to(root):
+        msg = "relocation history must remain outside the repository"
+        raise ValueError(msg)
+    _reserve_publication_paths(plan, entries, (history,))
+    history.mkdir(parents=True, exist_ok=True)
+    snapshots = {
+        "lifecycle.json": canonical_json({key: document[key] for key in ("plan", "source_state", "external_metadata_transitions") if key in document}).encode(),
+        "execution.jsonl": _read_regular_file_no_follow(args.journal) if args.journal.exists() else b"",
+        "dispatches.json": _read_regular_file_no_follow(args.dispatches),
+        "capture.json": capture_bytes,
+        "preflight.json": _json_bytes(observations),
+    }
+    files = []
+    for name, content in snapshots.items():
+        path = history / name
+        _write_bytes_atomically_once(path, content, mode=0o444)
+        files.append({"path": str(path), "digest": digest_bytes(content)})
+    return history, files
+
+
+def _reserve_relocation(document: dict[str, Any], manifest: Path, plan: GraphPlan, updated: GraphPlan) -> None:
+    """Retire both entry points before exposing any replacement dispatch, allowing an identical retry."""
+    continuation = _validation_store(document, "relocated", updated) / "continuation.json"
+    marker = _json_bytes({"relocation_request": digest_json(document), "continuation_path": str(continuation)})
+    _write_bytes_atomically_once(manifest.with_suffix(".superseded.json"), marker, mode=0o444)
+    _write_bytes_atomically_once(_audit_replacement_marker(plan), marker, mode=0o444)
+
+
+def _relocate_build(document: dict[str, Any], args: argparse.Namespace, plan: GraphPlan) -> dict[str, Any]:
+    """Admit a single output-only change under both the run and parent journal locks."""
+    _require_running_review(document, args.journal, relocation_retry=digest_json(document))
+    require_schema_definition(document, _RUNTIME_OPERATION_INPUT_SCHEMA, "reconcile-validation-requirements")
+    if set(document) - {"plan", "artifact_store", "source_state", "external_metadata_transitions", "build_directory_change"}:
+        msg = "build directory changes cannot be combined with validation expansion or exclusions"
+        raise ValueError(msg)
+    change = document["build_directory_change"]
+    node = change["node_id"]
+    state = _state(document, "source_state")
+    root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+    capture_bytes = _read_regular_file_no_follow(args.current_capture)
+    _verify_probe_source(capture_bytes, str(root), document)
+    entries = _continuation_entries(plan, state, args.dispatches, args.journal, getattr(args, "output", None))
+    unit = next((item for item in plan.coalesced_validation_units if item.node_id == node), None)
+    if unit is None or unit.source_state != state or any(item["node_id"] == node for item in plan.validation_recoveries):
+        msg = "expected a source-matching, unrecovered validation unit"
+        raise ValueError(msg)
+    events, statuses, head = read_execution_journal(args.journal, plan=plan, source_state=state)
+    journal = _accepted_journal_sources(plan, state, events, entries, include_blocked=True)
+    _require_validation_expansion_quiescent(plan, statuses, journal.sources, state)
+    require_unstarted(entries[node], unit, events)
+    if blockers := _metadata_evidence_blockers(document, journal.records, scheduling_plan=plan):
+        raise ValueError("; ".join(blockers))
+    rule = checked_rule(entries, unit, change, root)
+    revised = relocated_unit(unit, change, root, rule=rule)
+    updated, reinspect, retained, superseded = _relocation_plan(plan, document, journal, entries, revised)
+    original = _relocation_preflight(plan, change, root, held=True)
+    preflight = _relocation_preflight(updated, change, root, held=False)
+    workspaces = {
+        "original": entries[node]["dispatch"],
+        "replacement": {"repository_root": str(root), "validation_unit": parse_json_object(canonical_json(asdict(revised)))},
+    }
+    snapshots = {name: capture_workspace_snapshot(dispatch) for name, dispatch in workspaces.items()}
+    observations = {"original": original, "replacement": preflight, "reinspect_node_ids": sorted(reinspect), "workspaces": snapshots}
+    history, files = _relocation_history(document, args, entries, capture_bytes, observations)
+    updated = _retain_review_history(updated, history, _current_metadata_state(document), superseded)
+    record = {
+        "failure_kind": RELOCATION,
+        "checks_started": False,
+        "node_id": node,
+        "source_state": list(state),
+        "reason": change["maintainer_decision"],
+        "remedy": "use the project target directory",
+        "permission_change": "none",
+        "environment": revised.environment,
+        "previous_environment": unit.environment,
+        "previous_plan_digest": graph_plan_digest(plan),
+        "previous_journal_head": head,
+        "preserved_files": files,
+        "build_directory_change": change,
+        "build_directory_rule": rule,
+        "retained_audits": retained,
+    }
+    record["attempt_id"] = "validation-recovery:" + digest_json(record)[7:23]
+    updated = replace(updated, validation_recoveries=(*plan.validation_recoveries, _relocation_record(record)))
+    superseded_ids = {item["evidence_id"] for item in superseded}
+    records = [item for item in journal.records if _record_document(item)["evidence_id"] not in superseded_ids]
+    manifest = Path(entries[node]["dispatch"]["timing_prerequisite"]["manifest_path"])
+    with exclusive_regular_lock(manifest.with_suffix(".prepare.lock")):
+        require_unstarted(entries[node], unit, events)
+        if checked_rule(entries, unit, change, root) != rule or any(
+            capture_workspace_snapshot(dispatch) != snapshots[name] for name, dispatch in workspaces.items()
+        ):
+            msg = "build directory policy or validation workspace changed during relocation"
+            raise ValueError(msg)
+        _verify_probe_source(capture_bytes, str(root), document)
+        _reserve_relocation(document, manifest, plan, updated)
+        result = _publish_validation_continuation(
+            document,
+            args,
+            plan,
+            updated,
+            entries,
+            journal.sources,
+            records,
+            head,
+            capture_bytes=capture_bytes,
+            status="relocated",
+            journal_events=events,
+            replaced_node_id=node,
+            reinspect=reinspect,
+        )
+        result.update(preflight=preflight, reinspect_node_ids=sorted(reinspect))
+    return result
+
+
 def reconcile_validation_requirements(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     """Inspect late requirements or publish a source-preserving plan revision."""
+    if "build_directory_change" in document:
+        plan = _graph_plan(document["plan"])
+        with run_control_lock(plan.review_lifecycle.run_control, journal=args.journal):
+            return _relocate_build(document, args, plan)
     with exclusive_regular_lock(journal_lock_path(args.journal)):
         return _reconcile_validation_locked(document, args)
 
@@ -11122,6 +11396,10 @@ class _ProbeReservation:
         _verify_probe_source(capture, self.dispatch["repository_root"], document)
 
 
+def _validation_store(document: dict[str, Any], status: str, expanded: GraphPlan) -> Path:
+    return _publication_path(document, f"validation-{status}-{graph_plan_digest(expanded)[7:23]}")
+
+
 def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
     document: dict[str, Any],
     args: argparse.Namespace,
@@ -11137,6 +11415,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
     journal_events: tuple[dict[str, Any], ...],
     replaced_node_id: str | None = None,
     reservation: _ProbeReservation | None = None,
+    reinspect: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Publish a continuation, preserving verified acceptance and unrelated blocks."""
     source_state = _state(document, "source_state")
@@ -11145,9 +11424,9 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
         msg = "validation continuation requires an existing dispatch"
         raise ValueError(msg)
     sample = first_entry["dispatch"]
-    store = _publication_path(document, f"validation-{status}-{graph_plan_digest(expanded)[7:23]}")
+    store = _validation_store(document, status, expanded)
     continuation_path = reservation.path if reservation else store / "continuation.json"
-    replay = reservation is not None and continuation_path.exists(follow_symlinks=False)
+    replay = (reservation is not None or status == "relocated") and continuation_path.exists(follow_symlinks=False)
     if replay:
         previous = parse_json_object(_read_regular_file_no_follow(continuation_path))
         if previous.get("lifecycle_input_path") != str(store / "lifecycle.json"):
@@ -11157,7 +11436,10 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
     retained = {
         node.node_id: entries[node.node_id]
         for node in expanded.actual_worker_nodes
-        if state.get(node.node_id) in {"accepted", "blocked"} and node.node_id != replaced_node_id and node.mode != "synthesis"
+        if state.get(node.node_id) in {"accepted", "blocked"}
+        and node.node_id != replaced_node_id
+        and node.mode != "synthesis"
+        and node.node_id not in reinspect
     }
     for node in expanded.actual_worker_nodes:
         if node.node_id in retained and node.node_id in sources:
@@ -11388,8 +11670,8 @@ def _replace_independent_reuse(
     return updated, observations
 
 
-def _retain_independent_history(
-    plan: GraphPlan, history: Path, state: tuple[str, str, str], observations: list[dict[str, Any]], preserved: list[dict[str, str]]
+def _retain_review_history(
+    plan: GraphPlan, history: Path, state: tuple[str, str, str], observations: list[dict[str, Any]], preserved: list[dict[str, str]] | None = None
 ) -> GraphPlan:
     """Make the superseded judgments available to delivery without exposing them to the new reviewers."""
     if not observations:
@@ -11398,7 +11680,8 @@ def _retain_independent_history(
         history, {"before_state": state, "after_state": state, "transition_kind": "audit-replacement", "observations": observations}
     )
     _write_bytes_atomically_once(Path(reference.path), content, mode=0o444)
-    preserved.append({"path": reference.path, "digest": reference.digest})
+    if preserved is not None:
+        preserved.append({"path": reference.path, "digest": reference.digest})
     return replace(plan, delivery_history=(*plan.delivery_history, reference))
 
 
@@ -11417,7 +11700,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     entries = _continuation_entries(plan, source_state, args.dispatches, args.journal, getattr(args, "output", None))
     if marker.exists() or marker.is_symlink():
         prior = read_control_document(marker)
-        if prior["request_identity"] != request_identity:
+        if prior.get("request_identity") != request_identity:
             msg = "audit plan already superseded; follow the replacement continuation"
             raise ValueError(msg)
         result_bytes = _read_regular_file_no_follow(Path(prior["result_path"]))
@@ -11501,7 +11784,7 @@ def _replace_invalidated_audit_locked(document: dict[str, Any], args: argparse.N
     sources, records = journal_evidence.sources, journal_evidence.records
     observations = _replaced_independent_observations(plan, entries, events, source_state, record["replacement_node_ids"])
     expanded, reused = _replace_independent_reuse(plan, document, journal_evidence, preserved)
-    expanded = _retain_independent_history(expanded, history, _current_metadata_state(document), observations + reused, preserved)
+    expanded = _retain_review_history(expanded, history, _current_metadata_state(document), observations + reused, preserved)
     record["preserved_files"] = preserved
     record["forbidden_artifacts"] = sorted({*forbidden_artifacts("", {old: entries[old] for old in affected}), *(item["path"] for item in preserved)})
     expanded = _replacement_plan(expanded, record, partial=partial)
@@ -11582,6 +11865,13 @@ def _verify_recovery_plan(plan: GraphPlan, recovery: ValidationRecovery, origina
         msg = "recorded previous features must match the failed executor"
         raise ValueError(msg)
     expected = replace(_validation_unit(original_unit), environment=recovery["environment"])
+    if not recovery["checks_started"] and recovery["failure_kind"] == RELOCATION:
+        root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
+        replacement = relocated_unit(_validation_unit(original_unit), recovery["build_directory_change"], root, rule=recovery["build_directory_rule"])
+        if replacement not in plan.coalesced_validation_units or replacement.environment != recovery["environment"]:
+            msg = "relocated validator differs from the retained workload or output policy"
+            raise ValueError(msg)
+        return
     for unit in plan.coalesced_validation_units:
         if unit.node_id != node_id or unit.source_state != expected.source_state:
             continue
@@ -14271,9 +14561,11 @@ def _print_operation_result(args: argparse.Namespace, output_path: Path, output:
 def _prepare_validation_timing(document: dict[str, Any], args: argparse.Namespace) -> int:
     """Bind the timing manifest to the validator dispatch and print the authorized launches."""
     dispatch = _publication_dispatch(document)
-    writes, manifest = timing_documents(dispatch, read_json_object(args.shell_policy) if args.shell_policy else None)
-    for path, content in writes.items():
-        _write_bytes_atomically_once(path, content, mode=0o444)
+    manifest_path = Path(dispatch["timing_prerequisite"]["manifest_path"])
+    with exclusive_regular_lock(manifest_path.with_suffix(".prepare.lock")):
+        writes, manifest = timing_documents(dispatch, read_json_object(args.shell_policy) if args.shell_policy else None)
+        for path, content in writes.items():
+            _write_bytes_atomically_once(path, content, mode=0o444)
     print(canonical_json({"status": "prepared", "manifest_path": dispatch["timing_prerequisite"]["manifest_path"], "launches": manifest["launches"]}))
     return 0
 

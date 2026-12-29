@@ -116,9 +116,13 @@ def _frozen_run(  # noqa: PLR0913 - independent execution, logging and repositor
     report: bool = False,
     exit_code: int = 0,
     checkout: Literal["minimal", "large", "with-instructions", "scanners"] = "minimal",
+    driver: str | None = None,
 ) -> tuple[str, Path, dict[str, Any], dict[str, Any], Path, Path]:
     """Prepare a Git repository and materialize its workers with a frozen copy of the runtime."""
     git, repository, template, capture = _fixture_checkout(tmp_path, checkout)
+    if driver is not None:
+        (repository / "tool.py").write_text(driver)
+        capture = _scope_data(git, repository, "baseline", None, ())
     requirement = template["validation_requirements"][0]
     isolation = tmp_path / "validator"
     isolation.mkdir()

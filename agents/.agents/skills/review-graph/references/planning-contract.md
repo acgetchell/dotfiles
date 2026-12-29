@@ -506,8 +506,15 @@ the returned `originating_evidence_id`, `requirement_id`, `requirement_digest`,
 and a specific `reason`. Do not infer exclusion from unavailable capacity or a
 passing unrelated check. Exclusions remain visible in synthesis and final proof.
 
-Expansion requires quiescent workers and no blocked/source-mutated nodes. It
-coalesces only the new requirements, preserves existing validator units and
+Wait for quiescent execution with no in-flight work or nodes awaiting replan.
+Expansion can retain a [compiled blocked source audit](state-transitions.md#validation-expansion-and-recovery)
+only when its evidence verifies, it reports no source or Git mutation, and
+both fingerprint observations match the current source state. Recover all
+other blocked nodes first. Independent validators may run while the audit
+remains in `retained_blocked_node_ids`. Dependent synthesis and final
+readiness still wait for the audit.
+
+Expansion coalesces only the new requirements, preserves existing validator units and
 accepted non-synthesis artifacts, and adds validators to synthesis dependencies.
 It emits an immutable plan revision, dispatch set, and journal with reverified
 acceptance events under an external expansion directory. Follow the returned
@@ -561,16 +568,18 @@ Use a portable JSON input with `consulted_routers` plus sparse
 expands the exhaustive ledger. A caller can also supply the complete `routing_decisions` ledger.
 
 Use a repository-owned `just` recipe when one wraps this dry run. Otherwise,
-save the [bootstrap bundle](bootstrap-starter.md) and run the following from
-`agents/.agents/skills/review-graph`, using the same proof directory as bootstrap:
+save the [bootstrap bundle](bootstrap-starter.md) and use the original
+[review interpreter](python-environment.md) with the retained skills for that
+output stem. This example uses `bootstrap.json`.
 
 ```sh
 bundle="$REVIEW_PROOF/bootstrap.json"
-uv run --locked python scripts/review_graph_plan.py \
+frozen="$REVIEW_PROOF/bootstrap.runtime/skills"
+"$REVIEW_PYTHON" -E -s "$frozen/review-graph/scripts/review_graph_plan.py" \
   --input "$bundle" \
   --repository-root "$(jq -er '.planning_input.repository_root' "$bundle")" \
-  --catalog references/routing-catalog.json \
-  --skill-root ..
+  --catalog "$frozen/review-graph/references/routing-catalog.json" \
+  --skill-root "$frozen"
 ```
 
 The output must show the complete worker graph, resolved skill paths,

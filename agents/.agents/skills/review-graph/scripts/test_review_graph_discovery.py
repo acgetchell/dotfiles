@@ -156,6 +156,37 @@ def test_frozen_discovery_publication_compilation_and_actual_reuse(tmp_path: Pat
     assert all(path.read_bytes() == content for path, content in protected.items())
 
 
+def test_frozen_style_scanners_report_generated_programs(tmp_path: Path) -> None:
+    driver = r"""from processes import run_safe_command
+def install(directory, name, source):
+    program = directory / f"{name}.py"
+    program.write_text(source)
+    (directory / name).write_text(f'#!/bin/sh\nexec {sys.executable} {program} "$@"\n')
+def exercise(root, value, enabled):
+    install(root, "demo", "print(1)")
+    unit = root / "sample.rs"
+    unit.write_text(f'#[path = "{value}"] mod helper;')
+    args = [str(unit), "--edition", "2024"]
+    if enabled:
+        args.extend(["--cfg", "extra"])
+    run_safe_command("rustc", args, timeout=60)
+"""
+    _, repository, _, dispatches, _, _ = _frozen_run(tmp_path, early=False, checkout="scanners", driver=driver)
+    for language, diagnostic in (
+        ("python", "tool.py:7 -> tool.py:5 (generated launcher)"),
+        ("rust", "tool.py:9 -> tool.py:13 (rustc): data can become Rust syntax"),
+    ):
+        entry = next(item for item in dispatches["dispatches"] if item["dispatch"].get("skill_id") == f"{language}-style-hygiene")
+        dispatch = entry["dispatch"]
+        _shell(dispatch["audit_observations"]["before"]["capture_command"], repository)
+        argv = _scanner_argv(dispatch)
+        result = subprocess.run(argv, cwd=repository, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 - frozen scanner only.
+        assert result.returncode == 1, result.stderr
+        assert diagnostic in result.stdout
+        commands = (shlex.join(argv),)
+        assert bind_runtime_reads(dispatch, _compact_audit_payload(entry, commands=commands)).commands == commands
+
+
 def test_scanner_requires_exact_frozen_command_and_complete_captured_inputs(tmp_path: Path) -> None:
     _git, repository, _bundle, dispatches, _frozen, _path = _frozen_run(tmp_path, early=False, checkout="scanners")
     entry = next(item for item in dispatches["dispatches"] if item["dispatch"].get("skill_id") == "rust-style-hygiene")

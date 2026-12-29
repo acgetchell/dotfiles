@@ -9,7 +9,7 @@
   "platform": "current native host",
   "features": [],
   "elapsed_time_budget": "15m",
-  "artifact_root": "/tmp/review-proof/validation",
+  "artifact_root": "/absolute/managed/run/proof/validation",
   "ignored_outputs": [
     {"path": ".venv", "kind": "build"},
     {"path": ".pytest_cache", "kind": "cache"},

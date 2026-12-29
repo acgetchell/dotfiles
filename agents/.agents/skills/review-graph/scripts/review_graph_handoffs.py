@@ -51,12 +51,20 @@ _PIECE = r"""(?:[^\s'"\\<>|;&()$`*?\[\]{}~#]|(?<=[^\s=:])~|(?<=[^\s<>])#|'[^']*'
 _WORDS = rf"[ \t]*{_PIECE}+(?:[ \t]+{_PIECE}+)*[ \t]*"
 
 
-def literal_command_words(command: str) -> list[str]:
-    """Accept and decode literal shell pieces without evaluating the command."""
+def literal_command_tokens(command: str) -> list[tuple[str, int, int]]:
+    """Keep each decoded literal and its exact span in the original shell command."""
     if re.fullmatch(_WORDS, command) is None:
         msg = "capture must be a literal command without shell operators or expansions"
         raise ValueError(msg)
-    return ["".join(_literal_piece(part.group()) for part in re.finditer(_PIECE, word.group())) for word in re.finditer(rf"{_PIECE}+", command)]
+    return [
+        ("".join(_literal_piece(part.group()) for part in re.finditer(_PIECE, word.group())), word.start(), word.end())
+        for word in re.finditer(rf"{_PIECE}+", command)
+    ]
+
+
+def literal_command_words(command: str) -> list[str]:
+    """Accept and decode literal shell pieces without evaluating the command."""
+    return [word for word, _, _ in literal_command_tokens(command)]
 
 
 def _capture_words(dispatch: dict[str, Any]) -> list[str] | None:

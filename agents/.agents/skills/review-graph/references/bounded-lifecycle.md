@@ -49,14 +49,13 @@ Before editing, run `review-control` with `action: begin-repair` and
 external `artifact_store`, and these CLI arguments:
 
 ```sh
-uv run --locked python "$SKILLS_ROOT/review-graph/scripts/review_graph_runtime.py" \
+"$REVIEW_PYTHON" -E -s "$RUNTIME" \
   review-control --input <request.json> \
   --journal <execution.jsonl> --dispatches <dispatches.json> \
   --current-capture <capture.json> --output <control-result.json>
 ```
 
-Set `SKILLS_ROOT` to the installed skills directory, as in the
-[bootstrap starter](bootstrap-starter.md).
+Use the original [review interpreter and retained runtime](python-environment.md#select-the-review-interpreter).
 
 `repair-authorized` returns the next ordinal. Finish compatible edits together;
 do not turn each newly discovered optional cleanup into another batch. Pass

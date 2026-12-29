@@ -55,8 +55,9 @@ only continues source inspection.
 
 Finish compiling other in-flight work and capture the current source. Build a
 request from the current lifecycle's `plan`, `source_state` and any
-`external_metadata_transitions`. Add an external `artifact_store`, the partial
-audit's `node_id`, and a concrete `reason`. If exclusions were discovered after
+`external_metadata_transitions`. Add a fresh `artifact_store` under
+`$REVIEW_PROOF`, the partial audit's `node_id` and a concrete `reason`.
+If exclusions were discovered after
 publication, include `review_scope_exclusions` for those omitted paths, using
 the exact bound skill/instruction paths from the dispatch as `policy_source`.
 Already inspected paths cannot be reclassified to remove findings.
@@ -64,11 +65,13 @@ If removing this owner leaves an archive globally unassigned, also supply its
 reasoned `captured_path_dispositions` entry. The continuation recomputes the
 whole-repository inventory; another specialist's ownership remains intact.
 
-Set `REVIEW_PYTHON` and `REVIEW_RUNTIME` from the run's generated commands and
-run from the reviewed repository:
+For the [isolated helper](python-environment.md#select-the-review-interpreter),
+use the run's `REVIEW_PYTHON` and frozen `RUNTIME` with the current artifact
+paths. For a wrapper, keep the exact generated command prefix, environment
+and working directory.
 
 ```sh
-"$REVIEW_PYTHON" "$REVIEW_RUNTIME" continue-partial-audit \
+"$REVIEW_PYTHON" -E -s "$RUNTIME" continue-partial-audit \
   --input <partial-request.json> --journal <execution.jsonl> \
   --dispatches <dispatches.json> --current-capture <capture.json> \
   --output <continuation-result.json>

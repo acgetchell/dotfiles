@@ -3,25 +3,40 @@
 import json
 import re
 import shlex
+from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
 from string import Template
 
 import pytest
 from capture_scope import _contains_python_fence
+from markdown_it import MarkdownIt
 from review_graph_bootstrap import bootstrap_document
+from review_graph_citations import DoiPlan, DoiRequest, ParsedBibliography
+from review_graph_integrity import digest_json
 from review_graph_plan import (
     EVIDENCE_SCHEMA_VERSION,
     NATIVE_EVIDENCE_BLOCK_OPEN,
+    ValidationArtifact,
     classify_repository_paths,
     expand_compact_routing,
     load_routing_catalog,
     plan_from_document,
     validate_routing_ledger,
+    validation_command_identity_digest,
+    validation_environment_digest,
 )
 from review_graph_runtime import build_routing_projection_document
 from review_graph_starter import prepare_release
-from test_support_review_graph import ROUTING_CATALOG, SKILL_ROOT, VALIDATOR_CONTRACT, VALIDATOR_SKILL, _assessed_fixture_candidates, _sparse_plan_document
+from test_support_review_graph import (
+    ROUTING_CATALOG,
+    SKILL_ROOT,
+    VALIDATOR_CONTRACT,
+    VALIDATOR_SKILL,
+    _assessed_fixture_candidates,
+    _sparse_plan,
+    _sparse_plan_document,
+)
 from test_support_review_graph_capture import _capture, _commit_all, _git, _init_repo
 
 pytestmark = pytest.mark.review_contract
@@ -701,6 +716,33 @@ def test_projection_exclusions_preserve_semantic_overrides(catalog_id: str, path
     assert decision.disposition == "selected"
     assert decision.review_surface == (path,)
     assert validate_routing_ledger(catalog, decisions, consulted_routers=routers).feasible
+
+
+@pytest.mark.parametrize("operation", ["commands", "doi_plan"])
+def test_documented_validation_inputs_reproduce_planner_digests(tmp_path: Path, operation: str) -> None:
+    """Apply the published field selections to complete dispatches without executing either operation."""
+    repository = tmp_path / "consumer"
+    repository.mkdir()
+    unit = _sparse_plan(repository=repository).coalesced_validation_units[0]
+    if operation == "doi_plan":
+        source = repository / "REFERENCES.md"
+        source.write_text("DOI: 10.1234/example\n", encoding="utf-8")
+        report = tmp_path / "proof" / "résultats.json"
+        report.parent.mkdir()
+        request = DoiRequest(str(source), None, str(report))
+        unit = replace(
+            unit,
+            commands=(),
+            canonical_recipe=None,
+            doi_plan=DoiPlan.build(request, ParsedBibliography.read(request.inputs)),
+            isolation_root=str(report.parent),
+            allowed_artifacts=(ValidationArtifact(str(report), "report", "outside-repository", "isolated-output-directory"),),
+        )
+    contract = VALIDATOR_CONTRACT.with_name("result-contract.md").read_text(encoding="utf-8")
+    (fields,) = (json.loads(token.content) for token in MarkdownIt().parse(contract) if token.type == "fence" and token.info == "json")
+    dispatch = asdict(unit)
+    assert digest_json({key: dispatch[key] for key in fields[operation]}) == validation_command_identity_digest(unit)
+    assert digest_json({key: dispatch[key] for key in fields["environment"]}) == validation_environment_digest(unit)
 
 
 def test_published_evidence_examples_match_the_verifier_version() -> None:

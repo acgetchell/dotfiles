@@ -3,8 +3,24 @@
 Read this reference only when auditing Markdown DOI labels or verifying DOI
 metadata.
 
+## Before External Lookups
+
+Apply the [research confidentiality rules](../SKILL.md#before-external-lookups)
+to the identifiers each request would send. For a focused manual check,
+inspect just the queries you intend to make. Before proposing or executing a
+graph check, inspect every DOI in the specified Markdown file, including
+project DOIs and any private or reserved identifiers. The resolver receives
+each queried DOI. Keep the report and captured source bytes in private storage.
+
+If any lookup is outside scope or lacks disclosure permission, withhold the
+batch. Check in-scope public citations individually where permitted and use
+local records for the rest. Report gaps without exposing private identifiers.
+A manual check cannot satisfy a required graph operation. Leave that operation
+blocked until authorized. Recheck the inventory if inputs change.
+
 ## Review-graph requests
 
+Complete the [lookup preflight](#before-external-lookups) first.
 For initial `review_graph_bootstrap.py --input`, use these fields in a
 `validation_requirements` entry alongside its normal planning policy.
 Choose a fresh absolute directory outside the repository for `isolation_root`.
@@ -244,9 +260,8 @@ an exact link between the standard's edition and DOI for every occurrence.
 For this case and scholarly disagreements supported by primary publication records,
 use [scholarly DOI reconciliation](../../review-graph/references/scholarly-doi-reconciliation.md).
 
-Network access is required. If the environment blocks network calls, request
-approval and explain that validation must query DOI, Crossref, or publisher
-metadata.
+Live resolution requires network access. For permitted lookups blocked by the
+environment, request network access and explain which metadata service is needed.
 
 A passing network check is not enough. Manually inspect low-confidence matches,
 primary algorithm references, and every citation supporting a scientific or
