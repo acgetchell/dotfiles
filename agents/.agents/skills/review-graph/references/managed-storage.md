@@ -87,6 +87,12 @@ matching handoff, leave the paused evidence untouched and report the
 blocker. Never create a handoff without the lease or reset HEAD to resume.
 Use a separate authorized run for further work at the new HEAD.
 
+If HEAD moves again after you resume a verified handoff, stop all users and
+run `pause` with the current receipt and `--quiescent`, omitting `--handoff`.
+This releases only the lease. It preserves the proof and caches and leaves
+the run ineligible for cleanup. If already paused, the lease is released.
+Neither `resume` nor `finish` accepts a second commit.
+
 After the final handoff, with the lease held and no remaining users,
 close the run permanently.
 

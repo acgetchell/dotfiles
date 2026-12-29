@@ -26,7 +26,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 ```
 
-Checklist:
+For the library package shown above, use this checklist.
 
 - Put CLI-only dependencies in `[dependencies]` as `optional = true` when the binary needs them.
 - Keep benchmark-only or test-only dependencies in `[dev-dependencies]`.

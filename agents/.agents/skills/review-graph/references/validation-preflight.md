@@ -293,8 +293,11 @@ independent review ordered after them before synthesis. Earlier findings
 remain in delivery history and require reconciliation even when a fresh
 review reports no findings.
 
-Relocation reserves the original timing and scheduling paths before making
-the replacement available. If publication is interrupted, retry the identical
+Relocation verifies retained evidence, migrates the journal and stages the
+replacement before reserving the original timing and scheduling paths.
+If preparation fails before either reservation, correct the cause and retry
+with a fresh artifact store. If publication is interrupted after reservation,
+retry the identical
 request with the same capture, journal, dispatches and artifact store.
 Keep the reservation files in place and wait for the complete continuation
 before launching the replacement.

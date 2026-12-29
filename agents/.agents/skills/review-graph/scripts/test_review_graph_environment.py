@@ -301,7 +301,6 @@ def test_installed_helper_examples_review_a_branch_without_a_python_project(tmp_
     prefix = tmp_path / "tool prefix"
     prefix.mkdir()
     helper = prefix / f"helper-{STANDALONE_HELPER_VERSION}-markdown-it-{version('markdown-it-py')}"
-    helper.symlink_to(sys.prefix, target_is_directory=True)
     skills = tmp_path / "installed skills"
     skills.symlink_to(SCRIPTS.parents[1], target_is_directory=True)
     home = tmp_path / "private tools"
@@ -329,6 +328,15 @@ def test_installed_helper_examples_review_a_branch_without_a_python_project(tmp_
         return [token.content for token in MarkdownIt().parse(guide) if token.type == "fence" and token.info == "sh"]
 
     probe = examples("python-environment.md")[0]
+    missing = _run(["/bin/sh", "-ec", probe + '\nprintf "%s\\n" "$RRT_VERSION" "$PIN_PYTHON" "$REVIEW_PYTHON"'], repository, environment)
+    assert missing.returncode == 0, missing.stderr
+    pin, interpreter, selected = missing.stdout.splitlines()
+    assert pin == STANDALONE_HELPER_VERSION
+    assert Path(interpreter).is_file()
+    assert selected == ""
+    # A symlink to the checkout environment can report its real executable
+    # on framework builds of Python. Exercise a separate installed helper.
+    _install_helper(tmp_path, repository, helper, supported=True)
     start, pause, resume, finish = examples("managed-storage.md")
     branch = examples("bootstrap-starter.md")[0]
     commands = f"{probe}\n{start}\n{branch}\n{pause}\n{resume}\n{finish}"
@@ -384,10 +392,8 @@ def _assert_markdown_pin(python: Path, repository: Path, environment: dict[str, 
     assert json.loads(correct.stdout)["executable"] == str(python)
 
 
-@pytest.mark.parametrize("supported", [True, False])
-def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path: Path, supported: bool) -> None:
+def _install_helper(tmp_path: Path, repository: Path, helper: Path, *, supported: bool) -> tuple[Path, dict[str, str]]:
     """Install the documented registry package from the cache populated by locked setup."""
-    _git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     uv = shutil.which("uv")
     assert uv is not None
     cache = os.environ.get("UV_CACHE_DIR")
@@ -398,7 +404,6 @@ def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path:
     assert cache
     environment = {key: value for key, value in os.environ.items() if not key.startswith(("UV_", "PYTHON")) and key not in SELECTORS}
     environment.update(UV_CACHE_DIR=str(Path(cache).resolve()), UV_OFFLINE="1")
-    helper = tmp_path / "external helper"
     created = _run([uv, "venv", "--no-project", "--no-config", "--python", str(Path(sys.executable).resolve()), str(helper)], repository, environment)
     assert created.returncode == 0, created.stderr
     python = helper / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -416,6 +421,14 @@ def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path:
             [uv, "pip", "install", "--no-config", "--python", str(python), "--link-mode", "copy", str(_wheel(tmp_path / "old-wheel"))], repository, environment
         )
     assert installed.returncode == 0, installed.stderr
+    return python, environment
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path: Path, supported: bool) -> None:
+    _git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
+    helper = tmp_path / "external helper"
+    python, environment = _install_helper(tmp_path, repository, helper, supported=supported)
     capture, planning, output = (tmp_path / name for name in ("real-capture.json", "planning.json", "bootstrap.json"))
     planning.write_text(json.dumps(template))
     result = _run(

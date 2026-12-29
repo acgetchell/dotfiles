@@ -23,7 +23,7 @@ then the profile's private Python if no helper was specified, then uv discovery.
 SKILLS_ROOT="${SKILLS_ROOT:-${DOTFILES_REVIEW_SKILLS_DIR:-$HOME/.agents/skills}}"
 GRAPH_SCRIPTS="$SKILLS_ROOT/review-graph/scripts"
 REVIEW_PREFIX="${DOTFILES_REVIEW_PREFIX:-$HOME/.local/share/dotfiles-review}"
-if [ -n "${REVIEW_PYTHON:-}" ]; then
+if [ -x "${REVIEW_PYTHON:-}" ]; then
   PIN_PYTHON="$REVIEW_PYTHON"
 elif [ -x "$REVIEW_PREFIX/venv/bin/python" ]; then
   PIN_PYTHON="$REVIEW_PREFIX/venv/bin/python"
@@ -34,11 +34,15 @@ RRT_VERSION="$("$PIN_PYTHON" -I -S "$GRAPH_SCRIPTS/review_graph_environment.py" 
 PARSER_PIN='markdown-it-py==4.4.0'
 PARSER_VERSION="${PARSER_PIN#*==}"
 REVIEW_PYTHON="${REVIEW_PYTHON:-$REVIEW_PREFIX/helper-$RRT_VERSION-markdown-it-$PARSER_VERSION/bin/python}"
-"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_environment.py" \
-  --repository "$PWD" --helper-version "$RRT_VERSION" --markdown-version "$PARSER_VERSION" || exit 1
+if ! "$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_environment.py" \
+  --repository "$PWD" --helper-version "$RRT_VERSION" --markdown-version "$PARSER_VERSION"; then
+  unset REVIEW_PYTHON
+  printf '%s\n' 'Stop here. Prepare the helper and repeat this probe.' >&2
+fi
 ```
 
-If the probe fails, resolve the missing or incompatible helper before
+The probe clears `REVIEW_PYTHON` on failure and keeps `PIN_PYTHON` and
+`RRT_VERSION` available in the same shell. Resolve the missing or incompatible helper before
 [starting the managed run](managed-storage.md). With setup authorization,
 prepare it from dotfiles or use the [external environment setup](#preplan-a-runner-for-consumer-manifest-repairs)
 below and repeat the probe. Do not modify the reviewed project to run the graph.
@@ -68,6 +72,8 @@ uv run --locked python "$SKILLS_ROOT/review-graph/scripts/capture_scope.py" --he
 
 The graph checks the installed RRT interfaces for archive paths and limits,
 managed storage, evidence, Git inspection, processes and release tags.
+The origin probe for a pre-0.3 helper checks the historical interfaces and
+package identity. New captures and bootstrap always require the current APIs.
 Use the dispatched `artifact_read_command` with `archive-list <captured-path>`
 for a TAR or ZIP inventory. The reader verifies the captured blob and never
 extracts members. RRT's `ArchiveLimits` allow 256 MiB stored, 1 GiB expanded,

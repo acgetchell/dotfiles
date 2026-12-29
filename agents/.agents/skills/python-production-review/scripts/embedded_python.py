@@ -698,7 +698,7 @@ def _programs(function: Function, path: Path, *, fixture: bool) -> list[_Program
         _Program(param, params.index(param), path, line, fixture=True, sink="manual review of console_scripts")
         for wheel in wheels.values()
         for module, (param, line) in wheel.modules.items()
-        if module in wheel.entries
+        if module in wheel.entries or module.removesuffix(".__init__") in wheel.entries
     )
     return results
 
@@ -1404,8 +1404,13 @@ def _visible_helpers(path: Path, tree: ast.Module, summaries: dict[Path, dict[st
             continue
         suffix = tuple(node.module.split("."))
         candidates = [helpers for source, helpers in summaries.items() if source.with_suffix("").parts[-len(suffix) :] == suffix]
-        if len(candidates) == 1:
-            visible.update({alias.name: candidates[0][alias.name] for alias in node.names if alias.name in candidates[0]})
+        for alias in node.names:
+            definitions = [helpers[alias.name] for helpers in candidates if alias.name in helpers]
+            if len(definitions) > 1:
+                msg = "ambiguous imported launcher in supplied files"
+                raise ValueError(msg)
+            if definitions:
+                visible[alias.name] = definitions[0]
     return visible | summaries[path]
 
 

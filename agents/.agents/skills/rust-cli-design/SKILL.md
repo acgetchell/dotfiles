@@ -86,8 +86,10 @@ Keep the main README Quickstart aligned with the crate's primary audience.
 
 After changing CLI packaging or parse boundaries, choose the smallest
 non-overlapping set of checks that covers the affected contracts. These examples
-assume a library with an optional `cli` feature. Substitute the actual feature
-or use `-p <binary-package>` for a separate workspace member.
+assume a library with an optional `cli` feature. Substitute the actual feature.
+For a separate workspace binary, select it with `-p <binary-package>` in
+the check and run commands. Omit `--features cli` when that package provides
+the binary by default. Check the library's default features separately.
 
 ```bash
 cargo check --no-default-features

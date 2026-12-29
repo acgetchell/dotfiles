@@ -68,7 +68,9 @@ required checks, security results, approvals and thread resolution for each
 new head.
 
 For issues that must stay open, check Development links and closing keywords
-in the PR, commits and proposed merge or squash message. Hold the merge if
+in the PR, commits and proposed merge or squash message. Repeat this check
+while monitoring active auto-merge or a queue entry, including after edits
+to those links or messages even when the head SHA is unchanged. Hold the merge if
 any closure path remains or cannot be verified. Change links or messages
 only when authorized.
 

@@ -20,12 +20,12 @@ from test_support_review_graph_lifecycle import _baseline_planning_inputs, _comp
 
 
 def _fixture(
-    tmp_path: Path, *, barrier: bool = False, finding: bool = False, build_name: str = "build cache"
+    tmp_path: Path, *, barrier: bool = False, finding: bool = False, build_name: str = "build cache", ignore_rule: str = "/target/"
 ) -> tuple[dict[str, Any], Namespace, dict[str, Any], Path]:
     git, root, template, _ = _baseline_planning_inputs(tmp_path)
     if barrier:
         template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=True)
-    (root / ".gitignore").write_text("/target/\n")
+    (root / ".gitignore").write_text(ignore_rule + "\n")
     _run_test_git(git, "-C", str(root), "add", ".gitignore")
     _run_test_git(git, "-C", str(root), "commit", "-m", "Ignore builds")
     capture = _scope_data(git, root, "baseline", None, ())
@@ -181,6 +181,29 @@ def test_preflight_change_releases_only_replacement_and_synthesis(tmp_path: Path
     assert proof["graph_proof_status"] == "complete"
 
 
+@pytest.mark.parametrize("boundary", ["_migrate_validation_journal", "materialize_dispatches"])
+def test_failed_relocation_preparation_keeps_parent_available(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str) -> None:
+    request, args, original, _ = _fixture(tmp_path)
+    timing = Path(original["dispatch"]["timing_prerequisite"]["manifest_path"]).with_suffix(".superseded.json")
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError(boundary)
+
+    with monkeypatch.context() as local:
+        local.setattr(runtime, boundary, fail)
+        with pytest.raises(ValueError, match=boundary):
+            runtime.reconcile_validation_requirements(request, args)
+    assert not timing.exists()
+    assert runtime._review_stop_reason(request) is None
+    store = Path(request["artifact_store"])
+    (archive,) = store.rglob("dispatches.json")
+    assert archive.parent.name.startswith("build-history-")
+    assert archive.read_bytes() == args.dispatches.read_bytes()
+    assert not list(store.glob("validation-relocated-*/artifacts"))
+    changed = {**request, "artifact_store": str(tmp_path / "corrected")}
+    assert runtime.reconcile_validation_requirements(changed, args)["status"] == "relocated"
+
+
 @pytest.mark.parametrize("boundary", ["timing", "parent", "lifecycle.json", "continuation.json"])
 def test_interrupted_relocation_resumes_only_the_same_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str) -> None:
     request, args, original, _ = _fixture(tmp_path)
@@ -269,6 +292,7 @@ def test_build_change_cannot_override_grants_or_isolation(tmp_path: Path) -> Non
         ("features", "exact workload"),
         ("path", "to.*target"),
         ("link", "source changed during external reconciliation"),
+        ("ignored-link", "aliased or unsafe build directory"),
         ("active", "quiescent execution"),
         ("receipt", "unstarted validator"),
         ("shared", "exclusive"),
@@ -280,7 +304,7 @@ def test_build_change_cannot_override_grants_or_isolation(tmp_path: Path) -> Non
     ],
 )
 def test_preflight_change_refuses_unsafe_or_started_work(tmp_path: Path, defect: str, message: str) -> None:
-    request, args, original, root = _fixture(tmp_path)
+    request, args, original, root = _fixture(tmp_path, ignore_rule="/target" if defect == "ignored-link" else "/target/")
     change = request["build_directory_change"]
     if defect == "reason":
         change["maintainer_decision"] = " "
@@ -288,7 +312,7 @@ def test_preflight_change_refuses_unsafe_or_started_work(tmp_path: Path, defect:
         change["command_policy"][1]["command"] += " --skip tests" if defect == "features" else " > undeclared.log"
     elif defect == "path":
         change["to"] = "../target"
-    elif defect == "link":
+    elif defect in {"link", "ignored-link"}:
         (root / "target").symlink_to(tmp_path, target_is_directory=True)
     elif defect in {"old-link", "new-link"}:
         location = Path(change["from"]) if defect == "old-link" else root / "target"

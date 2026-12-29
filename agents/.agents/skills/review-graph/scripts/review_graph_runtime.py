@@ -4353,13 +4353,17 @@ def _previous_validation(plan: GraphPlan, unit: ValidationUnit | None, record: d
     return None, None
 
 
-def _legacy_directory(plan: GraphPlan, requirement: dict[str, Any]) -> dict[str, Any]:
+def _legacy_directory(plan: GraphPlan, requirement: dict[str, Any]) -> dict[str, Any] | None:
     """Preserve the original request and digest on pre-normalization audits."""
     raw = requirement["working_directory"]
     if Path(raw).is_absolute():
         return requirement
     root = run_control_repository(require_run_control(plan.review_lifecycle.run_control))
-    return {**requirement, "working_directory": validation_directory("." if raw == "./" else raw, root)}
+    try:
+        directory = validation_directory("." if raw == "./" else raw, root)
+    except OSError, ValueError:
+        return None  # A sealed ambiguous request remains an unresolved obligation.
+    return {**requirement, "working_directory": directory}
 
 
 def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord]) -> dict[str, Any]:
@@ -4396,14 +4400,18 @@ def _validation_reconciliation(plan: GraphPlan, records: Sequence[EvidenceRecord
                         compatible_digests.add(reuse_binding["original_planned_validation_digest"])
                 matches = requirement["planned_validation_digest"] in compatible_digests and unit is not None and unit.required
             else:
-                requirement = _legacy_directory(plan, requirement)
-                matches = unit is not None and (
-                    _matches_request(
-                        requirement, unit.doi_plan or unit.commands, unit.working_directories, (Path(item.path) for item in unit.allowed_artifacts)
+                normalized = _legacy_directory(plan, requirement)
+                matches = (
+                    unit is not None
+                    and normalized is not None
+                    and (
+                        _matches_request(
+                            normalized, unit.doi_plan or unit.commands, unit.working_directories, (Path(item.path) for item in unit.allowed_artifacts)
+                        )
+                        and requirement["environment"] in {unit.environment, prior.environment if prior is not None else unit.environment}
+                        and unit.dependency_policy == requirement["dependency_policy"]
+                        and unit.required
                     )
-                    and requirement["environment"] in {unit.environment, prior.environment if prior is not None else unit.environment}
-                    and unit.dependency_policy == requirement["dependency_policy"]
-                    and unit.required
                 )
             resolution = "planned" if matches else "user-excluded" if exclusion else "identity-conflict" if unit else "requires-expansion"
             if resolution in {"identity-conflict", "requires-expansion"}:
@@ -5626,6 +5634,7 @@ class _ContinuationOutputs(NamedTuple):
     files: tuple[Path, ...] = ()
     result: Path | None = None
     pending_history: tuple[ControlReference, bytes] | None = None
+    before_publish: Callable[[], None] | None = None
 
     def reserve(self, retained: set[str], root: Path) -> None:
         retained.update(map(str, self.files))
@@ -6209,6 +6218,8 @@ def materialize_dispatches(  # noqa: C901, PLR0912, PLR0913, PLR0915
         _publish_materialization_with_result(artifact_store, pending_writes, operation_output_path, output, cli)
     elif interleaved is not None:
         _publish_materialized_writes(artifact_store, pending_writes, before_publish=lambda: verify_live_source(interleaved.capture))
+    elif publication is not None and publication.before_publish is not None:
+        _publish_materialized_writes(artifact_store, pending_writes, before_publish=publication.before_publish)
     else:
         _publish_materialized_writes(artifact_store, pending_writes)
     return output
@@ -11178,10 +11189,17 @@ def _relocation_history(
 
 def _reserve_relocation(document: dict[str, Any], manifest: Path, plan: GraphPlan, updated: GraphPlan) -> None:
     """Retire both entry points before exposing any replacement dispatch, allowing an identical retry."""
-    continuation = _validation_store(document, "relocated", updated) / "continuation.json"
+    store = _validation_store(document, "relocated", updated)
+    continuation = store / "continuation.json"
     marker = _json_bytes({"relocation_request": digest_json(document), "continuation_path": str(continuation)})
-    _write_bytes_atomically_once(manifest.with_suffix(".superseded.json"), marker, mode=0o444)
-    _write_bytes_atomically_once(_audit_replacement_marker(plan), marker, mode=0o444)
+    timing, parent = manifest.with_suffix(".superseded.json"), _audit_replacement_marker(plan)
+    for path in (timing, parent):
+        _preflight_compile_destination(path, marker)
+    if not timing.exists() and any(path.exists(follow_symlinks=False) for path in (*_ContinuationPaths.at(store), continuation, store / "artifacts")):
+        msg = "relocation requires a fresh continuation destination"
+        raise ValueError(msg)
+    _write_bytes_atomically_once(timing, marker, mode=0o444)
+    _write_bytes_atomically_once(parent, marker, mode=0o444)
 
 
 def _relocate_build(document: dict[str, Any], args: argparse.Namespace, plan: GraphPlan) -> dict[str, Any]:
@@ -11243,7 +11261,10 @@ def _relocate_build(document: dict[str, Any], args: argparse.Namespace, plan: Gr
     superseded_ids = {item["evidence_id"] for item in superseded}
     records = [item for item in journal.records if _record_document(item)["evidence_id"] not in superseded_ids]
     manifest = Path(entries[node]["dispatch"]["timing_prerequisite"]["manifest_path"])
-    with exclusive_regular_lock(manifest.with_suffix(".prepare.lock")):
+
+    def reserve() -> None:
+        # Run only after journal migration, evidence checks and dispatch
+        # staging succeed, while still holding the original timing lock.
         require_unstarted(entries[node], unit, events)
         if checked_rule(entries, unit, change, root) != rule or any(
             capture_workspace_snapshot(dispatch) != snapshots[name] for name, dispatch in workspaces.items()
@@ -11252,6 +11273,8 @@ def _relocate_build(document: dict[str, Any], args: argparse.Namespace, plan: Gr
             raise ValueError(msg)
         _verify_probe_source(capture_bytes, str(root), document)
         _reserve_relocation(document, manifest, plan, updated)
+
+    with exclusive_regular_lock(manifest.with_suffix(".prepare.lock")):
         result = _publish_validation_continuation(
             document,
             args,
@@ -11263,6 +11286,7 @@ def _relocate_build(document: dict[str, Any], args: argparse.Namespace, plan: Gr
             head,
             capture_bytes=capture_bytes,
             status="relocated",
+            before_publish=reserve,
             journal_events=events,
             replaced_node_id=node,
             reinspect=reinspect,
@@ -11426,6 +11450,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
     replaced_node_id: str | None = None,
     reservation: _ProbeReservation | None = None,
     reinspect: frozenset[str] = frozenset(),
+    before_publish: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Publish a continuation, preserving verified acceptance and unrelated blocks."""
     source_state = _state(document, "source_state")
@@ -11468,7 +11493,7 @@ def _publish_validation_continuation(  # noqa: PLR0913, PLR0917
             "sources": _continuation_synthesis_sources(entries),
         },
         preserved_entries=retained,
-        publication=_ContinuationOutputs((*paths.reserved, continuation_path, store / "ready"), getattr(args, "output", None)),
+        publication=_ContinuationOutputs((*paths.reserved, continuation_path, store / "ready"), getattr(args, "output", None), before_publish=before_publish),
     )
     lifecycle = {"plan": json.loads(canonical_json(asdict(expanded))), "source_state": list(source_state)}
     if "external_metadata_transitions" in document:

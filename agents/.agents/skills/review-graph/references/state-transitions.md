@@ -715,6 +715,10 @@ lease, capture immediately before and after, then run
 `resume-after-authorized-commit --input <request.json> --output <result.json>`.
 Use a fresh `artifact_store` under `$REVIEW_PROOF` and pass the returned
 `lifecycle_input_path` to the store with `--handoff` on the first pause or finish.
+If HEAD moves beyond that verified child while a resumed lease is held,
+[pause the run](managed-storage.md#pause-resume-and-close) without another
+handoff after all users stop. Preserve the proof and start a fresh review
+for the later commit.
 
 A review/fix request does not authorize branch creation, commits, push, or PR
 publication. Existing explicit authorization for the same operation and scope

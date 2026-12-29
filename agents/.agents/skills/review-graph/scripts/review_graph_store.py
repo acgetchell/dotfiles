@@ -79,13 +79,22 @@ def _verified_handoff(path: Path, proof: Path, repository: Path, original: str, 
     return {"from": original, "to": current, "verified": True}
 
 
-def _binding(proof: Path, repository: Path, handoff: Path | None, identity: dict[str, Any]) -> dict[str, Any]:
-    """Retain the starting commit and allow only a proven transition to a direct child."""
+def _owner_commit(proof: Path, identity: dict[str, Any]) -> str:
+    """Verify the checkout and private storage independently of the current HEAD."""
     owner = read_control_document(proof / "owner.json")
     if owner["identity"] != identity:
         msg = "managed review identity changed"
         raise ValueError(msg)
-    original = owner["commit"]
+    commit = owner["commit"]
+    if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+        msg = "invalid managed review commit"
+        raise ValueError(msg)
+    return commit
+
+
+def _binding(proof: Path, repository: Path, handoff: Path | None, identity: dict[str, Any]) -> dict[str, Any]:
+    """Retain the starting commit and allow only a proven transition to a direct child."""
+    original = _owner_commit(proof, identity)
     current = review_clean._head(repository)  # noqa: SLF001 - match the pinned cleaner's Git boundary.
     saved = proof / "commit-handoff.json"
     if saved.exists(follow_symlinks=False):
@@ -213,10 +222,16 @@ def _release(receipt: Path, repository: Path, *, finish: bool, handoff: Path | N
         msg = "stale or substituted managed review lease"
         raise ValueError(msg)
     identity = _identity(proof, repository)
-    binding = _binding(proof, repository, handoff, identity)
     if finish:
+        binding = _binding(proof, repository, handoff, identity)
         _retire_caches(proof, identity)
         _publish(marker, binding)
+    elif handoff is None and (proof / "commit-handoff.json").exists(follow_symlinks=False):
+        # A returning holder may relinquish the lease even after another
+        # commit. Only resume and finish can use the retained handoff.
+        _owner_commit(proof, identity)
+    else:
+        _binding(proof, repository, handoff, identity)
     lease.rename(proof / f"released-{receipt.name}")
     fsync_directory(proof)
     fsync_directory(run)

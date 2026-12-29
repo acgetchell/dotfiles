@@ -1065,10 +1065,33 @@ def test_zip_listing_follows_captured_staging(tmp_path: Path) -> None:
         inputs.verify_discoveries(origin, source_snapshot(_scope_data(git, root, "staged", None, (archive.name,))))
 
 
-@pytest.mark.parametrize("bad", ["../a", "/a", "a\\b", "A", "a/b", "a//b", "C:bad"])
-def test_zip_rejects_ambiguous_members(bad: str) -> None:
-    with pytest.raises(ValueError, match="ZIP"):
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [
+        ("../a", "unsafe or nonportable archive path"),
+        ("/a", "unsafe archive path"),
+        ("a\\b", "unsafe archive path"),
+        ("A", "duplicate archive path"),
+        ("a/b", "archive file overlaps a directory"),
+        ("a//b", "unsafe or nonportable archive path"),
+        ("C:bad", "unsafe archive path"),
+    ],
+)
+def test_zip_rejects_ambiguous_members(bad: str, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
         _list_verified_archive(io.BytesIO(_zip_bytes("a", bad)))
+    if bad not in {"A", "a/b"}:
+        with pytest.raises(ValueError, match=reason):
+            _list_verified_archive(io.BytesIO(_zip_bytes(bad)))
+
+
+@pytest.mark.parametrize("size", [65536, 65537, 65538, 65600, 65790, 131073])
+def test_zip_drains_deflated_member_after_last_compressed_byte(size: int) -> None:
+    stored = io.BytesIO()
+    with zipfile.ZipFile(stored, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("report", b"a" * size)
+    stored.seek(0)
+    assert _list_verified_archive(stored) == ["report"]
 
 
 def test_zip_refuses_links_and_alternate_directory_records() -> None:
@@ -1087,8 +1110,13 @@ def test_zip_refuses_links_and_alternate_directory_records() -> None:
 
 def test_zip_integrity_and_inclusive_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     data = _zip_bytes("first", "second")
-    for invalid in (data[:-1], data + b"x", data.replace(b"first", b"other", 1), data[:36] + bytes([data[36] ^ 1]) + data[37:]):
-        with pytest.raises(ValueError, match="ZIP"):
+    for invalid, reason in (
+        (data[:-1], "end record"),
+        (data + b"x", "end record"),
+        (data.replace(b"first", b"other", 1), "local header differs"),
+        (data[:36] + bytes([data[36] ^ 1]) + data[37:], "checksum"),
+    ):
+        with pytest.raises(ValueError, match=reason):
             _list_verified_archive(io.BytesIO(invalid))
     limits = ArchiveLimits(archive_bytes=len(data), members=2, content_bytes=8)
     monkeypatch.setattr("review_graph_artifact_read.ARCHIVE_LIMITS", limits)

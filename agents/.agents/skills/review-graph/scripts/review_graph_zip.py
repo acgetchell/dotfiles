@@ -21,8 +21,8 @@ def _directory(source: IO[bytes], limits: ArchiveLimits) -> tuple[int, int]:
     source.seek(max(0, size - 65557))
     tail = source.read()
     offset = tail.rfind(b"PK\x05\x06")
-    if offset < 0:
-        msg = "missing end record"
+    if offset < 0 or offset + 22 > len(tail):
+        msg = "missing or truncated end record"
         raise ValueError(msg)
     _, disk, first, here, count, length, start, comment = struct.unpack_from("<4s4H2IH", tail, offset)
     if disk or first or here != count or start + length + 22 + comment != size or offset + 22 + comment != len(tail):
@@ -71,8 +71,9 @@ def _check_content(source: IO[bytes], member: zipfile.ZipInfo) -> None:
     remaining = member.compress_size
     pending = b""
     size = checksum = 0
-    while remaining or pending:
-        if not pending:
+    # A capped decode can consume the last input byte while retaining output.
+    while remaining or pending or (decoder and not decoder.eof):
+        if remaining and not pending:
             pending = source.read(min(remaining, 65536))
             if not pending:
                 msg = "truncated member"
@@ -85,6 +86,8 @@ def _check_content(source: IO[bytes], member: zipfile.ZipInfo) -> None:
             msg = "unexpected member expansion or trailing compressed content"
             raise ValueError(msg)
         checksum = zlib.crc32(block, checksum)
+        if not block and not remaining and not pending:
+            break
     if size != member.file_size or checksum != member.CRC or (decoder and not decoder.eof):
         msg = "invalid member size, checksum or truncated stream"
         raise ValueError(msg)

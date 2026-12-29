@@ -1444,8 +1444,9 @@ save(tmp_path, "sample", "print(1)")
     assert inspect_source(source, Path("driver.py")) == []
 
 
+@pytest.mark.parametrize("member", [b"tool.py", b"tool/__init__.py"])
 @pytest.mark.parametrize(("entry", "expected"), [("tool", True), ("other", False)])
-def test_fixture_wheel_member_table_matches_only_console_module(entry: str, *, expected: bool) -> None:
+def test_fixture_wheel_member_table_matches_only_console_module(member: bytes, entry: str, *, expected: bool) -> None:
     source = rb"""@pytest.fixture
 def installer():
     def install(package, source):
@@ -1460,5 +1461,30 @@ def installer():
 def test_console(installer, arg):
     installer("demo", f"def main():\n    print({arg})")
 """
-    findings = inspect_source(source.replace(b"MODULE", entry.encode()), Path("test_tools.py"))
+    findings = inspect_source(source.replace(b"MODULE", entry.encode()).replace(b"tool.py", member), Path("test_tools.py"))
     assert findings == ([Finding(13, 10, "manual review of console_scripts", dynamic=True)] if expected else [])
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_scoped_launcher_import_requires_one_matching_definition(tmp_path: Path, *, ambiguous: bool) -> None:
+    launcher = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+"""
+    modules = [tmp_path / name / "helpers.py" for name in ("one", "two")]
+    for path in modules:
+        path.parent.mkdir()
+    modules[0].write_bytes(launcher)
+    modules[1].write_bytes(launcher if ambiguous else launcher.replace(b"install(", b"other("))
+    driver = tmp_path / "driver.py"
+    driver.write_bytes(b'from helpers import install as build\nbuild(folder, "print(1)")\n')
+    result = subprocess.run(  # noqa: S603 - fixed scanner parses only these supplied files.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), *map(str, modules)], capture_output=True, text=True, check=False, timeout=30
+    )
+    if ambiguous:
+        assert result.returncode == 2
+        assert f"{driver}: incomplete review" in result.stderr
+    else:
+        assert result.returncode == 1, result.stderr
+        assert f"{driver}:2 -> {modules[0]}:4" in result.stdout

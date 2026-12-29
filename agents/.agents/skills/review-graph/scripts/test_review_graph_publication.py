@@ -1914,6 +1914,21 @@ def test_late_working_directory_publication_and_expansion(tmp_path: Path, monkey
     assert legacy["validation_requirements"][0]["working_directory"] == raw
 
 
+@pytest.mark.parametrize("directory", ["src/", "../escape", "link"])
+def test_unsafe_legacy_directory_preserves_reconciliation_blocker(tmp_path: Path, directory: str) -> None:
+    root = _doi_repository(tmp_path)
+    (root / "link").symlink_to(tmp_path, target_is_directory=True)
+    lifecycle, _, _ = _continuation_fixture(tmp_path, repository=root)
+    plan = runtime._graph_plan(lifecycle["plan"])
+    request = {**_late_validation_requirement(), "working_directory": directory}
+    planned = {**request, "requirement_id": plan.coalesced_validation_units[0].requirement_ids[0]}
+    record = {"evidence_id": "legacy", "status": "no-findings", "validation_requirements": [request, planned]}
+    reconciliation = runtime._validation_reconciliation(plan, [record])
+    assert len(reconciliation["blockers"]) == 2
+    assert {item["resolution"] for item in reconciliation["requirements"]} == {"requires-expansion", "identity-conflict"}
+    assert {item["requirement_digest"] for item in reconciliation["requirements"]} == {runtime.digest_json(item) for item in (request, planned)}
+
+
 @pytest.mark.parametrize("directory", [".", "./"])
 def test_expand_sealed_relative_audit_from_legacy_compiler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str) -> None:
     """Produce the old artifact, metadata and journal together before switching back to the current reader."""

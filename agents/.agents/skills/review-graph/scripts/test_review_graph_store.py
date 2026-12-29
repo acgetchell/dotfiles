@@ -201,7 +201,8 @@ def test_store_cli_rejects_a_replaced_cache_before_cleanup(tmp_path: Path, monke
     assert invoke("finish", "--lease", str(lease), "--quiescent") == proof
 
 
-def test_store_accepts_only_a_verified_commit_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("second_commit", [False, True])
+def test_store_accepts_only_a_verified_commit_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, second_commit: bool) -> None:
     home = tmp_path / "managed"
     monkeypatch.setenv("RESEARCH_REPO_TOOLS_HOME", str(home))
     leases = []
@@ -223,6 +224,17 @@ def test_store_accepts_only_a_verified_commit_handoff(tmp_path: Path, monkeypatc
     assert not (proof.parent / "finished.json").exists()
     assert manage("pause", repository, lease, handoff=lifecycle) == proof
     resumed = manage("resume", repository, proof)
+    if second_commit:
+        _run_test_git(shutil.which("git") or "git", "-C", str(repository), "commit", "--allow-empty", "-m", "move past handoff")
+        with pytest.raises(ValueError, match="HEAD"):
+            manage("finish", repository, resumed)
+        assert manage("pause", repository, resumed) == proof
+        assert not resumed.parent.exists()
+        assert not (proof.parent / "finished.json").exists()
+        with pytest.raises(ValueError, match="HEAD"):
+            manage("resume", repository, proof)
+        assert not review_clean.plan_clean(home)
+        return
     manage("finish", repository, resumed)
     marker = json.loads((proof.parent / "finished.json").read_bytes())
     assert marker["commit"] == request["previous_capture"]["head"]

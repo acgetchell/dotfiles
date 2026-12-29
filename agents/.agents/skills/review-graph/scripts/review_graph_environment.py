@@ -15,27 +15,26 @@ ORIGIN_FILE = "python-origin.json"
 _PACKAGE = "research_repo_tools"
 # Generated from the dotfiles supplier pin for standalone and frozen skill copies.
 STANDALONE_HELPER_VERSION = "0.3.8"
-REQUIRED_APIS = {
+_HISTORICAL_APIS = {
     "archives": ("ArchiveLimits",),
-    "_archive_paths": ("ArchivePaths",),
-    "toolchain_config": ("home",),
-    "review_clean": ("_head",),
     "evidence": ("sha256",),
     "git_inspect": ("git_diff_paths_bytes", "git_status_bytes"),
     "process": ("ExecutableNotFoundError", "format_exception_diagnostics", "run_command_bytes", "run_git_bytes"),
     "release_tags": ("validate_semver",),
 }
+REQUIRED_APIS = {**_HISTORICAL_APIS, "_archive_paths": ("ArchivePaths",), "toolchain_config": ("home",), "review_clean": ("_head",)}
 
 
-def check_helper_compatibility(*, require_markdown: bool = True) -> None:
+def check_helper_compatibility(*, historical_origin: bool = False) -> None:
     """Check capture dependencies before setup, allowing origin probes of historical helpers."""
     try:
-        for module, names in REQUIRED_APIS.items():
+        apis = _HISTORICAL_APIS if historical_origin else REQUIRED_APIS
+        for module, names in apis.items():
             imported = importlib.import_module(f"{_PACKAGE}.{module}")
             for name in names:
                 if not callable(getattr(imported, name, None)):
                     raise TypeError(f"missing callable {_PACKAGE}.{module}.{name}")
-        if require_markdown and importlib.util.find_spec("markdown_it") is None:
+        if not historical_origin and importlib.util.find_spec("markdown_it") is None:
             msg = "missing Markdown parser (markdown-it-py)"
             raise ImportError(msg)
     except (ImportError, TypeError) as error:
@@ -157,7 +156,7 @@ def main() -> int:
     try:
         from packaging.version import Version  # noqa: PLC0415 - only the versioned origin probe needs the release boundary.
 
-        check_helper_compatibility(require_markdown=Version(args.helper_version) >= Version("0.3.0"))
+        check_helper_compatibility(historical_origin=Version(args.helper_version) < Version("0.3.0"))
         if args.markdown_version is not None:
             installed = importlib.metadata.version("markdown-it-py")
             if installed != args.markdown_version:
