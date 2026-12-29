@@ -309,6 +309,7 @@ def test_without_group_signaling_only_a_live_launcher_is_signaled(monkeypatch: p
     launcher: Any = SimpleNamespace(poll=lambda: None, kill=lambda: calls.append("kill"), terminate=lambda: calls.append("terminate"))
     monkeypatch.setattr(run_timed, "os", SimpleNamespace(name="nt"))
     run_timed._signal_tree(launcher, force=force)
+    assert calls == ["kill" if force else "terminate"]
     launcher.poll = lambda: 0
     run_timed._signal_tree(launcher, force=force)
     assert calls == ["kill" if force else "terminate"]

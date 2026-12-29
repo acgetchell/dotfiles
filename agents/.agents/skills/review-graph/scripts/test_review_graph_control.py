@@ -28,6 +28,7 @@ from test_support_review_graph_handoffs import _commit_fixture
 from test_support_review_graph_lifecycle import (
     _baseline_mutation_fixture,
     _baseline_planning_inputs,
+    _compile_repair_fixture_entry,
     _control_args,
     _control_cli,
     _control_fixture,
@@ -314,7 +315,7 @@ def _interrupt_stop(request: dict[str, Any], args: Namespace, monkeypatch: pytes
         if path == marker:
             if phase in {"after", "unreadable"}:
                 publish(path, content, mode=mode)
-                patch.setattr(runtime, "read_control_file", reread)
+            patch.setattr(runtime, "read_control_file", reread)
             raise interruption
         return publish(path, content, mode=mode, **kwargs)
 
@@ -323,7 +324,7 @@ def _interrupt_stop(request: dict[str, Any], args: Namespace, monkeypatch: pytes
         msg = "transient marker read failed"
         raise OSError(msg)
 
-    reread = failed_reread if phase == "unreadable" else runtime.read_control_file
+    reread = failed_reread if phase in {"unreadable", "unreadable-before"} else runtime.read_control_file
 
     def fail_rollback_sync(path: Path) -> None:
         if path == root and not any(root.iterdir()):
@@ -370,6 +371,24 @@ def test_interrupted_stop_matches_shared_admission(tmp_path: Path, monkeypatch: 
     assert args.output.read_bytes() == (json.dumps(retried, indent=2, sort_keys=True) + "\n").encode()
     if phase in {"after", "unreadable"}:
         assert args.output.read_bytes() == saved
+
+
+def test_absent_stop_marker_allows_retry_after_journal_advances(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    request, args, _repository = _control_fixture(tmp_path)
+    _interrupt_stop(request, args, monkeypatch, "unreadable-before")
+    assert runtime._review_stop_reason(request) is None
+    node_id = json.loads(args.journal.read_bytes())["node_id"]
+    entries = json.loads(args.dispatches.read_bytes())["dispatches"]
+    entry = next(item for item in entries if item["node_id"] == node_id)
+    _compile_repair_fixture_entry(entry, request, args.journal)
+    stopped = runtime.review_control(request, args, operation_output_path=args.output)
+    assert stopped["status"] == "stopped"
+    assert node_id not in stopped["incomplete_node_ids"]
+    assert node_id not in stopped["cancel_node_ids"]
+    saved = args.output.read_bytes()
+    assert saved == (json.dumps(stopped, indent=2, sort_keys=True) + "\n").encode()
+    replayed = runtime.review_control(request, args, operation_output_path=args.output)
+    assert args.output.read_bytes() == saved == (json.dumps(replayed, indent=2, sort_keys=True) + "\n").encode()
 
 
 def test_journal_marker_failure_keeps_shared_stop_and_replay_receipt(

@@ -480,6 +480,8 @@ def test_fresh_finding_on_unchanged_file_leaves_previous_finding_for_reconciliat
     for disposition in ("still-open", "dismissed"):
         judgment = {decision["id"]: {"disposition": disposition, "reason": "Checked the previous expression against the current specification."}}
         reviewed = runtime.report_delivery({**request, "finding_reconciliations": judgment})
+        assert reviewed["source_history"][0]["finding_dispositions"] == [{"id": decision["id"], **judgment[decision["id"]]}]
+        assert not any("needs reconciliation" in reason for reason in reviewed["blockers"])
         assert any("has an open finding" in reason for reason in reviewed["blockers"]) == (disposition == "still-open")
         assert reviewed["remaining_findings"] == report["remaining_findings"]
     for separator in ("\r", "\n", "\u2028", "\u2029"):

@@ -9076,9 +9076,15 @@ def _control_marker_may_have_committed(marker: Path, expected: bytes, error: Bas
     """Roll back only when the attempted marker is absent or belongs to another publication."""
     try:
         return read_control_file(marker) == expected
-    except FileNotFoundError:
-        return False
     except OSError, ValueError:
+        # Under the admission lock an absent directory entry proves that
+        # nothing committed, even if reading the contents failed ambiguously.
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            error.add_note("If the marker is absent once accessible, retry with a fresh artifact store and output.")
         error.add_note("Could not verify the shared marker. Retained the receipt for replay of the same request.")
         return True
 

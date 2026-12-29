@@ -156,6 +156,9 @@ def test_validation_payload_checks_nested_wire_fields_before_returning_evidence(
         "bash -eo pipefail check.sh -c 'git status'",
         "bash +o pipefail -- -c 'git status'",
         "bash -o pipefail -c 'just check' -c 'git status'",
+        "bash --rcfile ';' -c 'just check'",
+        "bash check.sh; printf '%s' 'git status'",
+        "bash --rcfile /dev/null -c 'just check' && printf '%s' 'git status'",
     ],
 )
 def test_source_only_validation_accepts_recipe_and_path_words(command: str) -> None:
@@ -190,6 +193,10 @@ def test_source_only_validation_accepts_recipe_and_path_words(command: str) -> N
         "bash -eoc pipefail 'git status'",
         "bash -c -o pipefail -- 'git status'",
         "bash --rcfile startup.sh +O extglob -c 'git status'",
+        "bash --rcfile /dev/null -c 'git diff --cached --quiet'",
+        *[f"bash --rcfile '{operand}' -c 'git diff --cached --quiet'" for operand in (";", "&&", "||", "|", "&", ")", ">")],
+        r"bash --rcfile \; -c 'git diff --cached --quiet'",
+        'bash --rcfile ";" -c "git diff --cached --quiet"',
         "zsh -opipefail -c 'git status'",
         "ksh -co pipefail 'git status'",
         "true && /bin/bash -l -ec \"sh -c 'git status'\"",
