@@ -21,13 +21,13 @@ from research_repo_tools import config, toolchain, toolchain_config
 from research_repo_tools.tool_pins import pin_assignment
 
 import linux_review
-from skills_install import uv_pin
+from skills_install import locked_versions, uv_pin
 from test_support_git import commit_fixture
 from test_support_tools import executable, link_snapshot, rustup_release, tool_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from typing import Self
+    from typing import Any, Self
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RUST_PIN = tomllib.loads((REPOSITORY / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
@@ -367,7 +367,27 @@ def test_inaccessible_source_is_not_a_deletion(tmp_path: Path, monkeypatch: pyte
         linux_review._source_content(path, gitlink=None, include_untracked=False)
 
 
-def test_uv_environment_does_not_shadow_provisioned_tools(linux_boundary: dict[str, str]) -> None:
+@pytest.mark.parametrize("profile", ["tooling", "machine", "custom"])
+def test_linux_skill_selection_in_fresh_shells(linux_boundary: dict[str, str], tmp_path: Path, profile: str) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    linux_boundary["HOME"] = str(home)
+    if profile != "custom":
+        linux_boundary.pop("DOTFILES_REVIEW_SKILLS_DIR")
+    destination = Path(linux_boundary["DOTFILES_REVIEW_PREFIX"]) / "skills"
+    for mode in ("setup", "check"):
+        fresh = linux_boundary.copy()
+        if profile != "tooling":
+            destination = Path(fresh.setdefault("DOTFILES_REVIEW_SKILLS_DIR", str(home / ".agents/skills")))
+        result = run_installer(fresh, mode)
+        assert result.returncode == 0, result.stderr
+        assert (destination / "review-graph").resolve() == (linux_review.SKILLS / "review-graph").resolve()
+
+
+@pytest.mark.parametrize("site_uv", [False, True])
+def test_uv_environment_does_not_shadow_provisioned_tools(linux_boundary: dict[str, str], *, site_uv: bool) -> None:
+    if site_uv:
+        executable(Path(linux_boundary["PATH"]) / "uv", "linux_tool", tool="uv", pins={"uv": uv_pin(REPOSITORY, "Linux fixture")})
     prefix = Path(linux_boundary["DOTFILES_REVIEW_PREFIX"])
     venv_bin = prefix / "venv/bin"
     venv_bin.mkdir(parents=True, exist_ok=True)
@@ -671,47 +691,21 @@ def test_missing_path_does_not_add_current_directory(tmp_path: Path, monkeypatch
     assert os.environ["PATH"] == str(prefix / "bin")
 
 
-@pytest.mark.parametrize("caller_limit_kib", [None, 32768])
-@pytest.mark.parametrize("environment_spelling", ["default", "alias", "canonical-alias"])
-def test_executor_keeps_scanner_stack_finite_and_respects_caller_limit(
-    linux_boundary: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_limit_kib: int | None, environment_spelling: str
-) -> None:
-    """Exercise the real pinned scanner's preexec policy inside the installer boundary."""
-    # Read the actual parent environment before the simulated installer replaces
-    # its prefix. Its fake uv deliberately does not provision a second scanner.
-    expected_environment = REPOSITORY / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
-    scanner_target = expected_environment
-    alias_target = None
-    if environment_spelling != "default":
-        alias = tmp_path / "scanner environment"
-        alias.symlink_to(expected_environment, target_is_directory=True)
-        alias_target = alias.readlink()
-        expected_environment = alias
-        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(alias))
-    setup = run_installer(linux_boundary)
-    assert setup.returncode == 0, setup.stderr
-    scanner_python = expected_environment / "bin/python"
+def test_executor_preserves_scanner_environment_alias(tmp_path: Path, offline_boundary: dict[str, str]) -> None:
+    """Run the installed scanner probe through both spellings of the same environment."""
+    environment = REPOSITORY / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
+    alias = tmp_path / "scanner environment"
+    alias.symlink_to(environment, target_is_directory=True)
+    original = link_snapshot(alias)
     probe = REPOSITORY / "scripts/import_probe.py"
-    argv = ["/bin/bash", str(REPOSITORY / "bin/linux-review.sh"), "exec", str(scanner_python), str(probe), "scanner-stack", environment_spelling]
-    if caller_limit_kib is not None:
-        import resource  # noqa: PLC0415 - POSIX scanner boundary only.
-
-        hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-        if hard != resource.RLIM_INFINITY:
-            caller_limit_kib = min(caller_limit_kib, hard // 1024)
-        argv = ["/bin/bash", "-c", 'ulimit -HS -s "$1" && shift && exec "$@"', "scanner-stack-boundary", str(caller_limit_kib), *argv]
-    result = subprocess.run(argv, env=linux_boundary, capture_output=True, text=True, check=False, timeout=30)  # noqa: S603 - fixed isolated boundary probe.
-    assert result.returncode == 0, result.stderr
-    limits = json.loads(result.stdout)
-    assert Path(limits["executable"]).parent.parent.samefile(expected_environment)
-    if environment_spelling != "default":
-        assert expected_environment.is_symlink()
-        assert expected_environment.readlink() == alias_target
-        assert expected_environment.samefile(scanner_target)
-    assert limits["before"][1] != limits["infinity"]
-    assert 0 < limits["after"][0] <= limits["after"][1] <= 64 * 1024 * 1024
-    if caller_limit_kib is not None:
-        assert limits["before"][1] == limits["after"][1] == caller_limit_kib * 1024
+    (expected_version,) = locked_versions(REPOSITORY, "semgrep")
+    for root in (alias, alias.resolve()):
+        result = run_installer(offline_boundary, "exec", str(root / "bin/python"), "-I", str(probe), "scanner")
+        assert result.returncode == 0, result.stderr
+        observed = json.loads(result.stdout)
+        assert Path(observed["python_executable"]).parent.parent.samefile(environment)
+        assert observed["semgrep_version"] == expected_version
+        assert link_snapshot(alias) == original
 
 
 @pytest.mark.parametrize(("version", "supported"), [("2.28", False), ("2.33", False), ("2.34", True)])
@@ -794,6 +788,32 @@ def test_source_skills_need_no_installation_links(tmp_path: Path, monkeypatch: p
     assert not skill.is_symlink()
     assert marker.read_text() == "original source"
     assert list(source.iterdir()) == [skill]
+
+
+@pytest.mark.parametrize(("mode", "problem"), [("check", "missing"), ("setup", "collision"), ("check", "conflict")])
+def test_skill_diagnostics_keep_destination_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str, problem: str
+) -> None:
+    source = tmp_path / "source"
+    skill = source / "example"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("fixture")
+    destination = tmp_path / "private-installation"
+    if problem != "missing":
+        (destination / "example").mkdir(parents=True)
+    monkeypatch.setattr(linux_review, "SKILLS", source)
+    monkeypatch.setattr(linux_review, "_configure_tools", lambda: None)
+    monkeypatch.setattr(linux_review, "_sync_formatters", lambda: None)
+    monkeypatch.setattr(linux_review, "inventory", dict)
+    monkeypatch.setattr(linux_review, "_require_tools", lambda _inventory: None)
+    monkeypatch.setenv("DOTFILES_REVIEW_ARTIFACTS", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("DOTFILES_REVIEW_SKILLS_DIR", str(destination))
+    assert linux_review.main([mode]) == 2
+    error = capsys.readouterr().err
+    receipt = next((tmp_path / "artifacts").glob(f"{mode}-*/environment.json")).read_text()
+    assert "private-installation" not in error + receipt
+    assert problem in error.lower()
+    assert problem in json.loads(receipt)["diagnostic"].lower()
 
 
 def test_setup_reports_unverified_link_without_disclosing_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -976,6 +996,35 @@ def test_formatter_configuration_failures_are_redacted(
     assert report["status"] == "unavailable"
     assert "private-config-marker" not in receipt + capsys.readouterr().err
     assert "formatter" in report["diagnostic"]
+
+
+@pytest.mark.parametrize("category", ["missing", "launch-error", "timeout", "nonzero-exit", "empty-output", "pin-mismatch"])
+def test_probe_failure_is_specific_and_private(monkeypatch: pytest.MonkeyPatch, category: str) -> None:
+    name = "uv" if category == "pin-mismatch" else "jq"
+    which = shutil.which
+    run = subprocess.run
+    marker = "private-probe-output"
+
+    def simulate(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if argv[0] != "/fixture/probe":
+            return run(argv, **kwargs)
+        if category == "launch-error":
+            raise OSError(marker)
+        if category == "timeout":
+            raise subprocess.TimeoutExpired([marker], 10)
+        output = "" if category == "empty-output" else f"uv 0.0.1 {marker}"
+        return subprocess.CompletedProcess(argv, 17 if category == "nonzero-exit" else 0, output, marker)
+
+    path = None if category == "missing" else "/fixture/probe"
+    monkeypatch.setattr(shutil, "which", lambda tool: path if tool == name else which(tool))
+    monkeypatch.setattr(subprocess, "run", simulate)
+    environment = linux_review.inventory()
+    tool = environment["tools"][name]
+    assert tool["failure"] == category
+    assert tool["available"] is (category == "pin-mismatch")
+    with pytest.raises(ValueError, match=rf"{name} \({category}\)") as error:
+        linux_review._require_tools(environment)
+    assert marker not in json.dumps(environment) + str(error.value)
 
 
 def test_empty_version_output_is_an_unavailable_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

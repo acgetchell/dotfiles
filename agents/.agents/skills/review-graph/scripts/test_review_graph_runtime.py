@@ -2370,6 +2370,16 @@ def _compile_attempt(tmp_path: Path) -> tuple[dict[str, Any], Path, Path, list[s
     return entry, journal, output_path, arguments
 
 
+@pytest.mark.parametrize(("flag", "value"), [("--status", "blocked"), ("--limitation", "unreported limitation")])
+def test_compile_node_rejects_conflicting_review_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str, value: str) -> None:
+    entry, journal, output, arguments = _compile_attempt(tmp_path)
+    assert main([*arguments, flag, value]) == 2
+    assert "canonical" in capsys.readouterr().err
+    assert not any(path.exists() for path in (journal, output, Path(entry["artifact_path"]), Path(entry["metadata_path"])))
+    assert main(arguments) == 0
+    assert json.loads(output.read_bytes())["journal_event"]["status"] == "accepted"
+
+
 def test_compile_node_reserves_shared_stop_marker(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     entry, journal, _output, arguments = _compile_attempt(tmp_path)
     document = json.loads(Path(arguments[2]).read_bytes())
@@ -3004,6 +3014,12 @@ def _completed_independent_example(entry: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _reject_independent_overrides(arguments: list[str], entry: dict[str, Any], output: Path, journal: Path) -> None:
+    for flag, value in (("--status", "blocked"), ("--limitation", "unexpected")):
+        assert main([*arguments, flag, value]) == 2
+        assert not any(path.exists() for path in (journal, output, Path(entry["artifact_path"]), Path(entry["metadata_path"])))
+
+
 def test_completed_independent_caveats_publish_compile_and_journal_on_first_attempt(tmp_path: Path) -> None:
     """Publish an independent review with caveats and verify its handoff survives acceptance while validation stays pending."""
     capture = _captured_rust_repository(tmp_path)
@@ -3058,28 +3074,25 @@ def test_completed_independent_caveats_publish_compile_and_journal_on_first_atte
     dispatches_path.write_text(json.dumps(materialized), encoding="utf-8")
     capture_path.write_text(json.dumps(capture), encoding="utf-8")
 
-    assert (
-        main(
-            [
-                "compile-node",
-                "--input",
-                str(lifecycle_path),
-                "--dispatches",
-                str(dispatches_path),
-                "--node-id",
-                entry["node_id"],
-                "--before-capture",
-                str(capture_path),
-                "--after-capture",
-                str(capture_path),
-                "--journal",
-                str(journal_path),
-                "--output",
-                str(output_path),
-            ]
-        )
-        == 0
-    )
+    arguments = [
+        "compile-node",
+        "--input",
+        str(lifecycle_path),
+        "--dispatches",
+        str(dispatches_path),
+        "--node-id",
+        entry["node_id"],
+        "--before-capture",
+        str(capture_path),
+        "--after-capture",
+        str(capture_path),
+        "--journal",
+        str(journal_path),
+        "--output",
+        str(output_path),
+    ]
+    _reject_independent_overrides(arguments, entry, output_path, journal_path)
+    assert main(arguments) == 0
     result = json.loads(output_path.read_text(encoding="utf-8"))
     compiled = Path(result["artifact_path"]).read_bytes()
     metadata = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))

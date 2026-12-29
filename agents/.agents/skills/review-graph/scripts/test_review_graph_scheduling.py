@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import review_graph_runtime as runtime
 from review_graph_runtime import JournalEventRequest, _graph_plan, advance_after_mutation, append_journal_event, main, materialize_dispatches, next_ready_nodes
 from review_graph_scheduling import select_execution_lanes
 from test_support_review_graph import SKILL_ROOT
@@ -500,6 +501,39 @@ def test_repair_schedule_resumes_after_timing_preparation(tmp_path: Path, capsys
         next_input = json.loads(Path(result["schedule_input_path"]).read_bytes())
         assert result["ready_node_ids"] == next_input["reserved_node_ids"] == [validator]
     assert json.loads(Path(resumed_inputs["schedule_input_path"]).read_bytes())["reserved_node_ids"] == []
+
+
+@pytest.mark.parametrize("target", ["manifest", "alias", "result", "lock", "terminal"])
+def test_schedule_protects_journal_before_publication(tmp_path: Path, target: str) -> None:
+    lifecycle, dispatches, paths = _fixture(tmp_path)
+    request = {**lifecycle, "worker_capacity": _capacity(3), "artifact_store": str(tmp_path / "schedules")}
+    paths["input"].write_text(json.dumps(request))
+    output = tmp_path / ("journal.lock" if target == "lock" else "result.json")
+    manifest = output.with_suffix(".launch.json")
+    journal = manifest
+    if target == "alias":
+        (tmp_path / "alias").symlink_to(tmp_path, target_is_directory=True)
+        journal = tmp_path / "alias" / manifest.name
+    elif target == "result":
+        journal = output
+    elif target == "lock":
+        journal = tmp_path / "journal"
+    elif target == "terminal":
+        binding = _graph_plan(lifecycle["plan"]).review_lifecycle.run_control
+        assert binding is not None
+        runtime.control_marker_paths(binding)[0].write_text(json.dumps({"stop_reason": "user-stop: done"}))
+    paths["journal"] = journal
+    args = ["schedule-ready", *(arg for key, path in paths.items() for arg in (f"--{key}", str(path))), "--output", str(output)]
+    assert main(args) == 2
+    assert not any(path.exists() for path in (output, manifest, journal, runtime.journal_lock_path(journal), tmp_path / "schedules"))
+    paths["journal"] = tmp_path / "safe.jsonl"
+    result = _run_schedule(tmp_path, paths, request)
+    if target == "terminal":
+        assert result["status"] == "stopped"
+    else:
+        ready = next_ready_nodes({**lifecycle, "current_source_state": lifecycle["source_state"]}, journal_events=(), dispatch_set=dispatches)
+        append_journal_event(paths["journal"], lifecycle, JournalEventRequest(ready["ready_node_ids"][0], "in-flight"))
+        assert paths["journal"].stat().st_size > 0
 
 
 def test_schedule_replay_is_idempotent_and_output_conflict_leaves_store_retryable(tmp_path: Path) -> None:

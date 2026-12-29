@@ -312,10 +312,18 @@ def _interrupt_stop(request: dict[str, Any], args: Namespace, monkeypatch: pytes
             publish(path, content, mode=mode)
             previous = path.read_bytes()
         if path == marker:
-            if phase == "after":
+            if phase in {"after", "unreadable"}:
                 publish(path, content, mode=mode)
+                patch.setattr(runtime, "read_control_file", reread)
             raise interruption
         return publish(path, content, mode=mode, **kwargs)
+
+    def failed_reread(path: Path) -> bytes:
+        assert path == marker
+        msg = "transient marker read failed"
+        raise OSError(msg)
+
+    reread = failed_reread if phase == "unreadable" else runtime.read_control_file
 
     def fail_rollback_sync(path: Path) -> None:
         if path == root and not any(root.iterdir()):
@@ -335,7 +343,7 @@ def _interrupt_stop(request: dict[str, Any], args: Namespace, monkeypatch: pytes
     return previous
 
 
-@pytest.mark.parametrize("phase", ["before", "after", "cleanup", "prior-output"])
+@pytest.mark.parametrize("phase", ["before", "after", "unreadable", "cleanup", "prior-output"])
 def test_interrupted_stop_matches_shared_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
     """Only the shared marker commits a stop, even if publishing its receipt is interrupted."""
     request, args, _repository = _control_fixture(tmp_path)
@@ -343,7 +351,7 @@ def test_interrupted_stop_matches_shared_admission(tmp_path: Path, monkeypatch: 
     previous = _interrupt_stop(request, args, monkeypatch, phase)
     assert args.journal.read_bytes() == journal
     saved = None
-    if phase == "after":
+    if phase in {"after", "unreadable"}:
         assert runtime._review_stop_reason(request) == "user-stop: Stop now"
         saved = args.output.read_bytes()
         assert Path(json.loads(saved)["control_result_path"]).is_file()
@@ -360,7 +368,7 @@ def test_interrupted_stop_matches_shared_admission(tmp_path: Path, monkeypatch: 
     assert retried["cancel_node_ids"]
     assert runtime._review_stop_reason(request) == "user-stop: Stop now"
     assert args.output.read_bytes() == (json.dumps(retried, indent=2, sort_keys=True) + "\n").encode()
-    if phase == "after":
+    if phase in {"after", "unreadable"}:
         assert args.output.read_bytes() == saved
 
 

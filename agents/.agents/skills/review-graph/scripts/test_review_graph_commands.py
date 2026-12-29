@@ -139,6 +139,9 @@ def test_compile_node_recovers_saved_success_without_reexecution(tmp_path: Path,
     assert not journal.exists()
     assert not Path(entry["artifact_path"]).exists()
     _fixture_receipts(entry, payload)
+    for flag, value in (("--status", "blocked"), ("--limitation", "unexpected")):
+        assert runtime.main([*arguments, flag, value]) == 2
+        assert not any(path.exists() for path in (journal, output, Path(entry["artifact_path"]), Path(entry["metadata_path"])))
     assert runtime.main(arguments) == 0
     result = json.loads(output.read_bytes())
     assert result["journal_event"]["status"] == "accepted"

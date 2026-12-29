@@ -19,8 +19,19 @@ def pytest_configure(config: pytest.Config) -> None:
     config.add_cleanup(directory.cleanup)
     environment = pytest.MonkeyPatch()
     config.add_cleanup(environment.undo)
-    # Only tests that explicitly opt in may direct fixture writes to a file.
-    for name in ("REVIEW_GRAPH_USAGE_LEDGER", "CHILD_PID", "REPAIR_MARKER"):
+    # Only tests that explicitly opt in may redirect writes or simulate host failures.
+    for name in (
+        "REVIEW_GRAPH_USAGE_LEDGER",
+        "CHILD_PID",
+        "REPAIR_MARKER",
+        "BLOCK_NETWORK",
+        "FAKE_LIBC",
+        "PLUGIN_CHECK_EXIT_CODE",
+        "FAIL_COMMAND",
+        "MUTATE_SOURCE",
+        "FORBID_INSTALL",
+        "OVERRIDE_PATH",
+    ):
         environment.delenv(name, raising=False)
     environment.setattr(tempfile, "tempdir", directory.name)
     # Keep absolute fixture names short in captured dispatches. Respect xdist

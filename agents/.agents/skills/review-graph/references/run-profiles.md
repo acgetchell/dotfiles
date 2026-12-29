@@ -99,7 +99,20 @@ After a repair, `source_history` links an earlier synthesis without requirement
 IDs to the unique planned synthesis for the same specialist. A missing, blocked
 or ambiguous replacement leaves its findings awaiting verification. A
 `rechecked` entry identifies the current evidence. It does not establish that
-the findings were fixed. Review `remaining_findings` and readiness separately.
+the findings were fixed. `remaining_findings` lists the current reviews.
+Each rechecked group also has one `finding_dispositions` entry per earlier
+finding, in the same order. A missing judgment blocks readiness and leaves
+the finding marked `needs-reconciliation`.
+
+After the fresh reviews finish, the coordinator compares each prior finding
+with the current evidence, including changes to callers and dependencies.
+Keep this step outside the worker handoff. Pass `--finding-reconciliations`
+to `report-delivery` or `finalize-proof` with a JSON object keyed by the
+reported disposition IDs. Each value requires a `disposition` of `resolved`,
+`dismissed` or `still-open` and a nonblank, single-line `reason` explaining
+the evidence. A still-open finding blocks readiness. IDs bind the prior
+finding, current reviewer artifacts and current source state. Regenerate
+the report and reassess after any of those change.
 
 For a completed DOI check with disputed dates, split family names, or missing
 standards metadata, follow [scholarly DOI reconciliation](scholarly-doi-reconciliation.md#routine-delivery).

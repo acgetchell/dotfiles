@@ -33,7 +33,18 @@ def test_case(case: int) -> None:
     assert case != 3, "intentional parallel regression"  # noqa: S101 - nested pytest case
 
 
-_INHERITED_CONTROLS = {"REVIEW_GRAPH_USAGE_LEDGER", "CHILD_PID", "REPAIR_MARKER"}
+_INHERITED_CONTROLS = {
+    "REVIEW_GRAPH_USAGE_LEDGER",
+    "CHILD_PID",
+    "REPAIR_MARKER",
+    "BLOCK_NETWORK",
+    "FAKE_LIBC",
+    "PLUGIN_CHECK_EXIT_CODE",
+    "FAIL_COMMAND",
+    "MUTATE_SOURCE",
+    "FORBID_INSTALL",
+    "OVERRIDE_PATH",
+}
 
 
 def test_scratch() -> None:

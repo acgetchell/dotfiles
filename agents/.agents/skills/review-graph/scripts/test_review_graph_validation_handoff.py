@@ -147,6 +147,9 @@ def test_validation_payload_checks_nested_wire_fields_before_returning_evidence(
         "python scripts/HEAD.py",
         "python scripts/GIT_CONFIG.py",
         "sh -c 'just git-config-check'",
+        "sh -c 2>/dev/null 'just check'",
+        "sh -c \\\n 'just check'",
+        """sh -c 'echo "git status"'""",
         """printf '%s' '$(git status)'""",
         'test -n "$(printf data)"',
         r"""sh -c 'test -n "\$(git status)"'""",
@@ -175,6 +178,13 @@ def test_source_only_validation_accepts_recipe_and_path_words(command: str) -> N
         r"echo path\ #$(git status)",
         "echo $(printf ok)#$(git status)",
         "sh -c 'git diff --cached --quiet'",
+        "sh -c 2>/dev/null 'git diff --cached --quiet'",
+        "sh -c \\\n 'git diff --cached --quiet'",
+        "sh -c 2>&1 >/dev/null 'git status'",
+        "sh -c 2>/dev/null$(printf '') 'git status'",
+        "sh -c 2>/dev/null`printf ''` 'git status'",
+        "sh 2>/dev/null -c 'git status'",
+        "sh -c 'gi\\\nt status'",
         "bash -o pipefail -c 'git status'",
         "bash +o pipefail -c 'git status'",
         "bash -eoc pipefail 'git status'",
@@ -218,6 +228,19 @@ def test_cargo_head_and_unit_wide_index_publish_once_and_both_prevent_reuse(tmp_
         (repository / "tool.py").write_text("value = 1\n")
     reasons = _applicability(record, _scope_data(git, repository, "baseline", None, ()))
     assert {item["reason"] for item in reasons} == {f"Declared {changed} input changed."}
+
+
+def test_redirected_index_check_cannot_survive_staging(tmp_path: Path) -> None:
+    command = "sh -c 2>/dev/null 'git diff --cached --quiet'"
+    dependencies = [{"kind": "index", "command": command, "reason": "Examines staged changes"}]
+    _, entry, _, git, repository, _ = _handoff(tmp_path, dependencies=dependencies, command=command)
+    record = _verified(entry)
+    assert record.record.payload.executions[0].command == command
+    (repository / "tool.py").write_text("staged contents\n")
+    _run_test_git(git, "-C", str(repository), "add", "tool.py")
+    (repository / "tool.py").write_text("value = 1\n")
+    reasons = _applicability(record, _scope_data(git, repository, "baseline", None, ()))
+    assert any(item["reason"] == "Declared index input changed." for item in reasons)
 
 
 @pytest.mark.parametrize("defect", ["unknown", "duplicate"])

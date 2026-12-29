@@ -813,6 +813,32 @@ def _require_disposition(status: ValidationStatus, executions: tuple[ValidationE
         raise ValueError(msg)
 
 
+def _shell_arguments(words: tuple[str, ...]) -> tuple[str, ...]:
+    """Remove shell-managed redirects before locating the inline program."""
+    arguments: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in {";", "&&", "||", "|", "&", ")"}:
+            break
+        if word in {"<", ">", ">>", "<>", ">|", "<&", ">&", "&>", "&>>", "<<<"}:
+            if arguments and arguments[-1].isascii() and arguments[-1].isdigit():
+                arguments.pop()
+            index += 1
+            # A substitution may split a single redirect target into several
+            # tokens, even when the first token starts with a literal path.
+            if index >= len(words) or words[index] in {"(", "$"} or "`" in words[index] or words[index + 1 : index + 2] == ("(",):
+                msg = "ambiguous shell redirection"
+                raise ValueError(msg)
+        elif word and not word.strip(";&|()<>") and set(word).intersection("<>"):
+            msg = "unsupported shell redirection"
+            raise ValueError(msg)
+        else:
+            arguments.append(word)
+        index += 1
+    return tuple(arguments)
+
+
 def _shell_command_string(shell: str, arguments: tuple[str, ...]) -> str | None:
     """Find the inline command among invocation options, before script arguments."""
     command_mode = False
@@ -841,12 +867,15 @@ def _shell_command_string(shell: str, arguments: tuple[str, ...]) -> str | None:
     return arguments[index] if command_mode and index < len(arguments) else None
 
 
-def _shell_escape(command: str, index: int, quote: str, ignored: set[int]) -> int:
-    """Mark escapes consumed before a nested shell receives its command string."""
+def _shell_continuation(command: str, index: int, quote: str, ignored: set[int]) -> bool:
+    """Mark consumed escapes. Only a line continuation preserves the prior word boundary."""
+    if command.startswith("\n", index):
+        ignored.update((index - 1, index))
+        return True
     # POSIX shlex retains these backslashes inside double quotes.
     if quote == '"' and command.startswith(("$", "`"), index):
         ignored.add(index - 1)
-    return index + 1
+    return False
 
 
 def _shell_substitutions(command: str) -> tuple[list[str], set[int]] | None:
@@ -868,10 +897,12 @@ def _shell_substitutions(command: str) -> tuple[list[str], set[int]] | None:
             ignored.update(range(index - 1, end))
             index = end
             continue
-        word_start = not quote and char in " \t\n;&|<>("
         if char == "\\" and quote != "'":
-            index = _shell_escape(command, index, quote, ignored)
-        elif char in {"'", '"'} and quote in {"", char}:
+            word_start = _shell_continuation(command, index, quote, ignored) and word_start
+            index += 1
+            continue
+        word_start = not quote and char in " \t\n;&|<>("
+        if char in {"'", '"'} and quote in {"", char}:
             quote = "" if quote else char
         elif quote != "'":
             if not quote and stack and char == stack[-1][0]:
@@ -916,8 +947,13 @@ def _command_requires_git_declaration(command: str) -> bool:
             executable = word.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
             if word == "HEAD" or executable == "git" or re.match(r"GIT_[A-Za-z0-9_]*=", word):
                 return True
-            if executable in {"sh", "bash", "dash", "ksh", "zsh"} and (script := _shell_command_string(executable, words[index + 1 :])) is not None:
-                scripts.append(script)
+            if executable in {"sh", "bash", "dash", "ksh", "zsh"}:
+                try:
+                    script = _shell_command_string(executable, _shell_arguments(words[index + 1 :]))
+                except ValueError:
+                    return True
+                if script is not None:
+                    scripts.append(script)
     return False
 
 

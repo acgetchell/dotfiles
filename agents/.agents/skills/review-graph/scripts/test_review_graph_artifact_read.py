@@ -935,7 +935,8 @@ def test_external_manifest_unit_keeps_the_lock_proof(tmp_path: Path) -> None:
         target = source_snapshot(_scope_data(git, root, "baseline", None, ()))
         transition = AuditReuseTransition("audit", origin.source_state, target.source_state, "", "", "", ())
         decisions = coverage_decisions({"findings": [], "coverage_units": units}, origin, target, inputs, transition)
-        assert all(unit["disposition"] == ("reused" if unchanged else "recheck") for unit in decisions)
+        expected = "reused" if unchanged else "recheck"
+        assert sorted((unit["unit_id"], unit["disposition"]) for unit in decisions) == [(lock.name, expected), ("tool.py", expected)]
 
 
 @pytest.mark.parametrize("assigned", [True, False])

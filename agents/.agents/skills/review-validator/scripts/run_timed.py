@@ -142,7 +142,7 @@ def _record(stream: TextIO, event: dict[str, object]) -> None:
 
 
 def _signal_tree(process: subprocess.Popen[bytes], *, force: bool) -> None:
-    """Signal only the private POSIX group, even if its leader has already exited."""
+    """Signal the private POSIX group even after leader exit, falling back to a live launcher if the group is absent or unsupported."""
     if os.name == "posix":
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
@@ -156,7 +156,7 @@ def _signal_tree(process: subprocess.Popen[bytes], *, force: bool) -> None:
 
 
 def _stop(process: subprocess.Popen[bytes], *, interrupted: bool = False) -> int:
-    """Reap the launcher and stop surviving descendants before closing the receipt."""
+    """Reap the launcher and signal surviving members of its private group on POSIX. Other hosts can stop only the launcher."""
     # A reaped POSIX launcher can leave workers holding a log open, even on normal exit.
     if not interrupted and isinstance(process.returncode, int):
         if os.name == "posix":
@@ -236,7 +236,7 @@ def _defer_launch_interrupts() -> Generator[None]:
 
 
 def _spawn(launch: Launch, resources: contextlib.ExitStack) -> subprocess.Popen[bytes]:
-    """Apply graph grants in a fresh child, keeping the timing process and receipt outside them."""
+    """Start standalone commands in a private session on POSIX. Confined launches require a supported POSIX host."""
     if launch.write_paths is None:
         with _defer_launch_interrupts():
             child = subprocess.Popen(launch.argv, cwd=launch.working_directory, start_new_session=os.name == "posix")  # noqa: S603 -- standalone native argv
