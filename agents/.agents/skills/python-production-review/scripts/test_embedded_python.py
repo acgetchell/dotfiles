@@ -1383,7 +1383,8 @@ def test_launcher_redefined_before_caller_runs(*, caller_first: bool) -> None:
     assert inspect_source(source, Path("driver.py")) == [Finding(3 if caller_first else 7, 7 if caller_first else 5, "generated launcher", dynamic=False)]
 
 
-def test_conftest_launcher_is_visible_without_console_script_classification(tmp_path: Path) -> None:
+@pytest.mark.parametrize("local", [b"", b"def install_tool(directory, data): pass\n"])
+def test_conftest_launcher_is_visible_without_console_script_classification(tmp_path: Path, local: bytes) -> None:
     helper = tmp_path / "conftest.py"
     helper.write_bytes(rb"""@pytest.fixture
 def install_tool():
@@ -1394,12 +1395,12 @@ def install_tool():
     return install
 """)
     driver = tmp_path / "test_driver.py"
-    driver.write_bytes(b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    driver.write_bytes(local + b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
     result = subprocess.run(  # noqa: S603 - the scanner parses both fixtures without executing them.
         [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
     )
     assert result.returncode == 1, result.stderr
-    assert f"{driver}:2 -> {helper}:6" in result.stdout
+    assert f"{driver}:{3 if local else 2} -> {helper}:6" in result.stdout
     assert "generated launcher" in result.stdout
     assert "console_scripts" not in result.stdout
 
@@ -1463,6 +1464,25 @@ def test_console(installer, arg):
 """
     findings = inspect_source(source.replace(b"MODULE", entry.encode()).replace(b"tool.py", member), Path("test_tools.py"))
     assert findings == ([Finding(13, 10, "manual review of console_scripts", dynamic=True)] if expected else [])
+
+
+@pytest.mark.parametrize("import_first", [False, True])
+def test_launcher_import_tracks_source_order(tmp_path: Path, *, import_first: bool) -> None:
+    helper = tmp_path / "helpers.py"
+    helper.write_bytes(rb"""def launch(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+""")
+    driver = tmp_path / "driver.py"
+    local = b"def launch(directory, data): pass\n"
+    imported = b"from helpers import launch\n"
+    driver.write_bytes((imported + local if import_first else local + imported) + b'launch(folder, "print(1)")\n')
+    result = subprocess.run(  # noqa: S603 - the scanner parses both files without executing them.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == (0 if import_first else 1), result.stderr
+    assert (f"{driver}:3 -> {helper}:4" in result.stdout) is not import_first
 
 
 @pytest.mark.parametrize("second", ["other", "launcher", "noop"])

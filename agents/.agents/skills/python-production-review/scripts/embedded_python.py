@@ -725,13 +725,24 @@ def _helpers(tree: ast.Module, path: Path) -> dict[str, list[_Program]]:
     return helpers
 
 
+@dataclass
+class _VisibleHelpers:
+    """Separate forward definitions, lexical import bindings and pytest injection."""
+
+    local: dict[str, list[_Program]]
+    imports: dict[ast.alias, list[_Program]] = field(default_factory=dict)
+    fixtures: dict[str, list[_Program]] = field(default_factory=dict)
+
+
 class Review(ast.NodeVisitor):
     """Follow local bindings and calls without importing or executing inspected code."""
 
-    def __init__(self, tree: ast.Module, shell_platform: ShellPlatform, programs: dict[str, list[_Program]]) -> None:
+    def __init__(self, tree: ast.Module, shell_platform: ShellPlatform, helpers: _VisibleHelpers) -> None:
         """Collect local process wrappers, including definitions below their callers."""
         self.path: Path
-        self.programs = programs
+        self.programs = helpers.local
+        self.imports = helpers.imports
+        self.fixtures = helpers.fixtures
         self.function_programs: dict[ast.expr, list[_Program]] = {}
         self.shell_platform = shell_platform
         self.bindings: dict[str, ast.expr] = {}
@@ -740,7 +751,7 @@ class Review(ast.NodeVisitor):
         self.findings: set[Finding] = set()
         # Revisit callers of generated launchers with the bindings live at
         # the call site, just as for process wrappers. Defaults remain captured.
-        sinks = PROCESS | programs.keys()
+        sinks = PROCESS | self.programs.keys() | self.fixtures.keys() | {alias.name for alias in self.imports}
         self.candidates = sinks | {
             alias.asname for alias in ast.walk(tree) if isinstance(alias, ast.alias) and alias.name in sinks and alias.asname is not None
         }
@@ -788,7 +799,9 @@ class Review(ast.NodeVisitor):
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         """Keep imports in the same lexical scope as assignments and parameters."""
         for alias in node.names:
-            self.bindings[alias.asname or alias.name] = ast.copy_location(ast.Name(id=alias.name, ctx=ast.Load()), alias)
+            binding = ast.copy_location(ast.Name(id=alias.name, ctx=ast.Load()), alias)
+            self.bindings[alias.asname or alias.name] = binding
+            self.function_programs[binding] = self.imports.get(alias, [])
 
     def _condition(self, test: ast.expr) -> ast.expr:
         """Command normalization and definition-time globals do not prove truthiness."""
@@ -1149,10 +1162,9 @@ class Review(ast.NodeVisitor):
                 continue
             self.bindings.pop(arg.arg, None)
             self.wrappers.pop(arg.arg, None)
-            if arg.arg in defaults or arg is args.vararg or arg is args.kwarg:
-                self.programs.pop(arg.arg, None)
-            elif arg.arg in programs:
-                self.programs[arg.arg] = [program for program in programs[arg.arg] if program.fixture]
+            self.programs.pop(arg.arg, None)
+            if arg.arg not in defaults and arg is not args.vararg and arg is not args.kwarg and arg.arg in self.fixtures:
+                self.programs[arg.arg] = self.fixtures[arg.arg]
         self.programs.update(captured)
         self.declare_wrappers(node.body)
         enclosing_paths, self.return_paths = self.return_paths, 1
@@ -1380,24 +1392,20 @@ class Review(ast.NodeVisitor):
 def inspect_source(source: bytes, path: Path, *, shell_platform: ShellPlatform = "both") -> list[Finding]:
     """Return ordered execution candidates with one-based line numbers."""
     tree = ast.parse(source, filename=str(path))
-    return _inspect(tree, path, shell_platform, _helpers(tree, path))
+    return _inspect(tree, path, shell_platform, _visible_helpers(path, tree, {path: _helpers(tree, path)}))
 
 
-def _inspect(tree: ast.Module, path: Path, shell_platform: ShellPlatform, helpers: dict[str, list[_Program]]) -> list[Finding]:
-    review = Review(tree, shell_platform, {name: programs for name, programs in helpers.items() if programs})
+def _inspect(tree: ast.Module, path: Path, shell_platform: ShellPlatform, helpers: _VisibleHelpers) -> list[Finding]:
+    review = Review(tree, shell_platform, helpers)
     review.path = path
     review.visit(tree)
     return sorted(review.findings)
 
 
-def _visible_helpers(path: Path, tree: ast.Module, summaries: dict[Path, dict[str, list[_Program]]]) -> dict[str, list[_Program]]:
-    """Use only explicit scope inputs, never import or discover sibling files."""
-    visible = {}
-    for parent in reversed(path.parents):
-        for name, programs in summaries.get(parent / "conftest.py", {}).items():
-            if fixtures := [program for program in programs if program.fixture]:
-                visible[name] = fixtures
-    for node in tree.body:
+def _imported_launchers(tree: ast.Module, summaries: dict[Path, dict[str, list[_Program]]]) -> dict[ast.alias, list[_Program]]:
+    """Bind each import site to a unique supplied launcher, including inside functions."""
+    imports = {}
+    for node in ast.walk(tree):
         if not isinstance(node, ast.ImportFrom) or node.module is None:
             continue
         suffix = tuple(node.module.split("."))
@@ -1407,9 +1415,28 @@ def _visible_helpers(path: Path, tree: ast.Module, summaries: dict[Path, dict[st
             if len(definitions) > 1 and any(definitions):
                 msg = "ambiguous imported launcher in supplied files"
                 raise ValueError(msg)
-            if definitions:
-                visible[alias.name] = definitions[0]
-    return visible | summaries[path]
+            if definitions and definitions[0]:
+                imports[alias] = definitions[0]
+    return imports
+
+
+def _visible_helpers(path: Path, tree: ast.Module, summaries: dict[Path, dict[str, list[_Program]]]) -> _VisibleHelpers:
+    """Use only explicit scope inputs, never import or discover sibling files."""
+    local = {name: programs for name, programs in summaries[path].items() if programs}
+    visible = _VisibleHelpers(local, _imported_launchers(tree, summaries))
+    for parent in reversed(path.parents):
+        for name, programs in summaries.get(parent / "conftest.py", {}).items():
+            if fixtures := [program for program in programs if program.fixture]:
+                visible.fixtures[name] = fixtures
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom):
+            for alias in statement.names:
+                if fixtures := [program for program in visible.imports.get(alias, []) if program.fixture]:
+                    visible.fixtures[alias.asname or alias.name] = fixtures
+    for name, programs in visible.local.items():
+        if fixtures := [program for program in programs if program.fixture]:
+            visible.fixtures[name] = fixtures
+    return visible
 
 
 def main() -> int:
