@@ -1430,6 +1430,63 @@ def install_tool():
     assert not result.stdout
 
 
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        (b"@pytest.fixture\ndef install_tool(): pass\nfrom helpers import install_tool\n", True),
+        (b"from helpers import install_tool\n@pytest.fixture\ndef install_tool(): pass\n", False),
+        (b'@pytest.fixture(name="other")\ndef install_tool(): pass\n', True),
+        (b'@pytest.fixture(name="install_tool")\ndef other(): pass\n', False),
+        (b"@pytest.fixture\ndef install_tool(install_tool):\n    return install_tool\n", True),
+    ],
+)
+def test_registered_fixture_binding(tmp_path: Path, prefix: bytes, *, expected: bool) -> None:
+    helper = tmp_path / ("helpers.py" if b"from helpers" in prefix else "conftest.py")
+    helper.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    driver = tmp_path / "test_driver.py"
+    driver.write_bytes(prefix + b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    result = subprocess.run(  # noqa: S603 - only parse supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == int(expected), result.stderr
+    location = f"{driver}:{len(prefix.splitlines()) + 2} -> {helper}:6"
+    assert (location in result.stdout) is expected
+
+
+def test_indirect_parent_fixture_delegation_is_incomplete(tmp_path: Path) -> None:
+    helper = tmp_path / "helpers.py"
+    helper.write_bytes(rb"""@pytest.fixture(name="install_tool")
+def factory():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    parent = tmp_path / "conftest.py"
+    parent.write_bytes(b"from helpers import factory as builder\n")
+    driver = tmp_path / "test_driver.py"
+    driver.write_bytes(b"""@pytest.fixture
+def install_tool(install_tool):
+    return adapt(install_tool)
+def test_tool(tmp_path, install_tool):
+    install_tool(tmp_path, "print(42)")
+""")
+    result = subprocess.run(  # noqa: S603 - only parse supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(parent), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 2
+    assert f"{driver}: incomplete review" in result.stderr
+    assert not result.stdout
+
+
 def test_offline_console_fixture_is_a_manual_lead(tmp_path: Path) -> None:
     helper = tmp_path / "conftest.py"
     helper.write_bytes(rb"""@pytest.fixture

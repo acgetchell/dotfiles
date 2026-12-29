@@ -703,14 +703,20 @@ def _programs(function: Function, path: Path, *, fixture: bool) -> list[_Program
     return results
 
 
-def _is_fixture(node: Function) -> bool:
-    return any(_name(decorator.func if isinstance(decorator, ast.Call) else decorator) == "fixture" for decorator in node.decorator_list)
+def _fixture_name(node: Function, attribute: str) -> str | None:
+    """Pytest uses the collected attribute unless the marker supplies a name."""
+    for decorator in node.decorator_list:
+        if isinstance(decorator, ast.Call) and _name(decorator.func) == "fixture":
+            return next((_literal(kw.value) for kw in decorator.keywords if kw.arg == "name"), None) or attribute
+        if _name(decorator) == "fixture":
+            return attribute
+    return None
 
 
 def _helper_programs(node: Function, path: Path) -> list[_Program]:
     """A pytest fixture exposes its returned installer under the fixture name."""
     programs = _programs(node, path, fixture=False)
-    if _is_fixture(node):
+    if _fixture_name(node, node.name) is not None:
         returned = {stmt.value.id for stmt in node.body if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Name)}
         for child in node.body:
             if isinstance(child, ast.FunctionDef) and child.name in returned:
@@ -723,21 +729,33 @@ class _Helper:
     """An ordinary definition and an inert fixture have different shadowing rules."""
 
     programs: list[_Program]
-    fixture: bool
+    node: Function
 
 
 type Summaries = dict[Path, dict[str, _Helper]]
 
 
-def _helpers(tree: ast.Module, path: Path) -> dict[str, _Helper]:
-    """Collect module helpers for forward calls and explicitly supplied imports."""
-    helpers = {}
+def _module_bindings(tree: ast.Module) -> dict[str, Function | ast.alias]:
+    """Collect final module attributes before applying fixture registration names."""
+    bindings: dict[str, Function | ast.alias] = {}
     for node in tree.body:
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        # A same-named no-op is still a candidate for import resolution.
-        helpers[node.name] = _Helper(_helper_programs(node, path), _is_fixture(node))
-    return helpers
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            bindings[node.name] = node
+        elif isinstance(node, ast.ImportFrom | ast.Import):
+            for alias in node.names:
+                bindings[alias.asname or alias.name.split(".")[0]] = alias
+        elif isinstance(node, ast.ClassDef):
+            bindings.pop(node.name, None)
+        elif isinstance(node, ast.Assign | ast.Delete):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bindings.pop(target.id, None)
+    return bindings
+
+
+def _helpers(tree: ast.Module, path: Path) -> dict[str, _Helper]:
+    """Retain no-op definitions too, so ambiguous imports remain ambiguous."""
+    return {name: _Helper(_helper_programs(node, path), node) for name, node in _module_bindings(tree).items() if not isinstance(node, ast.alias)}
 
 
 @dataclass
@@ -1408,7 +1426,7 @@ class Review(ast.NodeVisitor):
 def inspect_source(source: bytes, path: Path, *, shell_platform: ShellPlatform = "both") -> list[Finding]:
     """Return ordered execution candidates with one-based line numbers."""
     tree = ast.parse(source, filename=str(path))
-    return _inspect(tree, path, shell_platform, _visible_helpers(path, tree, {path: _helpers(tree, path)}))
+    return _inspect(tree, path, shell_platform, _visible_helpers(path, {path: tree}, {path: _helpers(tree, path)}))
 
 
 def _inspect(tree: ast.Module, path: Path, shell_platform: ShellPlatform, helpers: _VisibleHelpers) -> list[Finding]:
@@ -1436,22 +1454,39 @@ def _imported_launchers(tree: ast.Module, summaries: Summaries) -> dict[ast.alia
     return imports
 
 
-def _visible_helpers(path: Path, tree: ast.Module, summaries: Summaries) -> _VisibleHelpers:
+def _fixture_programs(name: str, helper: _Helper, parent: list[_Program]) -> list[_Program]:
+    """An override can request the parent installer and return it unchanged."""
+    programs = [program for program in helper.programs if program.fixture]
+    node = helper.node
+    if not parent or not any(arg.arg == name for arg in (*node.args.args, *node.args.kwonlyargs)):
+        return programs
+    body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+    match body:
+        case [ast.Return(value=ast.Name(id=returned))] if returned == name:
+            return parent
+        case _:
+            pass
+    if not programs and any(isinstance(part, ast.Name) and part.id == name for part in ast.walk(node)):
+        msg = "unresolved fixture delegation"
+        raise ValueError(msg)
+    return programs
+
+
+def _visible_helpers(path: Path, trees: dict[Path, ast.Module], summaries: Summaries) -> _VisibleHelpers:
     """Use only explicit scope inputs, never import or discover sibling files."""
     local = {name: item.programs for name, item in summaries[path].items() if item.programs}
-    imports = _imported_launchers(tree, summaries)
+    imports = _imported_launchers(trees[path], summaries)
     visible = _VisibleHelpers(local, {alias: item.programs for alias, item in imports.items() if item.programs})
-    fixtures: dict[str, _Helper] = {}
-    for parent in reversed(path.parents):
-        fixtures.update({name: item for name, item in summaries.get(parent / "conftest.py", {}).items() if item.fixture})
-    for statement in tree.body:
-        if isinstance(statement, ast.ImportFrom):
-            for alias in statement.names:
-                if alias in imports and imports[alias].fixture:
-                    fixtures[alias.asname or alias.name] = imports[alias]
-    fixtures.update({name: item for name, item in summaries[path].items() if item.fixture})
-    # Apply overrides before filtering so a nearer no-op hides the launcher.
-    visible.fixtures = {name: [program for program in item.programs if program.fixture] for name, item in fixtures.items()}
+    ancestors = [parent / "conftest.py" for parent in reversed(path.parents)]
+    for source in dict.fromkeys([*ancestors, path]):
+        if source not in trees:
+            continue
+        tree = trees[source]
+        sites = imports if source == path else _imported_launchers(tree, summaries)
+        for attr, binding in sorted(_module_bindings(tree).items()):
+            helper = sites.get(binding) if isinstance(binding, ast.alias) else summaries[source][attr]
+            if helper is not None and (name := _fixture_name(helper.node, attr)) is not None:
+                visible.fixtures[name] = _fixture_programs(name, helper, visible.fixtures.get(name, []))
     return visible
 
 
@@ -1476,7 +1511,7 @@ def main() -> int:
             status = 2
     for path, tree in trees.items():
         try:
-            helpers = _visible_helpers(path, tree, summaries)
+            helpers = _visible_helpers(path, trees, summaries)
             for finding in _inspect(tree, path, args.shell_platform, helpers):
                 print(finding.diagnostic(path))
                 status = max(status, 1)
