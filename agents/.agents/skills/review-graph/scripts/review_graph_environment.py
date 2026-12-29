@@ -22,19 +22,33 @@ _HISTORICAL_APIS = {
     "process": ("ExecutableNotFoundError", "format_exception_diagnostics", "run_command_bytes", "run_git_bytes"),
     "release_tags": ("validate_semver",),
 }
-REQUIRED_APIS = {**_HISTORICAL_APIS, "_archive_paths": ("ArchivePaths",), "toolchain_config": ("home",), "review_clean": ("_head",)}
+_MARKDOWN_APIS = {**_HISTORICAL_APIS, "_archive_paths": ("ArchivePaths",), "toolchain_config": ("home",)}
+REQUIRED_APIS = {**_MARKDOWN_APIS, "review_clean": ("_head",)}
 
 
-def check_helper_compatibility(*, historical_origin: bool = False) -> None:
+def _requirements(origin_version: str | None) -> tuple[dict[str, tuple[str, ...]], bool]:
+    """Version exceptions apply only to explicit origin probes of older packages."""
+    if origin_version is not None:
+        from packaging.version import Version  # noqa: PLC0415 - only the versioned origin probe needs the release boundaries.
+
+        release = Version(origin_version)
+        if release < Version("0.3.0"):
+            return _HISTORICAL_APIS, False
+        if release < Version("0.3.8"):
+            return _MARKDOWN_APIS, True
+    return REQUIRED_APIS, True
+
+
+def check_helper_compatibility(*, origin_version: str | None = None) -> None:
     """Check capture dependencies before setup, allowing origin probes of historical helpers."""
     try:
-        apis = _HISTORICAL_APIS if historical_origin else REQUIRED_APIS
+        apis, require_markdown = _requirements(origin_version)
         for module, names in apis.items():
             imported = importlib.import_module(f"{_PACKAGE}.{module}")
             for name in names:
                 if not callable(getattr(imported, name, None)):
                     raise TypeError(f"missing callable {_PACKAGE}.{module}.{name}")
-        if not historical_origin and importlib.util.find_spec("markdown_it") is None:
+        if require_markdown and importlib.util.find_spec("markdown_it") is None:
             msg = "missing Markdown parser (markdown-it-py)"
             raise ImportError(msg)
     except (ImportError, TypeError) as error:
@@ -154,9 +168,7 @@ def main() -> int:
     parser.add_argument("--markdown-version", help="require the managed helper's locked markdown-it-py version")
     args = parser.parse_args()
     try:
-        from packaging.version import Version  # noqa: PLC0415 - only the versioned origin probe needs the release boundary.
-
-        check_helper_compatibility(historical_origin=Version(args.helper_version) < Version("0.3.0"))
+        check_helper_compatibility(origin_version=args.helper_version)
         if args.markdown_version is not None:
             installed = importlib.metadata.version("markdown-it-py")
             if installed != args.markdown_version:

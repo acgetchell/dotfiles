@@ -743,6 +743,14 @@ class _Module:
 type Summaries = dict[Path, _Module]
 
 
+def _rebound_names(node: ast.Assign | ast.Delete | ast.AnnAssign | ast.AugAssign) -> set[str]:
+    """Include unpacked targets, leaving bare annotations and attribute owners intact."""
+    if isinstance(node, ast.AnnAssign) and node.value is None:
+        return set()
+    targets = node.targets if isinstance(node, ast.Assign | ast.Delete) else [node.target]
+    return {part.id for target in targets for part in ast.walk(target) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store | ast.Del)}
+
+
 def _module_bindings(tree: ast.Module) -> dict[str, Function | ast.alias]:
     """Collect final module attributes before applying fixture registration names."""
     bindings: dict[str, Function | ast.alias] = {}
@@ -754,10 +762,9 @@ def _module_bindings(tree: ast.Module) -> dict[str, Function | ast.alias]:
                 bindings[alias.asname or alias.name.split(".")[0]] = alias
         elif isinstance(node, ast.ClassDef):
             bindings.pop(node.name, None)
-        elif isinstance(node, ast.Assign | ast.Delete):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    bindings.pop(target.id, None)
+        elif isinstance(node, ast.Assign | ast.Delete | ast.AnnAssign | ast.AugAssign):
+            for name in _rebound_names(node):
+                bindings.pop(name, None)
     return bindings
 
 
@@ -1457,6 +1464,12 @@ def _inspect(tree: ast.Module, path: Path, shell_platform: ShellPlatform, helper
     return sorted(review.findings)
 
 
+def _matches_module(source: Path, suffix: tuple[str, ...]) -> bool:
+    """An initializer exports its package's attributes as well as its own."""
+    module = source.with_suffix("")
+    return module.parts[-len(suffix) :] == suffix or (module.name == "__init__" and module.parent.parts[-len(suffix) :] == suffix)
+
+
 def _imported_launchers(tree: ast.Module, summaries: Summaries) -> dict[ast.alias, _Helper]:
     """Bind each import site to a unique supplied launcher, including inside functions."""
     imports = {}
@@ -1464,7 +1477,7 @@ def _imported_launchers(tree: ast.Module, summaries: Summaries) -> dict[ast.alia
         if not isinstance(node, ast.ImportFrom) or node.module is None:
             continue
         suffix = tuple(node.module.split("."))
-        candidates = [module.exports for source, module in summaries.items() if source.with_suffix("").parts[-len(suffix) :] == suffix]
+        candidates = [module.exports for source, module in summaries.items() if _matches_module(source, suffix)]
         for alias in node.names:
             definitions = [helpers[alias.name] for helpers in candidates if alias.name in helpers]
             if len(definitions) > 1 and any(item.programs for item in definitions):

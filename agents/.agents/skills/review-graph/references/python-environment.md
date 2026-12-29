@@ -72,8 +72,10 @@ uv run --locked python "$SKILLS_ROOT/review-graph/scripts/capture_scope.py" --he
 
 The graph checks the installed RRT interfaces for archive paths and limits,
 managed storage, evidence, Git inspection, processes and release tags.
-The origin probe for a pre-0.3 helper checks the historical interfaces and
-package identity. New captures and bootstrap always require the current APIs.
+The origin probe verifies package identity and checks the interfaces for
+the requested version. It requires the Markdown parser from RRT 0.3.0
+and the cleanup interface from 0.3.8. New captures and bootstrap always
+require the current APIs.
 Use the dispatched `artifact_read_command` with `archive-list <captured-path>`
 for a TAR or ZIP inventory. The reader verifies the captured blob and never
 extracts members. RRT's `ArchiveLimits` allow 256 MiB stored, 1 GiB expanded,

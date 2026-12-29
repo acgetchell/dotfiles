@@ -1602,18 +1602,48 @@ forward(folder, "print(1)")
     assert f"{driver}:4 -> {helper}:4" in result.stdout
 
 
-@pytest.mark.parametrize("second", ["other", "launcher", "noop"])
+@pytest.mark.parametrize(
+    ("module", "replacement", "status"),
+    [
+        ("helpers.py", b"launch = lambda directory, source: None\n", 0),
+        ("helpers.py", b"launch: Callable = lambda directory, source: None\n", 0),
+        ("helpers.py", b"launch: Callable\n", 1),
+        ("helpers/__init__.py", b"", 1),
+        ("helpers/__init__.py", b"launch: Callable = lambda directory, source: None\n", 0),
+    ],
+)
+def test_imported_launcher_uses_final_export(tmp_path: Path, module: str, replacement: bytes, status: int) -> None:
+    helper = tmp_path / module
+    helper.parent.mkdir(exist_ok=True)
+    helper.write_bytes(
+        rb"""def launch(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+"""
+        + replacement
+    )
+    driver = tmp_path / "driver.py"
+    driver.write_bytes(b'from helpers import launch\nlaunch(folder, "print(1)")\n')
+    result = subprocess.run(  # noqa: S603 - only parse the supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == status, result.stderr
+    assert (f"{driver}:2 -> {helper}:4" in result.stdout) == bool(status)
+
+
+@pytest.mark.parametrize("second", ["other", "launcher", "noop", "package"])
 def test_scoped_launcher_import_requires_one_matching_definition(tmp_path: Path, second: str) -> None:
     launcher = rb"""def install(directory, source):
     script = directory / "tool.py"
     script.write_text(source)
     (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
 """
-    modules = [tmp_path / name / "helpers.py" for name in ("one", "two")]
+    modules = [tmp_path / "one/helpers.py", tmp_path / ("two/helpers/__init__.py" if second == "package" else "two/helpers.py")]
     for path in modules:
-        path.parent.mkdir()
+        path.parent.mkdir(parents=True)
     modules[0].write_bytes(launcher)
-    modules[1].write_bytes({"other": launcher.replace(b"install(", b"other("), "launcher": launcher, "noop": b"def install(directory, source): pass\n"}[second])
+    modules[1].write_bytes({"other": launcher.replace(b"install(", b"other("), "noop": b"def install(directory, source): pass\n"}.get(second, launcher))
     driver = tmp_path / "driver.py"
     driver.write_bytes(b'from helpers import install as build\nbuild(folder, "print(1)")\n')
     result = subprocess.run(  # noqa: S603 - fixed scanner parses only these supplied files.

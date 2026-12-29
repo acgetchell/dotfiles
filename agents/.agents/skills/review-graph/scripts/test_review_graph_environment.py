@@ -16,6 +16,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+import review_graph_environment as helper_environment
 from markdown_it import MarkdownIt
 from review_graph_environment import ORIGIN_FILE, REQUIRED_APIS, STANDALONE_HELPER_VERSION, capture_python_origin
 from review_graph_session import freeze_runtime
@@ -368,6 +369,29 @@ def test_documented_helper_matches_dependency_policy_and_all_runtime_imports() -
         for node in ast.walk(ast.parse(path.read_bytes())):
             if isinstance(node, ast.ImportFrom) and node.module is not None and node.module.startswith("research_repo_tools."):
                 assert {alias.name for alias in node.names} <= set(REQUIRED_APIS[node.module.removeprefix("research_repo_tools.")]), path
+
+
+@pytest.mark.parametrize("release", ["0.2.9", "0.3.0", "0.3.7", "0.3.8"])
+def test_origin_probe_requires_only_versioned_interfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], release: str
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["probe", "--repository", str(tmp_path), "--helper-version", release])
+    monkeypatch.setattr(helper_environment, "capture_python_origin", lambda _repository, helper_version: {"version": helper_version})
+    monkeypatch.setitem(sys.modules, "research_repo_tools.review_clean", None)
+    with pytest.raises(ValueError, match="review_clean"):
+        helper_environment.check_helper_compatibility()
+    status = helper_environment.main()
+    output = capsys.readouterr()
+    if release == "0.3.8":
+        assert status == 2
+        assert "review_clean" in output.err
+        return
+    assert status == 0, output.err
+    assert json.loads(output.out)["version"] == release
+    monkeypatch.setitem(sys.modules, "markdown_it", None)
+    assert helper_environment.main() == (0 if release == "0.2.9" else 2)
+    if release != "0.2.9":
+        assert "Markdown parser" in capsys.readouterr().err
 
 
 def _assert_markdown_pin(python: Path, repository: Path, environment: dict[str, str]) -> None:
