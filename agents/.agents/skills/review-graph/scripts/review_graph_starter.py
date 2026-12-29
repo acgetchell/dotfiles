@@ -84,6 +84,8 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
     log = root / "ci.log"
     caches = {"UV_CACHE_DIR": root / "uv-cache", "XDG_CACHE_HOME": root / "xdg-cache"}
     overrides = [f"{name}={path}" for name, path in caches.items()]
+    if {"path": "target", "kind": "build"} in choices["ignored_outputs"]:
+        overrides.append(f"CARGO_TARGET_DIR={repository / 'target'}")
     command = f"{shlex.join(['env', *overrides, 'just', 'ci'])} > {shlex.quote(str(log))} 2>&1"
     ignored = [{**item, "repository_status": "ignored"} for item in choices["ignored_outputs"]]
     for index, item in enumerate(ignored):
@@ -91,7 +93,7 @@ def starter_template(capture: dict[str, Any], choices: dict[str, Any]) -> dict[s
         if path.is_absolute() or ".." in path.parts or path.as_posix() != item["path"] or item["path"] == ".":
             msg = (
                 f"$.ignored_outputs[{index}].path must be repository-relative (for example .pytest_cache); "
-                'declare external output in external_artifacts: [{"path": "/tmp/review-proof/validation/cache", "kind": "cache"}]'
+                'declare external output in external_artifacts: [{"path": "/absolute/managed/run/proof/validation/cache", "kind": "cache"}]'
             )
             raise ValueError(msg)
     defaults = dict.fromkeys(caches.values(), "cache")

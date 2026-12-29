@@ -1297,3 +1297,419 @@ def test_literal_script_path_matches_multipart_write() -> None:
 def test_multipart_path_matches_division_at_launch() -> None:
     data = b'Path(root, "scripts", "run.py").write_text(code)\nsubprocess.run([sys.executable, root / "scripts" / "run.py"])\n'
     assert inspect_source(data, Path("driver.py")) == [Finding(1, 2, "generated script", dynamic=True)]
+
+
+@pytest.mark.parametrize("path", [b'directory / f"{name}.py"', b'Path(directory, f"{name}.py")'])
+def test_generated_interpreter_launchers(path: bytes) -> None:
+    source = rb"""
+def install(directory, name, source):
+    script = directory / f"{name}.py"
+    script.write_text(source)
+    interpreter = shlex.quote(sys.executable)
+    launcher = directory / name
+    launcher.write_text(f'#!/bin/sh\nexec {interpreter} {shlex.quote(str(script))} "$@"\n')
+    launcher.chmod(0o755)
+    (directory / f"{name}.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+def test_cli(tmp_path, value):
+    install(tmp_path, "one", "import sys\nprint(sys.argv)")
+    install(tmp_path, "two", source=f"print({value})")
+    install(tmp_path, "three", Path("fixture.py").read_text())
+    subprocess.run(["one", value])
+    subprocess.run(["two"])
+"""
+    assert inspect_source(source.replace(b'directory / f"{name}.py"', path), Path("driver.py")) == [
+        Finding(line, wrapper, "generated launcher", dynamic=dynamic) for line, dynamic in [(11, False), (12, True)] for wrapper in (7, 9)
+    ]
+
+
+def test_parameter_hides_module_launcher() -> None:
+    source = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+def collect(install):
+    install(None, "ordinary data")
+collect(lambda *_: None)
+install(directory, "print(42)")
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(8, 4, "generated launcher", dynamic=False)]
+
+
+@pytest.mark.parametrize(("signature", "callback"), [("install=install", "install"), ("*, launch=install", "launch")])
+def test_parameter_captures_launcher_default(signature: str, callback: str) -> None:
+    source = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+def collect(SIGNATURE):
+    CALLBACK(directory, "print(42)")
+collect()
+"""
+    driver = source.replace(b"SIGNATURE", signature.encode()).replace(b"CALLBACK", callback.encode())
+    assert inspect_source(driver, Path("driver.py")) == [Finding(6, 4, "generated launcher", dynamic=False)]
+
+
+def test_local_function_replaces_launcher_default() -> None:
+    source = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+def collect(launch=install):
+    def launch(directory, data):
+        pass
+    launch(directory, "ordinary data")
+def build(launch=install):
+    def launch(directory, source):
+        script = directory / "local.py"
+        script.write_text(source)
+        (directory / "local.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    launch(directory, "print(42)")
+collect()
+build()
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(14, 13, "generated launcher", dynamic=False)]
+
+
+@pytest.mark.parametrize("caller_first", [False, True])
+def test_launcher_redefined_before_caller_runs(*, caller_first: bool) -> None:
+    original = b"def install(directory, data): pass\n"
+    caller = b'def collect():\n    install(directory, "print(42)")\n'
+    launcher = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+"""
+    source = original + (caller + launcher if caller_first else launcher + caller) + b"collect()\n"
+    assert inspect_source(source, Path("driver.py")) == [Finding(3 if caller_first else 7, 7 if caller_first else 5, "generated launcher", dynamic=False)]
+
+
+@pytest.mark.parametrize("replacement", [b"install = None\n", b"def install(directory, data): pass\n"])
+def test_launcher_call_precedes_final_module_replacement(replacement: bytes) -> None:
+    source = rb"""def caller(directory):
+    install(directory, "print(42)")
+def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+caller(directory)
+"""
+    assert inspect_source(source + replacement, Path("driver.py")) == [Finding(2, 6, "generated launcher", dynamic=False)]
+
+
+@pytest.mark.parametrize("local", [b"", b"def install_tool(directory, data): pass\n"])
+def test_conftest_launcher_is_visible_without_console_script_classification(tmp_path: Path, local: bytes) -> None:
+    helper = tmp_path / "conftest.py"
+    helper.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    driver = tmp_path / "test_driver.py"
+    driver.write_bytes(local + b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    result = subprocess.run(  # noqa: S603 - the scanner parses both fixtures without executing them.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 1, result.stderr
+    assert f"{driver}:{3 if local else 2} -> {helper}:6" in result.stdout
+    assert "generated launcher" in result.stdout
+    assert "console_scripts" not in result.stdout
+
+
+@pytest.mark.parametrize(("relative_driver", "relative_helper"), [(False, True), (True, False), (True, True), (False, False)])
+def test_ancestor_fixture_preserves_supplied_paths(tmp_path: Path, *, relative_driver: bool, relative_helper: bool) -> None:
+    helper = tmp_path / "conftest.py"
+    helper.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    driver = tmp_path / "suite/test_driver.py"
+    driver.parent.mkdir()
+    driver.write_bytes(b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    caller = driver.relative_to(tmp_path) if relative_driver else driver
+    provider = helper.relative_to(tmp_path) if relative_helper else helper
+    result = subprocess.run(  # noqa: S603 - only parse the supplied driver and ancestor.
+        [sys.executable, "-I", str(CHECK), "--", str(caller), str(provider)], cwd=tmp_path, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.startswith(f"{caller}:2 -> {provider}:6 (generated launcher)")
+
+
+@pytest.mark.parametrize("override", ["module", "nearer-conftest"])
+def test_nearer_inert_fixture_shadows_launcher(tmp_path: Path, override: str) -> None:
+    ancestor = tmp_path / "conftest.py"
+    ancestor.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    nested = tmp_path / "suite"
+    nested.mkdir()
+    harmless = b"@pytest.fixture\ndef install_tool():\n    return lambda directory, source: None\n"
+    nearer = nested / "conftest.py"
+    nearer.write_bytes(harmless if override == "nearer-conftest" else b"")
+    driver = nested / "test_driver.py"
+    driver.write_bytes((harmless if override == "module" else b"") + b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    result = subprocess.run(  # noqa: S603 - only parse supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(ancestor), str(nearer)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert not result.stdout
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        (b"@pytest.fixture\ndef install_tool(): pass\nfrom helpers import install_tool\n", True),
+        (b"from helpers import install_tool\n@pytest.fixture\ndef install_tool(): pass\n", False),
+        (b'@pytest.fixture(name="other")\ndef install_tool(): pass\n', True),
+        (b'@pytest.fixture(name="install_tool")\ndef other(): pass\n', False),
+        (b"@pytest.fixture\ndef install_tool(install_tool):\n    return install_tool\n", True),
+        (b"@pytest.fixture\ndef install_tool(install_tool=lambda directory, source: None):\n    return install_tool\n", False),
+        (b"@pytest.fixture\ndef install_tool(*, install_tool=lambda directory, source: None):\n    return install_tool\n", False),
+    ],
+)
+def test_registered_fixture_binding(tmp_path: Path, prefix: bytes, *, expected: bool) -> None:
+    helper = tmp_path / ("helpers.py" if b"from helpers" in prefix else "conftest.py")
+    helper.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    driver = tmp_path / "test_driver.py"
+    driver.write_bytes(prefix + b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    result = subprocess.run(  # noqa: S603 - only parse supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == int(expected), result.stderr
+    location = f"{driver}:{len(prefix.splitlines()) + 2} -> {helper}:6"
+    assert (location in result.stdout) is expected
+
+
+def test_indirect_parent_fixture_delegation_is_incomplete(tmp_path: Path) -> None:
+    helper = tmp_path / "helpers.py"
+    helper.write_bytes(rb"""@pytest.fixture(name="install_tool")
+def factory():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    parent = tmp_path / "conftest.py"
+    parent.write_bytes(b"from helpers import factory as builder\n")
+    driver = tmp_path / "test_driver.py"
+    driver.write_bytes(b"""@pytest.fixture
+def install_tool(install_tool):
+    return adapt(install_tool)
+def test_tool(tmp_path, install_tool):
+    install_tool(tmp_path, "print(42)")
+""")
+    result = subprocess.run(  # noqa: S603 - only parse supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(parent), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 2
+    assert f"{driver}: incomplete review" in result.stderr
+    assert not result.stdout
+
+
+def test_offline_console_fixture_is_a_manual_lead(tmp_path: Path) -> None:
+    helper = tmp_path / "conftest.py"
+    helper.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(name, source):
+        with ZipFile(wheel, "w") as archive:
+            archive.writestr(f"{name}.py", source.encode())
+            archive.writestr("tool.dist-info/entry_points.txt", f"[console_scripts]\n{name} = {name}:main\n")
+    return install
+""")
+    driver = tmp_path / "test_driver.py"
+    driver.write_bytes(rb"""PROGRAM = "def main():\n    print('private literal')"
+def test_tool(install_tool):
+    install_tool("demo", PROGRAM)
+    subprocess.run(["demo"])
+""")
+    result = subprocess.run(  # noqa: S603 - fixed isolated scanner, fixture files are only parsed.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 1, result.stderr
+    assert f"{driver}:1 -> {helper}:5" in result.stdout
+    assert "manual" in result.stdout
+    assert "console_scripts" in result.stdout
+    assert "fixed source" in result.stdout
+    assert "private literal" not in result.stdout
+
+
+def test_inert_python_writes_have_no_launcher() -> None:
+    source = rb"""
+def save(folder, name, source):
+    script = folder / f"{name}.py"
+    script.write_text(source)
+    (folder / "example.md").write_text(f'Example: python {script}')
+    archive.writestr(f"{name}.py", source.encode())
+    subprocess.run([sys.executable, "fixture.py", script, source])
+save(tmp_path, "sample", "print(1)")
+"""
+    assert inspect_source(source, Path("driver.py")) == []
+
+
+@pytest.mark.parametrize("member", [b"tool.py", b"tool/__init__.py"])
+@pytest.mark.parametrize(("entry", "expected"), [("tool", True), ("other", False)])
+def test_fixture_wheel_member_table_matches_only_console_module(member: bytes, entry: str, *, expected: bool) -> None:
+    source = rb"""@pytest.fixture
+def installer():
+    def install(package, source):
+        members = {
+            "tool.py": source.encode("utf-8"),
+            f"{package}.dist-info/entry_points.txt": b"[console_scripts]\ndemo = MODULE:main\n",
+        }
+        with ZipFile(path, "w") as wheel:
+            for name, payload in members.items():
+                wheel.writestr(name, payload)
+    return install
+def test_console(installer, arg):
+    installer("demo", f"def main():\n    print({arg})")
+"""
+    findings = inspect_source(source.replace(b"MODULE", entry.encode()).replace(b"tool.py", member), Path("test_tools.py"))
+    assert findings == ([Finding(13, 10, "manual review of console_scripts", dynamic=True)] if expected else [])
+
+
+@pytest.mark.parametrize("import_first", [False, True])
+def test_launcher_import_tracks_source_order(tmp_path: Path, *, import_first: bool) -> None:
+    helper = tmp_path / "helpers.py"
+    helper.write_bytes(rb"""def launch(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+""")
+    driver = tmp_path / "driver.py"
+    local = b"def launch(directory, data): pass\n"
+    imported = b"from helpers import launch\n"
+    driver.write_bytes((imported + local if import_first else local + imported) + b'launch(folder, "print(1)")\n')
+    result = subprocess.run(  # noqa: S603 - the scanner parses both files without executing them.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == (0 if import_first else 1), result.stderr
+    assert (f"{driver}:3 -> {helper}:4" in result.stdout) is not import_first
+
+
+def test_wrapper_replay_keeps_local_launcher_import(tmp_path: Path) -> None:
+    helper = tmp_path / "helpers.py"
+    helper.write_bytes(rb"""def launch(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+""")
+    driver = tmp_path / "driver.py"
+    driver.write_bytes(b"""def forward(directory, source):
+    from helpers import launch
+    launch(directory, source)
+forward(folder, "print(1)")
+""")
+    result = subprocess.run(  # noqa: S603 - only parse the supplied helper and wrapper.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 1, result.stderr
+    assert f"{driver}:4 -> {helper}:4" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("module", "replacement", "status"),
+    [
+        ("helpers.py", b"launch = lambda directory, source: None\n", 0),
+        ("helpers.py", b"launch = None\n", 0),
+        ("helpers.py", b"launch = launch\n", 1),
+        ("helpers.py", b"saved = launch\nlaunch = None\nlaunch: Callable = saved\n", 1),
+        ("helpers.py", b"launch: Callable = lambda directory, source: None\n", 0),
+        ("helpers.py", b"launch: Callable\n", 1),
+        ("helpers.py", b"slots = {}\nslots[tuple(launch for launch in range(1))] = None\n", 1),
+        ("helpers.py", b"(prefix, [launch, *rest]) = (0, [lambda directory, source: None])\n", 0),
+        ("helpers/__init__.py", b"", 1),
+        ("helpers/__init__.py", b"launch: Callable = lambda directory, source: None\n", 0),
+    ],
+)
+def test_imported_launcher_uses_final_export(tmp_path: Path, module: str, replacement: bytes, status: int) -> None:
+    helper = tmp_path / module
+    helper.parent.mkdir(exist_ok=True)
+    helper.write_bytes(
+        rb"""def launch(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+"""
+        + replacement
+    )
+    driver = tmp_path / "driver.py"
+    driver.write_bytes(b'from helpers import launch\nlaunch(folder, "print(1)")\n')
+    result = subprocess.run(  # noqa: S603 - only parse the supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == status, result.stderr
+    assert (f"{driver}:2 -> {helper}:4" in result.stdout) == bool(status)
+
+
+@pytest.mark.parametrize(
+    ("caller", "module", "local", "expected"),
+    [
+        ("a/driver.py", ".helpers", "a/helpers.py", False),
+        ("a/driver.py", ".helpers", "a/helpers/__init__.py", True),
+        ("a/sub/driver.py", "..helpers", "a/helpers.py", True),
+        ("a/driver.py", ".", "a/__init__.py", True),
+    ],
+)
+def test_relative_launcher_import_is_package_local(tmp_path: Path, caller: str, module: str, local: str, *, expected: bool) -> None:
+    launcher = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+"""
+    driver, helper, other = tmp_path / caller, tmp_path / local, tmp_path / "b/helpers/__init__.py"
+    for path in (driver, helper, other):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    other.write_bytes(launcher)
+    helper.write_bytes(launcher if expected else b"def install(directory, source): pass\n")
+    driver.write_bytes(f'from {module} import install\ninstall(folder, "print(1)")\n'.encode())
+    result = subprocess.run(  # noqa: S603 - only parse supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(other), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == int(expected), result.stderr
+    assert (f"{driver}:2 -> {helper}:4" in result.stdout) is expected
+    assert str(other) not in result.stdout
+
+
+@pytest.mark.parametrize("second", ["other", "launcher", "noop", "package"])
+def test_scoped_launcher_import_requires_one_matching_definition(tmp_path: Path, second: str) -> None:
+    launcher = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+"""
+    modules = [tmp_path / "one/helpers.py", tmp_path / ("two/helpers/__init__.py" if second == "package" else "two/helpers.py")]
+    for path in modules:
+        path.parent.mkdir(parents=True)
+    modules[0].write_bytes(launcher)
+    modules[1].write_bytes({"other": launcher.replace(b"install(", b"other("), "noop": b"def install(directory, source): pass\n"}.get(second, launcher))
+    driver = tmp_path / "driver.py"
+    driver.write_bytes(b'from helpers import install as build\nbuild(folder, "print(1)")\n')
+    result = subprocess.run(  # noqa: S603 - fixed scanner parses only these supplied files.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), *map(str, modules)], capture_output=True, text=True, check=False, timeout=30
+    )
+    if second != "other":
+        assert result.returncode == 2
+        assert f"{driver}: incomplete review" in result.stderr
+        assert not result.stdout
+    else:
+        assert result.returncode == 1, result.stderr
+        assert f"{driver}:2 -> {modules[0]}:4" in result.stdout

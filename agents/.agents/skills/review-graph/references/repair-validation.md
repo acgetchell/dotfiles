@@ -85,7 +85,7 @@ with `verification_followup` alongside the normal control input:
 
 ```json
 {
-  "previous_repair": {"path": "/tmp/review-proof/repair-result.json", "digest": "sha256:<exact saved result digest>"},
+  "previous_repair": {"path": "/absolute/managed/run/proof/repair-result.json", "digest": "sha256:<exact saved result digest>"},
   "finding_evidence_id": "<accepted current review evidence ID>",
   "reason": "Correct the confirmed defect found while verifying the repaired helper."
 }

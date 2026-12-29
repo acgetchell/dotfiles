@@ -5,8 +5,10 @@ import gzip
 import io
 import json
 import shlex
+import stat
 import sys
 import tarfile
+import zipfile
 from dataclasses import asdict, replace
 from functools import partial
 from hashlib import shake_256
@@ -132,16 +134,22 @@ def test_artifact_cli_and_compiler_require_canonical_capture_objects(tmp_path: P
 
 
 @pytest.mark.parametrize("mode", ["staged", "branch"])
+@pytest.mark.parametrize("suffix", ["tgz", "zip"])
 def test_listing_budget_is_inclusive_and_shared_by_cli_and_compiler(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str, suffix: str
 ) -> None:
     git, root = _baseline_repository(tmp_path)
-    path = root / "study.tgz"
-    with tarfile.open(path, "w:gz") as archive:
-        for name in ("report.csv", "notes.txt"):
-            archive.addfile(tarfile.TarInfo(name))
+    path = root / f"study.{suffix}"
+    if suffix == "zip":
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as stored_zip:
+            for name in ("report.csv", "notes.txt"):
+                stored_zip.writestr(name, b"data")
+    else:
+        with tarfile.open(path, "w:gz") as archive:
+            for name in ("report.csv", "notes.txt"):
+                archive.addfile(tarfile.TarInfo(name))
     stored = path.read_bytes()
-    limits = ArchiveLimits(archive_bytes=len(stored), members=2, content_bytes=len(gzip.decompress(stored)))
+    limits = ArchiveLimits(archive_bytes=len(stored), members=2, content_bytes=8 if suffix == "zip" else len(gzip.decompress(stored)))
     _run_test_git(git, "-C", str(root), "add", path.name)
     dispatch = _dispatch(tmp_path, _scope_data(git, root, mode, "HEAD" if mode == "branch" else None, ()))
     prefix = artifact_command(dispatch)
@@ -1018,3 +1026,102 @@ def test_continued_audit_preserves_an_unassigned_archive_dependency(tmp_path: Pa
         second = replace(first, source_state=middle.source_state, target_state=target.source_state)
         decisions = coverage_decisions(continued, middle, target, fresh, second)
         assert {unit["owned_paths"][0]: unit["disposition"] for unit in decisions} == dict.fromkeys(owned, "recheck" if changed else "reused")
+
+
+def _zip_bytes(*names: str) -> bytes:
+    stored = io.BytesIO()
+    with zipfile.ZipFile(stored, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name in names:
+            archive.writestr(name, b"data")
+    return stored.getvalue()
+
+
+def test_zip_listing_follows_captured_staging(tmp_path: Path) -> None:
+    git, root = _baseline_repository(tmp_path)
+    archive = root / "results.zip"
+    names = ["evidence/data.csv", "notes.md"]
+    archive.write_bytes(_zip_bytes(*names))
+    (root / "other").write_text("pending")
+    _run_test_git(git, "-C", str(root), "add", archive.name)
+    before = _scope_data(git, root, "staged", None, (archive.name,))
+    dispatch = _dispatch(tmp_path, before)
+    command = [*artifact_command(dispatch), "archive-list", archive.name]
+    result = run_command_bytes(command[0], command[1:], check=False)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["result"] == names
+    assert not (root / "evidence").exists()
+    bound = bind_artifact_read(shlex.join(command), dispatch)
+    assert bound is not None
+    _run_test_git(git, "-C", str(root), "add", "other")
+    origin = source_snapshot(before)
+    target = source_snapshot(_scope_data(git, root, "staged", None, (archive.name,)))
+    ExternalMetadataTransition(origin, target).verify()
+    inputs = AuditInputIdentity((), (), (), (), artifact_reads=(bound[0],))
+    inputs.verify_discoveries(origin, target)
+    archive.write_bytes(_zip_bytes("different.md"))
+    _run_test_git(git, "-C", str(root), "add", archive.name)
+    assert run_command_bytes(command[0], command[1:], check=False).returncode == 2
+    with pytest.raises(ValueError, match="artifact read differs"):
+        inputs.verify_discoveries(origin, source_snapshot(_scope_data(git, root, "staged", None, (archive.name,))))
+
+
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [
+        ("../a", "unsafe or nonportable archive path"),
+        ("/a", "unsafe archive path"),
+        ("a\\b", "unsafe archive path"),
+        ("A", "duplicate archive path"),
+        ("a/b", "archive file overlaps a directory"),
+        ("a//b", "unsafe or nonportable archive path"),
+        ("C:bad", "unsafe archive path"),
+    ],
+)
+def test_zip_rejects_ambiguous_members(bad: str, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        _list_verified_archive(io.BytesIO(_zip_bytes("a", bad)))
+    if bad not in {"A", "a/b"}:
+        with pytest.raises(ValueError, match=reason):
+            _list_verified_archive(io.BytesIO(_zip_bytes(bad)))
+
+
+@pytest.mark.parametrize("size", [65536, 65537, 65538, 65600, 65790, 131073])
+def test_zip_drains_deflated_member_after_last_compressed_byte(size: int) -> None:
+    stored = io.BytesIO()
+    with zipfile.ZipFile(stored, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("report", b"a" * size)
+    stored.seek(0)
+    assert _list_verified_archive(stored) == ["report"]
+
+
+def test_zip_refuses_links_and_alternate_directory_records() -> None:
+    link = zipfile.ZipInfo("indirect")
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    stored = io.BytesIO()
+    with zipfile.ZipFile(stored, "w") as archive:
+        archive.writestr(link, b"../outside")
+    stored.seek(0)
+    with pytest.raises(ValueError, match="unsupported member"):
+        _list_verified_archive(stored)
+    data = _zip_bytes("a" * 20)
+    with pytest.raises(ValueError, match="ZIP64 locator"):
+        _list_verified_archive(io.BytesIO(data[:-42] + b"PK\x06\x07" + data[-38:]))
+
+
+def test_zip_integrity_and_inclusive_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _zip_bytes("first", "second")
+    for invalid, reason in (
+        (data[:-1], "end record"),
+        (data + b"x", "end record"),
+        (data.replace(b"first", b"other", 1), "local header differs"),
+        (data[:36] + bytes([data[36] ^ 1]) + data[37:], "checksum"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            _list_verified_archive(io.BytesIO(invalid))
+    limits = ArchiveLimits(archive_bytes=len(data), members=2, content_bytes=8)
+    monkeypatch.setattr("review_graph_artifact_read.ARCHIVE_LIMITS", limits)
+    assert _list_verified_archive(io.BytesIO(data)) == ["first", "second"]
+    for smaller, message in [(replace(limits, members=1), "member count limit"), (replace(limits, content_bytes=7), "expanded byte limit")]:
+        monkeypatch.setattr("review_graph_artifact_read.ARCHIVE_LIMITS", smaller)
+        with pytest.raises(ValueError, match=message):
+            _list_verified_archive(io.BytesIO(data))

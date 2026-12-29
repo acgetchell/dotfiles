@@ -5,7 +5,9 @@ illustrative shapes, not a required file layout.
 
 ## Cargo Shape
 
-For optional CLIs in library crates, prefer this manifest shape:
+This example uses a `cli` feature for a binary in the library package.
+Preserve existing feature names. A separate binary package can own its
+dependencies directly and leave the library manifest unchanged.
 
 ```toml
 [package]
@@ -24,12 +26,12 @@ path = "src/main.rs"
 required-features = ["cli"]
 ```
 
-Checklist:
+For the library package shown above, use this checklist.
 
 - Put CLI-only dependencies in `[dependencies]` as `optional = true` when the binary needs them.
 - Keep benchmark-only or test-only dependencies in `[dev-dependencies]`.
 - Avoid compatibility feature aliases unless an existing published API needs them.
-- Use `required-features = ["cli"]` on the binary so `cargo build` for library users does not build the CLI accidentally.
+- Match the binary's `required-features` to the feature enabling its dependencies.
 - Keep package `include` broad enough to publish `src/main.rs` and any CLI config module if the binary is part of the release artifact.
 
 ## File Shape

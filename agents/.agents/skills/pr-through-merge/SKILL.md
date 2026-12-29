@@ -37,6 +37,12 @@ changes against the actual PR base. Require a passing report. Reuse an existing
 report only after verifying the same base tip, scope and content. Hold the push
 on any failed, missing, stale or incomplete gate.
 
+For linked issues, apply the [implementation and release handoff rules](../issue-planning-to-release/SKILL.md#keep-ownership-and-availability-explicit)
+to outgoing commits and the PR description. Use qualified references for
+other repositories. Keep references non-closing until implementation and
+any required handoff are complete. Once verified, add the closing reference
+to the PR description within authorization. Earlier `Refs` commits can stand.
+
 Stage and commit only authorized changes. Inspect the final outgoing diff,
 including file modes and new files. Compare it with the validated content.
 Where available, [recheck retained review coverage](../local-validation/SKILL.md#verify-retained-coverage)
@@ -61,6 +67,13 @@ Check the effective branch protection and rulesets on that base, including
 required checks, security results, approvals and thread resolution for each
 new head.
 
+For issues that must stay open, check Development links and closing keywords
+in the PR, commits and proposed merge or squash message. Repeat this check
+while monitoring active auto-merge or a queue entry, including after edits
+to those links or messages even when the head SHA is unchanged. Hold the merge if
+any closure path remains or cannot be verified. Change links or messages
+only when authorized.
+
 If a previously active request disappeared, check for a merge or queue entry
 first. Inspect the latest `AutoMergeDisabledEvent`, its actor, reason and
 timing relative to the push. A new SHA alone cannot explain the removal.
@@ -84,6 +97,7 @@ Apply the first matching row after these checks.
 | Open only | Leave unchanged | Report status and leave merge controls alone. |
 | Auto-merge excluded | Do not enable | Respect the user's limit. Report any existing request or queue entry. |
 | Manual cancellation or unclear cause | Stop | Do not re-enable, enqueue or merge. Report the cancellation or uncertainty. |
+| A closure path remains or is unverified for an issue that must stay open | Hold | Do not enable or enqueue. Suspend active controls when authorized, verify the hold and report the risk. |
 | Unprotected base or unknown rules | Hold | Report the missing protection. Never bypass or change the rules. |
 | Already active, including after a corrective push | Preserve | Reconcile the current SHA without toggling the request. |
 | Confirmed automatic reset or resolved safety hold | Re-enable | Recheck eligibility under the original authorization on the same base. |

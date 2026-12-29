@@ -40,7 +40,8 @@ instructions/references, and lazy schema/provenance access. Coordinator executio
   Starters: [branch just ci](references/bootstrap-starter.md), [baseline-release](references/baseline-release.md).
   Reserve `--full-output` for diagnosis.
 - Fix only when authorized and never mutate Git state.
-- Keep all proof artifacts outside the reviewed repository.
+- [Lease managed proof storage](references/managed-storage.md) outside the checkout.
+  Prefer safe ignored builds. Pause resumable runs.
 
 ## Route Compactly And Exhaustively
 

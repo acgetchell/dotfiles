@@ -861,6 +861,47 @@ def test_audit_publication_requires_a_bound_plan_and_one_finding_location(tmp_pa
     assert runtime._historical_finding_paths(metadata["normalized_record"], Path(dispatch["repository_root"])) == [source]
 
 
+@pytest.mark.parametrize("missing_reason", [False, True])
+def test_audit_correction_keeps_relative_planned_directory(tmp_path: Path, *, missing_reason: bool) -> None:
+    _, dispatches = _worker_input_fixture(tmp_path)
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "audit")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    source = entry["dispatch"]["owned_paths"][0]
+    finding = {
+        "location": f"{source}:1; tool.py:2",
+        "severity": "P2",
+        "summary": "Shared defect",
+        "evidence": "Also affects tool.py:2",
+        "remediation": "Fix both",
+    }
+    request = {
+        **_late_validation_requirement(),
+        "requirement_id": "baseline-validation",
+        "commands": ["true"],
+        "environment": "current host",
+        "working_directory": ".",
+    }
+    reason = request["reason"]
+    if missing_reason:
+        del request["reason"]
+    payload = {**_compact_audit_payload(entry), "status": "completed", "findings": [finding], "validation_requirements": [request]}
+    original = json.dumps(payload).encode()
+    with pytest.raises(runtime.SchemaValidationError) as error:
+        runtime.publish_worker_payload_bytes(contract, original)
+    assert getattr(error.value, "retry_allowed", None) is True
+    (receipt,) = runtime.stdin_rejections(contract)
+    assert json.loads(receipt.read_bytes())["payload"] == json.loads(original)
+    finding["location"] = f"{source}:1"
+    request["reason"] = reason
+    # Equivalent for planning does not make the original spelling editable.
+    changed = {**request, "working_directory": entry["dispatch"]["repository_root"]}
+    with pytest.raises(ValueError, match="publication correction requires"):
+        runtime.review_worker_payload_write(contract, json.dumps({**payload, "validation_requirements": [changed]}).encode())
+    corrected = json.dumps(payload).encode()
+    assert runtime.publish_worker_payload_bytes(contract, corrected)["status"] == "published"
+    assert Path(entry["worker_payload_path"]).read_bytes() == corrected
+
+
 def test_worker_publication_rejects_duplicate_execution_facts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     _lifecycle, dispatches = _worker_input_fixture(tmp_path)
     audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "audit")
@@ -1825,3 +1866,103 @@ def test_unknown_mutation_facts_survive_schema_repair(tmp_path: Path, field: str
         runtime.publish_worker_payload_bytes(contract, _submission(entry, payload, tmp_path / "corrected.json"))
     assert receipt.read_bytes() == retained
     assert not Path(entry["worker_payload_path"]).exists()
+
+
+@pytest.mark.parametrize("directory", [".", "nested path", "absolute", "different", "../escape", "alias", "a//b"])
+def test_late_working_directory_publication_and_expansion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str) -> None:
+    root = _doi_repository(tmp_path)
+    nested = root / "nested path"
+    nested.mkdir()
+    if directory == "alias":
+        (root / "alias").symlink_to(nested, target_is_directory=True)
+    lifecycle, entries, paths = _continuation_fixture(tmp_path, repository=root)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    payload = _compact_audit_payload(entry)
+    raw = str(nested) if directory == "absolute" else "." if directory == "different" else directory
+    commands = ["true", "false"]
+    payload["validation_requirements"] = [{**_late_validation_requirement(), "commands": commands, "working_directory": raw}]
+    monkeypatch.chdir(tmp_path)
+    if directory in {"../escape", "alias", "a//b"}:
+        with pytest.raises(ValueError, match="working_directory"):
+            _publish(entry, payload)
+        assert not Path(entry["worker_payload_path"]).exists()
+        return
+    _publish(entry, payload)
+    saved = Path(entry["worker_payload_path"]).read_bytes()
+    source = _accept({**lifecycle, "journal_path": paths["journal"]}, entry, payload)
+    args = Namespace(journal=paths["journal"], dispatches=paths["dispatches"], current_capture=paths["current-capture"])
+    assert runtime.reconcile_validation_requirements(lifecycle, args)["status"] == "requires-expansion"
+    planned = "nested path" if directory == "different" else raw
+    requirement = {**_late_validation_plan(), "commands": commands, "working_directories": [planned, planned]}
+    request = {**lifecycle, "artifact_store": str(tmp_path / "expanded"), "validation_requirements": [requirement]}
+    if directory == "different":
+        with pytest.raises(ValueError, match="identity-conflict"):
+            runtime.reconcile_validation_requirements(request, args)
+        return
+    expanded = runtime.reconcile_validation_requirements(request, args)
+    assert expanded["validation_reconciliation"]["blockers"] == []
+    unit = expanded["lifecycle_input"]["plan"]["coalesced_validation_units"][-1]
+    assert unit["working_directories"] == [str(root / raw)] * 2
+    assert Path(entry["worker_payload_path"]).read_bytes() == saved
+    record = json.loads(Path(source["metadata_path"]).read_bytes())["normalized_record"]
+    assert record["validation_requirements"][0]["working_directory"] == str(root / raw)
+    # Pre-normalization audits keep the exact sealed relative request and its digest.
+    legacy = {**record, "validation_requirements": payload["validation_requirements"]}
+    reconciled = runtime._validation_reconciliation(runtime._graph_plan(expanded["lifecycle_input"]["plan"]), [legacy])
+    assert reconciled["blockers"] == []
+    assert reconciled["requirements"][0]["requirement_digest"] == runtime.digest_json(payload["validation_requirements"][0])
+    assert legacy["validation_requirements"][0]["working_directory"] == raw
+
+
+@pytest.mark.parametrize("directory", ["src/", "../escape", "link"])
+def test_unsafe_legacy_directory_preserves_reconciliation_blocker(tmp_path: Path, directory: str) -> None:
+    root = _doi_repository(tmp_path)
+    (root / "link").symlink_to(tmp_path, target_is_directory=True)
+    lifecycle, _, _ = _continuation_fixture(tmp_path, repository=root)
+    plan = runtime._graph_plan(lifecycle["plan"])
+    request = {**_late_validation_requirement(), "working_directory": directory}
+    planned = {**request, "requirement_id": plan.coalesced_validation_units[0].requirement_ids[0]}
+    record = {"evidence_id": "legacy", "status": "no-findings", "validation_requirements": [request, planned]}
+    reconciliation = runtime._validation_reconciliation(plan, [record])
+    assert len(reconciliation["blockers"]) == 2
+    assert {item["resolution"] for item in reconciliation["requirements"]} == {"requires-expansion", "identity-conflict"}
+    assert {item["requirement_digest"] for item in reconciliation["requirements"]} == {runtime.digest_json(item) for item in (request, planned)}
+
+
+@pytest.mark.parametrize("directory", [".", "./"])
+def test_expand_sealed_relative_audit_from_legacy_compiler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str) -> None:
+    """Produce the old artifact, metadata and journal together before switching back to the current reader."""
+    root = _doi_repository(tmp_path)
+    lifecycle, entries, paths = _continuation_fixture(tmp_path, repository=root)
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["mode"] == "audit")
+    payload = _compact_audit_payload(entry)
+    requirement = {**_late_validation_requirement(), "working_directory": directory, "commands": ["true", "false"]}
+    payload["validation_requirements"] = [requirement]
+    compile_review = runtime._compile_review
+
+    def legacy_compile(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
+        content, metadata = compile_review(document)
+        metadata.pop("validation_repository_root", None)
+        return content, metadata
+
+    # The old producer copied the request verbatim into both the report and its record.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(runtime, "validation_directory", lambda raw, *_args, **_kwargs: raw)
+        legacy.setattr(runtime, "_compile_review", legacy_compile)
+        _publish(entry, payload)
+        source = _accept({**lifecycle, "journal_path": paths["journal"]}, entry, payload)
+    sealed = [Path(entry["worker_payload_path"]), Path(source["artifact_path"]), Path(source["metadata_path"]), paths["journal"]]
+    original = {path: path.read_bytes() for path in sealed}
+    metadata = json.loads(original[Path(source["metadata_path"])])
+    assert "validation_repository_root" not in metadata
+    assert metadata["normalized_record"]["validation_requirements"] == [requirement]
+    monkeypatch.chdir(tmp_path)
+    args = Namespace(journal=paths["journal"], dispatches=paths["dispatches"], current_capture=paths["current-capture"])
+    assert runtime.reconcile_validation_requirements(lifecycle, args)["status"] == "requires-expansion"
+    plan = {**_late_validation_plan(), "commands": requirement["commands"], "working_directories": [".", "."]}
+    result = runtime.reconcile_validation_requirements({**lifecycle, "artifact_store": str(tmp_path / "expanded"), "validation_requirements": [plan]}, args)
+    reconciliation = result["validation_reconciliation"]
+    assert reconciliation["blockers"] == []
+    assert reconciliation["requirements"][0]["requirement_digest"] == runtime.digest_json(requirement)
+    assert result["lifecycle_input"]["plan"]["coalesced_validation_units"][-1]["working_directories"] == [str(root)] * 2
+    assert {path: path.read_bytes() for path in sealed} == original

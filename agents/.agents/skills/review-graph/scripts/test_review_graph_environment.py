@@ -16,8 +16,12 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+import review_graph_environment as helper_environment
+from markdown_it import MarkdownIt
 from review_graph_environment import ORIGIN_FILE, REQUIRED_APIS, STANDALONE_HELPER_VERSION, capture_python_origin
 from review_graph_session import freeze_runtime
+from test_support_review_graph import STATE_FIXTURE, _captured_rust_repository
+from test_support_review_graph_capture import _git
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -289,6 +293,64 @@ def test_bootstrap_checks_origin_before_fanout_and_preserves_flags(tmp_path: Pat
     assert output.read_bytes() == original
 
 
+@pytest.mark.parametrize("private_profile", [False, True])
+def test_installed_helper_examples_review_a_branch_without_a_python_project(tmp_path: Path, *, private_profile: bool) -> None:
+    """Exercise the published POSIX commands in a Rust checkout using a private install prefix."""
+    capture = _captured_rust_repository(tmp_path, branch=True)
+    repository = Path(capture["repository_root"])
+    _git(repository, "update-ref", "refs/remotes/origin/main", capture["merge_base"])
+    prefix = tmp_path / "tool prefix"
+    prefix.mkdir()
+    helper = prefix / f"helper-{STANDALONE_HELPER_VERSION}-markdown-it-{version('markdown-it-py')}"
+    skills = tmp_path / "installed skills"
+    skills.symlink_to(SCRIPTS.parents[1], target_is_directory=True)
+    home = tmp_path / "private tools"
+    environment = {
+        "HOME": str(tmp_path),
+        "PATH": os.pathsep.join([str(Path(sys.executable).resolve().parent), os.environ["PATH"]]),
+        "DOTFILES_REVIEW_SKILLS_DIR": str(skills),
+        "DOTFILES_REVIEW_PREFIX": str(prefix),
+        "RESEARCH_REPO_TOOLS_HOME": str(home),
+        "UV_OFFLINE": "1",
+    }
+    if private_profile:
+        # A fresh Linux profile exposes uv on PATH, but keeps Python private.
+        (prefix / "venv").symlink_to(sys.prefix, target_is_directory=True)
+        tools = prefix / "bin"
+        tools.mkdir()
+        for name in ("uv", "git", "cp"):
+            executable = shutil.which(name)
+            assert executable is not None
+            (tools / name).symlink_to(executable)
+        environment["PATH"] = str(tools)
+
+    def examples(name: str) -> list[str]:
+        guide = (SCRIPTS.parent / "references" / name).read_text(encoding="utf-8")
+        return [token.content for token in MarkdownIt().parse(guide) if token.type == "fence" and token.info == "sh"]
+
+    probe = examples("python-environment.md")[0]
+    missing = _run(["/bin/sh", "-ec", probe + '\nprintf "%s\\n" "$RRT_VERSION" "$PIN_PYTHON" "$REVIEW_PYTHON"'], repository, environment)
+    assert missing.returncode == 0, missing.stderr
+    pin, interpreter, selected = missing.stdout.splitlines()
+    assert pin == STANDALONE_HELPER_VERSION
+    assert Path(interpreter).is_file()
+    assert selected == ""
+    # A symlink to the checkout environment can report its real executable
+    # on framework builds of Python. Exercise a separate installed helper.
+    _install_helper(tmp_path, repository, helper, supported=True)
+    start, pause, resume, finish = examples("managed-storage.md")
+    branch = examples("bootstrap-starter.md")[0]
+    commands = f"{probe}\n{start}\n{branch}\n{pause}\n{resume}\n{finish}"
+    result = _run(["/bin/sh", "-ec", commands], repository, environment)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[0])["executable"] == str(helper / "bin/python")
+    (run,) = (home / "review-runs").iterdir()
+    assert (run / "finished.json").is_file()
+    assert json.loads((run / "proof/capture.json").read_bytes())["captured_scope_paths"] == [STATE_FIXTURE]
+    assert not (repository / ".venv").exists()
+    assert _git(repository, "status", "--porcelain") == ""
+
+
 def test_documented_helper_matches_dependency_policy_and_all_runtime_imports() -> None:
     repository = SCRIPTS.parents[4]
     policy = tomllib.loads((repository / "pyproject.toml").read_text())
@@ -307,6 +369,29 @@ def test_documented_helper_matches_dependency_policy_and_all_runtime_imports() -
         for node in ast.walk(ast.parse(path.read_bytes())):
             if isinstance(node, ast.ImportFrom) and node.module is not None and node.module.startswith("research_repo_tools."):
                 assert {alias.name for alias in node.names} <= set(REQUIRED_APIS[node.module.removeprefix("research_repo_tools.")]), path
+
+
+@pytest.mark.parametrize("release", ["0.2.9", "0.3.0", "0.3.7", "0.3.8"])
+def test_origin_probe_requires_only_versioned_interfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], release: str
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["probe", "--repository", str(tmp_path), "--helper-version", release])
+    monkeypatch.setattr(helper_environment, "capture_python_origin", lambda _repository, helper_version: {"version": helper_version})
+    monkeypatch.setitem(sys.modules, "research_repo_tools.review_clean", None)
+    with pytest.raises(ValueError, match="review_clean"):
+        helper_environment.check_helper_compatibility()
+    status = helper_environment.main()
+    output = capsys.readouterr()
+    if release == "0.3.8":
+        assert status == 2
+        assert "review_clean" in output.err
+        return
+    assert status == 0, output.err
+    assert json.loads(output.out)["version"] == release
+    monkeypatch.setitem(sys.modules, "markdown_it", None)
+    assert helper_environment.main() == (0 if release == "0.2.9" else 2)
+    if release != "0.2.9":
+        assert "Markdown parser" in capsys.readouterr().err
 
 
 def _assert_markdown_pin(python: Path, repository: Path, environment: dict[str, str]) -> None:
@@ -331,10 +416,8 @@ def _assert_markdown_pin(python: Path, repository: Path, environment: dict[str, 
     assert json.loads(correct.stdout)["executable"] == str(python)
 
 
-@pytest.mark.parametrize("supported", [True, False])
-def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path: Path, supported: bool) -> None:
+def _install_helper(tmp_path: Path, repository: Path, helper: Path, *, supported: bool) -> tuple[Path, dict[str, str]]:
     """Install the documented registry package from the cache populated by locked setup."""
-    _git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
     uv = shutil.which("uv")
     assert uv is not None
     cache = os.environ.get("UV_CACHE_DIR")
@@ -345,7 +428,6 @@ def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path:
     assert cache
     environment = {key: value for key, value in os.environ.items() if not key.startswith(("UV_", "PYTHON")) and key not in SELECTORS}
     environment.update(UV_CACHE_DIR=str(Path(cache).resolve()), UV_OFFLINE="1")
-    helper = tmp_path / "external helper"
     created = _run([uv, "venv", "--no-project", "--no-config", "--python", str(Path(sys.executable).resolve()), str(helper)], repository, environment)
     assert created.returncode == 0, created.stderr
     python = helper / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -363,6 +445,14 @@ def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path:
             [uv, "pip", "install", "--no-config", "--python", str(python), "--link-mode", "copy", str(_wheel(tmp_path / "old-wheel"))], repository, environment
         )
     assert installed.returncode == 0, installed.stderr
+    return python, environment
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_clean_external_helper_captures_and_bootstraps_real_repository(tmp_path: Path, supported: bool) -> None:
+    _git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
+    helper = tmp_path / "external helper"
+    python, environment = _install_helper(tmp_path, repository, helper, supported=supported)
     capture, planning, output = (tmp_path / name for name in ("real-capture.json", "planning.json", "bootstrap.json"))
     planning.write_text(json.dumps(template))
     result = _run(

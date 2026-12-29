@@ -65,6 +65,10 @@ def timing_requires_verification(manifest: Path, node: str, attempts: int) -> bo
 
 def timing_documents(dispatch: dict[str, Any], policy: object) -> tuple[dict[Path, bytes], dict[str, Any]]:
     """Construct immutable launches without executing or splitting any command."""
+    path = dispatch.get("timing_prerequisite", {}).get("manifest_path")
+    if path and Path(path).with_suffix(".superseded.json").exists(follow_symlinks=False):
+        msg = "validation plan superseded; use the build directory continuation"
+        raise ValueError(msg)
     return _timing_documents(dispatch, policy, fresh=True)
 
 

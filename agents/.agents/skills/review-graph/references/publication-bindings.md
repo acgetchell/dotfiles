@@ -133,7 +133,8 @@ or missing ID. Valid submitted fields remain bound. The planner derives each
 destination from the node, requirement ID and inputs. A source that cannot be
 bound rules out a retry. Changed inputs require review of the changed source.
 
-Propose [DOI checks](../../scientific-citation-audit/references/doi-validation.md#review-graph-requests)
+After [checking disclosure permissions](../../scientific-citation-audit/references/doi-validation.md#before-external-lookups),
+propose [DOI checks](../../scientific-citation-audit/references/doi-validation.md#review-graph-requests)
 with `doi_check`. The planner reserves a fresh report for each check. Before
 approval, the publisher compares the Markdown and optional CFF with the
 dispatched source capture. For an authorized fix, it uses the verified

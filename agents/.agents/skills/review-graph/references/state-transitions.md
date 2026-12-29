@@ -12,23 +12,25 @@ It preserves completed judgments and can reconcile policy-backed archive
 exclusions discovered after blocked publication.
 
 If an accepted audit applied the wrong checklist, first finish compiling other
-in-flight work, then explicitly invalidate the mistaken node. Set `REVIEW_PYTHON`
-and `REVIEW_RUNTIME` to the interpreter and frozen runtime paths from this run's
-generated commands. Run both commands from the reviewed repository:
+in-flight work, then explicitly invalidate the mistaken node. For the
+[isolated helper](python-environment.md#select-the-review-interpreter), use
+the run's `REVIEW_PYTHON` and frozen `RUNTIME`. For a wrapper, preserve the
+exact generated command prefix, environment and working directory. Substitute
+the current run's paths and node ID in both templates.
 
 ```sh
-"$REVIEW_PYTHON" "$REVIEW_RUNTIME" journal-append \
+"$REVIEW_PYTHON" -E -s "$RUNTIME" journal-append \
   --input <lifecycle.json> --journal <execution.jsonl> \
   --node-id <audit-node> --status invalidated \
   --reason 'Applied the wrong specialist checklist'
 ```
 
 Create a request from the current lifecycle's `plan`, `source_state`, and any
-`external_metadata_transitions`; add an external `artifact_store`, the invalidated
-`node_id`, and a concrete `reason`. Then run:
+`external_metadata_transitions`. Add a fresh `artifact_store` under
+`$REVIEW_PROOF`, the invalidated `node_id` and a concrete `reason`.
 
 ```sh
-"$REVIEW_PYTHON" "$REVIEW_RUNTIME" replace-invalidated-audit \
+"$REVIEW_PYTHON" -E -s "$RUNTIME" replace-invalidated-audit \
   --input <replacement-request.json> --journal <execution.jsonl> \
   --dispatches <dispatches.json> --current-capture <capture.json> \
   --output <replacement-result.json>
@@ -66,6 +68,20 @@ Supply `plan` and `source_state` to inspect discoveries. Expand with
 Follow returned lifecycle/journal/dispatch paths. Source state and accepted
 audits/CI remain; synthesis inputs refresh. Wait for active workers before expansion.
 Details: [planning-contract.md](planning-contract.md#late-validation-expansion).
+
+In an audit payload, give a new command request one `working_directory`.
+Use `.` for the checkout root or a canonical nested path, including spaces.
+The compiler binds it to the captured checkout before sealing the execution
+identity. When expanding the plan, repeat that directory once per command
+in `working_directories`. Traversal, aliases and symlinks are unsafe.
+When replaying older relative requests, reconciliation uses the run's
+repository root for comparison and preserves the sealed request and digest.
+If the frozen runtime predates this support, leave that runtime intact and
+[replace the affected audit](#replace-an-invalidated-audit) on unchanged source
+with the canonical absolute directory in the new submission.
+
+To change a planned disposable build location before launch, follow
+[Cargo output relocation](validation-preflight.md#cargo-output-relocation).
 
 A compiled blocked source audit may remain while independent late validators are
 added on unchanged source. Its dispatch, blocked status, reason, and sealed
@@ -691,10 +707,19 @@ accept only the latest verified capture. Never rewrite fingerprints or undo stag
 
 ## Authorized Commit And Native CI Handoff
 
-When the user explicitly authorizes committing the reviewed source, retain a
-capture immediately before the operation and capture again afterward. Use
-`resume-after-authorized-commit --input <request.json> --output <result.json>`
-to continue the review. This is optional; ordinary reviews need no commit step.
+Ordinary reviews need no commit step. When the user explicitly authorizes
+committing the reviewed source, follow the
+[managed lease sequence](managed-storage.md#before-an-authorized-commit)
+before HEAD changes. To continue a managed run across the commit, keep the
+lease, capture immediately before and after, then run
+`resume-after-authorized-commit --input <request.json> --output <result.json>`.
+Use a fresh `artifact_store` under `$REVIEW_PROOF` and pass the returned
+`lifecycle_input_path` to the store with `--handoff` on the first pause or finish.
+If HEAD moves beyond that verified child while a resumed lease is held,
+[pause the run](managed-storage.md#pause-resume-and-close) without another
+handoff after all users stop. Preserve the proof and start a fresh review
+for the later commit.
+
 A review/fix request does not authorize branch creation, commits, push, or PR
 publication. Existing explicit authorization for the same operation and scope
 remains valid across turns; record it without asking again. The runtime observes
@@ -749,8 +774,9 @@ Reconciliation is explicit and defaults to rechecking uncertain evidence:
 - For an externally performed commit/rebase preserving the complete tree,
   scope and comparison boundary, `resume-after-external-metadata` accepts
   `git_context_authorization`. It records existing user authorization and never
-  mutates Git. A changed review scope/base requires replanning; the validation
-  applicability API can still assess original evidence separately.
+  mutates Git. This graph transition cannot satisfy the managed store's
+  commit handoff. A changed review scope/base requires replanning. The
+  validation applicability API can still assess original evidence separately.
 
 `native_ci` must map pending/blocked native validator node IDs to replacement
 `commands` and required `checks` (`name`, `target`). Every replacement command

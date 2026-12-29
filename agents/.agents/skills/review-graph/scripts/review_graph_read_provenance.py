@@ -283,12 +283,19 @@ def read_stdin_rejection(receipt_path: Path, owner: str) -> tuple[dict[str, Any]
     return parse_json_object(content), digest
 
 
-def _only_reported_repairs(receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
+def _only_reported_repairs(dispatch: dict[str, Any], receipt: dict[str, Any], payload: dict[str, Any]) -> bool:
     """Reconstruct the only permitted correction from the sealed receipt and compare the whole submission."""
     expected: dict[str, Any] = deepcopy(receipt["payload"])
     # File operations are verified separately. Inspection commands cannot change.
     if "publication_inputs" in payload:
         expected["publication_inputs"] = payload["publication_inputs"]
+    # An incomplete request can be reported alongside an invalid location.
+    # Allow the same structural repair as a standalone schema rejection.
+    if "validation_requirements" in payload and not receipt.get("requires_dispatch_restore") and receipt.get("invalid_locations"):
+        schema = _judgment_schema(dispatch)
+        field = schema["properties"]["validation_requirements"]
+        if preserves_field(schema, field, expected.get("validation_requirements"), payload["validation_requirements"]):
+            expected["validation_requirements"] = payload["validation_requirements"]
     try:
         for index in receipt["invalid_locations"]:
             expected["findings"][index]["location"] = payload["findings"][index]["location"]
@@ -458,7 +465,7 @@ def _preserves_history(dispatch: dict[str, Any], receipt: dict[str, Any], payloa
             # Compare judgments without the correction commands. File bytes are bound separately.
             payload = {**payload, key: entries}
     if receipt.get("invalid_locations") or receipt.get("requires_dispatch_restore"):
-        return _only_reported_repairs(receipt, payload)
+        return _only_reported_repairs(dispatch, receipt, payload)
     return _preserves_judgments(dispatch, receipt, payload)
 
 
@@ -745,12 +752,12 @@ def _protocol_input_bindings(dispatch: dict[str, Any]) -> dict[str, str]:
 _SCANNERS = {
     "python-style-hygiene": (
         "python-production-review/scripts/embedded_python.py",
-        "sha256:32295c8e5dbc63fec5b852a2010d2c6ed56e817a698b80f805077cad5f9a4438",
+        "sha256:99b55b932a72af2b0d4144ce92f941d3484927ee98ba11798078154c0aecf931",
         (".py", ".pyi"),
     ),
     "rust-style-hygiene": (
         "rust-production-review/scripts/embedded_rust.py",
-        "sha256:43e19084e77d1ba38c76bf1ca8647c1112805bfc4f01929269b417dca0cbade5",
+        "sha256:35a49cb451e396398235f1700db5c0465105631e025c294acf2db1e27912d0b1",
         (".rs", ".py"),
     ),
 }

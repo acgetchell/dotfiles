@@ -31,6 +31,7 @@ from review_graph_handoffs import literal_command_words
 from review_graph_integrity import GIT_OBJECT_ID_RE, SHA256_DIGEST_RE, digest_bytes, digest_json
 from review_graph_results import parse_json_object
 from review_graph_session import runtime_command, verify_current_snapshot
+from review_graph_zip import zip_inventory
 
 if TYPE_CHECKING:
     from bz2 import BZ2Decompressor
@@ -170,9 +171,11 @@ def _expand_streams(source: IO[bytes], target: IO[bytes], factory: Callable[[], 
 
 
 def _list_verified_archive(stored: IO[bytes]) -> list[str]:
-    """List TAR members after accounting for every compressed stream."""
+    """List ZIP or TAR members after accounting for every compressed stream."""
     signature = stored.read(len(XZ_SIGNATURE))
     stored.seek(0)
+    if signature.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return zip_inventory(stored, ARCHIVE_LIMITS)
     if signature == XZ_SIGNATURE and lzma is not None:
         # XZ padding can occur between streams even inside the first TAR header.
         factory = _strict_decoders[lzma.LZMAFile]

@@ -79,8 +79,16 @@ Footer rules:
 
 - use `BREAKING CHANGE:` for semver-breaking behavior
 - carry forward issue identifiers established by the task conversation, staged diff, or verified repository metadata; an issue number does not need to appear in changed files, and must never be invented
-- when the staged commit fully resolves a known issue, automatically add a closing footer such as `Closes #123`; no separate request for the footer is needed. Assess completion against the issue requirements already available in context, reading the issue when that context is insufficient
-- for partial or related work, use a non-closing reference such as `Refs #123` rather than claiming resolution
+- verify the owning repository and agreed issue scope from context or the issue.
+  For partial, related or uncertain work, use `Refs #123` or `Refs OWNER/REPOSITORY#123`
+- before adding a closing footer, check the [release handoff](../issue-planning-to-release/SKILL.md#keep-ownership-and-availability-explicit).
+  If later validation or adoption obligations need transfer, keep `Refs` until
+  a filed, linked tracker owns them and the implementation issue records the
+  handoff. Drafting a message grants no permission to update trackers
+- once the staged commit completes the agreed work and any required handoff is
+  verified, include `Closes #123` for a local issue or `Closes OWNER/REPOSITORY#123`
+  for another repository. Use a non-closing reference if ownership or handoff
+  remains unclear
 - keep issue-closing footers separate from pull-request references in the subject; one does not substitute for the other
 - omit `Co-Authored-By` trailers by default, including when an agent runs `git commit`; add one only when the user explicitly requests it and provides or confirms the actual contributor's name and email
 - never hard-code or infer a co-author identity from this skill, the tool being used, or the act of committing

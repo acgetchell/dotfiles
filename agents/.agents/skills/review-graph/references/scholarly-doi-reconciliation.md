@@ -71,7 +71,7 @@ dispatches and journal, a full current capture, and a fresh output path.
 Let `RUNTIME` point to the run's retained `review_graph_runtime.py`.
 
 ```sh
-uv run --locked python "$RUNTIME" report-delivery \
+"$REVIEW_PYTHON" -E -s "$RUNTIME" report-delivery \
   --input "$STORE/lifecycle.json" --dispatches "$STORE/dispatches.json" \
   --journal "$STORE/execution.jsonl" --current-capture "$STORE/capture.json" \
   --scholarly-doi-resolutions "$STORE/resolutions.json" \

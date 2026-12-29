@@ -1046,3 +1046,97 @@ def test_multipart_path_matches_division_at_launch() -> None:
 def test_compiled_dotfiles_fixtures_remain_external(driver: str) -> None:
     path = CHECK.parents[2] / driver
     assert inspect_source(path.read_bytes(), path) == []
+
+
+@pytest.mark.parametrize(("args", "count"), [('str(unit), "--edition", "2024", "-o", str(root / "sample")', 1), ('"--version"', 0), ('"fixture.rs"', 0)])
+def test_split_compiler_launch_keeps_bound_driver(args: str, count: int) -> None:
+    source = f"""\
+from processes import run_safe_command
+def exercise(root, helper, enabled):
+    unit = root / "sample.rs"
+    unit.write_text(f'#[path = "{{helper.as_posix()}}"] mod helper;\\nfn main() {{{{}}}}\\n', encoding="utf-8")
+    args = [{args}]
+    if enabled:
+        args.extend(["--cfg", 'feature="log"'])
+    run_safe_command("rustc", args, timeout=60)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(4, 8, "rustc", dynamic=True)] * count
+
+
+@pytest.mark.parametrize("alias", [b"launch", b"run", b"check_call"])
+def test_split_compiler_alias_and_conditional_source_extension(alias: bytes) -> None:
+    source = b"""\
+from processes import run_safe_command as launch
+unit = root / "sample.rs"
+unit.write_text("fn main() {}")
+args = ["--edition", "2024"]
+if enabled:
+    args.extend([str(unit)])
+launch("rustc", args)
+"""
+    assert inspect_source(source.replace(b"launch", alias), Path("driver.py")) == [Finding(3, 7, "rustc", dynamic=False)]
+
+
+def test_local_import_shadows_split_launcher_alias() -> None:
+    source = b"""from processes import run_safe_command as run
+def build(unit):
+    from subprocess import run
+    unit = root / "main.rs"
+    unit.write_text("fn main() {}")
+    run(["rustc", str(unit)])
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(5, 6, "rustc", dynamic=False)]
+
+
+@pytest.mark.parametrize(("saved", "count"), [(b"args", 1), (b"[]", 0)])
+def test_split_compiler_alias_after_optional_flags(saved: bytes, count: int) -> None:
+    source = b"""unit = root / "main.rs"
+unit.write_text("fn main() {}")
+args = []
+saved = SAVED
+if enabled:
+    args.extend(["--cfg", "debug"])
+args.extend([str(unit)])
+run_safe_command("rustc", saved)
+"""
+    assert inspect_source(source.replace(b"SAVED", saved), Path("driver.py")) == [Finding(2, 8, "rustc", dynamic=False)] * count
+
+
+@pytest.mark.parametrize("tail", ['["--edition", "2024"] + [str(unit)]', "[str(unit)] if enabled else []", '("--edition", "2024") + (str(unit),)'])
+def test_split_compiler_extends_with_sequence_expression(tail: str) -> None:
+    source = f"""unit = root / "main.rs"
+unit.write_text("fn main() {{}}")
+args = []
+args.extend({tail})
+run_safe_command("rustc", args)
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 5, "rustc", dynamic=False)]
+
+
+@pytest.mark.parametrize(
+    ("receiver", "used", "initial", "count"), [("args", "saved", "args", 1), ("saved", "args", "args", 1), ("args", "saved", "args + []", 0)]
+)
+def test_split_compiler_alias_in_one_branch(receiver: str, used: str, initial: str, count: int) -> None:
+    source = f"""unit = root / "main.rs"
+unit.write_text("fn main() {{}}")
+args = []
+saved = {initial}
+if enabled:
+    saved = []
+{receiver}.extend([str(unit)])
+run_safe_command("rustc", {used})
+"""
+    assert inspect_source(source.encode(), Path("driver.py")) == [Finding(2, 8, "rustc", dynamic=False)] * count
+
+
+def test_split_compiler_appends_source_after_optional_flags() -> None:
+    source = b"""\
+unit = root / "main.rs"
+unit.write_text("fn main() {}")
+args = []
+if enabled:
+    args.extend(["--cfg", "debug"])
+args.extend([str(unit)])
+run_safe_command("rustc", args)
+"""
+    assert inspect_source(source, Path("driver.py")) == [Finding(2, 7, "rustc", dynamic=False)]

@@ -20,6 +20,13 @@ The scanner parses source without importing it. By default, it checks
 POSIX uses the first element as the shell command. Windows converts the
 whole sequence into one command line.
 
+Pass the fixture and callers in one invocation. The scanner traces literal
+and interpolated helper arguments to generated interpreter launchers,
+including shell and `.cmd` wrappers. A fixture returning a wheel installer
+can produce a manual `console_scripts` lead. Verify the module, installation
+environment and later command lookup by inspection. A lead alone does not
+establish that the program ran.
+
 Exit 0 means no candidates,
 1 reports candidate locations, and 2 indicates incomplete inspection. Review
 the following paths even after a clean scan.

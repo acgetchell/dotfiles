@@ -13,25 +13,36 @@ for other commands, scopes, execution isolation, or multiple validation units.
 
 ## Run It
 
-Use the [Python environment](python-environment.md). From the reviewed repository,
-choose an external proof directory and copy the example there:
+From the reviewed repository, [select the interpreter](python-environment.md#select-the-review-interpreter)
+and [start a managed run](managed-storage.md) once. In the same shell,
+capture the requested branch base (here `origin/main`) before routing.
 
 ```sh
-SKILLS_ROOT="$HOME/.agents/skills"
-REVIEW_PROOF="$(mktemp -d "${TMPDIR:-/tmp}/review-proof.XXXXXX")"
-mkdir "$REVIEW_PROOF/validation"
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/capture_scope.py" \
+  --repo "$PWD" --mode branch --base origin/main --output "$REVIEW_PROOF/capture.json" || exit 1
 cp "$SKILLS_ROOT/review-graph/references/bootstrap-starter-v1.json" \
   "$REVIEW_PROOF/operator.json"
 ```
 
-Edit `operator.json` before bootstrap:
+In `operator.json`, set `consulted_routers` from the captured surfaces and
+applicable routing guides. Save `routing.json` under the proof directory with
+those `consulted_routers`. From the saved capture copy `capture_mode`,
+`requested_paths` and `captured_python_example_paths` (default `[]`).
+Copy `captured_scope_paths` as `captured_paths`.
+Inspect the projection before completing the operator choices.
+
+```sh
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_runtime.py" routing-projection \
+  --input "$REVIEW_PROOF/routing.json" --output "$REVIEW_PROOF/projection.json"
+```
+
+Complete `operator.json` before bootstrap.
 
 - Set `artifact_root` to the absolute path of the existing `validation` directory.
   JSON paths are literal; `$HOME`, shell variables, and `~` are not expanded.
 - Record the authorized review mode, consulted routers, applicable instruction
   paths, execution profile, environment, toolchain, platform, features, and budget.
-  Use `routing-projection` on the captured paths to inspect candidates. Supply
-  semantic `routing_overrides` for every matched specialist (including justified
+  Supply semantic `routing_overrides` for every matched specialist (including justified
   `not-applicable`) and for applicable contracts beyond path matches. Missing
   assessments fail planning with the unresolved catalog IDs.
 - List concrete repository-relative `ignored_outputs` with their artifact kinds.
@@ -56,20 +67,22 @@ Edit `operator.json` before bootstrap:
   but no source or Git mutation. A fixture that mutates Git can still violate
   a task-wide restriction even if it uses a temporary repository.
 - Adapt host `executables`, optional `uv_projects`, and `native_available` to
-  the observed executor. The example starts blocked and native availability is
-  unconfirmed. See [preflight](validation-preflight.md) for uv environment paths.
+  the observed executor. For a Cargo-only gate, remove the sample Python
+  outputs, uv project and unused executables. Declare the gate's actual tools
+  and [build outputs](managed-storage.md). The example starts blocked and
+  native availability is unconfirmed. See [preflight](validation-preflight.md)
+  for uv environment paths.
 - Select `execution_prerequisites.sandbox_permissions`: `use_default` (also the
   omission default) or `require_escalated`. It must match the requirement's
   `executor-permissions=require_escalated` feature when present. This selects
   the executor mode; the execution tool still owns the approval decision.
 
-Capture with the requested branch base, then bootstrap; neither command mutates
-Git, runs `just ci`, installs tools, or starts workers:
+Bootstrap uses the same capture and helper. It leaves Git unchanged and
+does not run `just ci`, install tools or start workers.
 
 ```sh
-uv run --locked python "$SKILLS_ROOT/review-graph/scripts/capture_scope.py" \
-  --repo "$PWD" --mode branch --base origin/main > "$REVIEW_PROOF/capture.json"
-uv run --locked python "$SKILLS_ROOT/review-graph/scripts/review_graph_bootstrap.py" \
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_bootstrap.py" \
+  --helper-version "$RRT_VERSION" \
   --capture "$REVIEW_PROOF/capture.json" \
   --starter-config "$REVIEW_PROOF/operator.json" \
   --output "$REVIEW_PROOF/bootstrap.json"
@@ -113,11 +126,11 @@ executes later under the existing validator protocol.
 | `requires_isolation: false` | Validation keeps the captured repository as its working directory; declared repository effects must be ignored. |
 | `requires_isolation: true` | Validation working directories must also be absolute and under the external isolation root. Arrange the isolated source separately using general `--input`. |
 
-The starter uses the first two rows together. An external artifact requires an
-isolation root even when execution stays in the checkout. Setting the boolean
-to true is not the remedy for a missing artifact root. Roots must not overlap
-the repository, including through symlinks. An existing external proof directory
-or a dedicated child is suitable; the starter does not copy or relocate source.
+The starter uses the first two rows together. Use the existing
+`$REVIEW_PROOF/validation` child as the artifact root. Keep the capture,
+journal and runtime outside the validator's grant. The root must remain
+outside the checkout, including through symlinks. Execution stays in the
+checkout even when outputs are external.
 
 ## Preflight And Handoff
 
@@ -162,7 +175,8 @@ dispatch contracts. Preflight is a prerequisite observation, not validation
 evidence or proof of sandbox write access. Rerun it if the executor changes:
 
 ```sh
-uv run --locked python "$SKILLS_ROOT/review-graph/scripts/review_graph_runtime.py" \
+RUNTIME="$REVIEW_PROOF/bootstrap.runtime/skills/review-graph/scripts/review_graph_runtime.py"
+"$REVIEW_PYTHON" -E -s "$RUNTIME" \
   preflight-validation --input "$REVIEW_PROOF/bootstrap.json" \
   --output "$REVIEW_PROOF/preflight-recheck.json"
 ```
@@ -197,10 +211,10 @@ failing exit status. Routing and proof checks remain enabled.
 
 Each starter receipt measures actual capture/operator file bytes and compact,
 sorted JSON bytes for the generated planning/preflight inputs. Its operation
-count covers that invocation: bootstrap and embedded preflight (two operations,
-one CLI invocation). The documented initial path adds capture, totaling two CLI
-invocations and three protocol operations. Fixture retries and explicit preflight
-rechecks are additional operations, excluded from that initial-path count.
+count covers bootstrap and embedded preflight in one CLI invocation. Including
+capture and routing projection gives three graph CLI invocations and four
+protocol operations through bootstrap. Count helper setup, storage, retries,
+explicit preflight rechecks and materialization separately.
 Sizes depend on paths, capture size, and routing; generated bytes are not model
 tokens. `model_tokens` and `provider_cost` remain null when unavailable. These
 measurements establish protocol construction only, not review quality or

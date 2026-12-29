@@ -7,7 +7,7 @@ from argparse import Namespace
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import review_graph_runtime as runtime
 from capture_scope import _run_git, _scope_data
@@ -34,6 +34,9 @@ from test_support_review_graph_evidence import (
     _validation_payload,
 )
 from test_support_review_graph_lifecycle import _baseline_planning_inputs
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _delivery_report(result: dict[str, Any], path: Path) -> dict[str, Any]:
@@ -107,7 +110,12 @@ def _commit_audit_payload(dispatch: dict[str, Any], *, mode: str, change_target:
 
 
 def _commit_fixture(  # noqa: PLR0915 - complete real-Git execution and handoff fixture.
-    tmp_path: Path, *, mode: str = "baseline", git_sensitive_review: bool = False, delivery_base: bool = False
+    tmp_path: Path,
+    *,
+    mode: str = "baseline",
+    git_sensitive_review: bool = False,
+    delivery_base: bool = False,
+    before_commit: Callable[[Path], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
     """Build a commit handoff from a real Git change and its earlier review evidence."""
     git, repository, template, _capture = _baseline_planning_inputs(tmp_path)
@@ -134,6 +142,8 @@ def _commit_fixture(  # noqa: PLR0915 - complete real-Git execution and handoff 
     )
     _run_test_git(git, "-C", str(repository), "add", "justfile")
     _run_test_git(git, "-C", str(repository), "commit", "-m", "CI recipe")
+    if before_commit is not None:
+        before_commit(repository)
     (repository / "tool.py").write_text("value = 2\n")
     (repository / "state.rs").write_text("pub fn state() { let value = 2; }\n")
     template.update(concrete_change_target=True, change_target="git diff HEAD -- tool.py state.rs")

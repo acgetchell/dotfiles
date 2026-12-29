@@ -5,6 +5,7 @@ import ast
 import re
 import sys
 from dataclasses import dataclass, field
+from functools import cache
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, override
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
 
 CARGO_ACTIONS = {"build", "check", "clippy", "test", "bench", "run", "rustc", "doc"}
 LAUNCHERS = {"run", "call", "check_call", "check_output", "Popen", "create_subprocess_exec"}
+SPLIT_LAUNCHERS = {"run_safe_command", "run_command", "run_command_bytes"}
 # Only a separate option operand consumes the following argument (rustc -v --help).
 RUSTC_VALUE_OPTIONS = {
     "-A",
@@ -107,6 +109,7 @@ def _rustc_input(args: list[str]) -> str | None:
 
 
 MAX_ALTERNATIVES = 64
+MAX_ARGUMENTS = 4096
 type Decisions = frozenset[tuple[object, bool]]
 type Variant = tuple[tuple[str, ...], Decisions]
 
@@ -280,6 +283,20 @@ def _wrappers(tree: ast.AST, inherited: dict[str, tuple[int, str]]) -> dict[str,
     return wrappers
 
 
+def _selected_items(elements: list[ast.expr], decisions: dict[ast.expr, bool]) -> list[ast.expr]:
+    """Unpack sequence tails after selecting their correlated alternatives."""
+    items: list[ast.expr] = []
+    for element in elements:
+        if isinstance(element, ast.Starred) and isinstance(sequence := _selected(element.value, decisions), ast.List | ast.Tuple):
+            items.extend(sequence.elts)
+        else:
+            items.append(_selected(element, decisions))
+        if len(items) > MAX_ARGUMENTS:
+            msg = "Too many combined compiler arguments"
+            raise ValueError(msg)
+    return items
+
+
 def _selected(node: ast.expr, decisions: dict[ast.expr, bool]) -> ast.expr:
     """Apply the same branch decision throughout a command or a constructed path."""
     if isinstance(node, ast.IfExp):
@@ -288,10 +305,13 @@ def _selected(node: ast.expr, decisions: dict[ast.expr, bool]) -> ast.expr:
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div | ast.Add):
         left, right = _selected(node.left, decisions), _selected(node.right, decisions)
         if isinstance(node.op, ast.Add) and isinstance(left, ast.List | ast.Tuple) and isinstance(right, type(left)):
+            if len(left.elts) + len(right.elts) > MAX_ARGUMENTS:
+                msg = "Too many combined compiler arguments"
+                raise ValueError(msg)
             return ast.copy_location(type(left)(elts=left.elts + right.elts, ctx=ast.Load()), node)
         return ast.copy_location(ast.BinOp(left=left, op=node.op, right=right), node)
     if isinstance(node, ast.List | ast.Tuple):
-        return ast.copy_location(type(node)(elts=[_selected(item, decisions) for item in node.elts], ctx=node.ctx), node)
+        return ast.copy_location(type(node)(elts=_selected_items(node.elts, decisions), ctx=node.ctx), node)
     return node
 
 
@@ -314,11 +334,17 @@ def _choices(value: ast.expr) -> Iterator[ast.expr]:
             yield selected
 
 
-def _commands(value: ast.expr) -> Iterator[list[str]]:
+def _commands(value: ast.expr, executable: ast.expr | None = None) -> Iterator[list[str]]:
     """Keep correlated arguments together while allowing independent choices."""
-    for command in _choices(value):
+    pair = ast.Tuple(elts=[executable, value], ctx=ast.Load()) if executable is not None else value
+    for selected in _choices(pair):
+        prefix: list[str] = []
+        command = selected
+        if executable is not None and isinstance(selected, ast.Tuple):
+            program, command = selected.elts
+            prefix = [_argument_text(program, executable=True)]
         if isinstance(command, ast.List | ast.Tuple):
-            yield [_argument_text(item, executable=index == 0) for index, item in enumerate(command.elts)]
+            yield prefix + [_argument_text(item, executable=not prefix and index == 0) for index, item in enumerate(command.elts)]
 
 
 class PythonDriver(ast.NodeVisitor):
@@ -389,6 +415,15 @@ class PythonDriver(ast.NodeVisitor):
         return Source(node.lineno, not self._fixed(node))
 
     @override
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        """Bind imported process helpers without importing driver dependencies."""
+        for alias in node.names:
+            local = alias.asname or alias.name
+            self.values.pop(local, None)
+            if alias.name in SPLIT_LAUNCHERS:
+                self.values[local] = ast.copy_location(ast.Name(id=alias.name, ctx=ast.Load()), alias)
+
+    @override
     def visit_Assign(self, node: ast.Assign) -> None:
         """Track simple variables after inspecting their input expressions."""
         self.generic_visit(node)
@@ -430,10 +465,15 @@ class PythonDriver(ast.NodeVisitor):
         for statement in node.orelse:
             self.visit(statement)
         self.review.merge(branch)
+        # Names alias the same list after the join only if both arms agree.
+        merged: dict[tuple[ast.expr, ast.expr], ast.expr] = {}
         for name, value in assigned.items():
             other = self.values.setdefault(name, value)
             if other is not value:
-                self.values[name] = ast.copy_location(ast.IfExp(test=node.test, body=value, orelse=other), node)
+                pair = value, other
+                if pair not in merged:
+                    merged[pair] = ast.copy_location(ast.IfExp(test=node.test, body=value, orelse=other), node)
+                self.values[name] = merged[pair]
 
     @override
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -501,6 +541,56 @@ class PythonDriver(ast.NodeVisitor):
         if prior is not None:
             self.review.merge(prior)
 
+    def _extend(self, receiver: ast.expr, tail: ast.expr) -> None:
+        """Copy on mutation so conditional arms keep distinct saved argument lists."""
+        current, suffix = self.resolve(receiver), self._binding(tail)
+        if not isinstance(current, ast.List | ast.IfExp | ast.BinOp) or not isinstance(suffix, ast.List | ast.Tuple | ast.IfExp | ast.BinOp):
+            return
+        # Model extend as adding [*suffix]. Concatenations capture a copy,
+        # so only conditional expressions can still contain a live alias.
+        unpack = ast.copy_location(ast.Starred(value=suffix, ctx=ast.Load()), suffix)
+        tail_list = ast.copy_location(ast.List(elts=[unpack], ctx=ast.Load()), suffix)
+
+        @cache
+        def updated(value: ast.expr, target: ast.expr) -> ast.expr:
+            if isinstance(value, ast.IfExp):
+                shared = isinstance(target, ast.IfExp) and target.test is value.test
+                left = updated(value.body, target.body if shared else target)
+                right = updated(value.orelse, target.orelse if shared else target)
+                if left is value.body and right is value.orelse:
+                    return value
+                return ast.copy_location(ast.IfExp(test=value.test, body=left, orelse=right), value)
+            if isinstance(target, ast.IfExp):
+                left, right = updated(value, target.body), updated(value, target.orelse)
+                if left is right:
+                    return left
+                return ast.copy_location(ast.IfExp(test=target.test, body=left, orelse=right), target)
+            if value is target and isinstance(value, ast.List | ast.BinOp):
+                return ast.copy_location(ast.BinOp(left=value, op=ast.Add(), right=tail_list), value)
+            return value
+
+        for key, value in self.values.items():
+            self.values[key] = updated(value, current)
+
+    def _launch(self, node: ast.Call, name: str) -> None:
+        """Keep the separately passed program outside the stored argument list."""
+        executable = None
+        if isinstance(node.func, ast.Name) and name in self.wrappers:
+            argv = _argument(node, *self.wrappers[name])
+        elif _name(self.resolve(node.func)) in SPLIT_LAUNCHERS and (program := _argument(node, 0, "executable")) is not None:
+            executable = self.resolve(program)
+            argv = _argument(node, 1, "args") or _argument(node, 1, "argv")
+        elif name == "create_subprocess_exec":
+            argv = ast.List(elts=node.args, ctx=ast.Load())
+        elif name in LAUNCHERS:
+            argv = _argument(node, 0, "args")
+        else:
+            return
+        if argv is not None:
+            stdin = next((self.source(item.value) for item in node.keywords if item.arg == "input"), None)
+            for args in _commands(self._binding(argv), executable):
+                self.review.consume(args, node.lineno, stdin)
+
     @override
     def visit_Call(self, node: ast.Call) -> None:
         """Pair file writes and forwarded argument lists with their consumers."""
@@ -524,18 +614,10 @@ class PythonDriver(ast.NodeVisitor):
         if name in {"write_text", "write_bytes"} and isinstance(node.func, ast.Attribute):
             self._write(node.func.value, _argument(node, 0, "data"))
             return
-        if isinstance(node.func, ast.Name) and name in self.wrappers:
-            argv = _argument(node, *self.wrappers[name])
-        elif name == "create_subprocess_exec":
-            argv = ast.List(elts=node.args, ctx=ast.Load())
-        elif name in LAUNCHERS:
-            argv = _argument(node, 0, "args")
-        else:
+        if name == "extend" and isinstance(node.func, ast.Attribute) and len(node.args) == 1:
+            self._extend(node.func.value, node.args[0])
             return
-        if argv is not None:
-            stdin = next((self.source(item.value) for item in node.keywords if item.arg == "input"), None)
-            for args in _commands(self._binding(argv)):
-                self.review.consume(args, node.lineno, stdin)
+        self._launch(node, name)
 
 
 # Match one character or escape between apostrophes, leaving lifetimes alone.

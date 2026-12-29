@@ -26,7 +26,7 @@ An identical bootstrap retry uses the original snapshot. To recover after a
 live runtime update, use the supported launcher and its saved reference:
 
 ```sh
-uv run --locked python "$SKILLS_ROOT/review-graph/scripts/review_graph_session.py" \
+"$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_session.py" \
   --reference <output-stem>.runtime/runtime-reference.json \
   --script review_graph_runtime.py -- \
   finalize-proof --input <lifecycle.json> --dispatches <dispatches.json> \

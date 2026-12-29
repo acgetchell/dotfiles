@@ -25,6 +25,12 @@ assignments, Rust file writes, byte replacements, compiler stdin and simple
 command wrappers. Cargo matches are file-local leads. Confirm the package,
 target and features actually consume each candidate.
 
+For Python drivers, trace `Path.write_text` through stored argument lists,
+conditional `extend` calls and split executable/argv helpers such as
+`run_safe_command("rustc", args)`. Check interpolated module paths for quotes
+and backslashes that can change syntax. Distinguish a compiled unit from a
+version probe or a different named input.
+
 ## Trace the compiler inputs
 
 - Trace fixed strings, raw and byte literals, interpolation, formatting and

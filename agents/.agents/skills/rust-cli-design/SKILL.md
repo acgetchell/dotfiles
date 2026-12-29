@@ -9,18 +9,21 @@ Use this skill to design or audit Rust CLIs that sit beside reusable libraries. 
 
 ## Core Decision
 
-First decide whether the crate is primarily a library or an application.
+Inspect the workspace, package manifests and actual callers before choosing
+how to isolate CLI dependencies.
 
-- For a reusable library crate, make the CLI optional. Gate CLI-only dependencies and the binary behind a `cli` feature so downstream library users do not compile `clap`, plotting, JSON/reporting, notebook, telemetry, or simulation dependencies unless they opt in.
-- For an application crate, an always-on CLI can be appropriate. Still keep raw clap DTOs separate from validated runtime config.
-- For notebook workflows in a library crate, treat the CLI as the notebook execution boundary and document that notebooks require `--features cli`.
+- For a binary in a reusable library package, keep CLI-only dependencies
+  optional and gate the binary with `required-features`. Use the established
+  feature name. `cli` is a common choice for a new feature.
+- For a separate binary package, keep CLI dependencies there. Application
+  crates can provide the CLI by default.
+- Trace notebook calls to the executable, language binding or library API
+  they use. Preserve in-process workflows and their installation requirements.
 
 ## Packaging and Examples
 
-For a companion library CLI, keep CLI-only dependencies optional, gate the binary
-with `required-features`, and ensure the package includes its sources. A separate
-binary crate can provide the same isolation. Keep the established file layout
-unless it obscures ownership or responsibilities.
+Ensure the published package includes the sources of any advertised binary.
+Keep the established file layout unless it obscures ownership or responsibilities.
 
 Read [packaging and parsing examples](references/implementation-examples.md)
 when adding a binary target or designing its argument-to-domain boundary.
@@ -72,17 +75,21 @@ required handles on Windows. For native exit-code forwarding, check
 
 Keep the main README Quickstart aligned with the crate's primary audience.
 
-- For a reusable library crate, make the first Quickstart library-only and avoid requiring CLI features.
-- Add a separate `CLI Quickstart`, `Notebook Quickstart`, or `CLI/Notebook Quickstart` when notebooks or diagnostics call the binary.
-- In that subsection, explicitly show `--features cli` or the `just` recipe that enables it.
-- Say that the CLI feature pulls in CLI/notebook dependencies so library users can opt out.
-- Do not let notebook-first docs imply that ordinary library use needs CLI dependencies.
+- Lead with ordinary library usage for a reusable library.
+- Document the actual invocation for diagnostics and notebooks. Show the
+  relevant feature flag, workspace package, installed binary or repository
+  recipe when they launch a process. Explain what extra dependencies it needs.
+- For in-process notebooks, show the binding or library setup. Include CLI
+  prerequisites only for steps that actually invoke the CLI.
 
 ## Validation
 
 After changing CLI packaging or parse boundaries, choose the smallest
-non-overlapping set of checks that covers the affected contracts. The following
-are candidate checks, not a mandatory sequence:
+non-overlapping set of checks that covers the affected contracts. These examples
+assume a library with an optional `cli` feature. Substitute the actual feature.
+For a separate workspace binary, select it with `-p <binary-package>` in
+the check and run commands. Omit `--features cli` when that package provides
+the binary by default. Check the library's default features separately.
 
 ```bash
 cargo check --no-default-features
