@@ -761,6 +761,17 @@ def _rebound_names(node: ast.Assign | ast.Delete | ast.AnnAssign | ast.AugAssign
     return names
 
 
+def _rebind_module(node: ast.Assign | ast.Delete | ast.AnnAssign | ast.AugAssign, bindings: dict[str, Function | ast.alias]) -> None:
+    """A direct name assignment captures its source before replacing any targets."""
+    source = bindings.get(node.value.id) if isinstance(node, ast.Assign | ast.AnnAssign) and isinstance(node.value, ast.Name) else None
+    for name in _rebound_names(node):
+        bindings.pop(name, None)
+    if source is not None and isinstance(node, ast.Assign | ast.AnnAssign):
+        for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+            if isinstance(target, ast.Name):
+                bindings[target.id] = source
+
+
 def _module_bindings(tree: ast.Module) -> dict[str, Function | ast.alias]:
     """Collect final module attributes before applying fixture registration names."""
     bindings: dict[str, Function | ast.alias] = {}
@@ -773,24 +784,27 @@ def _module_bindings(tree: ast.Module) -> dict[str, Function | ast.alias]:
         elif isinstance(node, ast.ClassDef):
             bindings.pop(node.name, None)
         elif isinstance(node, ast.Assign | ast.Delete | ast.AnnAssign | ast.AugAssign):
-            for name in _rebound_names(node):
-                bindings.pop(name, None)
+            _rebind_module(node, bindings)
     return bindings
 
 
 def _helpers(tree: ast.Module, path: Path) -> _Module:
     """Keep callers eligible for replay even if the launcher is later replaced."""
     module = _Module()
-    bindings = _module_bindings(tree)
+    definitions: dict[Function, _Helper] = {}
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
         programs = _helper_programs(node, path)
         if programs:
             module.launchers.add(node.name)
-        if bindings.get(node.name) is node:
-            # A same-named no-op is still a candidate for import resolution.
-            module.exports[node.name] = _Helper(programs, node)
+        definitions[node] = _Helper(programs, node)
+    for name, binding in _module_bindings(tree).items():
+        if not isinstance(binding, ast.alias):
+            # Include no-ops for ambiguity checks and aliases of earlier definitions.
+            module.exports[name] = definitions[binding]
+            if definitions[binding].programs:
+                module.launchers.add(name)
     return module
 
 

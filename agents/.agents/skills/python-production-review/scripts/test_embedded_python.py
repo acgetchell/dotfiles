@@ -1629,6 +1629,9 @@ forward(folder, "print(1)")
     ("module", "replacement", "status"),
     [
         ("helpers.py", b"launch = lambda directory, source: None\n", 0),
+        ("helpers.py", b"launch = None\n", 0),
+        ("helpers.py", b"launch = launch\n", 1),
+        ("helpers.py", b"saved = launch\nlaunch = None\nlaunch: Callable = saved\n", 1),
         ("helpers.py", b"launch: Callable = lambda directory, source: None\n", 0),
         ("helpers.py", b"launch: Callable\n", 1),
         ("helpers.py", b"slots = {}\nslots[tuple(launch for launch in range(1))] = None\n", 1),
