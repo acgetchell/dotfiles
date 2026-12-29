@@ -703,10 +703,14 @@ def _programs(function: Function, path: Path, *, fixture: bool) -> list[_Program
     return results
 
 
+def _is_fixture(node: Function) -> bool:
+    return any(_name(decorator.func if isinstance(decorator, ast.Call) else decorator) == "fixture" for decorator in node.decorator_list)
+
+
 def _helper_programs(node: Function, path: Path) -> list[_Program]:
     """A pytest fixture exposes its returned installer under the fixture name."""
     programs = _programs(node, path, fixture=False)
-    if any(_name(decorator.func if isinstance(decorator, ast.Call) else decorator) == "fixture" for decorator in node.decorator_list):
+    if _is_fixture(node):
         returned = {stmt.value.id for stmt in node.body if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Name)}
         for child in node.body:
             if isinstance(child, ast.FunctionDef) and child.name in returned:
@@ -714,14 +718,25 @@ def _helper_programs(node: Function, path: Path) -> list[_Program]:
     return programs
 
 
-def _helpers(tree: ast.Module, path: Path) -> dict[str, list[_Program]]:
+@dataclass
+class _Helper:
+    """An ordinary definition and an inert fixture have different shadowing rules."""
+
+    programs: list[_Program]
+    fixture: bool
+
+
+type Summaries = dict[Path, dict[str, _Helper]]
+
+
+def _helpers(tree: ast.Module, path: Path) -> dict[str, _Helper]:
     """Collect module helpers for forward calls and explicitly supplied imports."""
     helpers = {}
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
         # A same-named no-op is still a candidate for import resolution.
-        helpers[node.name] = _helper_programs(node, path)
+        helpers[node.name] = _Helper(_helper_programs(node, path), _is_fixture(node))
     return helpers
 
 
@@ -1314,7 +1329,8 @@ class Review(ast.NodeVisitor):
         child.shared = entry.copy()
         # Decisions use AST identity. Each invocation has fresh tests while
         # captured arguments and writes retain their original choices.
-        body = copy.deepcopy(function.body)
+        # Import sites identify the same supplied module on every invocation.
+        body = copy.deepcopy(function.body, {id(alias): alias for alias in self.imports})
         child.declare_wrappers(body)
         child.visit_block(body)
         if self.active:
@@ -1402,7 +1418,7 @@ def _inspect(tree: ast.Module, path: Path, shell_platform: ShellPlatform, helper
     return sorted(review.findings)
 
 
-def _imported_launchers(tree: ast.Module, summaries: dict[Path, dict[str, list[_Program]]]) -> dict[ast.alias, list[_Program]]:
+def _imported_launchers(tree: ast.Module, summaries: Summaries) -> dict[ast.alias, _Helper]:
     """Bind each import site to a unique supplied launcher, including inside functions."""
     imports = {}
     for node in ast.walk(tree):
@@ -1412,30 +1428,30 @@ def _imported_launchers(tree: ast.Module, summaries: dict[Path, dict[str, list[_
         candidates = [helpers for source, helpers in summaries.items() if source.with_suffix("").parts[-len(suffix) :] == suffix]
         for alias in node.names:
             definitions = [helpers[alias.name] for helpers in candidates if alias.name in helpers]
-            if len(definitions) > 1 and any(definitions):
+            if len(definitions) > 1 and any(item.programs for item in definitions):
                 msg = "ambiguous imported launcher in supplied files"
                 raise ValueError(msg)
-            if definitions and definitions[0]:
+            if len(definitions) == 1:
                 imports[alias] = definitions[0]
     return imports
 
 
-def _visible_helpers(path: Path, tree: ast.Module, summaries: dict[Path, dict[str, list[_Program]]]) -> _VisibleHelpers:
+def _visible_helpers(path: Path, tree: ast.Module, summaries: Summaries) -> _VisibleHelpers:
     """Use only explicit scope inputs, never import or discover sibling files."""
-    local = {name: programs for name, programs in summaries[path].items() if programs}
-    visible = _VisibleHelpers(local, _imported_launchers(tree, summaries))
+    local = {name: item.programs for name, item in summaries[path].items() if item.programs}
+    imports = _imported_launchers(tree, summaries)
+    visible = _VisibleHelpers(local, {alias: item.programs for alias, item in imports.items() if item.programs})
+    fixtures: dict[str, _Helper] = {}
     for parent in reversed(path.parents):
-        for name, programs in summaries.get(parent / "conftest.py", {}).items():
-            if fixtures := [program for program in programs if program.fixture]:
-                visible.fixtures[name] = fixtures
+        fixtures.update({name: item for name, item in summaries.get(parent / "conftest.py", {}).items() if item.fixture})
     for statement in tree.body:
         if isinstance(statement, ast.ImportFrom):
             for alias in statement.names:
-                if fixtures := [program for program in visible.imports.get(alias, []) if program.fixture]:
-                    visible.fixtures[alias.asname or alias.name] = fixtures
-    for name, programs in visible.local.items():
-        if fixtures := [program for program in programs if program.fixture]:
-            visible.fixtures[name] = fixtures
+                if alias in imports and imports[alias].fixture:
+                    fixtures[alias.asname or alias.name] = imports[alias]
+    fixtures.update({name: item for name, item in summaries[path].items() if item.fixture})
+    # Apply overrides before filtering so a nearer no-op hides the launcher.
+    visible.fixtures = {name: [program for program in item.programs if program.fixture] for name, item in fixtures.items()}
     return visible
 
 

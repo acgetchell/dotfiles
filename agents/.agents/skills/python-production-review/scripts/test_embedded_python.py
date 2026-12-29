@@ -1405,6 +1405,31 @@ def install_tool():
     assert "console_scripts" not in result.stdout
 
 
+@pytest.mark.parametrize("override", ["module", "nearer-conftest"])
+def test_nearer_inert_fixture_shadows_launcher(tmp_path: Path, override: str) -> None:
+    ancestor = tmp_path / "conftest.py"
+    ancestor.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    nested = tmp_path / "suite"
+    nested.mkdir()
+    harmless = b"@pytest.fixture\ndef install_tool():\n    return lambda directory, source: None\n"
+    nearer = nested / "conftest.py"
+    nearer.write_bytes(harmless if override == "nearer-conftest" else b"")
+    driver = nested / "test_driver.py"
+    driver.write_bytes((harmless if override == "module" else b"") + b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    result = subprocess.run(  # noqa: S603 - only parse supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(ancestor), str(nearer)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert not result.stdout
+
+
 def test_offline_console_fixture_is_a_manual_lead(tmp_path: Path) -> None:
     helper = tmp_path / "conftest.py"
     helper.write_bytes(rb"""@pytest.fixture
@@ -1483,6 +1508,26 @@ def test_launcher_import_tracks_source_order(tmp_path: Path, *, import_first: bo
     )
     assert result.returncode == (0 if import_first else 1), result.stderr
     assert (f"{driver}:3 -> {helper}:4" in result.stdout) is not import_first
+
+
+def test_wrapper_replay_keeps_local_launcher_import(tmp_path: Path) -> None:
+    helper = tmp_path / "helpers.py"
+    helper.write_bytes(rb"""def launch(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+""")
+    driver = tmp_path / "driver.py"
+    driver.write_bytes(b"""def forward(directory, source):
+    from helpers import launch
+    launch(directory, source)
+forward(folder, "print(1)")
+""")
+    result = subprocess.run(  # noqa: S603 - only parse the supplied helper and wrapper.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 1, result.stderr
+    assert f"{driver}:4 -> {helper}:4" in result.stdout
 
 
 @pytest.mark.parametrize("second", ["other", "launcher", "noop"])
