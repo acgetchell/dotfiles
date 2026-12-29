@@ -1634,6 +1634,35 @@ def test_imported_launcher_uses_final_export(tmp_path: Path, module: str, replac
     assert (f"{driver}:2 -> {helper}:4" in result.stdout) == bool(status)
 
 
+@pytest.mark.parametrize(
+    ("caller", "module", "local", "expected"),
+    [
+        ("a/driver.py", ".helpers", "a/helpers.py", False),
+        ("a/driver.py", ".helpers", "a/helpers/__init__.py", True),
+        ("a/sub/driver.py", "..helpers", "a/helpers.py", True),
+        ("a/driver.py", ".", "a/__init__.py", True),
+    ],
+)
+def test_relative_launcher_import_is_package_local(tmp_path: Path, caller: str, module: str, local: str, *, expected: bool) -> None:
+    launcher = rb"""def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+"""
+    driver, helper, other = tmp_path / caller, tmp_path / local, tmp_path / "b/helpers/__init__.py"
+    for path in (driver, helper, other):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    other.write_bytes(launcher)
+    helper.write_bytes(launcher if expected else b"def install(directory, source): pass\n")
+    driver.write_bytes(f'from {module} import install\ninstall(folder, "print(1)")\n'.encode())
+    result = subprocess.run(  # noqa: S603 - only parse supplied modules.
+        [sys.executable, "-I", str(CHECK), "--", str(driver), str(other), str(helper)], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == int(expected), result.stderr
+    assert (f"{driver}:2 -> {helper}:4" in result.stdout) is expected
+    assert str(other) not in result.stdout
+
+
 @pytest.mark.parametrize("second", ["other", "launcher", "noop", "package"])
 def test_scoped_launcher_import_requires_one_matching_definition(tmp_path: Path, second: str) -> None:
     launcher = rb"""def install(directory, source):

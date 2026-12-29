@@ -3,6 +3,7 @@
 import argparse
 import ast
 import copy
+import os
 import re
 import shlex
 import sys
@@ -1479,14 +1480,33 @@ def _matches_module(source: Path, suffix: tuple[str, ...]) -> bool:
     return module.parts[-len(suffix) :] == suffix or (module.name == "__init__" and module.parent.parts[-len(suffix) :] == suffix)
 
 
-def _imported_launchers(tree: ast.Module, summaries: Summaries) -> dict[ast.alias, _Helper]:
+def _lexical_path(path: Path) -> Path:
+    """Compare supplied paths without resolving symlinks or probing for packages."""
+    return Path(os.path.normpath(path.absolute()))
+
+
+def _module_candidates(importer: Path, node: ast.ImportFrom, summaries: Summaries) -> list[dict[str, _Helper]]:
+    """Anchor explicit relative imports to the caller without querying the filesystem."""
+    suffix = tuple(node.module.split(".")) if node.module is not None else ()
+    if not node.level:
+        return [module.exports for source, module in summaries.items() if suffix and _matches_module(source, suffix)]
+    parents = _lexical_path(importer).parents
+    if node.level > len(parents):
+        return []
+    package = parents[node.level - 1].joinpath(*suffix)
+    candidates = {package / "__init__.py"}
+    if suffix:
+        candidates.add(package.with_suffix(".py"))
+    return [module.exports for source, module in summaries.items() if _lexical_path(source) in candidates]
+
+
+def _imported_launchers(importer: Path, tree: ast.Module, summaries: Summaries) -> dict[ast.alias, _Helper]:
     """Bind each import site to a unique supplied launcher, including inside functions."""
     imports = {}
     for node in ast.walk(tree):
-        if not isinstance(node, ast.ImportFrom) or node.module is None:
+        if not isinstance(node, ast.ImportFrom):
             continue
-        suffix = tuple(node.module.split("."))
-        candidates = [module.exports for source, module in summaries.items() if _matches_module(source, suffix)]
+        candidates = _module_candidates(importer, node, summaries)
         for alias in node.names:
             definitions = [helpers[alias.name] for helpers in candidates if alias.name in helpers]
             if len(definitions) > 1 and any(item.programs for item in definitions):
@@ -1524,14 +1544,14 @@ def _fixture_programs(name: str, helper: _Helper, parent: list[_Program]) -> lis
 def _visible_helpers(path: Path, trees: dict[Path, ast.Module], summaries: Summaries) -> _VisibleHelpers:
     """Use only explicit scope inputs, never import or discover sibling files."""
     local = {name: item.programs for name, item in summaries[path].exports.items() if item.programs}
-    imports = _imported_launchers(trees[path], summaries)
+    imports = _imported_launchers(path, trees[path], summaries)
     visible = _VisibleHelpers(local, summaries[path].launchers, {alias: item.programs for alias, item in imports.items() if item.programs})
     ancestors = [parent / "conftest.py" for parent in reversed(path.parents)]
     for source in dict.fromkeys([*ancestors, path]):
         if source not in trees:
             continue
         tree = trees[source]
-        sites = imports if source == path else _imported_launchers(tree, summaries)
+        sites = imports if source == path else _imported_launchers(source, tree, summaries)
         for attr, binding in sorted(_module_bindings(tree).items()):
             helper = sites.get(binding) if isinstance(binding, ast.alias) else summaries[source].exports[attr]
             if helper is not None and (name := _fixture_name(helper.node, attr)) is not None:
