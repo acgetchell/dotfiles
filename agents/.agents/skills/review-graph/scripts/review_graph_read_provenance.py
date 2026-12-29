@@ -752,7 +752,7 @@ def _protocol_input_bindings(dispatch: dict[str, Any]) -> dict[str, str]:
 _SCANNERS = {
     "python-style-hygiene": (
         "python-production-review/scripts/embedded_python.py",
-        "sha256:616f7e6f51d50220131116316f097b39e76df35e28e6e92570f6e6ba8a0c3c9e",
+        "sha256:9c39cdd68598c06a70c8b10fb560a7fd5427ba0a5a8af3067f3aef719333d926",
         (".py", ".pyi"),
     ),
     "rust-style-hygiene": (

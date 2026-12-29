@@ -1383,6 +1383,19 @@ def test_launcher_redefined_before_caller_runs(*, caller_first: bool) -> None:
     assert inspect_source(source, Path("driver.py")) == [Finding(3 if caller_first else 7, 7 if caller_first else 5, "generated launcher", dynamic=False)]
 
 
+@pytest.mark.parametrize("replacement", [b"install = None\n", b"def install(directory, data): pass\n"])
+def test_launcher_call_precedes_final_module_replacement(replacement: bytes) -> None:
+    source = rb"""def caller(directory):
+    install(directory, "print(42)")
+def install(directory, source):
+    script = directory / "tool.py"
+    script.write_text(source)
+    (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+caller(directory)
+"""
+    assert inspect_source(source + replacement, Path("driver.py")) == [Finding(2, 6, "generated launcher", dynamic=False)]
+
+
 @pytest.mark.parametrize("local", [b"", b"def install_tool(directory, data): pass\n"])
 def test_conftest_launcher_is_visible_without_console_script_classification(tmp_path: Path, local: bytes) -> None:
     helper = tmp_path / "conftest.py"
@@ -1438,6 +1451,8 @@ def install_tool():
         (b'@pytest.fixture(name="other")\ndef install_tool(): pass\n', True),
         (b'@pytest.fixture(name="install_tool")\ndef other(): pass\n', False),
         (b"@pytest.fixture\ndef install_tool(install_tool):\n    return install_tool\n", True),
+        (b"@pytest.fixture\ndef install_tool(install_tool=lambda directory, source: None):\n    return install_tool\n", False),
+        (b"@pytest.fixture\ndef install_tool(*, install_tool=lambda directory, source: None):\n    return install_tool\n", False),
     ],
 )
 def test_registered_fixture_binding(tmp_path: Path, prefix: bytes, *, expected: bool) -> None:

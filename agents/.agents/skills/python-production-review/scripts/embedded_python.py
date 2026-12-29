@@ -732,7 +732,15 @@ class _Helper:
     node: Function
 
 
-type Summaries = dict[Path, dict[str, _Helper]]
+@dataclass
+class _Module:
+    """Only final definitions are exported. Earlier launchers can still have callers."""
+
+    exports: dict[str, _Helper] = field(default_factory=dict)
+    launchers: set[str] = field(default_factory=set)
+
+
+type Summaries = dict[Path, _Module]
 
 
 def _module_bindings(tree: ast.Module) -> dict[str, Function | ast.alias]:
@@ -753,9 +761,20 @@ def _module_bindings(tree: ast.Module) -> dict[str, Function | ast.alias]:
     return bindings
 
 
-def _helpers(tree: ast.Module, path: Path) -> dict[str, _Helper]:
-    """Retain no-op definitions too, so ambiguous imports remain ambiguous."""
-    return {name: _Helper(_helper_programs(node, path), node) for name, node in _module_bindings(tree).items() if not isinstance(node, ast.alias)}
+def _helpers(tree: ast.Module, path: Path) -> _Module:
+    """Keep callers eligible for replay even if the launcher is later replaced."""
+    module = _Module()
+    bindings = _module_bindings(tree)
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        programs = _helper_programs(node, path)
+        if programs:
+            module.launchers.add(node.name)
+        if bindings.get(node.name) is node:
+            # A same-named no-op is still a candidate for import resolution.
+            module.exports[node.name] = _Helper(programs, node)
+    return module
 
 
 @dataclass
@@ -763,6 +782,7 @@ class _VisibleHelpers:
     """Separate forward definitions, lexical import bindings and pytest injection."""
 
     local: dict[str, list[_Program]]
+    launchers: set[str]
     imports: dict[ast.alias, list[_Program]] = field(default_factory=dict)
     fixtures: dict[str, list[_Program]] = field(default_factory=dict)
 
@@ -784,7 +804,7 @@ class Review(ast.NodeVisitor):
         self.findings: set[Finding] = set()
         # Revisit callers of generated launchers with the bindings live at
         # the call site, just as for process wrappers. Defaults remain captured.
-        sinks = PROCESS | self.programs.keys() | self.fixtures.keys() | {alias.name for alias in self.imports}
+        sinks = PROCESS | helpers.launchers | self.fixtures.keys() | {alias.name for alias in self.imports}
         self.candidates = sinks | {
             alias.asname for alias in ast.walk(tree) if isinstance(alias, ast.alias) and alias.name in sinks and alias.asname is not None
         }
@@ -1190,13 +1210,14 @@ class Review(ast.NodeVisitor):
         self.writes = writes.copy()
         self.programs = programs.copy()
         self.shared = None if shared is None else {}
+        requested = _fixture_requests(args)
         for arg in (*positional, *args.kwonlyargs, args.vararg, args.kwarg):
             if arg is None:
                 continue
             self.bindings.pop(arg.arg, None)
             self.wrappers.pop(arg.arg, None)
             self.programs.pop(arg.arg, None)
-            if arg.arg not in defaults and arg is not args.vararg and arg is not args.kwarg and arg.arg in self.fixtures:
+            if arg.arg in requested and arg.arg in self.fixtures:
                 self.programs[arg.arg] = self.fixtures[arg.arg]
         self.programs.update(captured)
         self.declare_wrappers(node.body)
@@ -1443,7 +1464,7 @@ def _imported_launchers(tree: ast.Module, summaries: Summaries) -> dict[ast.alia
         if not isinstance(node, ast.ImportFrom) or node.module is None:
             continue
         suffix = tuple(node.module.split("."))
-        candidates = [helpers for source, helpers in summaries.items() if source.with_suffix("").parts[-len(suffix) :] == suffix]
+        candidates = [module.exports for source, module in summaries.items() if source.with_suffix("").parts[-len(suffix) :] == suffix]
         for alias in node.names:
             definitions = [helpers[alias.name] for helpers in candidates if alias.name in helpers]
             if len(definitions) > 1 and any(item.programs for item in definitions):
@@ -1454,11 +1475,17 @@ def _imported_launchers(tree: ast.Module, summaries: Summaries) -> dict[ast.alia
     return imports
 
 
+def _fixture_requests(args: ast.arguments) -> set[str]:
+    """Pytest injects required positional-or-keyword and keyword-only parameters."""
+    required = args.args[: max(0, len(args.args) - len(args.defaults))]
+    return {arg.arg for arg in required} | {arg.arg for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True) if default is None}
+
+
 def _fixture_programs(name: str, helper: _Helper, parent: list[_Program]) -> list[_Program]:
     """An override can request the parent installer and return it unchanged."""
     programs = [program for program in helper.programs if program.fixture]
     node = helper.node
-    if not parent or not any(arg.arg == name for arg in (*node.args.args, *node.args.kwonlyargs)):
+    if not parent or name not in _fixture_requests(node.args):
         return programs
     body = node.body[1:] if ast.get_docstring(node) is not None else node.body
     match body:
@@ -1474,9 +1501,9 @@ def _fixture_programs(name: str, helper: _Helper, parent: list[_Program]) -> lis
 
 def _visible_helpers(path: Path, trees: dict[Path, ast.Module], summaries: Summaries) -> _VisibleHelpers:
     """Use only explicit scope inputs, never import or discover sibling files."""
-    local = {name: item.programs for name, item in summaries[path].items() if item.programs}
+    local = {name: item.programs for name, item in summaries[path].exports.items() if item.programs}
     imports = _imported_launchers(trees[path], summaries)
-    visible = _VisibleHelpers(local, {alias: item.programs for alias, item in imports.items() if item.programs})
+    visible = _VisibleHelpers(local, summaries[path].launchers, {alias: item.programs for alias, item in imports.items() if item.programs})
     ancestors = [parent / "conftest.py" for parent in reversed(path.parents)]
     for source in dict.fromkeys([*ancestors, path]):
         if source not in trees:
@@ -1484,7 +1511,7 @@ def _visible_helpers(path: Path, trees: dict[Path, ast.Module], summaries: Summa
         tree = trees[source]
         sites = imports if source == path else _imported_launchers(tree, summaries)
         for attr, binding in sorted(_module_bindings(tree).items()):
-            helper = sites.get(binding) if isinstance(binding, ast.alias) else summaries[source][attr]
+            helper = sites.get(binding) if isinstance(binding, ast.alias) else summaries[source].exports[attr]
             if helper is not None and (name := _fixture_name(helper.node, attr)) is not None:
                 visible.fixtures[name] = _fixture_programs(name, helper, visible.fixtures.get(name, []))
     return visible
