@@ -720,10 +720,8 @@ def _helpers(tree: ast.Module, path: Path) -> dict[str, list[_Program]]:
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
-        if programs := _helper_programs(node, path):
-            helpers[node.name] = programs
-        else:
-            helpers.pop(node.name, None)
+        # A same-named no-op is still a candidate for import resolution.
+        helpers[node.name] = _helper_programs(node, path)
     return helpers
 
 
@@ -1386,7 +1384,7 @@ def inspect_source(source: bytes, path: Path, *, shell_platform: ShellPlatform =
 
 
 def _inspect(tree: ast.Module, path: Path, shell_platform: ShellPlatform, helpers: dict[str, list[_Program]]) -> list[Finding]:
-    review = Review(tree, shell_platform, helpers)
+    review = Review(tree, shell_platform, {name: programs for name, programs in helpers.items() if programs})
     review.path = path
     review.visit(tree)
     return sorted(review.findings)
@@ -1406,7 +1404,7 @@ def _visible_helpers(path: Path, tree: ast.Module, summaries: dict[Path, dict[st
         candidates = [helpers for source, helpers in summaries.items() if source.with_suffix("").parts[-len(suffix) :] == suffix]
         for alias in node.names:
             definitions = [helpers[alias.name] for helpers in candidates if alias.name in helpers]
-            if len(definitions) > 1:
+            if len(definitions) > 1 and any(definitions):
                 msg = "ambiguous imported launcher in supplied files"
                 raise ValueError(msg)
             if definitions:

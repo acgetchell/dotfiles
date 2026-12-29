@@ -1465,8 +1465,8 @@ def test_console(installer, arg):
     assert findings == ([Finding(13, 10, "manual review of console_scripts", dynamic=True)] if expected else [])
 
 
-@pytest.mark.parametrize("ambiguous", [False, True])
-def test_scoped_launcher_import_requires_one_matching_definition(tmp_path: Path, *, ambiguous: bool) -> None:
+@pytest.mark.parametrize("second", ["other", "launcher", "noop"])
+def test_scoped_launcher_import_requires_one_matching_definition(tmp_path: Path, second: str) -> None:
     launcher = rb"""def install(directory, source):
     script = directory / "tool.py"
     script.write_text(source)
@@ -1476,15 +1476,16 @@ def test_scoped_launcher_import_requires_one_matching_definition(tmp_path: Path,
     for path in modules:
         path.parent.mkdir()
     modules[0].write_bytes(launcher)
-    modules[1].write_bytes(launcher if ambiguous else launcher.replace(b"install(", b"other("))
+    modules[1].write_bytes({"other": launcher.replace(b"install(", b"other("), "launcher": launcher, "noop": b"def install(directory, source): pass\n"}[second])
     driver = tmp_path / "driver.py"
     driver.write_bytes(b'from helpers import install as build\nbuild(folder, "print(1)")\n')
     result = subprocess.run(  # noqa: S603 - fixed scanner parses only these supplied files.
         [sys.executable, "-I", str(CHECK), "--", str(driver), *map(str, modules)], capture_output=True, text=True, check=False, timeout=30
     )
-    if ambiguous:
+    if second != "other":
         assert result.returncode == 2
         assert f"{driver}: incomplete review" in result.stderr
+        assert not result.stdout
     else:
         assert result.returncode == 1, result.stderr
         assert f"{driver}:2 -> {modules[0]}:4" in result.stdout
