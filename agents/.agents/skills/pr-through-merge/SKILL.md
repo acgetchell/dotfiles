@@ -95,6 +95,7 @@ Apply the first matching row after these checks.
 | Open only | Leave unchanged | Report status and leave merge controls alone. |
 | Auto-merge excluded | Do not enable | Respect the user's limit. Report any existing request or queue entry. |
 | Manual cancellation or unclear cause | Stop | Do not re-enable, enqueue or merge. Report the cancellation or uncertainty. |
+| A closure path remains or is unverified for an issue that must stay open | Hold | Do not enable or enqueue. Suspend active controls when authorized, verify the hold and report the risk. |
 | Unprotected base or unknown rules | Hold | Report the missing protection. Never bypass or change the rules. |
 | Already active, including after a corrective push | Preserve | Reconcile the current SHA without toggling the request. |
 | Confirmed automatic reset or resolved safety hold | Re-enable | Recheck eligibility under the original authorization on the same base. |

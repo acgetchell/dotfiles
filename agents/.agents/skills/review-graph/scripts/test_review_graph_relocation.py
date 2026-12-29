@@ -19,7 +19,9 @@ from test_support_review_graph_evidence import _accept, _compact_audit_payload, 
 from test_support_review_graph_lifecycle import _baseline_planning_inputs, _compile_repair_fixture_entry
 
 
-def _fixture(tmp_path: Path, *, barrier: bool = False, finding: bool = False) -> tuple[dict[str, Any], Namespace, dict[str, Any], Path]:
+def _fixture(
+    tmp_path: Path, *, barrier: bool = False, finding: bool = False, build_name: str = "build cache"
+) -> tuple[dict[str, Any], Namespace, dict[str, Any], Path]:
     git, root, template, _ = _baseline_planning_inputs(tmp_path)
     if barrier:
         template.update(concrete_change_target=True, change_target="captured fixture", independent_review_after_audits=True)
@@ -29,7 +31,7 @@ def _fixture(tmp_path: Path, *, barrier: bool = False, finding: bool = False) ->
     capture = _scope_data(git, root, "baseline", None, ())
     storage = tmp_path / "external"
     storage.mkdir()
-    old = storage / "build cache"
+    old = storage / build_name
     driver = Path(__file__).with_name("build_output_fixture.py")
     workload = [sys.executable, "-I", "-B", str(driver), "--features", "log"]
     commands = [shlex.join(["env", f"CARGO_TARGET_DIR={path}", *workload]) for path in (old, root / "target")]
@@ -97,8 +99,9 @@ def _fixture(tmp_path: Path, *, barrier: bool = False, finding: bool = False) ->
     return {**lifecycle, "artifact_store": str(tmp_path / "revision"), "build_directory_change": change}, args, validator, root
 
 
-def test_relocation_reopens_ordered_independent_review(tmp_path: Path) -> None:
-    request, args, _, _ = _fixture(tmp_path, barrier=True)
+@pytest.mark.parametrize("build_name", ["build cache", "build-é"])
+def test_relocation_reopens_ordered_independent_review(tmp_path: Path, build_name: str) -> None:
+    request, args, _, _ = _fixture(tmp_path, barrier=True, build_name=build_name)
     result = runtime.reconcile_validation_requirements(request, args)
     lifecycle = result["lifecycle_input"]
     entries = json.loads(Path(result["dispatches_path"]).read_bytes())["dispatches"]

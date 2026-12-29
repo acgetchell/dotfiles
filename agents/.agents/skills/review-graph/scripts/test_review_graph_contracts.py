@@ -243,6 +243,9 @@ def test_requested_auto_merge_tracks_protected_heads_and_respects_cancellation()
     assert decisions["Confirmed automatic reset or resolved safety hold"] == "Re-enable"
     assert decisions["Manual cancellation or unclear cause"] == "Stop"
     assert decisions["Unprotected base or unknown rules"] == "Hold"
+    closure = "A closure path remains or is unverified for an issue that must stay open"
+    assert decisions[closure] == "Hold"
+    assert list(decisions).index(closure) < list(decisions.values()).index("Preserve")
     # A corrective push can leave checks pending even after the maintainer cancelled.
     actions = list(decisions.values())
     assert actions.index("Stop") < actions.index("Re-enable") < actions.index("Enable now")

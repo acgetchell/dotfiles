@@ -138,4 +138,6 @@ def checked_rule(entries: dict[str, dict[str, Any]], unit: ValidationUnit, chang
 def depends_on_location(record: dict[str, Any], change: dict[str, Any]) -> bool:
     """Conservatively reroute judgments mentioning the old path or variable."""
     text = canonical_json(record)
-    return change["from"] in text or "CARGO_TARGET_DIR" in text or record["node_id"] in change.get("reinspect_node_ids", [])
+    # Match the escaped path even when it occurs inside a longer rationale.
+    previous = canonical_json(change["from"])[1:-1]
+    return previous in text or "CARGO_TARGET_DIR" in text or record["node_id"] in change.get("reinspect_node_ids", [])

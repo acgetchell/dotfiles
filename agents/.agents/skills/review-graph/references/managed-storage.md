@@ -75,6 +75,10 @@ busy lease. Never break a lease or substitute another proof path.
 If acquisition stopped before issuing a receipt, retry `resume`. Under the
 store lock it can reuse an empty private lease on an unfinished run. Any
 entry in the lease keeps it busy. Never remove entries to force recovery.
+If synchronization fails after the receipt is issued, keep the diagnostic
+private. Resolve the storage error, stop all users and run the same helper
+with the reported `pause` arguments. Save the proof path it returns and
+resume from that path.
 
 If HEAD changed while paused, `resume` can accept
 `--handoff "$HANDOFF_LIFECYCLE"` only for an existing verified transition

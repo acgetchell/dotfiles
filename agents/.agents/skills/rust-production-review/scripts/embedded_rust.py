@@ -5,6 +5,7 @@ import ast
 import re
 import sys
 from dataclasses import dataclass, field
+from functools import cache
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, override
@@ -282,6 +283,20 @@ def _wrappers(tree: ast.AST, inherited: dict[str, tuple[int, str]]) -> dict[str,
     return wrappers
 
 
+def _selected_items(elements: list[ast.expr], decisions: dict[ast.expr, bool]) -> list[ast.expr]:
+    """Unpack sequence tails after selecting their correlated alternatives."""
+    items: list[ast.expr] = []
+    for element in elements:
+        if isinstance(element, ast.Starred) and isinstance(sequence := _selected(element.value, decisions), ast.List | ast.Tuple):
+            items.extend(sequence.elts)
+        else:
+            items.append(_selected(element, decisions))
+        if len(items) > MAX_ARGUMENTS:
+            msg = "Too many combined compiler arguments"
+            raise ValueError(msg)
+    return items
+
+
 def _selected(node: ast.expr, decisions: dict[ast.expr, bool]) -> ast.expr:
     """Apply the same branch decision throughout a command or a constructed path."""
     if isinstance(node, ast.IfExp):
@@ -296,7 +311,7 @@ def _selected(node: ast.expr, decisions: dict[ast.expr, bool]) -> ast.expr:
             return ast.copy_location(type(left)(elts=left.elts + right.elts, ctx=ast.Load()), node)
         return ast.copy_location(ast.BinOp(left=left, op=node.op, right=right), node)
     if isinstance(node, ast.List | ast.Tuple):
-        return ast.copy_location(type(node)(elts=[_selected(item, decisions) for item in node.elts], ctx=node.ctx), node)
+        return ast.copy_location(type(node)(elts=_selected_items(node.elts, decisions), ctx=node.ctx), node)
     return node
 
 
@@ -529,14 +544,33 @@ class PythonDriver(ast.NodeVisitor):
     def _extend(self, receiver: ast.expr, tail: ast.expr) -> None:
         """Copy on mutation so conditional arms keep distinct saved argument lists."""
         current, suffix = self.resolve(receiver), self._binding(tail)
-        if not isinstance(current, ast.List | ast.IfExp | ast.BinOp) or not isinstance(suffix, ast.List | ast.Tuple):
+        if not isinstance(current, ast.List | ast.IfExp | ast.BinOp) or not isinstance(suffix, ast.List | ast.Tuple | ast.IfExp | ast.BinOp):
             return
-        # Resolve the condition only when this list reaches a compiler call.
-        tail_list = ast.copy_location(ast.List(elts=suffix.elts, ctx=ast.Load()), suffix)
-        combined = ast.copy_location(ast.BinOp(left=current, op=ast.Add(), right=tail_list), current)
+        # Model extend as adding [*suffix]. Concatenations capture a copy,
+        # so only conditional expressions can still contain a live alias.
+        unpack = ast.copy_location(ast.Starred(value=suffix, ctx=ast.Load()), suffix)
+        tail_list = ast.copy_location(ast.List(elts=[unpack], ctx=ast.Load()), suffix)
+
+        @cache
+        def updated(value: ast.expr, target: ast.expr) -> ast.expr:
+            if isinstance(value, ast.IfExp):
+                shared = isinstance(target, ast.IfExp) and target.test is value.test
+                left = updated(value.body, target.body if shared else target)
+                right = updated(value.orelse, target.orelse if shared else target)
+                if left is value.body and right is value.orelse:
+                    return value
+                return ast.copy_location(ast.IfExp(test=value.test, body=left, orelse=right), value)
+            if isinstance(target, ast.IfExp):
+                left, right = updated(value, target.body), updated(value, target.orelse)
+                if left is right:
+                    return left
+                return ast.copy_location(ast.IfExp(test=target.test, body=left, orelse=right), target)
+            if value is target and isinstance(value, ast.List | ast.BinOp):
+                return ast.copy_location(ast.BinOp(left=value, op=ast.Add(), right=tail_list), value)
+            return value
+
         for key, value in self.values.items():
-            if value is current:
-                self.values[key] = combined
+            self.values[key] = updated(value, current)
 
     def _launch(self, node: ast.Call, name: str) -> None:
         """Keep the separately passed program outside the stored argument list."""

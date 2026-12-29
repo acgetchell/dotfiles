@@ -425,7 +425,7 @@ class JournalEventRequest:
 class _ReviewCorrectionError(SchemaValidationError):
     """Collect independently identified repairs for the worker's single correction."""
 
-    def __init__(self, schema: Path, locations: list[int], problems: list[SchemaDiagnostic]) -> None:
+    def __init__(self, schema: Path, locations: list[int], problems: list[SchemaDiagnostic], *, structural: tuple[SchemaDiagnostic, ...] = ()) -> None:
         self.doi_plans: dict[str, DoiPlan] | None = None
         self.retry_allowed = not problems
         self.locations = locations
@@ -436,6 +436,7 @@ class _ReviewCorrectionError(SchemaValidationError):
             for index in locations
         ]
         diagnostics.extend(problems)
+        diagnostics.extend(structural)
         super().__init__(load_schema(schema)["$id"], tuple(diagnostics))
 
 
@@ -5234,6 +5235,15 @@ def _require_publication_schema(contract: dict[str, Any], payload: dict[str, Any
     try:
         require_schema(payload, schema)
     except SchemaValidationError as error:
+        if contract.get("mode") == "audit" and payload.get("findings") and all(item.path.startswith("$.validation_requirements") for item in error.diagnostics):
+            # The validation shape failed before compilation. Report any bad
+            # locations now so the worker can use its single correction.
+            dispatch = _publication_dispatch(contract)
+            reads = {**payload, "coverage_reuse": dispatch.get("coverage_reuse")}
+            root = PurePosixPath(dispatch["repository_root"]) if dispatch.get("repository_root") else None
+            paths = _historical_finding_paths(reads, root)
+            if locations := [index for index, path in enumerate(paths) if path is None]:
+                raise _ReviewCorrectionError(schema, locations, [], structural=error.diagnostics) from error
         if schema != _INDEPENDENT_PAYLOAD_SCHEMA:
             raise
         guidance = " Supply the missing field from evidence and preserve valid values. A valid owner is bound even if it describes a fix."
@@ -14255,6 +14265,16 @@ def _doi_identities_match(dispatch: dict[str, Any], entries: list[Any], snapshot
     return True
 
 
+def _retry_validation_request(entry: Any, dispatch: dict[str, Any]) -> Any:
+    """Resolve directories for identity checks without changing the sealed submission."""
+    if not isinstance(entry, dict) or "doi_check" in entry:
+        return entry
+    directory = entry.get("working_directory")
+    if not isinstance(directory, str) or not directory.strip():
+        return entry
+    return {**entry, "working_directory": validation_directory(directory, Path(dispatch["repository_root"]))}
+
+
 def _audit_validations_allow_retry(dispatch: dict[str, Any], payload: dict[str, Any], schema: dict[str, Any], snapshots: list[dict[str, Any]]) -> bool:
     """Apply publication checks to complete requests and retain constraints on incomplete ones."""
     field = schema["properties"]["validation_requirements"]
@@ -14272,7 +14292,8 @@ def _audit_validations_allow_retry(dispatch: dict[str, Any], payload: dict[str, 
     item = field["items"]
     bound = []
     try:
-        for entry in entries:
+        for raw in entries:
+            entry = _retry_validation_request(raw, dispatch)
             # Raw DOI inputs are sealed by _rejected_snapshots. Check their execution
             # fields here even when no plan has been constructed for this submission.
             if not schema_diagnostics(entry, item) and "doi_check" not in entry:
@@ -14280,7 +14301,7 @@ def _audit_validations_allow_retry(dispatch: dict[str, Any], payload: dict[str, 
             elif not _request_allows_retry(entry, item, planned):
                 return False
         ordinary = _validation_records({"validation_requirements": bound})
-    except ValueError:
+    except OSError, ValueError:
         return False
     return planned is None or (not _validation_identity_blockers(ordinary, planned) and _doi_identities_match(dispatch, entries, snapshots, planned))
 

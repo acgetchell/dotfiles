@@ -861,6 +861,47 @@ def test_audit_publication_requires_a_bound_plan_and_one_finding_location(tmp_pa
     assert runtime._historical_finding_paths(metadata["normalized_record"], Path(dispatch["repository_root"])) == [source]
 
 
+@pytest.mark.parametrize("missing_reason", [False, True])
+def test_audit_correction_keeps_relative_planned_directory(tmp_path: Path, *, missing_reason: bool) -> None:
+    _, dispatches = _worker_input_fixture(tmp_path)
+    entry = next(item for item in dispatches["dispatches"] if item["dispatch"]["mode"] == "audit")
+    contract = json.loads(Path(entry["worker_payload_contract_path"]).read_bytes())
+    source = entry["dispatch"]["owned_paths"][0]
+    finding = {
+        "location": f"{source}:1; tool.py:2",
+        "severity": "P2",
+        "summary": "Shared defect",
+        "evidence": "Also affects tool.py:2",
+        "remediation": "Fix both",
+    }
+    request = {
+        **_late_validation_requirement(),
+        "requirement_id": "baseline-validation",
+        "commands": ["true"],
+        "environment": "current host",
+        "working_directory": ".",
+    }
+    reason = request["reason"]
+    if missing_reason:
+        del request["reason"]
+    payload = {**_compact_audit_payload(entry), "status": "completed", "findings": [finding], "validation_requirements": [request]}
+    original = json.dumps(payload).encode()
+    with pytest.raises(runtime.SchemaValidationError) as error:
+        runtime.publish_worker_payload_bytes(contract, original)
+    assert getattr(error.value, "retry_allowed", None) is True
+    (receipt,) = runtime.stdin_rejections(contract)
+    assert json.loads(receipt.read_bytes())["payload"] == json.loads(original)
+    finding["location"] = f"{source}:1"
+    request["reason"] = reason
+    # Equivalent for planning does not make the original spelling editable.
+    changed = {**request, "working_directory": entry["dispatch"]["repository_root"]}
+    with pytest.raises(ValueError, match="publication correction requires"):
+        runtime.review_worker_payload_write(contract, json.dumps({**payload, "validation_requirements": [changed]}).encode())
+    corrected = json.dumps(payload).encode()
+    assert runtime.publish_worker_payload_bytes(contract, corrected)["status"] == "published"
+    assert Path(entry["worker_payload_path"]).read_bytes() == corrected
+
+
 def test_worker_publication_rejects_duplicate_execution_facts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     _lifecycle, dispatches = _worker_input_fixture(tmp_path)
     audit = next(entry for entry in dispatches["dispatches"] if entry["dispatch"]["mode"] == "audit")

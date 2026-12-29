@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import review_graph_runtime as runtime
 from research_repo_tools import review_clean
+from review_graph_files import fsync_directory
 from review_graph_starter import STARTER_EXAMPLE, starter_template
 from review_graph_store import main, manage
 from review_graph_validation_outputs import private_output_blockers
@@ -107,6 +108,39 @@ def test_resume_after_interrupted_empty_lease(tmp_path: Path, monkeypatch: pytes
         manage("resume", repository, proof)
     assert resumed.read_bytes() == receipt
     assert manage("finish", repository, resumed) == proof
+
+
+@pytest.mark.parametrize("directory", ["lease", "proof", "run"])
+def test_resume_reports_issued_receipt_after_sync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], directory: str
+) -> None:
+    _, repository = _baseline_repository(tmp_path)
+    monkeypatch.setenv("RESEARCH_REPO_TOOLS_HOME", str(tmp_path / "private tools"))
+    proof = manage("pause", repository, manage("start", repository))
+    lease = proof.parent / "lease"
+    target = {"lease": lease, "proof": proof, "run": proof.parent}[directory]
+
+    def fail_after_publication(path: Path) -> None:
+        if path == target and any(lease.iterdir()):
+            msg = "injected sync failure"
+            raise OSError(msg)
+        fsync_directory(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("review_graph_store.fsync_directory", fail_after_publication)
+        patch.setattr(sys, "argv", ["review_graph_store.py", "resume", "--repo", str(repository), "--proof", str(proof)])
+        with pytest.raises(SystemExit) as error:
+            main()
+    assert error.value.code == 2
+    (receipt,) = lease.iterdir()
+    result = capsys.readouterr()
+    assert not result.out
+    assert "injected sync failure" in result.err
+    assert f"pause --lease {shlex.quote(str(receipt))} --quiescent" in result.err
+    with pytest.raises(FileExistsError):
+        manage("resume", repository, proof)
+    assert manage("pause", repository, receipt) == proof
+    assert manage("finish", repository, manage("resume", repository, proof)) == proof
 
 
 def test_recover_private_outputs_preserves_managed_cache_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -4,6 +4,7 @@ import argparse
 import os
 import re
 import secrets
+import shlex
 import stat
 import subprocess
 import sys
@@ -140,13 +141,21 @@ def _acquire(proof: Path, repository: Path, *, start: bool, handoff: Path | None
         pending = proof / f"pending-{receipt.name}"
         _publish(pending, {"lease": acquired, "token": receipt.name})
         pending.rename(receipt)
-        fsync_directory(lease)
-        fsync_directory(proof)
     except BaseException:
         if _private(lease) == acquired and not receipt.exists(follow_symlinks=False):
             lease.rmdir()
         raise
-    fsync_directory(run)
+    try:
+        fsync_directory(lease)
+        fsync_directory(proof)
+        fsync_directory(run)
+    except OSError as error:
+        recovery = shlex.join(["pause", "--lease", str(receipt), "--quiescent", "--repo", str(repository)])
+        msg = (
+            f"Lease issued but directory sync failed ({error}). Keep this receipt private. "
+            f"After resolving the storage error and stopping all users, run the same helper with {recovery}"
+        )
+        raise OSError(msg) from error
     return receipt
 
 
