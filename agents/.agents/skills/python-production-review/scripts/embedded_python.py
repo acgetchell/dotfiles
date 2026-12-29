@@ -1464,7 +1464,7 @@ class Review(ast.NodeVisitor):
 def inspect_source(source: bytes, path: Path, *, shell_platform: ShellPlatform = "both") -> list[Finding]:
     """Return ordered execution candidates with one-based line numbers."""
     tree = ast.parse(source, filename=str(path))
-    return _inspect(tree, path, shell_platform, _visible_helpers(path, {path: tree}, {path: _helpers(tree, path)}))
+    return _inspect(tree, path, shell_platform, _visible_helpers(path, {path: tree}, {path: _helpers(tree, path)}, {}))
 
 
 def _inspect(tree: ast.Module, path: Path, shell_platform: ShellPlatform, helpers: _VisibleHelpers) -> list[Finding]:
@@ -1541,15 +1541,13 @@ def _fixture_programs(name: str, helper: _Helper, parent: list[_Program]) -> lis
     return programs
 
 
-def _visible_helpers(path: Path, trees: dict[Path, ast.Module], summaries: Summaries) -> _VisibleHelpers:
+def _visible_helpers(path: Path, trees: dict[Path, ast.Module], summaries: Summaries, conftests: dict[Path, Path]) -> _VisibleHelpers:
     """Use only explicit scope inputs, never import or discover sibling files."""
     local = {name: item.programs for name, item in summaries[path].exports.items() if item.programs}
     imports = _imported_launchers(path, trees[path], summaries)
     visible = _VisibleHelpers(local, summaries[path].launchers, {alias: item.programs for alias, item in imports.items() if item.programs})
-    ancestors = [parent / "conftest.py" for parent in reversed(path.parents)]
+    ancestors = [conftests[parent] for parent in reversed(_lexical_path(path).parents) if parent in conftests]
     for source in dict.fromkeys([*ancestors, path]):
-        if source not in trees:
-            continue
         tree = trees[source]
         sites = imports if source == path else _imported_launchers(source, tree, summaries)
         for attr, binding in sorted(_module_bindings(tree).items()):
@@ -1578,9 +1576,12 @@ def main() -> int:
         except (OSError, SyntaxError, ValueError, RecursionError) as error:
             print(f"{path}: incomplete review ({type(error).__name__})", file=sys.stderr)
             status = 2
+    # Normalize only lookup keys. Keep the supplied paths in both locations
+    # of a diagnostic, even when the caller mixes relative and absolute inputs.
+    conftests = {_lexical_path(source).parent: source for source in trees if source.name == "conftest.py"}
     for path, tree in trees.items():
         try:
-            helpers = _visible_helpers(path, trees, summaries)
+            helpers = _visible_helpers(path, trees, summaries, conftests)
             for finding in _inspect(tree, path, args.shell_platform, helpers):
                 print(finding.diagnostic(path))
                 status = max(status, 1)

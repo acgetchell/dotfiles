@@ -1418,6 +1418,29 @@ def install_tool():
     assert "console_scripts" not in result.stdout
 
 
+@pytest.mark.parametrize(("relative_driver", "relative_helper"), [(False, True), (True, False), (True, True), (False, False)])
+def test_ancestor_fixture_preserves_supplied_paths(tmp_path: Path, *, relative_driver: bool, relative_helper: bool) -> None:
+    helper = tmp_path / "conftest.py"
+    helper.write_bytes(rb"""@pytest.fixture
+def install_tool():
+    def install(directory, source):
+        script = directory / "tool.py"
+        script.write_text(source)
+        (directory / "tool.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return install
+""")
+    driver = tmp_path / "suite/test_driver.py"
+    driver.parent.mkdir()
+    driver.write_bytes(b'def test_tool(tmp_path, install_tool):\n    install_tool(tmp_path, "print(42)")\n')
+    caller = driver.relative_to(tmp_path) if relative_driver else driver
+    provider = helper.relative_to(tmp_path) if relative_helper else helper
+    result = subprocess.run(  # noqa: S603 - only parse the supplied driver and ancestor.
+        [sys.executable, "-I", str(CHECK), "--", str(caller), str(provider)], cwd=tmp_path, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.startswith(f"{caller}:2 -> {provider}:6 (generated launcher)")
+
+
 @pytest.mark.parametrize("override", ["module", "nearer-conftest"])
 def test_nearer_inert_fixture_shadows_launcher(tmp_path: Path, override: str) -> None:
     ancestor = tmp_path / "conftest.py"
