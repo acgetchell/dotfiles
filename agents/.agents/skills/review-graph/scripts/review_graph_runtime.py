@@ -9072,11 +9072,21 @@ def _publish_review_control(  # noqa: PLR0913
     return result
 
 
-def _control_marker_committed(marker: Path, expected: bytes | None) -> bool:
-    """Only the exact terminal record makes a failed publication durable."""
-    with suppress(OSError, ValueError):
-        return expected is not None and read_control_file(marker) == expected
-    return False
+def _control_marker_may_have_committed(marker: Path, expected: bytes, error: BaseException) -> bool:
+    """Roll back only when the attempted marker is absent or belongs to another publication."""
+    try:
+        return read_control_file(marker) == expected
+    except OSError, ValueError:
+        # Under the admission lock an absent directory entry proves that
+        # nothing committed, even if reading the contents failed ambiguously.
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            error.add_note("If the marker is absent once accessible, retry with a fresh artifact store and output.")
+        error.add_note("Could not verify the shared marker. Retained the receipt for replay of the same request.")
+        return True
 
 
 def _publish_review_control_transaction(  # noqa: PLR0913
@@ -9096,17 +9106,19 @@ def _publish_review_control_transaction(  # noqa: PLR0913
         _preflight_compile_destination(control_marker, control_marker_content)
     outputs: Publications = []
     publication = None
+    marker_attempted = False
     try:
         if operation_output_path is not None:
             output = _review_control_output_destination(args, operation_output_path, store=store)
             _write_bytes_atomically_once(output, _json_bytes(result), mode=0o444, tracked=outputs)
         publication = _publish_materialized_writes(store, pending)
         if control_marker_content is not None:
+            marker_attempted = True
             _write_bytes_atomically_once(control_marker, control_marker_content, mode=0o444)
     except BaseException as error:
         # The admission lock covers this transaction. An interrupt can arrive
         # after the shared marker commits but before its writer returns.
-        if _control_marker_committed(control_marker, control_marker_content):
+        if marker_attempted and control_marker_content is not None and _control_marker_may_have_committed(control_marker, control_marker_content, error):
             raise
         if publication is not None:
             with note_cleanup_failure(error, f"Could not roll back control store {store}"):
@@ -9123,7 +9135,11 @@ def _publish_review_control_transaction(  # noqa: PLR0913
 
 def _exhausted_mutation(document: dict[str, Any], plan: GraphPlan) -> dict[str, Any]:
     """Commit budget exhaustion under the same run admission boundary as user stopping."""
-    with run_control_lock(plan.review_lifecycle.run_control):
+    binding = require_run_control(plan.review_lifecycle.run_control)
+    with run_control_lock(binding):
+        marker = _review_control_marker(plan.review_lifecycle)
+        if marker == control_marker_paths(binding)[1]:
+            return _replay_review_control(marker, digest_json(document))
         _require_running_review(document)
         return _exhausted_mutation_locked(document, plan)
 
@@ -9162,18 +9178,27 @@ def _exhausted_mutation_locked(document: dict[str, Any], plan: GraphPlan) -> dic
     request_identity = digest_json(document)
     result_identity = digest_json(result)
     retained = {"schema_version": 1, "request_identity": request_identity, "result_identity": result_identity, "result": result}
-    _write_bytes_atomically_once(stop_path, (canonical_json(retained) + "\n").encode(), mode=0o444)
     binding = require_run_control(plan.review_lifecycle.run_control)
     marker_content = (
         canonical_json({"stop_reason": reason, "request_identity": request_identity, "result_identity": result_identity, "result_path": str(stop_path)}) + "\n"
     ).encode()
-    _write_bytes_atomically_once(control_marker_paths(binding)[1], marker_content, mode=0o444)
+    marker = control_marker_paths(binding)[1]
+    outputs: Publications = []
+    _write_bytes_atomically_once(stop_path, (canonical_json(retained) + "\n").encode(), mode=0o444, tracked=outputs)
+    try:
+        _write_bytes_atomically_once(marker, marker_content, mode=0o444)
+    except BaseException as error:
+        if not _control_marker_may_have_committed(marker, marker_content, error):
+            rollback_publications(outputs, error)
+        raise
     if document.get("journal_path"):
+        # The shared generation marker is authoritative. Never clobber an unrelated copy.
         journal = Path(document["journal_path"])
-        _write_bytes_atomically_once(
-            _journal_stop_path(journal), (canonical_json({"stop_reason": reason, "stop_path": str(stop_path)}) + "\n").encode(), mode=0o444
-        )
-    return {**result, "stop_path": str(stop_path)}
+        with suppress(OSError, ValueError):
+            _write_bytes_atomically_once(
+                _journal_stop_path(journal), (canonical_json({"stop_reason": reason, "stop_path": str(stop_path)}) + "\n").encode(), mode=0o444
+            )
+    return result
 
 
 def _continuation_skill_roots(plan: GraphPlan) -> tuple[Path, ...]:
@@ -9378,7 +9403,6 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
     if document.get("journal_path"):
         journal = Path(document["journal_path"])
         _reserve_control_paths(old_plan.review_lifecycle, (journal, journal_lock_path(journal), _journal_stop_path(journal)))
-    _require_running_review(document)
     old_source_state = _state(document, "source_state")
     if any(unit.source_state != old_source_state for unit in old_plan.coalesced_validation_units):
         msg = "prior plan validation units differ from source_state"
@@ -9398,6 +9422,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
         raise ValueError(msg)
     if epoch == old_plan.review_lifecycle.repairs_completed + 1 and epoch > old_plan.review_lifecycle.repair_budget:
         return _exhausted_mutation(document, old_plan)
+    _require_running_review(document)
     followup = document.get("verification_followup")
     repair_lifecycle = old_plan.review_lifecycle if followup is not None else old_plan.review_lifecycle.next_repair(epoch)
     interleaved = _interleaved_repair_transition(document, old_plan)
@@ -12306,13 +12331,61 @@ def _delivery_snapshot(document: dict[str, Any], snapshots: Sequence[ReviewSourc
 
 
 def _delivery_history_status(
-    plan: GraphPlan, accepted: dict[str, Any], current_state: tuple[str, str, str]
+    plan: GraphPlan, accepted: dict[str, Any], current_state: tuple[str, str, str], *, document: dict[str, Any] | None = None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """Resolve retained findings and identify those still blocking repository readiness."""
+    """Check structural coverage and, for delivery or proof, require individual finding judgments."""
     history, verifications = _historical_delivery(plan.delivery_history, accepted, current_state, plan)
-    awaiting = dict.fromkeys(item["evidence_id"] for item in history if item["findings"] and item["current_disposition"] == "awaiting-verification")
-    blockers = [f"historical findings in {evidence_id} are awaiting verification" for evidence_id in awaiting]
+    if document is not None:
+        _reconcile_rechecked_findings(document.get("finding_reconciliations", {}), history, current_state)
+    # A narrowed review can split one prior artifact across several paths.
+    # Retain each finding's decision, with one readiness blocker per artifact.
+    reasons: dict[str, set[str]] = {}
+    for item in history:
+        if item["findings"] and item["current_disposition"] == "awaiting-verification":
+            reasons.setdefault(item["evidence_id"], set()).add("is awaiting verification")
+        for decision in item.get("finding_dispositions", ()):
+            if decision["disposition"] == "needs-reconciliation":
+                reasons.setdefault(item["evidence_id"], set()).add("needs reconciliation")
+            elif decision["disposition"] == "still-open":
+                reasons.setdefault(item["evidence_id"], set()).add("has an open finding")
+    blockers = [f"historical evidence {key} {' and '.join(sorted(values))}" for key, values in reasons.items()]
     return history, verifications, blockers
+
+
+def _reconcile_rechecked_findings(submitted: object, history: list[dict[str, Any]], state: tuple[str, str, str]) -> None:
+    """Bind coordinator judgments to individual findings only after the blind reviews have returned."""
+    if not isinstance(submitted, dict) or not all(isinstance(key, str) and _single_line(key) for key in submitted):
+        msg = "finding reconciliations require an object keyed by finding disposition ID"
+        raise ValueError(msg)
+    pending = submitted.copy()
+    for item in history:
+        if item["current_disposition"] != "rechecked" or not item["findings"]:
+            continue
+        owners = item.get("current_owners", [(item["current_evidence_id"], item["current_artifact_digest"])])
+        decisions = []
+        for index, finding in enumerate(item["findings"]):
+            identity = digest_json([item["node_id"], item["evidence_id"], item["artifact_digest"], index, finding, owners, state])
+            decision = {"id": identity}
+            disposition = "needs-reconciliation"
+            if identity in pending:
+                raw = pending.pop(identity)
+                if not isinstance(raw, dict) or set(raw) != {"disposition", "reason"}:
+                    msg = "finding reconciliation requires a disposition and reason"
+                    raise ValueError(msg)
+                disposition = _required_text(raw, "disposition")
+                if disposition not in {"resolved", "dismissed", "still-open"}:
+                    msg = "unknown finding reconciliation disposition"
+                    raise ValueError(msg)
+                if not _validation_line(raw["reason"]):
+                    msg = "finding reconciliation requires a nonblank single-line reason"
+                    raise ValueError(msg)
+                decision["reason"] = raw["reason"]
+            decision["disposition"] = disposition
+            decisions.append(decision)
+        item["finding_dispositions"] = decisions
+    if pending:
+        msg = "stale or unknown finding reconciliation ID"
+        raise ValueError(msg)
 
 
 def _delivery_doi_resolutions(submission: dict[str, Any] | None, records: dict[str, dict[str, Any]], blockers: list[str]) -> dict[str, dict[str, Any]]:
@@ -12428,7 +12501,7 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
     incomplete = [node.node_id for node in plan.actual_worker_nodes if node.node_id not in accepted or accepted[node.node_id]["status"] == "blocked"]
     pending_semantic = [node.node_id for node in plan.actual_worker_nodes if node.mode != "synthesis" and node.node_id in incomplete]
     transitions = tuple(metadata_transition(item) for item in _records(document, "external_metadata_transitions"))
-    history, verifications, history_blockers = _delivery_history_status(plan, accepted, _current_metadata_state(document))
+    history, verifications, history_blockers = _delivery_history_status(plan, accepted, _current_metadata_state(document), document=document)
     blockers.extend(history_blockers)
     historical_gates = {item["node_id"] for item in history if item["current_disposition"] == "historical-scheduling-gate"}
     validations = [
@@ -12691,10 +12764,11 @@ def finalize_proof(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, P
     accepted_independent = tuple(accepted_independent_list)
     final_record = normalized_by_evidence.get(final_synthesis_evidence_id)
     accepted = {record["node_id"]: record for evidence_id, record in normalized_by_evidence.items() if evidence_id in accepted_ids}
-    _, _, history_blockers = _delivery_history_status(plan, accepted, current_source_state)
+    history, _, history_blockers = _delivery_history_status(plan, accepted, current_source_state, document=document)
     readiness_blockers = [*blockers, *history_blockers]
     return {
         "artifact_manifest": asdict(manifest),
+        **({"source_history": history} if any("finding_dispositions" in item for item in history) else {}),
         "blockers": list(blockers),
         "graph_proof_status": graph_proof_status,
         "proof_limitations": _proof_limitations(plan),
@@ -12789,8 +12863,8 @@ def _argument_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     node_parser.add_argument("--workspace-before", type=Path)
     node_parser.add_argument("--workspace-after", type=Path)
     node_parser.add_argument("--journal", type=Path, required=True, help=_INITIAL_JOURNAL_HELP)
-    node_parser.add_argument("--status", choices=sorted(_REVIEW_STATUSES))
-    node_parser.add_argument("--limitation", action="append")
+    node_parser.add_argument("--status", choices=sorted(_REVIEW_STATUSES), help="review only, must match the published status")
+    node_parser.add_argument("--limitation", action="append", help="review only, repeat to match the entire published limitations list")
     node_parser.add_argument(
         "--output", type=Path, required=True, help="operation-result JSON path; must be distinct from the compiled artifact and metadata paths"
     )
@@ -12916,6 +12990,8 @@ def _argument_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     final_parser.add_argument("--journal", type=Path, help=_INITIAL_JOURNAL_HELP)
     final_parser.add_argument("--output", type=Path, required=True)
     delivery_parser = _runtime_subparser(subparsers, "report-delivery", "report fixes, verified evidence and pending CI without formal certification")
+    for parser_with_history in (final_parser, delivery_parser):
+        parser_with_history.add_argument("--finding-reconciliations", type=Path, help="coordinator dispositions for findings after fresh review")
     delivery_parser.add_argument("--scholarly-doi-resolutions", type=Path, help="reviewer evidence for failed DOI checks on the current captured source")
     for flag in ("input", "output", "dispatches", "journal", "current-capture"):
         delivery_parser.add_argument("--" + flag, type=Path, required=True)
@@ -13008,6 +13084,8 @@ def _with_current_capture(document: dict[str, Any], capture_path: Path, *, for_d
 def _finalize_document_from_files(document: dict[str, Any], args: argparse.Namespace, *, for_delivery: bool = False) -> dict[str, Any]:
     """Bind finalization to the current capture and any supplied journal and dispatch evidence."""
     output = _with_current_capture(document, args.current_capture, for_delivery=for_delivery)
+    if (decisions := getattr(args, "finding_reconciliations", None)) is not None:
+        output["finding_reconciliations"] = read_json_object(decisions)
     if args.journal is not None:
         output["journal_path"] = str(args.journal)
     if (args.dispatches is None) != (args.journal is None):
@@ -13408,6 +13486,16 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
         msg = f"worker result was not persisted before compilation: {payload_path}"
         raise ValueError(msg)
     payload_bytes = payload_path.read_bytes()
+    payload = parse_json_object(payload_bytes)
+    if args.status is not None or args.limitation is not None:
+        if contract == "compact-validation":
+            msg = "validation compile-node does not support --status or --limitation"
+            raise ValueError(msg)
+        if (args.status is not None and args.status != payload.get("status")) or (
+            args.limitation is not None and args.limitation != payload.get("limitations")
+        ):
+            msg = "review status and limitations must match the canonical structured payload"
+            raise ValueError(msg)
     archived_workspace = None
     workspace_digests = None
     if contract == "compact-validation":
@@ -13441,7 +13529,6 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
         raise ValueError(msg)
 
     if contract in {"compact-review", "compact-validation"}:
-        payload = parse_json_object(payload_bytes)
         require_schema(payload, _review_payload_schema(dispatch) if contract == "compact-review" else VALIDATION_PAYLOAD_SCHEMA)
         if dispatch.get("mode") == "synthesis":
             events, _lifecycle, _head = _journal_snapshot(journal, plan, source_state)
@@ -13455,13 +13542,7 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
             else compile_validation(compiler_input, archived_workspace=archived_workspace, workspace_digests=workspace_digests)
         )
     elif contract == "compact-independent-review":
-        payload = parse_json_object(payload_bytes)
         require_schema(payload, _INDEPENDENT_PAYLOAD_SCHEMA)
-        if (args.status is not None and args.status != payload.get("status")) or (
-            args.limitation is not None and args.limitation != payload.get("limitations")
-        ):
-            msg = "independent status and limitations must match the canonical structured payload"
-            raise ValueError(msg)
         content, metadata = compile_independent_payload({"dispatch": dispatch, "payload": payload})
     else:
         msg = f"compile-node does not support result contract {contract}"
@@ -13507,7 +13588,7 @@ def _compile_node_from_files(document: dict[str, Any], args: argparse.Namespace)
     for parent in {artifact_path.parent, metadata_path.parent, payload_path.parent, journal.parent, operation_output_path.parent}:
         parent.mkdir(parents=True, exist_ok=True)
 
-    request = JournalEventRequest(args.node_id, journal_status, source=source, reason="; ".join(args.limitation or ()) or None)
+    request = JournalEventRequest(args.node_id, journal_status, source=source)
     with exclusive_regular_lock(journal_lock_path(journal)):
         _check_validation_index(dispatch, captured_index)
         try:
@@ -14203,6 +14284,12 @@ def _write_json_operation_result(args: argparse.Namespace, output_path: Path, ou
     try:
         if args.operation == "snapshot-workspace":
             _publish_workspace_observation(output_path, output_text.encode())
+        elif args.operation == "advance-after-mutation" and output.get("stop_path"):
+            try:
+                _write_bytes_atomically_once(output_path, output_text.encode(), mode=0o444)
+            except (OSError, ValueError) as error:
+                msg = f"Budget stop retained at {output['stop_path']}. Replay the same request with a fresh --output path."
+                raise ValueError(msg) from error
         elif args.operation in {
             "recover-validation-launch",
             "recover-validation-execution",
@@ -14233,6 +14320,10 @@ def _reserve_operation_paths(document: dict[str, Any], args: argparse.Namespace)
         paths = [path for name in ("output", "journal") if isinstance(path := getattr(args, name, None), Path)]
         if getattr(args, "operation", None) in {"materialize-dispatches", "schedule-ready"} and isinstance(args.output, Path):
             paths.append(args.output.with_suffix(".launch.json"))
+            if args.operation == "schedule-ready":
+                paths.extend((journal_lock_path(args.journal), _journal_stop_path(args.journal)))
+                for index, path in enumerate(paths):
+                    ReviewInputs(paths[:index]).require_distinct(path)
         _reserve_control_paths(lifecycle_from_document(plan.get("review_lifecycle")), paths)
 
 

@@ -23,7 +23,7 @@ from review_graph_plan import plan_from_document
 from review_graph_read_provenance import bind_runtime_reads
 from review_graph_schema import require_schema_definition
 from review_graph_session import _check_portable_references, freeze_runtime, verify_snapshot
-from review_graph_timing import _seconds, completed_timing, timing_blocker, timing_documents
+from review_graph_timing import _seconds, completed_timing, timing_blocker, timing_documents, verify_saved_execution
 from test_support_review_graph import (
     ROUTING_CATALOG,
     SKILL_ROOT,
@@ -484,6 +484,40 @@ def test_starter_validator_is_held_until_exact_timing_launch_exists(tmp_path: Pa
     assert blocker is not None
     assert "already exists" in blocker["reason"]
     assert entry["node_id"] not in runtime.next_ready_nodes(lifecycle, journal_events=(), dispatch_set=dispatch_set)["ready_node_ids"]
+
+
+@pytest.mark.parametrize("flags", [["-n", "-c"], ["-nc"], ["-c", "true"], ["-c", "--", "true"], ["-s"], ["--help", "-c"], []])
+def test_timing_rejects_nonexecuting_options_at_preparation_and_replay(tmp_path: Path, flags: list[str]) -> None:
+    _, entries = _worker_input_fixture(tmp_path)
+    dispatch = next(entry["dispatch"] for entry in entries["dispatches"] if entry["dispatch"]["mode"] == "validation")
+    unit = dispatch["validation_unit"]
+    unit["commands"] = ["false"]
+    policy = {"shell_argv": ["/bin/sh", *flags]}
+    with pytest.raises(ValueError, match="command mode"):
+        timing_documents(dispatch, policy)
+    _, manifest = timing_documents(dispatch, {"shell_argv": ["/bin/sh", "-c"]})
+    with pytest.raises(ValueError, match="command mode"):
+        verify_saved_execution({"manifest": {**manifest, "policy": policy}, "receipts": []}, unit, [])
+
+
+def test_command_mode_runs_the_exact_program_and_reports_failure(tmp_path: Path) -> None:
+    dispatch = {
+        "mode": "validation",
+        "node_id": "exact",
+        "source_state": ["scope", "worktree", "repository"],
+        "skill_path": str(SKILL_ROOT / "review-validator/SKILL.md"),
+        "timing_prerequisite": {"manifest_path": str(tmp_path / "exact.json")},
+        "validation_unit": {"commands": ["printf observed", "false"], "working_directories": [str(tmp_path)] * 2, "dependency_policy": "stop-on-failure"},
+    }
+    writes, manifest = timing_documents(dispatch, {"shell_argv": ["/bin/sh", "-c"]})
+    for path, raw in writes.items():
+        path.write_bytes(raw)
+    for launch, expected in zip(manifest["launches"], (0, 1), strict=True):
+        attempt = subprocess.run(launch["execute_command"], check=False, capture_output=True, timeout=60)  # noqa: S603 - fixture launch.
+        assert attempt.returncode == expected
+        if expected == 0:
+            assert attempt.stdout == b"observed"
+        assert json.loads(Path(launch["receipt_path"]).read_bytes().splitlines()[-1])["exit_code"] == expected
 
 
 def test_timing_requires_shell_execute_permission_at_preparation_and_dispatch(tmp_path: Path) -> None:

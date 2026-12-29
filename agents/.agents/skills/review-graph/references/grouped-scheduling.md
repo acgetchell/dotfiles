@@ -76,6 +76,11 @@ each dispatched command as one unchanged shell argument, writes immutable launch
 JSON and a manifest, and names fresh receipt paths. Keep the separate
 `*.timing.approval.json` file with them. Scheduling and completion verify the
 launches against this original policy and validator identity.
+Choose a trusted shell that executes its final argument. Supported command
+modes are `-c`, `-lc`, `-l -c`, `--login -c`, `-ec`, `-e -c`, `-e -o pipefail -c`,
+`-eo pipefail -c`, `--noprofile --norc -c` and `-fc`. Use only a mode supported
+by that shell. Preparation and evidence replay reject other arrangements,
+including syntax-only options and an extra operand before the command.
 Preparation never chooses a shell or splits command text. The worker reads
 the manifest and uses its `execute_command`
 under the dispatched environment/permissions. Changed launch bytes and existing

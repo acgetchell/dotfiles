@@ -303,6 +303,18 @@ def test_cleanup_stops_descendant_after_launcher_exit(timing: TimingRun) -> None
                     os.killpg(process.pid, signal.SIGKILL)
 
 
+@pytest.mark.parametrize("force", [True, False])
+def test_without_group_signaling_only_a_live_launcher_is_signaled(monkeypatch: pytest.MonkeyPatch, *, force: bool) -> None:
+    calls: list[str] = []
+    launcher: Any = SimpleNamespace(poll=lambda: None, kill=lambda: calls.append("kill"), terminate=lambda: calls.append("terminate"))
+    monkeypatch.setattr(run_timed, "os", SimpleNamespace(name="nt"))
+    run_timed._signal_tree(launcher, force=force)
+    assert calls == ["kill" if force else "terminate"]
+    launcher.poll = lambda: 0
+    run_timed._signal_tree(launcher, force=force)
+    assert calls == ["kill" if force else "terminate"]
+
+
 def test_second_interrupt_reaps_child_and_records_completion(timing: TimingRun, monkeypatch: pytest.MonkeyPatch) -> None:
     argv = timing.launch("sleep")
     launch = run_timed.read_launch(timing.source, expected_digest=timing.digest)

@@ -68,9 +68,10 @@ Pro to handle drag-to-edge tiling.
 
 ### Linux review setup
 
-On a site-approved host with the
+For a tooling-only installation, run these commands from the checkout on
+a site-approved host with the
 [base tools](docs/linux-review-environment.md#supported-candidates-and-base-tools)
-installed, run from the checkout:
+installed.
 
 ```sh
 bash bin/linux-review.sh setup
@@ -100,9 +101,12 @@ After setup, open a fresh shell and run the check for your installation.
 
 Run these commands from the checkout. Validate one stable batch at a time.
 
-On a provisioned Linux host, use `bash bin/linux-review.sh exec just check`
+For the tooling-only Linux profile, use `bash bin/linux-review.sh exec just check`
 for iteration and `bash bin/linux-review.sh check` for the full portable suite.
 Both use the private Python environment and managed formatters offline.
+For a machine rebuild, use the [Linux machine check](docs/rebuild-profiles.md#platform-setup)
+so each new shell checks the skills installed under `$HOME/.agents/skills` or
+your explicit `DOTFILES_REVIEW_SKILLS_DIR`.
 The [Linux guide](docs/linux-review-environment.md#disconnected-validation-and-optional-capabilities)
 lists checks that need extra tools or connectivity.
 

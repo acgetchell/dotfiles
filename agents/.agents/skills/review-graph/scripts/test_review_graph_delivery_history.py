@@ -116,6 +116,9 @@ def test_delivery_rechecks_synthesis_findings_across_repair_epochs(tmp_path: Pat
         assert history["current_disposition"] == "rechecked"
         assert history["current_evidence_id"] == current[skill]["evidence_id"]
     assert not any("awaiting verification" in blocker for blocker in report["blockers"])
+    proof = _finalize_fixture_proof(repair, output=tmp_path / "proof.json")
+    assert proof["source_history"] == report["source_history"]
+    assert any("needs reconciliation" in blocker for blocker in proof["readiness_blockers"])
 
 
 def test_synthesis_history_requires_a_unique_planned_replacement(tmp_path: Path) -> None:
@@ -441,6 +444,54 @@ def test_first_repair_retains_prior_validation_without_accepting_it(tmp_path: Pa
     assert report["summary"]["accepted_evidence"] == 0
 
 
+def test_fresh_finding_on_unchanged_file_leaves_previous_finding_for_reconciliation(tmp_path: Path) -> None:
+    _, _, _, capture, plan = _baseline_mutation_fixture(tmp_path)
+    owner = next(node for node in plan.actual_worker_nodes if node.mode == "audit" and node.coverage == ("tool.py",))
+    prior = {
+        "node_id": owner.node_id,
+        "skill_id": owner.skill_id,
+        "mode": "audit",
+        "requirement_ids": list(owner.requirement_ids),
+        "status": "completed",
+        "evidence_id": "previous",
+        "artifact_digest": "prior-artifact",
+        "observed_source_state": runtime.source_snapshot(capture).source_state,
+        "repository_finding_paths": ["tool.py"],
+        "findings": [{"location": "tool.py:1:1", "summary": "Previous issue"}],
+    }
+    reference, content = runtime._delivery_history_artifact(tmp_path, {"observations": [prior]})
+    Path(reference.path).write_bytes(content)
+    lifecycle, entries, _ = _materialize(tmp_path, capture, replace(plan, delivery_history=(reference,)))
+    entry = next(item for item in entries["dispatches"] if item["node_id"] == owner.node_id)
+    assert "Previous issue" not in Path(entry["worker_execution_path"]).read_text()
+    payload = _payload(["tool.py"], dispatch=entry["dispatch"])
+    finding = {"severity": "P2", "location": "tool.py:1:3", "summary": "Other issue", "evidence": "Different defect", "remediation": "Change the other value"}
+    payload.update(status="completed", findings=[finding])
+    source = _save(entry, {**lifecycle, "capture": capture}, tmp_path / "journal.jsonl", payload)
+    request = {**lifecycle, "current_source_state": lifecycle["source_state"], "sources": [source]}
+    report = runtime.report_delivery(request)
+    assert report["remaining_findings"][0]["findings"][0]["summary"] == "Other issue"
+    (previous,) = report["source_history"]
+    assert previous["current_disposition"] == "rechecked"
+    assert previous["source_content"] == "unchanged"
+    (decision,) = previous["finding_dispositions"]
+    assert decision["disposition"] == "needs-reconciliation"
+    assert any("needs reconciliation" in reason for reason in report["blockers"])
+    for disposition in ("still-open", "dismissed"):
+        judgment = {decision["id"]: {"disposition": disposition, "reason": "Checked the previous expression against the current specification."}}
+        reviewed = runtime.report_delivery({**request, "finding_reconciliations": judgment})
+        assert reviewed["source_history"][0]["finding_dispositions"] == [{"id": decision["id"], **judgment[decision["id"]]}]
+        assert not any("needs reconciliation" in reason for reason in reviewed["blockers"])
+        assert any("has an open finding" in reason for reason in reviewed["blockers"]) == (disposition == "still-open")
+        assert reviewed["remaining_findings"] == report["remaining_findings"]
+    for separator in ("\r", "\n", "\u2028", "\u2029"):
+        judgment = {decision["id"]: {"disposition": "resolved", "reason": f"Verified fix{separator}Additional evidence"}}
+        with pytest.raises(ValueError, match="single-line reason"):
+            runtime.report_delivery({**request, "finding_reconciliations": judgment})
+    with pytest.raises(ValueError, match="stale"):
+        runtime.report_delivery({**request, "finding_reconciliations": {"wrong": {"disposition": "resolved", "reason": "Unrelated fix"}}})
+
+
 def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attribution(tmp_path: Path) -> None:
     git, repository, template, capture, plan = _baseline_mutation_fixture(tmp_path)
     lifecycle, dispatches, dispatch_file = _materialize(tmp_path, capture, plan)
@@ -545,10 +596,42 @@ def test_repair_and_later_recheck_preserve_original_audit_and_handoff_attributio
     )
     report = _delivery_report(last, tmp_path / "resolved.json")
     _assert_rechecked_audit(report, item, owner)
+    _resolve_renamed_finding(tmp_path, last, report)
     staged_report = _stage_and_report(last, tmp_path / "final-stage", git, "tool.py")
     _assert_rechecked_audit(staged_report, item, owner)
     assert staged_report["post_handoff_verifications"] == report["post_handoff_verifications"]
     assert staged_report["remaining_findings"] == []
+
+
+def _resolve_renamed_finding(tmp_path: Path, last: dict[str, Any], report: dict[str, Any]) -> None:
+    (decision,) = report["source_history"][0]["finding_dispositions"]
+    reason = "The caller replaced the ambiguous name with final_example_value in tool.py."
+    reconciliation = tmp_path / "reconciliation.json"
+    reconciliation.write_text(json.dumps({decision["id"]: {"disposition": "resolved", "reason": reason}}))
+    reconciled = tmp_path / "reconciled.json"
+    assert (
+        runtime.main(
+            [
+                "report-delivery",
+                "--input",
+                last["lifecycle_input_path"],
+                "--current-capture",
+                last["capture_path"],
+                "--dispatches",
+                last["dispatches_path"],
+                "--journal",
+                last["journal_path"],
+                "--output",
+                str(reconciled),
+                "--finding-reconciliations",
+                str(reconciliation),
+            ]
+        )
+        == 0
+    )
+    checked = json.loads(reconciled.read_bytes())
+    assert checked["source_history"][0]["finding_dispositions"] == [{"id": decision["id"], "disposition": "resolved", "reason": reason}]
+    assert not any("needs reconciliation" in blocker for blocker in checked["blockers"])
 
 
 def test_replacement_requirement_owners_must_all_finish_before_a_finding_is_rechecked(tmp_path: Path) -> None:

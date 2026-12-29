@@ -813,6 +813,32 @@ def _require_disposition(status: ValidationStatus, executions: tuple[ValidationE
         raise ValueError(msg)
 
 
+def _shell_arguments(words: tuple[str, ...]) -> tuple[str, ...]:
+    """Remove shell-managed redirects before locating the inline program."""
+    arguments: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in {";", "&&", "||", "|", "&", ")"}:
+            break
+        if word in {"<", ">", ">>", "<>", ">|", "<&", ">&", "&>", "&>>", "<<<"}:
+            if arguments and arguments[-1].isascii() and arguments[-1].isdigit():
+                arguments.pop()
+            index += 1
+            # A substitution may split a single redirect target into several
+            # tokens, even when the first token starts with a literal path.
+            if index >= len(words) or words[index] in {"(", "$"} or "`" in words[index] or words[index + 1 : index + 2] == ("(",):
+                msg = "ambiguous shell redirection"
+                raise ValueError(msg)
+        elif word and not word.strip(";&|()<>") and set(word).intersection("<>"):
+            msg = "unsupported shell redirection"
+            raise ValueError(msg)
+        else:
+            arguments.append(word)
+        index += 1
+    return tuple(word.replace("\0", "") for word in arguments)
+
+
 def _shell_command_string(shell: str, arguments: tuple[str, ...]) -> str | None:
     """Find the inline command among invocation options, before script arguments."""
     command_mode = False
@@ -841,18 +867,24 @@ def _shell_command_string(shell: str, arguments: tuple[str, ...]) -> str | None:
     return arguments[index] if command_mode and index < len(arguments) else None
 
 
-def _shell_escape(command: str, index: int, quote: str, ignored: set[int]) -> int:
-    """Mark escapes consumed before a nested shell receives its command string."""
+def _shell_continuation(command: str, index: int, quote: str, ignored: set[int]) -> bool:
+    """Mark consumed escapes. Only a line continuation preserves the prior word boundary."""
+    if command.startswith("\n", index):
+        ignored.update((index - 1, index))
+        return True
     # POSIX shlex retains these backslashes inside double quotes.
     if quote == '"' and command.startswith(("$", "`"), index):
         ignored.add(index - 1)
-    return index + 1
+    return False
 
 
-def _shell_substitutions(command: str) -> tuple[list[str], set[int]] | None:
+def _shell_substitutions(command: str) -> tuple[list[str], str] | None:
     """Retain executable substitutions and prepare the words passed to a nested shell."""
     bodies: list[str] = []
     ignored: set[int] = set()
+    # shlex removes quotes and escapes. Mark those operands until operators
+    # have been classified. NUL cannot occur in an executable argument.
+    marked = list(command)
     # Restore the enclosing quote after each nested command or subshell.
     stack: list[tuple[str, str, int]] = []
     quote = ""
@@ -868,10 +900,14 @@ def _shell_substitutions(command: str) -> tuple[list[str], set[int]] | None:
             ignored.update(range(index - 1, end))
             index = end
             continue
-        word_start = not quote and char in " \t\n;&|<>("
         if char == "\\" and quote != "'":
-            index = _shell_escape(command, index, quote, ignored)
-        elif char in {"'", '"'} and quote in {"", char}:
+            marked[index - 1] = "\0" + char
+            word_start = _shell_continuation(command, index, quote, ignored) and word_start
+            index += 1
+            continue
+        word_start = not quote and char in " \t\n;&|<>("
+        if char in {"'", '"'} and quote in {"", char}:
+            marked[index - 1] = "\0" + char
             quote = "" if quote else char
         elif quote != "'":
             if not quote and stack and char == stack[-1][0]:
@@ -885,13 +921,11 @@ def _shell_substitutions(command: str) -> tuple[list[str], set[int]] | None:
                 word_start = True
             elif stack and not quote and char == "(":
                 stack.append((")", quote, index))
-    return None if stack else (bodies, ignored)
+    return None if stack or "\0" in command else (bodies, "".join(char for i, char in enumerate(marked) if i not in ignored))
 
 
-def _shell_words(command: str, ignored: set[int]) -> tuple[str, ...]:
-    """Omit comments and the quoting backslashes that shlex would preserve incorrectly."""
-    if ignored:
-        command = "".join(char for i, char in enumerate(command) if i not in ignored)
+def _shell_words(command: str) -> tuple[str, ...]:
+    """Tokenize the prepared command, retaining markers on quoted operands."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -906,18 +940,24 @@ def _command_requires_git_declaration(command: str) -> bool:
         parsed = _shell_substitutions(command_text)
         if parsed is None:
             return True
-        substitutions, ignored = parsed
+        substitutions, prepared = parsed
         scripts.extend(substitutions)
         try:
-            words = _shell_words(command_text, ignored)
+            words = _shell_words(prepared)
         except ValueError:
             return True
-        for index, word in enumerate(words):
+        for index, token in enumerate(words):
+            word = token.replace("\0", "")
             executable = word.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
             if word == "HEAD" or executable == "git" or re.match(r"GIT_[A-Za-z0-9_]*=", word):
                 return True
-            if executable in {"sh", "bash", "dash", "ksh", "zsh"} and (script := _shell_command_string(executable, words[index + 1 :])) is not None:
-                scripts.append(script)
+            if executable in {"sh", "bash", "dash", "ksh", "zsh"}:
+                try:
+                    script = _shell_command_string(executable, _shell_arguments(words[index + 1 :]))
+                except ValueError:
+                    return True
+                if script is not None:
+                    scripts.append(script)
     return False
 
 

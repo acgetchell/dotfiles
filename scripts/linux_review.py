@@ -18,10 +18,10 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from profile_rust import pinned_rust_version
-from skills_install import INCOMPLETE_LINK, inspect_links, link_skills, locked_versions, uv_pin
+from skills_install import INCOMPLETE_LINK, SkillLinkError, inspect_links, link_skills, locked_versions, uv_pin
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -55,6 +55,7 @@ class ToolIdentity(TypedDict, closed=True):
     expected_version: str | None
     available: bool
     pin_matches: bool
+    failure: NotRequired[str]
 
 
 class ToolIdentities(TypedDict, extra_items=ToolIdentity):
@@ -101,16 +102,34 @@ class ProbeResult(TypedDict, closed=True):
     elapsed_seconds: float
 
 
-def command_output(argv: list[str]) -> str:
-    """Run argv in the repository and return stripped stdout, which may be empty.
+class _ProbeError(ValueError):
+    """A fixed failure category suitable for a public diagnostic."""
 
-    Return "unavailable" on a launch error, a ten-second timeout, or a nonzero exit.
-    """
+
+def command_output(argv: list[str]) -> str:
+    """Return stripped stdout or raise a category without the command or its output."""
     try:
         result = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=10, cwd=REPOSITORY)  # noqa: S603
-    except OSError, subprocess.SubprocessError:
-        return "unavailable"
-    return result.stdout.strip() if result.returncode == 0 else "unavailable"
+    except subprocess.TimeoutExpired:
+        category = "timeout"
+    except OSError:
+        category = "launch-error"
+    except subprocess.SubprocessError, UnicodeError:
+        category = "probe-error"
+    else:
+        if result.returncode == 0:
+            return result.stdout.strip()
+        category = "nonzero-exit"
+    raise _ProbeError(category)
+
+
+def _probe(argv: list[str]) -> tuple[str, str | None]:
+    """Keep the cause separate from the value used for strict version checks."""
+    try:
+        output = command_output(argv)
+    except _ProbeError as error:
+        return "unavailable", str(error)
+    return (output, None) if output else ("unavailable", "empty-output")
 
 
 def _checkout_environment() -> dict[str, str]:
@@ -393,38 +412,52 @@ def formatter_inventory() -> ToolIdentities:
     return tools
 
 
+_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+
+
+def _tool_identity(name: str, expected: str | None, bundled: str) -> ToolIdentity:
+    """Compare the complete first line in memory and discard output from failed probes."""
+    executable = shutil.which(name)
+    output, failure = _probe([executable, "--version"]) if executable is not None else ("unavailable", "missing")
+    identity = output.splitlines()[0]
+    available = failure is None and identity != "unavailable"
+    matches = expected is None or (expected != "unavailable" and identity.split()[:2] == [name, expected])
+    if name == "cargo":
+        matches = matches and identity == bundled
+    if not available:
+        failure = failure or "unavailable"
+    elif not matches:
+        failure = "pin-unavailable" if expected == "unavailable" else "pin-mismatch"
+    tool: ToolIdentity = {
+        "executable": executable,
+        "identity": identity if failure is None else "unavailable",
+        "expected_version": expected,
+        "available": available,
+        "pin_matches": matches,
+    }
+    if failure is not None:
+        tool["failure"] = failure
+    return tool
+
+
 def inventory() -> EnvironmentInventory:
     """Record allowlisted host/tool fields, never the environment or credentials."""
     expected = {"uv": uv_pin(REPOSITORY, "review environment")}
     rust_version = pinned_rust_version(REPOSITORY)
-    bundled = command_output(["rustup", "run", rust_version, "cargo", "--version"])
+    bundled, _ = _probe(["rustup", "run", rust_version, "cargo", "--version"])
     if bundled == "unavailable":
-        sysroot = Path(command_output(["rustc", "--print", "sysroot"]))
+        sysroot = Path(_probe(["rustc", "--print", "sysroot"])[0])
         if sysroot.is_absolute():
-            bundled = command_output([str(sysroot / "bin/cargo"), "--version"])
+            bundled, _ = _probe([str(sysroot / "bin/cargo"), "--version"])
     cargo = bundled.split()
     cargo_version = cargo[1] if len(cargo) >= 2 and cargo[0] == "cargo" else ""
-    expected.update(
-        rustc=rust_version,
-        cargo=cargo_version if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", cargo_version) else "unavailable",
-    )
+    expected.update(rustc=rust_version, cargo=cargo_version if re.fullmatch(_VERSION, cargo_version) else "unavailable")
     just = shutil.which("just")
-    expected["just"] = command_output([just, "--evaluate", "just_version"]) if just is not None else "unavailable"
+    just_version = _probe([just, "--evaluate", "just_version"])[0] if just is not None else "unavailable"
+    expected["just"] = just_version if re.fullmatch(_VERSION, just_version) else "unavailable"
     tools = formatter_inventory()
     for name in ("uv", "just", "git", "bash", "zsh", "stow", "jq", "rustc", "cargo"):
-        executable = shutil.which(name)
-        lines = command_output([executable, "--version"]).splitlines() if executable is not None else []
-        identity = next(iter(lines), "unavailable")
-        pin_matches = name not in expected or (expected[name] != "unavailable" and identity.split()[:2] == [name, expected[name]])
-        if name == "cargo":
-            pin_matches = pin_matches and identity == bundled
-        tools[name] = {
-            "executable": executable,
-            "identity": identity,
-            "expected_version": expected.get(name),
-            "available": executable is not None and identity != "unavailable",
-            "pin_matches": pin_matches,
-        }
+        tools[name] = _tool_identity(name, expected.get(name), bundled)
     return {
         "schema_version": 1,
         "source": source_identity(),
@@ -507,7 +540,11 @@ def _artifact_directory(mode: str) -> Path:
 def _require_tools(environment: EnvironmentInventory) -> None:
     """Require both the review commands and the private scanner to match their pins."""
     required_tools = {**environment["tools"], "scanner Python": environment["scanner"]["python"], "Semgrep": environment["scanner"]["semgrep"]}
-    missing = [name for name, tool in required_tools.items() if not tool["available"] or not tool["pin_matches"]]
+    missing = []
+    for name, tool in required_tools.items():
+        if not tool["available"] or not tool["pin_matches"]:
+            reason = tool.get("failure", "pin-mismatch" if tool["available"] else "unavailable")
+            missing.append(f"{name} ({reason})")
     if missing:
         msg = f"Required tools unavailable or incorrectly pinned: {', '.join(missing)}. Load site modules or rerun connected setup."
         raise ValueError(msg)
@@ -517,6 +554,8 @@ def _unavailable_diagnostic(error: OSError | ValueError) -> str:
     """Preserve cleanup warnings without disclosing arbitrary OS errors or private link paths."""
     if INCOMPLETE_LINK in getattr(error, "__notes__", ()):
         return INCOMPLETE_LINK
+    if isinstance(error, SkillLinkError):
+        return f"{error.diagnostic}. Check the skills directory and rerun setup."
     if isinstance(error, ValueError):
         return str(error)
     return "environment or skill directory unavailable; check tool pins and skill collisions, then rerun setup."

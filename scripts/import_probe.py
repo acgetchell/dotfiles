@@ -29,23 +29,6 @@ if __name__ == "__main__":
             except metadata.PackageNotFoundError:
                 installed = None
             print(json.dumps({"python_executable": sys.executable, "python_version": platform.python_version(), "semgrep_version": installed}))
-        case "scanner-stack" if sys.platform != "win32":
-            import json
-            import resource
-            from pathlib import Path
-
-            from semgrep.core_runner import setrlimits_preexec_fn
-
-            before = resource.getrlimit(resource.RLIMIT_STACK)
-            setrlimits_preexec_fn()
-            executable = Path(sys.executable)
-            if sys.argv[2] == "canonical-alias":
-                executable = executable.parent.parent.resolve() / "bin" / executable.name
-            print(
-                json.dumps(
-                    {"before": before, "after": resource.getrlimit(resource.RLIMIT_STACK), "infinity": resource.RLIM_INFINITY, "executable": str(executable)}
-                )
-            )
         case "labels":
             import json
 

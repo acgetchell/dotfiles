@@ -39,15 +39,26 @@ SELECTORS = (
 )
 
 
+class SkillLinkError(ValueError):
+    """Keep path-bearing local context separate from the public setup report."""
+
+    def __init__(self, diagnostic: str, detail: str) -> None:
+        """Expose a path-free diagnostic and retain details for local callers."""
+        self.diagnostic = diagnostic
+        super().__init__(f"{diagnostic}: {detail}")
+
+
 def skill_sources(source: Path) -> tuple[Path, ...]:
     """Require a nonempty, concrete source inventory."""
     sources = tuple(sorted(path.parent for path in source.glob("*/SKILL.md")))
     if not sources:
-        raise ValueError(f"No skills found in {source}")
+        problem = "No skills found in the source directory"
+        raise SkillLinkError(problem, str(source))
     for directory in sources:
         manifest = directory / "SKILL.md"
         if directory.is_symlink() or manifest.is_symlink() or not manifest.is_file():
-            raise ValueError(f"Expected a regular SKILL.md in a concrete skill directory: {manifest}")
+            problem = "Expected a regular SKILL.md in a concrete skill directory"
+            raise SkillLinkError(problem, str(manifest))
     return sources
 
 
@@ -60,24 +71,29 @@ def inspect_links(source: Path, destination: Path, *, installed: bool) -> tuple[
     sources = skill_sources(source)
     source_root = source.resolve()
     if destination.resolve().is_relative_to(source_root):
-        raise ValueError(f"Skill destination must be separate from its source: {destination}")
+        problem = "Skill destination must be separate from its source"
+        raise SkillLinkError(problem, str(destination))
     if destination.is_symlink():
-        raise ValueError(f"Skill destination is a directory link: {destination}")
+        problem = "Skill destination is a directory link"
+        raise SkillLinkError(problem, str(destination))
     if destination.exists() and not destination.is_dir():
-        raise ValueError(f"Skill destination is not a directory: {destination}")
+        problem = "Skill destination is not a directory"
+        raise SkillLinkError(problem, str(destination))
     expected = {path.name for path in sources}
     if destination.is_dir():
         for entry in destination.iterdir():
             if entry.name not in expected and entry.is_symlink() and entry.resolve().is_relative_to(source_root):
-                raise ValueError(f"Stale managed skill link: {entry}; inspect and remove this obsolete link explicitly")
+                problem = "Stale managed skill link"
+                raise SkillLinkError(problem, f"{entry}; inspect and remove this obsolete link explicitly")
     for path in sources:
         target = destination / path.name
         present = target.exists() or target.is_symlink()
         if present and (not target.is_symlink() or target.resolve() != path.resolve()):
-            problem = "Skill unavailable" if installed else "Skill collision"
-            raise ValueError(f"{problem}: {target}; preserve existing content and choose another destination or resolve it manually")
+            problem = "Skill unavailable due to a link conflict" if installed else "Skill collision"
+            raise SkillLinkError(problem, f"{target}; preserve existing content and choose another destination or resolve it manually")
         if installed and (not present or not (target / "SKILL.md").is_file() or (target / "SKILL.md").is_symlink()):
-            raise ValueError(f"Skill unavailable: {target}; install complete directory links, not individual SKILL.md links")
+            problem = "Skill unavailable due to a missing or incomplete link"
+            raise SkillLinkError(problem, f"{target}; install complete directory links, not individual SKILL.md links")
     return sources
 
 
@@ -101,8 +117,9 @@ def _rollback_links(created: list[tuple[Path, Path, os.stat_result]], error: Bas
 def link_skills(source: Path, destination: Path) -> None:
     """Create missing skill directory links after checking the whole destination.
 
-    On a link-creation error, roll back links this call added that still point
-    to their expected targets. Existing installations are preserved.
+    Roll back only links whose recorded identity and target still match.
+    If identity capture fails, leave the unverified link for manual inspection
+    and attach the incomplete-link warning to the original failure.
     """
     sources = inspect_links(source, destination, installed=False)
     destination.mkdir(parents=True, exist_ok=True)
@@ -116,7 +133,8 @@ def link_skills(source: Path, destination: Path) -> None:
                 created.append((target, expected, target.lstat()))
             except FileExistsError:
                 if not target.is_symlink() or target.resolve() != expected:
-                    raise ValueError(f"Skill collision: {target}; preserve existing content and resolve it manually") from None
+                    problem = "Skill collision"
+                    raise SkillLinkError(problem, f"{target}; preserve existing content and resolve it manually") from None
             except BaseException as failure:
                 # Never remove a pathname whose ownership we could not record.
                 failure.add_note(INCOMPLETE_LINK)

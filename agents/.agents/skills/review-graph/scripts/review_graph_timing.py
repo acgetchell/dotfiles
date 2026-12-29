@@ -81,6 +81,22 @@ def timing_shell(policy: object, *, fresh: bool) -> list[str]:
     if not executable.is_absolute() or (fresh and (not executable.is_file() or not os.access(executable, os.X_OK))):
         msg = "shell_argv must start with the absolute path of an executable shell"
         raise ValueError(msg)
+    # The operator selects a trusted shell. Restrict its invocation so the
+    # appended command cannot become a script argument or syntax-only input.
+    if tuple(shell[1:]) not in {
+        ("-c",),
+        ("-lc",),
+        ("-l", "-c"),
+        ("--login", "-c"),
+        ("-ec",),
+        ("-e", "-c"),
+        ("-e", "-o", "pipefail", "-c"),
+        ("-eo", "pipefail", "-c"),
+        ("--noprofile", "--norc", "-c"),
+        ("-fc",),
+    }:
+        msg = "shell_argv requires an approved command mode ending in -c, such as -c or -lc"
+        raise ValueError(msg)
     return list(shell)
 
 

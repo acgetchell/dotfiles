@@ -210,6 +210,72 @@ def test_mutation_transition_cannot_bypass_exhausted_budget(tmp_path: Path) -> N
     assert not (tmp_path / "exhausted" / "repair-epoch-003").exists()
 
 
+@pytest.mark.parametrize("conflict", ["sidecar", "output", "receipt", "precommit"])
+def test_exhausted_mutation_recovers_committed_receipt(tmp_path: Path, capsys: pytest.CaptureFixture[str], conflict: str) -> None:
+    result, args = _two_repairs(tmp_path)
+    store = tmp_path / "stop"
+    receipt = store / "repair-budget-exhausted.json"
+    request: dict[str, Any] = {
+        **result["lifecycle_input"],
+        "previous_capture": result["capture"],
+        "new_capture": {**result["capture"], "scope_fingerprint": "changed"},
+        "planning_template": {},
+        "changed_paths": ["tool.py"],
+        "state_verification_command": "capture_scope.py --mode baseline",
+        "authorization_before": "review-and-fix",
+        "authorization_after": "review-and-fix",
+        "repair_epoch": 3,
+        "artifact_store": str(store),
+    }
+    output = tmp_path / "result.json"
+    binding = lifecycle_from_document(request["plan"]["review_lifecycle"]).run_control
+    assert binding is not None
+    marker = runtime.control_marker_paths(binding)[1]
+    if conflict == "sidecar":
+        request.update(journal_path=str(args.journal), dispatches_path=str(args.dispatches))
+        runtime._journal_stop_path(args.journal).write_bytes(b"unrelated")
+    elif conflict == "receipt":
+        output = receipt
+    elif conflict == "output":
+        output.write_bytes(b"unrelated")
+    else:
+        store.mkdir()
+        receipt.write_bytes(b"unrelated")
+        with pytest.raises(ValueError, match=r"different|overwrite|exist"):
+            runtime.advance_after_mutation(request)
+        assert receipt.read_bytes() == b"unrelated"
+        assert not marker.exists()
+        assert runtime._review_stop_reason(request) is None
+        receipt.unlink()
+    path = tmp_path / "mutation.json"
+    path.write_text(json.dumps(request))
+    command = ["advance-after-mutation", "--input", str(path), "--output"]
+    if conflict in {"output", "receipt"}:
+        assert runtime.main([*command, str(output)]) == 2
+        assert str(receipt) in capsys.readouterr().err
+        if conflict == "output":
+            assert output.read_bytes() == b"unrelated"
+        output = tmp_path / "recovered.json"
+    assert runtime.main([*command, str(output)]) == 0
+    stopped = json.loads(output.read_bytes())
+    assert stopped == json.loads(receipt.read_bytes())["result"]
+    assert json.loads(marker.read_bytes())["result_path"] == str(receipt)
+    if conflict == "sidecar":
+        assert runtime._journal_stop_path(args.journal).read_bytes() == b"unrelated"
+    extended = runtime.review_control(
+        {
+            **stopped["lifecycle_input"],
+            "action": "extend-budget",
+            "additional_epochs": 1,
+            "user_authorization": "One more batch",
+            "artifact_store": str(tmp_path / "extension"),
+        },
+        args,
+    )
+    assert extended["review_lifecycle"]["repair_budget"] == 3
+    assert runtime._review_stop_reason(extended["lifecycle_input"]) is None
+
+
 def test_user_stop_returns_active_cancellations_and_never_restarts_workers(tmp_path: Path) -> None:
     _git, _repository, _template, capture, plan = _baseline_mutation_fixture(tmp_path)
     lifecycle, entries, dispatches = _materialize(tmp_path, capture, plan)

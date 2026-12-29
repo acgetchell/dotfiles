@@ -251,22 +251,29 @@ def _fixture(
 def _compile(entry: dict[str, Any], payload: dict[str, Any], lifecycle: dict[str, Any], args: Namespace) -> dict[str, Any]:
     """Publish and compile a partial result, record its journal outcome, and return the normalized evidence."""
     _publish(entry, payload)
-    runtime._compile_node_from_files(
-        lifecycle,
-        Namespace(
-            dispatches=args.dispatches,
-            journal=args.journal,
-            node_id=entry["node_id"],
-            before_capture=args.current_capture,
-            after_capture=args.current_capture,
-            payload=None,
-            workspace_before=None,
-            workspace_after=None,
-            output=args.journal.parent / (entry["node_id"] + ".compiled.json"),
-            status=None,
-            limitation=["Partial inspection remains."] if payload["status"] == "blocked" else None,
-        ),
+    options = Namespace(
+        dispatches=args.dispatches,
+        journal=args.journal,
+        node_id=entry["node_id"],
+        before_capture=args.current_capture,
+        after_capture=args.current_capture,
+        payload=None,
+        workspace_before=None,
+        workspace_after=None,
+        output=args.journal.parent / (entry["node_id"] + ".compiled.json"),
+        status=None,
+        limitation=None,
     )
+    if payload["status"] == "blocked":
+        # A generic CLI summary cannot replace the worker's per-path reasons.
+        options.limitation = ["Partial inspection remains."]
+        with pytest.raises(ValueError, match="canonical structured payload"):
+            runtime._compile_node_from_files(lifecycle, options)
+        options.limitation = None
+    result = runtime._compile_node_from_files(lifecycle, options)
+    if payload["status"] == "blocked":
+        reasons = [item["reason"] for key in ("scope_limitations", "unresolved_uncertainties") for item in payload.get(key, [])]
+        assert result["journal_event"]["reason"] == "; ".join(reasons)
     return json.loads(Path(entry["metadata_path"]).read_bytes())["normalized_record"]
 
 
