@@ -3,6 +3,7 @@
 __lazy_modules__ = ("review_graph_citations",)
 
 import os
+import re
 from dataclasses import asdict, dataclass
 from http.client import HTTPException
 from pathlib import Path
@@ -92,9 +93,23 @@ def _transport_failure(row: citations.DoiResult) -> bool:
     if isinstance(row, citations.ResolvedDoi):
         return False
     kind, _, detail = row.lookup_error.partition(": ")
-    return kind in {"TimeoutError", "ConnectionError", "ConnectionRefusedError", "ConnectionResetError", "RemoteDisconnected", "IncompleteRead"} or (
-        kind == "URLError" and detail in {"<urlopen error timed out>", "<urlopen error The read operation timed out>"}
-    )
+    if kind == "URLError":
+        # Older reports retained only urllib's rendered exception.
+        pattern = (
+            r"<urlopen error (?:\[Errno \d+\] )?"
+            r"(?:timed out|The read operation timed out|Connection timed out|Connection refused|Connection reset by peer)>"
+        )
+        return re.fullmatch(pattern, detail) is not None
+    return kind in {
+        "TimeoutError",
+        "ConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "ConnectionAbortedError",
+        "BrokenPipeError",
+        "RemoteDisconnected",
+        "IncompleteRead",
+    }
 
 
 @dataclass(frozen=True, slots=True)

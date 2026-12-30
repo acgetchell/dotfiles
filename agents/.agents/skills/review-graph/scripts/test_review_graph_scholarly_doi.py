@@ -1,15 +1,18 @@
 """Primary publication records reconcile dates without excusing wrong identities."""
 
 import base64
+import errno
 import json
 import os
 import re
 import shutil
 from copy import deepcopy
 from dataclasses import replace
+from email.message import Message
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
 
 import pytest
 from capture_scope import _scope_data
@@ -26,6 +29,7 @@ from review_graph_doi import (
     delivery_doi_review,
     validate_scholarly_doi_resolution,
 )
+from review_graph_doi_transport import _transport_failure
 from review_graph_plan import plan_from_document
 from review_graph_reuse import regular_file_fingerprint, snapshot_fingerprint, source_snapshot
 from review_graph_runtime import JournalEventRequest, append_journal_event, build_synthesis_bundle, compile_review, main, materialize_dispatches
@@ -1812,6 +1816,27 @@ def test_synthesis_and_delivery_require_the_same_completed_lookup(tmp_path: Path
     with pytest.raises(ValueError, match=diagnostic):
         validate_scholarly_doi_resolution(resolution, original, {})
     assert (original, path.read_bytes()) == before
+
+
+@pytest.mark.parametrize(
+    ("error", "eligible"),
+    [
+        (URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")), True),
+        (URLError(ConnectionResetError("reset during request")), True),
+        (URLError(TimeoutError("socket timeout")), True),
+        (URLError("[Errno 111] Connection refused"), True),
+        (URLError("bad metadata: Connection refused"), False),
+        (URLError("malformed request"), False),
+        (HTTPError("https://doi.org/10.1234/example", 404, "Not found", Message(), None), False),
+        (ValueError("bad metadata"), False),
+    ],
+)
+def test_wrapped_resolver_errors_keep_transport_classification(error: Exception, *, eligible: bool) -> None:
+    def fail(_doi: Doi, _timeout: float) -> dict[str, Any]:
+        raise error
+
+    row = validate_entry(DoiEntry(Doi.parse("10.1234/example"), 1, "Example work"), 1, fail)
+    assert _transport_failure(row) is eligible
 
 
 def _transport_fixture(tmp_path: Path, *, only_transport: bool = False) -> tuple[Path, list[str], dict[str, Any]]:

@@ -18,6 +18,7 @@ from enum import StrEnum
 from hashlib import sha256
 from http.client import HTTPException, IncompleteRead
 from typing import TYPE_CHECKING, Any, override
+from urllib.error import URLError
 from urllib.parse import quote, unquote
 
 from bibliography_context import (
@@ -1077,7 +1078,9 @@ def validate_entries(
                 cache[key] = CslMetadata.parse(fetcher(entry.doi, timeout))
             observation: CslMetadata | str = cache[key]
         except (HTTPException, OSError, TypeError, ValueError) as exc:
-            observation = f"{type(exc).__name__}: {exc}"
+            # Preserve the transport type before urllib flattens the reason into display text.
+            cause = exc.reason if isinstance(exc, URLError) and isinstance(exc.reason, (ConnectionError, TimeoutError)) else exc
+            observation = f"{type(cause).__name__}: {exc}"
         results.append(_assess_observation(entry, observation, citation))
     return results
 

@@ -107,9 +107,12 @@ and, when required, `"cache_variables": ["UV_CACHE_DIR", "XDG_CACHE_HOME"]`
 to the unit's `execution_prerequisites` entry. Declare only actual requirements.
 Each command must satisfy them. The read-only check accounts for literal
 `env` settings, the working directory, inherited search paths and the matching
-declared uv project. A project environment cannot verify the isolated
-environment of `uv tool run` or `uvx`. Declare nested recipe tools in `uv_projects` when the
-launcher is inside a recipe. Inspect opaque wrappers separately.
+declared uv project. Project scripts cannot verify children of `uv tool run`,
+`uvx`, isolated runs (including `UV_ISOLATED=1`), or implicit scripts such as
+`uv run check.py` that can select inline dependencies. Preflight still checks
+literal output paths for these launches. Declare nested recipe tools in
+`uv_projects` when the launcher is inside a recipe. Inspect opaque wrappers
+separately.
 
 Missing children and inaccessible or unset required caches block launch.
 The compact receipt lists their names. The saved report records per-command

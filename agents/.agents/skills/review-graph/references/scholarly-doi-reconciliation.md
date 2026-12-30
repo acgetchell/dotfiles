@@ -44,6 +44,8 @@ and the bibliography bytes bound to the original validation record.
 
 ## One Transport Recheck
 
+Timeouts and connection failures qualify even when urllib wraps the cause.
+An HTTP status or invalid citation metadata does not qualify.
 For a journal-accepted failure with an external report, `report-delivery`
 lists eligible DOI and line pairs under
 `local_validation[].scholarly_doi.checks[].transport_recheck`. With
