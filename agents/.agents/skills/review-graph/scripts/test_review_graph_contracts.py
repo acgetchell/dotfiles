@@ -295,8 +295,12 @@ def test_path_matches_require_semantic_assessment_before_planning(path: str, rou
         ("benches/common/exact.rs", "rust-review-orchestrator", "rust.simplification"),
         ("tests/proptest_interval.rs", "rust-review-orchestrator", "rust.scientific"),
         ("crates/core/benches/common/exact.rs", "rust-review-orchestrator", "rust.iter-control"),
+        ("crates/core/Cargo.toml", "rust-review-orchestrator", "rust.debuggability"),
         ("src/app.py", "python-review-orchestrator", "python.parse"),
         ("scripts/worker.py", "python-review-orchestrator", "python.errors"),
+        ("agents/.agents/skills/rust-review-orchestrator/scripts/review_fixture.py", "python-review-orchestrator", "python.support-scripts"),
+        ("agents/.agents/skills/python-build-portability/scripts/test_windows_boundaries.py", "python-review-orchestrator", "python.build"),
+        ("packages/core/tests/fixtures/data/generate.py", "python-review-orchestrator", "python.tests"),
         ("src/api.pyi", "python-review-orchestrator", "python.api-design"),
         ("scripts/check.py", "python-review-orchestrator", "python.style"),
         ("src/api.pyi", "python-review-orchestrator", "python.style"),
@@ -559,18 +563,50 @@ def test_sparse_routing_rejects_catalog_owned_identity_fields() -> None:
         )
 
 
-def test_python_support_script_candidates() -> None:
-    helpers = ["tools/check.py", "tooling/check.py", "tooling/helpers/check.py"]
+@pytest.mark.parametrize("mode", ["baseline", "branch"])
+def test_python_support_script_candidates(mode: str) -> None:
+    helpers = [
+        "scripts/worker.py",
+        "tools/check.py",
+        "tooling/check.py",
+        "tooling/helpers/check.py",
+        "agents/.agents/skills/rust-review-orchestrator/scripts/review_fixture.py",
+        "packages/core/tools/check.py",
+        "packages/core/tooling/helpers/check.py",
+    ]
+    script_tests = [
+        "agents/.agents/skills/python-build-portability/scripts/test_windows_boundaries.py",
+        "packages/core/scripts/integration/release_test.py",
+        "packages/core/tools/test_check.py",
+        "packages/core/tooling/helpers/check_test.py",
+    ]
+    fixtures = ["tests/fixtures/generate.py", "packages/core/tests/fixtures/data/generate.py"]
+    sources = ["src/calc.py", "packages/core/src/scripts_api.py"]
+    tests = ["packages/core/test/check.py", "packages/core/tests/test_api.py"]
+    adjacent = "packages/core/examples/test_demo.py"
     projection = build_routing_projection_document(
         {
-            "capture_mode": "baseline",
-            "scope_mode": "baseline",
-            "captured_paths": [*helpers, "src/calc.py"],
+            "capture_mode": mode,
+            "scope_mode": mode,
+            "captured_paths": [*helpers, *script_tests, *fixtures, *sources, *tests, adjacent],
             "consulted_routers": ["review-graph", "python-review-orchestrator"],
         }
     )
-    support = next(entry for entry in projection["entries"] if entry["catalog_id"] == "python.support-scripts")
-    assert set(support["matched_paths"]) == set(helpers)
+    matches = {entry["catalog_id"]: set(entry["matched_paths"]) for entry in projection["entries"]}
+    assert matches["python.support-scripts"] == {*helpers, *script_tests, *fixtures}
+    assert matches["python.cli"] == {*helpers, *script_tests, *sources, *tests, adjacent}
+    assert matches["python.build"] == {*helpers, *script_tests, *fixtures, *sources, *tests}
+    assert matches["python.tests"] == {*script_tests, *fixtures, *tests}
+
+
+def test_nested_python_project_routes_metadata_and_stubs_like_the_root() -> None:
+    configs = ["pyproject.toml", "packages/core/pyproject.toml"]
+    inputs = [*configs, "uv.lock", "packages/core/uv.lock", "packages/core/src/api.pyi"]
+    projection = build_routing_projection_document({"captured_paths": inputs, "consulted_routers": ["review-graph", "python-review-orchestrator"]})
+    matches = {entry["catalog_id"]: set(entry["matched_paths"]) for entry in projection["entries"]}
+    assert matches["repo.python"] == matches["python.build"] == set(inputs)
+    assert matches["python.cli"] == set(configs)
+    assert matches["python.tests"] == set(configs)
 
 
 def test_routing_projection_is_complete_compact_and_hashed() -> None:
@@ -600,8 +636,24 @@ def test_rust_specialists_project_their_own_candidates(mode: str) -> None:
     assert projection["unmatched_captured_paths"] == []
     matches = {entry["catalog_id"]: set(entry["matched_paths"]) for entry in projection["entries"]}
     assert matches["rust.errors"] == {source, bench, example}
-    for specialist in ("rust.iter-control", "rust.simplification", "rust.scientific", "rust.style"):
+    for specialist in ("rust.debuggability", "rust.iter-control", "rust.simplification", "rust.scientific", "rust.style"):
         assert matches[specialist] == set(paths), specialist
+
+
+def test_diagnostic_controls_reach_rust_synthesis_independently_of_error_changes(tmp_path: Path) -> None:
+    paths = ["crates/core/src/repair.rs", "crates/core/tests/capture.rs"]
+    routers = ["review-graph", "rust-review-orchestrator"]
+    decisions = _assessed_fixture_candidates(paths, routers, {"rust.debuggability": "Scope repair events to the caller's subscriber"})
+    document = _sparse_plan_document()
+    document.update(captured_paths=paths, consulted_routers=routers, routing_overrides=decisions)
+    plan = plan_from_document(document, catalog_path=ROUTING_CATALOG, skill_roots=(SKILL_ROOT,), repository_root=tmp_path)
+
+    assert plan.dispatch_allowed, plan.blockers
+    assert "rust.errors" not in plan.selected_review_requirements
+    reviewer = next(node for node in plan.actual_worker_nodes if node.skill_id == "rust-debuggability")
+    synthesis = next(node for node in plan.actual_worker_nodes if node.skill_id == "rust-production-review")
+    assert set(reviewer.coverage) == set(paths)
+    assert reviewer.node_id in synthesis.predecessors
 
 
 def test_skill_review_incident_requires_documentation_and_pytest_decisions() -> None:

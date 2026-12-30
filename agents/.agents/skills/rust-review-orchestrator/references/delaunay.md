@@ -29,3 +29,6 @@ crate or closely related computational-geometry code.
   guarantees as correctness constraints.
 - Prefer fixes that preserve typed errors and layer-specific diagnostics over
   fast boolean shortcuts.
+- For diagnostic controls, select `rust-debuggability` and use its
+  [Delaunay regression scenarios](../../rust-debuggability/references/delaunay.md)
+  for the affected operation.

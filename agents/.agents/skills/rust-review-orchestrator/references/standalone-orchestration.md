@@ -61,11 +61,12 @@ quality under `rust-test-quality`.
 
 A public item does not automatically select every skill in this group. Choose the specific contract affected.
 
-### 3. Invariants, State, Errors, and Views
+### 3. Invariants, State, Errors, Diagnostics and Views
 
 - Use `rust-invariant-state-transitions` for coordinated mutation, state machines, caches/indexes, topology or graph edits, transactions, rollback, failure atomicity, inverse operations, or operation sequences.
 - Use `rust-parse-dont-validate` for raw-to-domain boundaries, smart constructors, refined types, deserialization, setters, or invalid stored states.
-- Use `rust-error-variants` for error enums, typed categories, conversions, propagation, diagnostic fields, or public failure compatibility.
+- Use `rust-error-variants` for error enums, typed categories, conversions, propagation, error fields, or public failure compatibility.
+- Use `rust-debuggability` for tracing, logging, diagnostic controls, failure reports or telemetry. Include switches hidden in features, helpers or harnesses. Select both when instrumentation changes the caller's error contract.
 - Use `rust-borrowed-view-audit` for snapshots, owned caches, cloned canonical data, handles, provenance, borrowed views, or lifetime-bound transaction/view shapes.
 
 Select only the ownership lenses present. A constructor does not require borrowed-view analysis unless borrowing, snapshots, caches, or provenance are involved.

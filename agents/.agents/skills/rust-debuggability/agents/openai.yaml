@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rust Debuggability"
+  short_description: "Design and review scoped Rust diagnostics"
+  default_prompt: "Use $rust-debuggability to check whether tracing changes Rust results, work selection, or another caller’s diagnostics."

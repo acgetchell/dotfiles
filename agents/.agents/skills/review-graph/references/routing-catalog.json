@@ -54,7 +54,7 @@
       "target_kind": "router",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": null,
-      "path_patterns": ["**/*.py", "**/*.pyi", "**/*.ipynb", "pyproject.toml", "uv.lock"],
+      "path_patterns": ["**/*.py", "**/*.pyi", "**/*.ipynb", "**/pyproject.toml", "**/uv.lock"],
       "semantic_triggers": ["Python behavior, API/stubs, notebooks, tests, packaging, scripts, or validation coverage are in scope."]
     },
     {
@@ -421,7 +421,21 @@
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
       "path_patterns": ["**/src/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs"],
-      "semantic_triggers": ["Error variants, conversions, Result propagation, or structured diagnostic context are material."]
+      "semantic_triggers": ["Error variants, conversions, Result propagation, or caller-visible error context are material."]
+    },
+    {
+      "catalog_id": "rust.debuggability",
+      "router_id": "rust-review-orchestrator",
+      "rule_id": "rust-debuggability",
+      "layer": "surface",
+      "surface": "rust",
+      "skill_id": "rust-debuggability",
+      "skill_path": "$SKILLS_ROOT/rust-debuggability/SKILL.md",
+      "target_kind": "leaf",
+      "default_priority": "correctness-invariants",
+      "synthesis_dependency": "rust-synthesis",
+      "path_patterns": ["**/src/**/*.rs", "**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs", "**/build.rs", "**/Cargo.toml"],
+      "semantic_triggers": ["Tracing, logging, diagnostic controls, failure reports or telemetry affect visibility, isolation, cost or behavior."]
     },
     {
       "catalog_id": "rust.borrowed-views",
@@ -566,7 +580,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
-      "path_patterns": ["pyproject.toml", "uv.lock", "src/**/*.py", "src/**/*.pyi", "scripts/**/*.py", "tools/**/*.py", "tests/**/*.py", "test/**/*.py"],
+      "path_patterns": ["**/pyproject.toml", "**/uv.lock", "**/src/**/*.py", "**/src/**/*.pyi", "**/scripts/**/*.py", "**/tools/**/*.py", "**/tooling/**/*.py", "**/tests/**/*.py", "**/test/**/*.py"],
       "semantic_triggers": ["Build metadata, wheels/sdists, package discovery/data, installed imports, entry points, extras, runtimes, platforms, or consumers are material. Include source and fixture path, filesystem, executable, and shell assumptions on supported platforms even for unpackaged support tooling or unchanged CI workflows."]
     },
     {
@@ -623,8 +637,8 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
-      "path_patterns": ["**/*.py", "pyproject.toml"],
-      "excluded_path_patterns": ["tests/fixtures/**/*.py"],
+      "path_patterns": ["**/*.py", "**/pyproject.toml"],
+      "excluded_path_patterns": ["**/tests/fixtures/**/*.py"],
       "semantic_triggers": ["Arguments, stdout/stderr, privacy, application files, dates/times, entry points, or exit behavior are material. Fixture utilities default to support-script review; add CLI ownership when their argument/output contract is substantial beyond verification or --emit."]
     },
     {
@@ -680,7 +694,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
-      "path_patterns": ["scripts/**/*.py", "tools/**/*.py", "tooling/**/*.py", "tests/fixtures/**/*.py"],
+      "path_patterns": ["**/scripts/**/*.py", "**/tools/**/*.py", "**/tooling/**/*.py", "**/tests/fixtures/**/*.py"],
       "semantic_triggers": ["Release, changelog, benchmark, CI, fixture, diagnostic, generated-artifact, or development subprocess behavior is material."]
     },
     {
@@ -694,7 +708,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
-      "path_patterns": ["tests/**/*.py", "test/**/*.py", "scripts/tests/**/*.py", "scripts/**/test_*.py", "scripts/**/*_test.py", "**/skills/*/scripts/**/test_*.py", "**/skills/*/scripts/**/*_test.py", "**/conftest.py", "pyproject.toml"],
+      "path_patterns": ["**/tests/**/*.py", "**/test/**/*.py", "**/scripts/**/test_*.py", "**/scripts/**/*_test.py", "**/tools/**/test_*.py", "**/tools/**/*_test.py", "**/tooling/**/test_*.py", "**/tooling/**/*_test.py", "**/conftest.py", "**/pyproject.toml"],
       "semantic_triggers": ["Tests, fixtures, pytest configuration, coverage, properties, async/subprocess evidence, unchanged argument selectors or regression durability are material."]
     },
     {

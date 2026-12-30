@@ -41,7 +41,8 @@ the review surface. Production synthesis must flag missing source evidence.
 | CLI packaging, clap/argument boundary, process output/exit behavior, CLI docs | `rust-cli-design` |
 | Coordinated mutation, state machine, cache/index update, rollback, topology edit, failure atomicity, inverse sequence | `rust-invariant-state-transitions` |
 | Smart constructor, raw DTO, parser, deserialization, refined type, setter, invalid stored state | `rust-parse-dont-validate` |
-| Error enum/category, conversion, `Result` propagation, structured diagnostic context | `rust-error-variants` |
+| Error enum/category, conversion, `Result` propagation, caller-visible error context | `rust-error-variants` |
+| Tracing, logging, diagnostic switches, failure reports, subscriber scope or telemetry costs and effects | `rust-debuggability` |
 | Snapshot, clone/cache, canonical owner, handle provenance, lifetime-bound view or transaction shape | `rust-borrowed-view-audit` |
 | Formula, numerical/geometry/topology behavior, tolerance, exactness, stochastic semantics, scientific claim | `rust-scientific-correctness` |
 | Async, threads, locks, channels, atomics, Send/Sync, blocking, scheduling, cancellation | `rust-concurrency-async` |
@@ -67,6 +68,7 @@ Use documented repository commands first. Generic fallbacks are examples, not ma
 | Feature/target/MSRV | affected no-default/all/curated features, declared MSRV, target checks, external consumer |
 | State transition/rollback | focused success/rejection/failure-injection and operation-sequence tests |
 | Error contract | exact variant/field tests and affected public callers |
+| Diagnostic controls | scoped event capture with filters off, DEBUG and TRACE. Compare results, causes, state, work counts and isolation across callers. |
 | Scientific behavior | known-value, property, adversarial, independent-oracle, feature/backend parity tests |
 | Async/concurrency | deterministic synchronization tests; Loom/model checks when established; runtime-specific tests |
 | Iterator/simplification/style | focused tests plus format/Clippy for the touched package |
