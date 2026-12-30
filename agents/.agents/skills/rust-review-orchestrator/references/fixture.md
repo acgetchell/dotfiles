@@ -28,10 +28,11 @@ documentation and justfile as part of the trial.
 
 ## What Is Measured
 
-The harness adds Rust style review to the 14 skills selected in #84.
+The harness runs the 14 skills selected in #84 plus Rust style review and
+`rust-debuggability`. The latter checks proposal telemetry.
 It measures the embedded Rust guide and scanner as instruction inputs.
 Run the [scanner](../../rust-production-review/references/embedded-rust.md)
-separately for source evidence. `report.json` records the 15
+separately for source evidence. `report.json` records the 16
 selected skills, six explicit skips, each path, SHA-256, byte length, reuse status,
 source fingerprint, compiler host/version, command, profile, feature set,
 validation result, and deterministic downstream probe output.

@@ -131,6 +131,16 @@
       ]
     },
     {
+      "catalog_id": "rust.debuggability",
+      "disposition": "not-applicable",
+      "applicability_evidence": [
+        "The matrix implementation and tests change arithmetic and typed singularity errors without diagnostic controls, reports or instrumentation."
+      ],
+      "reason": "The existing rust.errors pass covers the failure contract.",
+      "owners": [],
+      "review_surface": []
+    },
+    {
       "catalog_id": "rust.borrowed-views",
       "disposition": "not-applicable",
       "applicability_evidence": [

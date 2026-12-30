@@ -42,6 +42,7 @@ SELECTED = [
     "rust-invariant-state-transitions",
     "rust-parse-dont-validate",
     "rust-error-variants",
+    "rust-debuggability",
     "rust-scientific-correctness",
     "rust-invariant-performance",
     "rust-style-hygiene",

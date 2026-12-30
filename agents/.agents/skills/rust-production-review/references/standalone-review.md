@@ -34,6 +34,7 @@ Apply only relevant passes to scoped files and nearby contract owners.
 - Keep recoverable failures typed and actionable; reserve panic for documented preconditions or impossible internal invariants.
 - Preserve context through conversions and avoid string categories callers or tests must parse.
 - Check errors after partial mutation and across process, task, callback, and FFI boundaries.
+- For tracing, diagnostic switches or telemetry, use [rust-debuggability](../../rust-debuggability/SKILL.md) to check work selection, failure evidence and isolation across callers.
 
 ### Scientific and numerical behavior
 

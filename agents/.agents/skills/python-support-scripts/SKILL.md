@@ -70,7 +70,7 @@ explicit platform branch in the Python source is not required.
 
 Do not log tokens, signing material, GitHub credentials, or private payloads. Distinguish command absence, timeout, nonzero exit, malformed output, and empty-but-valid output when callers need different actions.
 
-Avoid catching `CalledProcessError` only to discard its command and diagnostics. Keep publish, upload, tag, or release effects behind explicit intent and dry-run support where appropriate.
+Preserve the command and diagnostics when handling `CalledProcessError`.
 
 ## Artifact Publication And Cleanup
 
@@ -80,9 +80,13 @@ Check archive contents, permissions, encodings, newlines, metadata, and output d
 
 ## Support CLI Contract
 
-Keep support entry points configurable and discoverable. Provide useful help, meaningful exit codes, machine-readable stdout when consumed by automation, and diagnostics on stderr. Require dry-run or explicit confirmation for publish/destructive behavior.
+Provide discoverable, configurable commands, useful help, meaningful exit codes, machine-readable stdout for automation and diagnostics on stderr.
 
-Load `python-cli-review` only when the command exposes a substantial stable application contract beyond this support workflow.
+Require explicit intent for publishing, uploads, tags, releases and destructive operations.
+Offer a dry run where appropriate.
+Use recording fakes. For dry runs and unauthorized attempts, assert zero
+mutating calls and unchanged files and refs, including on failure. Verify
+only the intended changes occur with authorization.
 
 ## Evidence
 
