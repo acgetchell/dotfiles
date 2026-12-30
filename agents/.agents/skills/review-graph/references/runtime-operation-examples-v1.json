@@ -333,6 +333,10 @@
       "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
+  "recheck-doi-transport": {
+    "plan": {},
+    "source_state": ["scope", "worktree", "repository"]
+  },
   "report-delivery": {
     "plan": {},
     "source_state": [

@@ -17,7 +17,7 @@ import zlib
 from contextlib import redirect_stdout, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeIs, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypeIs, cast, get_args, override
 
 from research_repo_tools import notebook_inspect, notebooks
 from research_repo_tools.archives import ArchiveLimits
@@ -248,7 +248,7 @@ class ArtifactRead:
         msg = "invalid artifact read proof"
         match value:
             case {"operation": str() as operation, "path": str() as path, "identity": str() as identity} if (
-                set(value) <= {"operation", "path", "identity", "comparison"}
+                set(value) <= {"operation", "path", "identity", "comparison", *({"offset", "length"} if operation == "removed-blob" else set())}
                 and _is_operation(operation)
                 and all(part not in {"", ".", ".."} for part in path.split("/"))
                 and "\x00" not in path
@@ -261,6 +261,8 @@ class ArtifactRead:
             raise ValueError(msg)
         match operation, comparison:
             case "removed-blob", str(blob) if re.fullmatch(rf"[0-9a-f]{{{len(entry.object_id)}}}", blob):
+                if "offset" in value or "length" in value:
+                    return RemovedBlobRead.from_range(path, identity, blob, value.get("offset"), value.get("length"))
                 return cls(operation, path, identity, blob)
             case "notebook-inspect", str(digest) if path.endswith(".ipynb") and SHA256_DIGEST_RE.fullmatch(digest):
                 return cls(operation, path, identity, digest)
@@ -288,6 +290,35 @@ class ArtifactRead:
             raise ValueError(msg)
         elif identity != self.identity:
             msg = "artifact read differs from captured source"
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RemovedBlobRead(ArtifactRead):
+    """A bounded slice of the verified comparison object, in bytes."""
+
+    offset: int
+    length: int
+
+    @classmethod
+    def from_range(cls, path: str, identity: str, comparison: str, offset: object, length: object) -> RemovedBlobRead:
+        """Reject incomplete, negative and oversized ranges in saved proofs."""
+        if type(offset) is not int or type(length) is not int or offset < 0 or not 0 <= length <= REMOVED_DISPLAY_BYTES:
+            msg = "invalid artifact read proof range"
+            raise ValueError(msg)
+        return cls("removed-blob", path, identity, comparison, offset=offset, length=length)
+
+    @override
+    def verify_source(self, snapshot: ReviewSourceSnapshot) -> None:
+        """Check the range against the immutable object's size on transfer."""
+        super().verify_source(snapshot)
+        try:
+            size = int(_git_bytes(Path(snapshot.repository_root), "cat-file", "-s", GitPathIdentity.parse(self.identity).object_id))
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            msg = f"could not verify removed file range: {error}"
+            raise ValueError(msg) from error
+        if self.length != _range_length(size, self.offset):
+            msg = "removed file range differs from captured object"
             raise ValueError(msg)
 
 
@@ -530,22 +561,39 @@ def _comparison_blob(snapshot: ReviewSourceSnapshot, path: str) -> tuple[str, Gi
     raise ValueError(msg)
 
 
-def _removed(snapshot: ReviewSourceSnapshot, path: str, *, replay: bool) -> tuple[ArtifactRead, str | dict[str, Any] | None]:
+def _range_length(size: int, offset: int) -> int:
+    if offset < 0 or (offset and offset >= size):
+        msg = "removed-blob offset is outside the comparison file"
+        raise ValueError(msg)
+    return min(size - offset, REMOVED_DISPLAY_BYTES)
+
+
+def _removed(snapshot: ReviewSourceSnapshot, path: str, *, offset: int, replay: bool) -> tuple[ArtifactRead, str | dict[str, Any] | None]:
     """Read comparison bytes only after observing absence in the selected source."""
     if _source_identity(snapshot, "removed-blob", path, live_index=not replay) != "absent":
         msg = "removed file or its comparison changed"
         raise ValueError(msg)
     comparison, entry = _comparison_blob(snapshot, path)
-    proof = ArtifactRead("removed-blob", path, entry.serialize(), comparison)
     with tempfile.TemporaryFile() as spool:
         _write_git_blob(Path(snapshot.repository_root), entry, spool)
         size = spool.seek(0, os.SEEK_END)
         _verify_blob(spool, entry, size)
+        length = _range_length(size, offset)
+        proof = RemovedBlobRead("removed-blob", path, entry.serialize(), comparison, offset=offset, length=length)
         if replay:
             return proof, None
-        content = spool.read(REMOVED_DISPLAY_BYTES)
-    if size > len(content):
-        return proof, {"encoding": "base64", "data": base64.b64encode(content).decode("ascii"), "truncated": True, "total_bytes": size}
+        spool.seek(offset)
+        content = spool.read(length)
+    if offset or size > length:
+        end = offset + length
+        return proof, {
+            "encoding": "base64",
+            "data": base64.b64encode(content).decode("ascii"),
+            "total_bytes": size,
+            "offset": offset,
+            "truncated": end < size,
+            **({"next_offset": end} if end < size else {}),
+        }
     try:
         return proof, content.decode("utf-8")
     except UnicodeDecodeError:
@@ -568,11 +616,40 @@ def _inventory(path: str, data: bytes) -> dict[str, Any]:
     return result
 
 
+_RULE_DIRECTIVE = re.compile(r"^\s*(?:#|//)\s*(?P<directive>ruleid|ok|todoruleid|todook):\s*(?P<rules>\S.{0,255})\s*$")
+
+
+def _rule_fixture(path: str, data: bytes) -> dict[str, Any] | None:
+    """Only a leading test directive under Semgrep ownership selects raw-text inspection."""
+    if not path.startswith("tests/semgrep/") or not data.lstrip().startswith((b"#", b"//")):
+        return None
+    annotations = []
+    count = 0
+    for number, line in enumerate(io.BytesIO(data), 1):
+        if match := _RULE_DIRECTIVE.fullmatch(line.decode("utf-8").strip()):
+            count += 1
+            if count <= 128:
+                annotations.append({"line": number, **match.groupdict()})
+        elif not count and line.strip() and not line.lstrip().startswith((b"#", b"//")):
+            return None
+    if not count:
+        return None
+    return {
+        "kind": "semgrep-rule-fixture",
+        "path": path,
+        "annotations": annotations,
+        "annotation_count": count,
+        "inspection": "Read the raw text and verify the named rules and expected matches. Do not execute this fixture.",
+    }
+
+
 def _notebook_inventory(path: str, data: bytes) -> dict[str, Any]:
     """Run the shared no-preview inspector on the selected bytes, including staged blobs."""
     if not path.endswith(".ipynb"):
         msg = "notebook-inspect requires an explicit .ipynb path"
         raise ValueError(msg)
+    if (fixture := _rule_fixture(path, data)) is not None:
+        return fixture
     with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
         target = Path(directory) / "input.ipynb"
         target.write_bytes(data)
@@ -582,9 +659,24 @@ def _notebook_inventory(path: str, data: bytes) -> dict[str, Any]:
     return report
 
 
-def inspect_artifact(
-    capture: str, state: str, operation: str, path: str, *, replay: bool = False
-) -> tuple[ArtifactRead, dict[str, str], str | list[str] | dict[str, Any] | None]:
+type Inspection = tuple[ArtifactRead, dict[str, str], str | list[str] | dict[str, Any] | None]
+
+
+@dataclass(frozen=True)
+class ArtifactQuery:
+    """Share the exact same operation, path and optional byte selection across the CLI and compiler."""
+
+    operation: str
+    path: str
+    offset: int | None = None
+
+
+def inspect_artifact(capture: str, state: str, operation: str, path: str, *, replay: bool = False) -> Inspection:
+    """Inspect a captured artifact using the default display range."""
+    return _inspect_query(capture, state, ArtifactQuery(operation, path), replay=replay)
+
+
+def _inspect_query(capture: str, state: str, query: ArtifactQuery, *, replay: bool) -> Inspection:
     """Use a verified capture for both display and compiler-side reconstruction."""
     from review_graph_reuse import source_snapshot  # noqa: PLC0415 - source identities carry these proofs.
 
@@ -594,12 +686,16 @@ def inspect_artifact(
         msg = "artifact reader capture differs from dispatch"
         raise ValueError(msg)
     bindings = {capture: digest_bytes(data)}
+    operation, path, offset = query.operation, query.path, query.offset
+    if offset is not None and operation != "removed-blob":
+        msg = "--offset applies only to removed-blob"
+        raise ValueError(msg)
     if not _is_operation(operation):
         msg = "unsupported artifact operation"
         raise ValueError(msg)
     match operation:
         case "removed-blob":
-            proof, display = _removed(snapshot, path, replay=replay)
+            proof, display = _removed(snapshot, path, replay=replay, offset=offset or 0)
             return proof, bindings, display
         case "inventory" | "notebook-inspect":
             proof, data = _captured_bytes(snapshot, operation, path, live_index=not replay)
@@ -628,6 +724,7 @@ def artifact_command(dispatch: dict[str, Any]) -> list[str]:
 
 def _add_operands(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("operation", choices=OPERATIONS)
+    parser.add_argument("--offset", type=int, help="start a removed-blob read at this byte offset (up to 64 KiB per read)")
     parser.add_argument("path")
 
 
@@ -644,10 +741,11 @@ def bind_artifact_read(command: str, dispatch: dict[str, Any]) -> tuple[Artifact
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
         _add_operands(parser)
         try:
-            operands = parser.parse_args(words[len(prefix) :])
+            operands = parser.parse_intermixed_args(words[len(prefix) :])
         except argparse.ArgumentError:
             return None
-        proof, inputs, _ = inspect_artifact(prefix[-3], prefix[-1], operands.operation, operands.path, replay=True)
+        query = ArtifactQuery(operands.operation, operands.path, operands.offset)
+        proof, inputs, _ = _inspect_query(prefix[-3], prefix[-1], query, replay=True)
     except _ARTIFACT_ERRORS:
         return None
     return proof, inputs
@@ -659,10 +757,10 @@ def main() -> int:
     parser.add_argument("--capture", required=True)
     parser.add_argument("--source-state", required=True)
     _add_operands(parser)
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     try:
         verify_current_snapshot()
-        proof, inputs, output = inspect_artifact(args.capture, args.source_state, args.operation, args.path)
+        proof, inputs, output = _inspect_query(args.capture, args.source_state, ArtifactQuery(args.operation, args.path, args.offset), replay=False)
         print(json.dumps({"proof": asdict(proof), "inputs": inputs, "result": output}, ensure_ascii=True))
     except _ARTIFACT_ERRORS as error:
         print(format_exception_diagnostics(error), file=sys.stderr)

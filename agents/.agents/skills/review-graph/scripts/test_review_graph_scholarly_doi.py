@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import re
 import shutil
 from copy import deepcopy
@@ -371,7 +372,7 @@ def test_publisher_confirmed_variants_reach_delivery(tmp_path: Path, variant: st
         assert delivery_doi_review(original, resolution, {})["reconciled"] == (listing == excerpt), row
 
 
-@pytest.mark.parametrize("kind", ["edition", "subtitle", "imprint", "year", "catalog", "chapter", "page", "xml"])
+@pytest.mark.parametrize("kind", ["edition", "subtitle", "imprint", "year", "catalog", "catalog-edition", "chapter", "page", "xml"])
 def test_structured_publication_in_delivery_and_proof(tmp_path: Path, kind: str) -> None:
     """A complete publication can settle a dispute, but a different record cannot."""
     original, _, resolution, capture = _scholarly_fixture(tmp_path)
@@ -406,9 +407,8 @@ def test_structured_publication_in_delivery_and_proof(tmp_path: Path, kind: str)
         assert delivery_doi_review(original, resolution, {})["reconciled"]
         evidence = evidence.replace("ISBN: 0-8044-2957-X", "ISBN: 0-8044-2957-1")
         expected = "The visible ISBN differs."
-    elif kind == "catalog":
-        evidence = evidence.replace("</ul>", "<li>Edition number: 2</li></ul>")
-        expected = "The catalog does not establish this book, byline, edition and DOI."
+    elif kind in {"catalog", "catalog-edition"}:
+        evidence, expected = _invalid_catalog_edition(kind, evidence)
     elif kind == "xml":
         evidence = evidence.replace("2005-04-01", "sensitive-publisher-text")
         expected = "Invalid article XML cover date."
@@ -429,13 +429,37 @@ def test_structured_publication_in_delivery_and_proof(tmp_path: Path, kind: str)
     assert str(failure.value) == expected
 
 
+def _invalid_catalog_edition(kind: str, evidence: str) -> tuple[str, str]:
+    if kind == "catalog-edition":
+        return evidence.replace("<li>Edition number: 3</li>", ""), "The catalog is missing the cited edition."
+    return evidence.replace("</ul>", "<li>Edition number: 2</li></ul>"), "The catalog edition conflicts with the cited book."
+
+
+def _check_first_edition(primary: dict[str, Any], evidence: str, original: dict[str, Any], resolution: dict[str, Any]) -> None:
+    first = evidence.replace("</ul>", "<li>Edition number: 1</li></ul>")
+    _store_primary(primary, first)
+    assert delivery_doi_review(original, resolution, {})["reconciled"]
+    validate_scholarly_doi_resolution(resolution, original, {})
+    for conflict in ("Edition: Third edition", "Edition number: 1", "Edition: unknown"):
+        _store_primary(primary, first.replace("</ul>", f"<li>{conflict}</li></ul>"))
+        assert not delivery_doi_review(original, resolution, {})["reconciled"]
+        with pytest.raises(ValueError, match=r"(?i)edition"):
+            validate_scholarly_doi_resolution(resolution, original, {})
+    _store_primary(primary, first + "<ul><li>Edition number: 2</li></ul>")
+    with pytest.raises(ValueError, match=r"(?i)edition"):
+        validate_scholarly_doi_resolution(resolution, original, {})
+
+
 def _check_conflicting_evidence(kind: str, evidence: str, original: dict[str, Any], resolution: dict[str, Any]) -> None:
     """Hold the underlying DOI report fixed while changing one source claim at a time."""
     primary = resolution["checks"][0]["occurrences"][0]["primary_record"]
     if kind == "catalog":
+        _check_first_edition(primary, evidence, original, resolution)
         for other in (evidence.replace("1-79309-4", "1-79309-40"), evidence.replace("Hardcover ISBN", "Previous edition ISBN")):
             _store_primary(primary, other)
             assert not delivery_doi_review(original, resolution, {})["reconciled"]
+            with pytest.raises(ValueError, match=r"^The catalog ISBN differs\.$"):
+                validate_scholarly_doi_resolution(resolution, original, {})
         for fault in ("</ul><ul>", "<li>Edition: 3</li>", "<li>Publication date: 2004</li>"):
             split = evidence.replace("<li>Publisher:", fault + "<li>Publisher:")
             _store_primary(primary, split)
@@ -481,6 +505,17 @@ def _publisher_listing(kind: str, title: str, doi: str) -> str:
     return "<head>" + "".join(f'<meta name="citation_{key}" content="{val}">' for key, val in head.items()) + "</head>" + body
 
 
+def _catalog_record(kind: str, title: str, doi: str) -> tuple[str, str, str]:
+    evidence = (
+        f"<h2>Bibliographic information</h2><ul><li>Book title: {title}</li><li>Authors: Avery Lee</li><li>DOI: {doi}</li>"
+        "<li>Publisher: Example Press London</li><li>Copyright information: Example Press London 2005</li>"
+        "<li>Hardcover ISBN: 978-0-521-79309-4 (hardcover)</li></ul>"
+    )
+    if kind == "catalog-edition":
+        return "edition", "3rd ed. Example Press, 2005.", evidence.replace("</ul>", "<li>Edition number: 3</li></ul>")
+    return "venue", "Example Press, 2005.", evidence
+
+
 def _structured_record(tmp_path: Path, kind: str, occurrence: dict[str, Any]) -> tuple[dict[str, Any], bytes, str]:
     doi = occurrence["doi"]
     primary = occurrence["primary_record"]
@@ -506,12 +541,8 @@ def _structured_record(tmp_path: Path, kind: str, occurrence: dict[str, Any]) ->
                 f"<article><coredata><doi>{doi}</doi><title>{title}</title><publicationName>Journal</publicationName>"
                 "<coverDisplayDate>April 2005</coverDisplayDate><coverDate>2005-04-01</coverDate></coredata></article>"
             )
-    elif kind == "catalog":
-        evidence = (
-            f"<h2>Bibliographic information</h2><ul><li>Book title: {title}</li><li>Authors: Avery Lee</li><li>DOI: {doi}</li>"
-            "<li>Publisher: Example Press London</li><li>Copyright information: Example Press London 2005</li>"
-            "<li>Hardcover ISBN: 978-0-521-79309-4 (hardcover)</li></ul>"
-        )
+    elif kind in {"catalog", "catalog-edition"}:
+        field, details, evidence = _catalog_record(kind, title, doi)
     elif kind in {"edition", "subtitle"}:
         if kind == "edition":
             field = "edition"
@@ -1781,6 +1812,181 @@ def test_synthesis_and_delivery_require_the_same_completed_lookup(tmp_path: Path
     with pytest.raises(ValueError, match=diagnostic):
         validate_scholarly_doi_resolution(resolution, original, {})
     assert (original, path.read_bytes()) == before
+
+
+def _transport_fixture(tmp_path: Path, *, only_transport: bool = False) -> tuple[Path, list[str], dict[str, Any]]:
+    """Keep a primary dispute and a match alongside two timeouts for one DOI."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    original, _, resolution, capture = _scholarly_fixture(reports)
+    path = Path(original["artifacts"][0]["path"])
+    rows = _report_fixture_rows(path)
+    source = rows[0]["source"]
+    extra = b"\nAvery. Example work. (2005). DOI: https://doi.org/10.1234/example\n"
+    content = base64.b64decode(source["content_base64"]) + extra * 2
+    source.update(content_base64=base64.b64encode(content).decode(), digest=fixture_digest(content))
+    rows[0]["source"] = source
+    if only_transport:
+        rows[0] = _observed_row(source, 1, {"title": "La méthode de Cholesky", "author": [{"family": "Brezinski"}], "issued": {"date-parts": [[2005]]}})
+        assert rows[0]["status"] == "OK"
+    rows[1] = _observed_row(
+        source, 3, {"title": "Matrix Computations", "author": [{"family": "Golub"}, {"family": "Van Loan"}], "issued": {"date-parts": [[2013]]}}
+    )
+    assert rows[1]["status"] == "OK"
+    rows.extend(_observed_row(source, line, TimeoutError("read timed out")) for line in (5, 7))
+    _save_captured_report(original, capture, rows, content)
+    original["failure_kind"] = "inconclusive"
+    check = resolution["checks"][0]
+    check["occurrences"] = [] if only_transport else check["occurrences"][:1]
+    return path, _routine_command(tmp_path, original), resolution
+
+
+def test_empty_dispositions_require_transport_evidence(tmp_path: Path) -> None:
+    _, _, resolution, _ = _scholarly_fixture(tmp_path)
+    root = load_schema(SCHEMA_ROOT / "synthesis-payload.schema.json")
+    row = root["properties"]["validation_reconciliation"]["items"]
+    schema = {"$defs": root["$defs"], **row["properties"]["scholarly_doi_resolution"]}
+    check = resolution["checks"][0]
+    check["occurrences"] = []
+    assert any(item.path.endswith(".transport_recheck") and item.code == "required" for item in schema_diagnostics(resolution, schema))
+    check["transport_recheck"] = {"path": "retained.json", "digest": fixture_digest(b"retained")}
+    assert not schema_diagnostics(resolution, schema)
+
+
+def _check_pending_disposition(delivery: list[str], submission: dict[str, Any], tmp_path: Path) -> None:
+    """A successful transport observation still leaves the separate year discrepancy to review."""
+    incomplete = deepcopy(submission)
+    incomplete["scholarly_doi_resolution"]["checks"][0]["occurrences"] = []
+    partial = _routine_report(delivery, incomplete, tmp_path / "partial.json")
+    assert partial["repository_readiness"] == "blocked"
+    pending = partial["local_validation"][0]["scholarly_doi"]["checks"][0]
+    assert pending["transport_recheck"]["status"] == "verified"
+    assert [item["line"] for item in pending["unresolved_occurrences"]] == [1]
+
+
+def _remove_transport_record(command: list[str], tmp_path: Path) -> None:
+    """Leave valid response bytes and a matching submission, but no coordinator completion."""
+    lifecycle = json.loads(Path(command[command.index("--input") + 1]).read_bytes())
+    control = Path(lifecycle["plan"]["review_lifecycle"]["run_control"]["identity"]["path"]).parent
+    (completion,) = control.glob("doi-transport-*.completed.json")
+    completion.unlink()
+    output = tmp_path / "without-record.json"
+    assert main([*command, "--output", str(output)]) == 0
+    pending = json.loads(output.read_bytes())["local_validation"][0]["scholarly_doi"]["checks"][0]
+    assert pending["transport_recheck"]["status"] == "unresolved"
+    assert [item["line"] for item in pending["unresolved_occurrences"]] == [1, 5, 7]
+
+
+def _check_transport_proof(command: list[str], submission: dict[str, Any], *, accepted: bool) -> None:
+    """Exercise synthesis against the plan-bound run control, independently of routine delivery."""
+    lifecycle = json.loads(Path(command[command.index("--input") + 1]).read_bytes())
+    dispatches = json.loads(Path(command[command.index("--dispatches") + 1]).read_bytes())["dispatches"]
+    validator = next(item for item in dispatches if item["result_contract"] == "compact-validation")
+    source = {key: validator[key] for key in ("artifact_path", "metadata_path")}
+    bundle = build_synthesis_bundle({**lifecycle, "sources": [source]})
+    predecessors = (submission["evidence_id"],)
+    payload = _synthesis_payload({"predecessor_evidence_ids": predecessors}, bundle)
+    payload["validation_reconciliation"][0]["scholarly_doi_resolution"] = submission["scholarly_doi_resolution"]
+    if accepted:
+        validate_synthesis(payload, predecessors, bundle)
+    else:
+        with pytest.raises(ValueError, match="scholarly DOI resolution"):
+            validate_synthesis(payload, predecessors, bundle)
+
+
+def _change_transport_evidence(outcome: str, reference: dict[str, str], command: list[str], tmp_path: Path) -> None:
+    evidence = Path(reference["path"])
+    if outcome == "unrecorded":
+        _remove_transport_record(command, tmp_path)
+    elif outcome == "new-digest":
+        evidence.write_bytes(evidence.read_bytes() + b" ")
+        reference["digest"] = fixture_digest(evidence.read_bytes())
+    elif outcome == "missing":
+        partial = json.loads(evidence.read_bytes())
+        partial["binding"]["occurrences"].pop()
+        evidence.write_text(json.dumps(partial))
+        reference["digest"] = fixture_digest(evidence.read_bytes())
+
+
+def _deny_transport_file(monkeypatch: pytest.MonkeyPatch, retry: list[str], saved: Path) -> None:
+    """Simulate an unwritable response directory while leaving coordinator storage available."""
+    original_open = os.open
+    denied = []
+
+    def deny_response(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if flags & os.O_CREAT and isinstance(path, Path) and path.name.startswith("doi-transport-") and path.parent.name == "reports":
+            denied.append(path)
+            raise PermissionError
+        return original_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", deny_response)
+        assert main([*retry, "--output", str(saved)]) == 2
+    assert len(denied) == 1
+    assert not denied[0].exists()
+
+
+@pytest.mark.parametrize("outcome", ["match", "only-transport", "timeout", "mismatch", "stale", "missing", "unrecorded", "new-digest", "denied"])
+def test_transport_recheck_only_retries_failed_occurrences(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    path, command, resolution = _transport_fixture(tmp_path, only_transport=outcome == "only-transport")
+    check = resolution["checks"][0]
+    initial = tmp_path / "initial.json"
+    assert main([*command, "--output", str(initial)]) == 0
+    doi = json.loads(initial.read_bytes())["local_validation"][0]["scholarly_doi"]
+    action = doi["checks"][0]["transport_recheck"]
+    assert action["operation"] == "recheck-doi-transport"
+    assert action["occurrences"] == [["10.1234/example", 5], ["10.1234/example", 7]]
+    retry = [action["operation"], *command[1:], "--evidence-id", doi["evidence_id"], "--execution-index", "0"]
+    calls = []
+
+    def fetch(doi: Doi, timeout: float) -> dict[str, Any]:
+        calls.append((doi.identity, timeout))
+        if outcome == "timeout":
+            msg = "still unavailable"
+            raise TimeoutError(msg)
+        return {
+            "DOI": doi.value,
+            "title": "Other work" if outcome == "mismatch" else "Example work",
+            "author": [{"family": "Avery"}],
+            "issued": {"date-parts": [[2005]]},
+        }
+
+    monkeypatch.setattr("review_graph_citations.fetch_csl_json", fetch)
+    journal = Path(command[command.index("--journal") + 1])
+    before = path.read_bytes(), journal.read_bytes()
+    saved = tmp_path / "attempt.json"
+    if outcome == "denied":
+        _deny_transport_file(monkeypatch, retry, saved)
+        assert calls == []
+    if outcome == "stale":
+        source = _report_fixture_rows(path)[0]["source"]
+        Path(source["path"]).write_bytes(base64.b64decode(source["content_base64"]) + b"edit")
+        assert main([*retry, "--output", str(saved)]) == 2
+        assert calls == []
+        return
+    assert main([*retry, "--output", str(saved)]) == 0
+    assert main([*retry, "--output", str(tmp_path / "again.json")]) == 2
+    assert calls == [("10.1234/example", 20.0)]
+    check["transport_recheck"] = json.loads(saved.read_bytes())["transport_recheck"]
+    evidence = Path(check["transport_recheck"]["path"])
+    _change_transport_evidence(outcome, check["transport_recheck"], command, tmp_path)
+    submission = {"evidence_id": doi["evidence_id"], "artifact_digest": doi["artifact_digest"], "scholarly_doi_resolution": resolution}
+    accepted = outcome in {"match", "only-transport", "denied"}
+    _check_transport_proof(command, submission, accepted=accepted)
+    delivery = [*command, "--scholarly-doi-resolutions", str(tmp_path / "submission.json")]
+    report = _routine_report(delivery, submission, tmp_path / "result.json")
+    validation = report["local_validation"][0]
+    assert validation["status"] == "failed"
+    review = validation["scholarly_doi"]
+    assert review["checks"][0]["accepted_dispositions"] == check["occurrences"]
+    assert review["reconciled"] is accepted, review
+    assert report["repository_readiness"] == ("verification-complete" if accepted else "blocked")
+    if outcome == "match":
+        _check_pending_disposition(delivery, submission, tmp_path)
+        evidence.write_bytes(evidence.read_bytes() + b" ")
+        assert _routine_report(delivery, submission, tmp_path / "changed.json")["repository_readiness"] == "blocked"
+    assert before == (path.read_bytes(), journal.read_bytes())
+    assert calls == [("10.1234/example", 20.0)]
 
 
 @pytest.mark.parametrize("scenario", ["complete", "transport", "missing", "ambiguous", "mixed"])

@@ -111,6 +111,11 @@ def _dispatch_read_instructions(dispatch: dict[str, Any]) -> str:
         )
         if owned := dispatch.get("owned_paths"):
             instructions += f" For one owned path use {shlex.join(['jq', excerpt_query(owned[0]), path])}."
+    if dispatch.get("artifact_read_command") and any(path.endswith(".ipynb") for path in dispatch.get("owned_paths", [])):
+        instructions += (
+            " notebook-inspect inventories annotated tests/semgrep/ rule fixtures as raw text. Read their text and check the rules, "
+            "without executing them. Report malformed notebooks."
+        )
     return instructions
 
 
@@ -205,8 +210,8 @@ def _render_execution_view(entry: dict[str, Any], canonical_bytes: bytes) -> byt
             "inventory for SHA-256, image header and JSON keys, notebook-inspect for notebook structure, archive-list for a captured tar, "
             "removed-blob for a deleted comparison file, or cargo-manifest for an absolute registry Cargo.toml. "
             "Place -- before a path beginning with a hyphen. Non-UTF-8 removed blobs report encoding and base64 data. "
-            "For removed blobs over 64 KiB, truncated:true marks a base64 prefix and total_bytes gives the full size. "
-            "Record any inspection gap for bytes beyond that prefix."
+            "For removed blobs over 64 KiB, while truncated:true repeat removed-blob --offset <next_offset> -- <path>. "
+            "Join decoded bytes before UTF-8 decoding. Log each command and any gaps."
         )
     if "provenance_examples" in dispatch:
         view["instructions"] += (

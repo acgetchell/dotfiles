@@ -425,6 +425,118 @@ def test_cargo_and_line_reads_survive_documentation_repair(tmp_path: Path) -> No
     assert not bind_runtime_reads(dispatch, payload).artifacts
 
 
+def test_staged_scope_never_counts_an_unmerged_file_as_deleted(tmp_path: Path) -> None:
+    git, root = _baseline_repository(tmp_path)
+    _run_test_git(git, "-C", str(root), "switch", "-c", "other")
+    (root / "state.rs").write_text("pub fn other() {}\n")
+    _run_test_git(git, "-C", str(root), "commit", "-am", "other")
+    _run_test_git(git, "-C", str(root), "switch", "-")
+    (root / "state.rs").write_text("pub fn ours() {}\n")
+    _run_test_git(git, "-C", str(root), "commit", "-am", "ours")
+    conflict = run_command_bytes(git, ("-C", str(root), "merge", "other"), check=False)
+    assert conflict.returncode == 1
+    assert (root / "state.rs").is_file()
+    with pytest.raises(ValueError, match=r"unresolved index entry.*state\.rs"):
+        capture_summary(_scope_data(git, root, "staged", None, ()))
+
+
+def test_baseline_counts_live_and_removed_sources_without_losing_audit_ownership(tmp_path: Path) -> None:
+    git, root, template, _ = _baseline_planning_inputs(tmp_path)
+    src = root / "src"
+    src.mkdir()
+    for name in ("lib", "old", "deleted"):
+        (src / f"{name}.rs").write_text(f"pub fn {name}() {{}}\n")
+    _run_test_git(git, "-C", str(root), "add", "src")
+    _run_test_git(git, "-C", str(root), "commit", "-m", "crate")
+    unchanged = capture_summary(_scope_data(git, root, "baseline", None, ()))
+    assert unchanged["src_directory_files"]["Rust"]["selected_by_state"] == {"present": 3, "deleted": 0, "other_absent": 0}
+    _run_test_git(git, "-C", str(root), "mv", "src/old.rs", "src/new.rs")
+    _run_test_git(git, "-C", str(root), "rm", "src/deleted.rs")
+    pending = src / "pending.rs"
+    pending.write_text("pub fn pending() {}\n")
+    _run_test_git(git, "-C", str(root), "add", "src/pending.rs")
+    pending.unlink()
+    capture = _scope_data(git, root, "baseline", None, ())
+    removed = {"src/old.rs", "src/deleted.rs"}
+    summary = capture_summary(capture, {"Rust": removed})
+    counts = summary["src_directory_files"]["Rust"]
+    assert counts["selected"] == 5
+    assert counts["selected_by_state"] == {"present": 2, "deleted": 2, "other_absent": 1}
+    assert counts["inspected_by_state"] == {"present": 0, "deleted": 2, "other_absent": 0}
+    _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    plan = plan_from_document(bootstrap_document(capture, template), repository_root=root)
+    _, entries, _ = _materialize(tmp_path, capture, plan, state_verification_command=_capture_command(capture))
+    assert any(item["dispatch"]["skill_id"].startswith("rust-") and removed <= set(item["dispatch"]["owned_paths"]) for item in entries["dispatches"])
+
+
+def test_removed_ranges_bind_the_original_comparison_without_head_dependency(tmp_path: Path) -> None:
+    git, root = _baseline_repository(tmp_path)
+    path = root / "tool.py"
+    original = b"x" * (REMOVED_DISPLAY_BYTES - 1) + "🙂".encode() + bytes(range(256)) * 256
+    path.write_bytes(original)
+    _run_test_git(git, "-C", str(root), "commit", "-am", "original")
+    path.write_text("replacement")
+    _run_test_git(git, "-C", str(root), "commit", "-am", "replacement")
+    path.unlink()
+    capture = _scope_data(git, root, "branch", "HEAD~1", ())
+    dispatch = _dispatch(tmp_path, capture)
+    prefix = [*artifact_command(dispatch), "removed-blob"]
+    commands = []
+    reconstructed = bytearray()
+    for offset in range(0, len(original), REMOVED_DISPLAY_BYTES):
+        argv = [*prefix, *(["--offset", str(offset)] if offset else []), "--", path.name]
+        response = json.loads(run_command_bytes(argv[0], argv[1:]).stdout)
+        commands.append(shlex.join(argv))
+        chunk = response["result"]
+        assert response["proof"]["comparison"] == capture["merge_base"] != capture["head"]
+        assert response["proof"]["offset"] == offset
+        data = base64.b64decode(chunk["data"], validate=True)
+        assert len(data) == response["proof"]["length"] <= REMOVED_DISPLAY_BYTES
+        reconstructed.extend(data)
+        assert chunk.get("next_offset") == (len(reconstructed) if len(reconstructed) < len(original) else None)
+    assert reconstructed == original
+    bound = bind_runtime_reads(dispatch, {"commands_executed": commands})
+    assert list(bound.commands) == commands
+    assert len(set(bound.artifacts)) == len(commands)
+    for proof in bound.artifacts:
+        ArtifactRead.parse(asdict(proof)).verify_source(source_snapshot(capture))
+    assert reuse_eligibility({"commands_executed": commands, "protocol_commands": bound.commands}, str(root))["blockers"] == []
+    for offset in (-1, len(original), len(original) + 1):
+        assert bind_artifact_read(shlex.join([*prefix, "--offset", str(offset), path.name]), dispatch) is None
+
+
+def test_annotated_rule_fixture_and_malformed_notebook_keep_distinct_provenance(tmp_path: Path) -> None:
+    git, root, template, _ = _baseline_planning_inputs(tmp_path)
+    paths = ["valid.ipynb", "tests/semgrep/notebooks/sample.ipynb", "malformed.ipynb"]
+    (root / paths[1]).parent.mkdir(parents=True)
+    valid = '{"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[]}'
+    (root / paths[0]).write_text(valid)
+    for name in paths[1:]:
+        (root / name).write_text("# ruleid: example.path-check\n" + valid)
+    capture = _scope_data(git, root, "baseline", None, ())
+    _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    plan = plan_from_document(bootstrap_document(capture, template), repository_root=root)
+    _, entries, _ = _materialize(tmp_path, capture, plan, state_verification_command=_capture_command(capture))
+    entry = next(item for item in entries["dispatches"] if item["dispatch"]["skill_id"] == "jupyter-notebook-review")
+    dispatch = entry["dispatch"]
+    assert set(paths) <= set(dispatch["owned_paths"])
+    Path(dispatch["audit_observations"]["before"]["capture_path"]).write_text(json.dumps(capture))
+    commands = [[*dispatch["artifact_read_command"], "notebook-inspect", "--", name] for name in paths]
+    valid_result, fixture, malformed = [run_command_bytes(argv[0], argv[1:], check=False) for argv in commands]
+    assert json.loads(valid_result.stdout)["result"]["notebooks"][0]["path"] == paths[0]
+    assert fixture.returncode == 0
+    result = json.loads(fixture.stdout)["result"]
+    assert result["kind"] == "semgrep-rule-fixture"
+    assert result["annotations"] == [{"line": 1, "directive": "ruleid", "rules": "example.path-check"}]
+    assert malformed.returncode == 2
+    assert malformed.stderr
+    ledger = [*map(shlex.join, commands), "unknown command"]
+    bound = bind_runtime_reads(dispatch, {"commands_executed": ledger})
+    assert [proof.path for proof in bound.artifacts] == paths[:2]
+    eligibility = reuse_eligibility({"commands_executed": ledger, "protocol_commands": bound.commands}, str(root))
+    assert eligibility["reason_counts"] == {"unverified-artifact-read": 1, "unclassified-command": 1}
+
+
 def test_branch_deletion_preserves_mixed_content_and_scope_counts(tmp_path: Path) -> None:
     git, root = _baseline_repository(tmp_path)
     implementation = root / "src/lib.rs"
@@ -436,7 +548,13 @@ def test_branch_deletion_preserves_mixed_content_and_scope_counts(tmp_path: Path
     (root / "notes.md").write_text("Release notes\n")
     docs = _scope_data(git, root, "branch", "HEAD", ())
     summary = capture_summary(docs, {})
-    assert summary["src_directory_files"]["Rust"] == {"selected": 0, "outside_scope": 1, "inspected_by_language_specialist": 0}
+    assert summary["src_directory_files"]["Rust"] == {
+        "selected": 0,
+        "outside_scope": 1,
+        "inspected_by_language_specialist": 0,
+        "selected_by_state": {"present": 0, "deleted": 0, "other_absent": 0},
+        "inspected_by_state": {"present": 0, "deleted": 0, "other_absent": 0},
+    }
     assert summary["base_ref"] == "HEAD"
     assert summary["merge_base"] == docs["head"]
     (root / "tool.py").unlink()
@@ -696,6 +814,8 @@ def test_scope_counts_deleted_and_specialist_reviewed_cpp_sources() -> None:
         "selected": 4,
         "inspected_by_language_specialist": 2,
         "outside_scope": 1,
+        "selected_by_state": {"present": 3, "deleted": 0, "other_absent": 1},
+        "inspected_by_state": {"present": 1, "deleted": 0, "other_absent": 1},
     }
 
 

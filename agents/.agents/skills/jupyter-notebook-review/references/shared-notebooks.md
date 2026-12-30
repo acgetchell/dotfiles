@@ -17,9 +17,18 @@ outside the [integration-test API](https://github.com/acgetchell/research-repo-t
 
 In a graph dispatch, run the before capture and use the generated
 `artifact_read_command` with `notebook-inspect -- <owned-path.ipynb>` once per
-notebook. This calls the shared no-preview inspector on the captured bytes.
+notebook. This calls the shared no-preview inspector on the captured bytes,
+except for raw Semgrep rule fixtures described below.
 Record the complete invocation and inspect source separately. Execution,
 cleanup and arbitrary tools cannot serve as reusable inventory reads.
+
+Under `tests/semgrep/`, an initial comment block containing a `ruleid:`,
+`ok:`, `todoruleid:` or `todook:` directive identifies a raw test fixture.
+The graph reports `semgrep-rule-fixture` and the annotation inventory. Keep
+the path in `files_inspected` after reading its text and checking expected
+matches against the named rules. Read remaining annotations directly when
+the inventory exceeds 128. Skip notebook execution and cleanup for this input.
+Report malformed notebooks elsewhere, including files with the same comments.
 
 ## Runtime-Generated Notebook Fixtures
 

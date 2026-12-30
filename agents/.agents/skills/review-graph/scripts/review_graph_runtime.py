@@ -78,6 +78,7 @@ from review_graph_doi import (
     inspect_canonical_recheck,
     matches_report_output,
     plan_validation_outputs,
+    recheck_transport,
     report_path_key,
     require_captured_doi_inputs,
 )
@@ -213,7 +214,16 @@ from review_graph_plan import (
     validation_operation,
     validation_requirements_from_document,
 )
-from review_graph_preflight import inspect_executor_executables, outputs_overlap, recipe_guidance, shared_cache_warnings, unclaimed_caches, validation_warnings
+from review_graph_preflight import (
+    cache_observation,
+    inspect_executor_executables,
+    inspect_launches,
+    outputs_overlap,
+    recipe_guidance,
+    shared_cache_warnings,
+    unclaimed_caches,
+    validation_warnings,
+)
 from review_graph_provenance import INSPECTED_PATHS_POINTER, canonical_worker_payload, independent_scope_body, metadata_transition_reference, review_scope_body
 from review_graph_read_provenance import (
     MissingReadProvenanceError,
@@ -330,6 +340,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
     from typing import IO, BinaryIO, Literal
 
+    from review_graph_lifecycle import RunControlBinding
     from review_graph_reuse import ReviewSourceSnapshot
 
 _READ_ONLY_MODES = frozenset({"audit", "revalidation", "synthesis"})
@@ -1654,9 +1665,11 @@ def _compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  
         root = PurePosixPath(dispatch["repository_root"]) if dispatch.get("repository_root") else None
         invalid_locations = [index for index, path in enumerate(_historical_finding_paths(reads, root)) if path is None]
     scope_body = review_scope_body(payload, mode=mode, audit_inputs=audit_inputs, coverage_reuse=coverage_reuse)
-    compact_scope = mode == "audit" and (bool(audit_inputs and audit_inputs.inherited_paths) or len(scope_body.encode()) > MAX_NATIVE_SECTION_BYTES)
+    compact_scope = mode in {"audit", "synthesis"} and (
+        bool(audit_inputs and audit_inputs.inherited_paths) or len(scope_body.encode()) > MAX_NATIVE_SECTION_BYTES
+    )
     if compact_scope:
-        require_schema(payload, _REVIEW_PAYLOAD_SCHEMA)
+        require_schema(payload, _review_payload_schema(dispatch))
         scope_body = review_scope_body(payload, mode=mode, audit_inputs=audit_inputs, coverage_reuse=coverage_reuse, compact=True)
     requirement_ids = _text_list(dispatch, "requirement_ids")
     predecessor_evidence_ids = _text_list(dispatch, "predecessor_evidence_ids")
@@ -1774,10 +1787,10 @@ def _compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  
             )
         ),
     }
-    body = "\n\n".join(f"{section}\n\n{section_bodies[section]}" for section in _REVIEW_RESULT_SECTIONS[:-1])
     if mode == "synthesis":
-        body += "\n\n### Readiness Verdict\n\n" + payload["readiness_verdict"] + "\n\n" + "; ".join(payload["verdict_reasons"])
-        body += "\n\n### Synthesis Reconciliation\n\n" + canonical_json(synthesis_fields(payload))
+        section_bodies["## Limitations"] += "\n\n### Readiness Verdict\n\n" + payload["readiness_verdict"] + "\n\n" + "; ".join(payload["verdict_reasons"])
+        section_bodies["## Limitations"] += "\n\n### Synthesis Reconciliation\n\n" + canonical_json(synthesis_fields(payload))
+    body = _render_review_sections(section_bodies)
     content = (
         f"# Review Node Result\n\n{_review_header(expectation, evidence)}\n\n{body}\n\n## Machine Evidence\n\n"
         f"{NATIVE_EVIDENCE_BLOCK_OPEN}{canonical_json(machine_payload)}{NATIVE_EVIDENCE_BLOCK_CLOSE}\n"
@@ -1804,6 +1817,19 @@ def _compile_review(document: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:  
         # Retain the evidence needed to reverify resolutions when loading this artifact.
         metadata["synthesis_bundle"] = dispatch.get("synthesis_bundle")
     return content, metadata
+
+
+def _render_review_sections(sections: dict[str, str]) -> str:
+    """Reject an oversized original section before publication with an actionable correction."""
+    for heading, body in sections.items():
+        size = len(body.strip().encode())
+        if size > MAX_NATIVE_SECTION_BYTES:
+            msg = (
+                f"Compiler preflight failed for native result {heading} section exceeding the maximum size ({size} bytes, limit {MAX_NATIVE_SECTION_BYTES}). "
+                "Shorten repeated wording in this section while retaining every claim, source reference and validation outcome."
+            )
+            raise EvaluationBoundaryError(RejectionKind.MALFORMED_INPUT, msg)
+    return "\n\n".join(f"{section}\n\n{sections[section]}" for section in _REVIEW_RESULT_SECTIONS[:-1])
 
 
 def _independent_input_sections(content: bytes) -> dict[str, str]:
@@ -2428,7 +2454,7 @@ def _review_expectation(raw: dict[str, Any]) -> ReviewEvidenceExpectation:
         if raw.get("mode") == "independent-review":
             require_schema(payload, _INDEPENDENT_PAYLOAD_SCHEMA)
         else:
-            require_schema(payload, _REVIEW_PAYLOAD_SCHEMA)
+            require_schema(payload, _review_payload_schema(raw))
     coverage = raw.get("coverage_reuse")
     if coverage is not None and not isinstance(coverage, dict):
         msg = "coverage_reuse must be an object or null"
@@ -3842,7 +3868,15 @@ def _operation_document(document: dict[str, Any], operation: str) -> dict[str, A
     field = {"materialize-dispatches": "materialization_input", "routing-projection": "planning_input", "preflight-validation": "preflight_input"}.get(
         operation
     )
-    if field is None and operation in {"compile-node", "finalize-proof", "report-delivery", "journal-append", "next-ready", "snapshot-workspace"}:
+    if field is None and operation in {
+        "compile-node",
+        "finalize-proof",
+        "report-delivery",
+        "recheck-doi-transport",
+        "journal-append",
+        "next-ready",
+        "snapshot-workspace",
+    }:
         field = "lifecycle_input"
     if field is None or field not in document:
         return document
@@ -4467,8 +4501,10 @@ def _synthesis_plan_context(plan: GraphPlan, records: list[dict[str, Any]]) -> d
     by_evidence = {str(record["evidence_id"]): record for record in records}
     review_ids = tuple(str(record["evidence_id"]) for record in records if record.get("record_type") == "review")
     handoffs, unresolved, blockers = _reconciled_handoffs(plan, by_evidence, review_ids)
+    control = plan.review_lifecycle.run_control
     return {
         "plan_digest": graph_plan_digest(plan),
+        **({"doi_run_control": asdict(control)} if control is not None and any(record.get("doi_plans") for record in records) else {}),
         "consulted_routers": list(plan.consulted_routers),
         "routing_catalog_closed": plan.routing_catalog_closed,
         "routing_completion_blockers": list(plan.routing_completion_blockers),
@@ -5575,32 +5611,43 @@ def _journal_stop_path(journal: Path) -> Path:
     return journal.with_name(journal.name + ".stop.json")
 
 
-class _ContinuationPaths(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class _ContinuationPaths:
     """The same destinations drive reservation, publication and the returned manifest."""
 
     lifecycle: Path
     dispatches: Path
     capture: Path
     journal: Path
+    schedule: Path | None
 
     @classmethod
-    def at(cls, store: Path) -> _ContinuationPaths:
-        return cls(store / "lifecycle.json", store / "dispatches.json", store / "capture.json", store / "execution.jsonl")
+    def at(cls, store: Path, *, profile: str | None = None) -> _ContinuationPaths:
+        schedule = store / "schedule-input.json" if profile in {"grouped", "mixed"} else None
+        return cls(store / "lifecycle.json", store / "dispatches.json", store / "capture.json", store / "execution.jsonl", schedule)
+
+    @property
+    def destinations(self) -> tuple[Path, ...]:
+        return tuple(path for path in (self.lifecycle, self.dispatches, self.capture, self.journal, self.schedule) if path is not None)
 
     @property
     def reserved(self) -> tuple[Path, ...]:
-        return (*self, journal_lock_path(self.journal), _journal_stop_path(self.journal))
+        return (*self.destinations, journal_lock_path(self.journal), _journal_stop_path(self.journal))
 
     def manifest(self, capture_key: Literal["capture_path", "current_capture_path"]) -> dict[str, str]:
         return {
             "lifecycle_input_path": str(self.lifecycle),
+            **({"schedule_input_path": str(self.schedule)} if self.schedule is not None else {}),
             "dispatches_path": str(self.dispatches),
             capture_key: str(self.capture),
             "journal_path": str(self.journal),
         }
 
     def files(self, lifecycle: dict[str, Any], dispatches: dict[str, Any], capture: dict[str, Any]) -> dict[Path, bytes]:
-        return {self.lifecycle: _json_bytes(lifecycle), self.dispatches: _json_bytes(dispatches), self.capture: _json_bytes(capture)}
+        files = {self.lifecycle: _json_bytes(lifecycle), self.dispatches: _json_bytes(dispatches), self.capture: _json_bytes(capture)}
+        if self.schedule is not None:
+            files[self.schedule] = _json_bytes({**lifecycle, "artifact_store": str(self.schedule.parent)})
+        return files
 
 
 def _dispatch_evidence_paths(plan: GraphPlan, entries: Mapping[str, dict[str, Any]]) -> set[str]:
@@ -7822,19 +7869,22 @@ def _verify_continuation_instructions(plan: GraphPlan, entries: dict[str, dict[s
             raise ValueError(msg)
 
 
+def _require_external_store(root: Path, repository: Path) -> None:
+    """Keep continuation publications and the captured repository in disjoint directories."""
+    if outputs_overlap(root.resolve(), repository.resolve()):
+        msg = "review continuation requires an external proof store that does not overlap the repository"
+        raise ValueError(msg)
+
+
 def _metadata_proof_store(document: dict[str, Any], transition: MetadataTransition) -> Path:
     """Reject overlapping continuation destinations before publishing any bytes."""
     root = Path(document["artifact_store"]).resolve()
-    repository = Path(transition.after.repository_root).resolve()
-    if root.is_relative_to(repository) or repository.is_relative_to(root):
-        msg = "metadata continuation requires an external proof store that does not overlap the repository"
-        raise ValueError(msg)
+    _require_external_store(root, Path(transition.after.repository_root))
     if Path(document["journal_path"]).resolve() == (root / "execution.jsonl").resolve():
         msg = "metadata continuation requires a new journal separate from its parent"
         raise ValueError(msg)
-    _reserve_control_paths(
-        lifecycle_from_document(document["plan"].get("review_lifecycle")), (*_ContinuationPaths.at(root).reserved, root / "validation-log-history")
-    )
+    paths = _ContinuationPaths.at(root, profile=document["plan"].get("execution_profile"))
+    _reserve_control_paths(lifecycle_from_document(document["plan"].get("review_lifecycle")), (*paths.reserved, root / "validation-log-history"))
     return root
 
 
@@ -8531,7 +8581,7 @@ def _resume_metadata(
     plan = replace(plan, delivery_history=(*plan.delivery_history, history_ref))
     transitions = [*_records(document, "external_metadata_transitions"), asdict(transition)]
     continuation = json.loads(canonical_json({"plan": asdict(plan), "source_state": list(state), "external_metadata_transitions": transitions}))
-    paths = _ContinuationPaths.at(root)
+    paths = _ContinuationPaths.at(root, profile=plan.execution_profile)
     materialized = materialize_dispatches(
         {
             "plan": continuation["plan"],
@@ -9566,6 +9616,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
     suffix = "-verification" if followup is not None else ""
     new_plan = _epoch_scoped_plan(new_plan, epoch, suffix=suffix)
     artifact_store = _publication_path(document, f"repair-epoch-{epoch:03d}{suffix}")
+    _require_external_store(artifact_store.parent, repository_root)
     observations = []
     for decision in reuse_decisions:
         if decision["disposition"] == "not-reused" and decision["node_id"] in sources:
@@ -9588,7 +9639,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
     reused_ids = {item.evidence_id for item in new_plan.audit_reuse_transitions}
     if interleaved is not None:
         verify_live_source(new_capture)
-    continuation = _ContinuationPaths.at(artifact_store)
+    continuation = _ContinuationPaths.at(artifact_store, profile=new_plan.execution_profile if metadata is None else None)
     publications = {*continuation.reserved, artifact_store / "repair-transition.json"}
     if "journal_path" in document:
         journal = Path(document["journal_path"])
@@ -9596,7 +9647,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
     if metadata is not None:
         # The two stages publish in sequence. Reject a conflicting grant before either one writes.
         staged = artifact_store / "external-metadata"
-        publications.update(_ContinuationPaths.at(staged).reserved)
+        publications.update(_ContinuationPaths.at(staged, profile=new_plan.execution_profile).reserved)
         publications.add(staged / "validation-log-history")
     dispatch_set = materialize_dispatches(
         {
@@ -9623,7 +9674,7 @@ def advance_after_mutation(document: dict[str, Any], *, operation_output_path: P
     newly_touched_paths = tuple(sorted(set(captured_paths) - old_paths))
     unaffected = tuple(node for node in old_plan.actual_worker_nodes if node.node_id not in invalidated)
     fix_node_id = f"fix-epoch-{epoch:03d}{suffix}"
-    result = {
+    result: dict[str, Any] = {
         "authorization_transition": {"after": authorization_after, "before": authorization_before},
         "dispatch_set": dispatch_set,
         "invalidated_nodes": [{"node_id": node_id, "state": "awaiting-replan"} for node_id in invalidated],
@@ -9703,6 +9754,7 @@ def _resume_after_repair_metadata(
     }
     return {
         **repair,
+        **({"schedule_input_path": resumed["schedule_input_path"]} if "schedule_input_path" in resumed else {}),
         **{
             key: resumed[key]
             for key in (
@@ -10677,6 +10729,8 @@ def _schedule_ready_locked(document: dict[str, Any], args: argparse.Namespace) -
     # Timing preparation can change lane selection without advancing the journal.
     identity = digest_json({"lineage": lineage, **source_paths, "selection": selection})
     store = _publication_path(document, f"schedule-{identity[7:23]}")
+    for root in {_required_text(entry["dispatch"], "repository_root") for entry in entries.values()}:
+        _require_external_store(store.parent, Path(root))
     pending: dict[Path, tuple[bytes, int]] = {}
     coordinator_id = selection["coordinator_node_id"]
     if coordinator_id is not None and entries[coordinator_id]["dispatch"]["execution_location"] == "worker":
@@ -11195,7 +11249,9 @@ def _reserve_relocation(document: dict[str, Any], manifest: Path, plan: GraphPla
     timing, parent = manifest.with_suffix(".superseded.json"), _audit_replacement_marker(plan)
     for path in (timing, parent):
         _preflight_compile_destination(path, marker)
-    if not timing.exists() and any(path.exists(follow_symlinks=False) for path in (*_ContinuationPaths.at(store), continuation, store / "artifacts")):
+    if not timing.exists() and any(
+        path.exists(follow_symlinks=False) for path in (*_ContinuationPaths.at(store).destinations, continuation, store / "artifacts")
+    ):
         msg = "relocation requires a fresh continuation destination"
         raise ValueError(msg)
     _write_bytes_atomically_once(timing, marker, mode=0o444)
@@ -11919,13 +11975,18 @@ def _verify_recovery_plan(plan: GraphPlan, recovery: ValidationRecovery, origina
             raise ValueError(msg)
 
 
-def _preflight_executor(
-    unit: ValidationUnit, prerequisite: dict[str, Any] | None, repository_root: Path, grants: dict[str, str]
-) -> tuple[dict[str, Any], list[str]]:
+class _ExecutorPreflight(NamedTuple):
+    observations: dict[str, Any]
+    blockers: list[str]
+    launch_blockers: list[str]
+    launch_warnings: list[str]
+
+
+def _preflight_executor(unit: ValidationUnit, prerequisite: dict[str, Any] | None, repository_root: Path, grants: dict[str, str]) -> _ExecutorPreflight:
     """Inspect the unit's executor prerequisites and working directories and return observations and blockers."""
     observations: dict[str, Any] = {"host_executables": [], "uv_projects": []}
     if not unit.execution_ids:
-        return observations, []
+        return _ExecutorPreflight(observations, [], [], [])
     blockers: list[str] = []
     if prerequisite is None:
         blockers.append("executor/native availability has not been inspected for this unit")
@@ -11952,7 +12013,10 @@ def _preflight_executor(
         for directory in unit.working_directories
         if not _workspace_path(directory, repository_root).is_dir()
     )
-    return observations, blockers
+    launches, launch_blockers, launch_warnings = inspect_launches(unit, prerequisite or {}, observations["uv_projects"])
+    if launches:
+        observations["launches"] = launches
+    return _ExecutorPreflight(observations, [*blockers, *launch_blockers], launch_blockers, launch_warnings)
 
 
 def _preflight_outputs(unit: ValidationUnit, repository_root: Path) -> tuple[list[dict[str, Any]], list[str]]:
@@ -12011,23 +12075,7 @@ def _retained_doi_nodes(plan: GraphPlan, continuation: dict[str, str], repositor
 
 def _inspect_cache_paths(document: dict[str, Any], repository_root: Path) -> list[dict[str, Any]]:
     """Observe host access independently of the validator's narrower write grants."""
-    cache_checks: list[dict[str, Any]] = []
-    for raw in _text_list(document, "cache_paths"):
-        path = _workspace_path(raw, repository_root)
-        ancestor = path
-        try:
-            while not ancestor.exists() and ancestor.parent != ancestor:
-                ancestor = ancestor.parent
-            # Test traversal in this process, not just mode bits; sandbox denial
-            # can differ from os.access. Never create or delete a cache entry.
-            with os.scandir(ancestor) as entries:
-                next(entries, None)
-            accessible = os.access(ancestor, os.R_OK | os.W_OK | os.X_OK)
-            reason = "read/traversal succeeded; write mode available" if accessible else "cache parent is not writable/traversable"
-        except OSError as error:
-            accessible, reason = False, str(error)
-        cache_checks.append({"path": str(path), "accessible": accessible, "evidence": reason})
-    return cache_checks
+    return [cache_observation(_workspace_path(raw, repository_root)) for raw in _text_list(document, "cache_paths")]
 
 
 def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:
@@ -12077,8 +12125,8 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:
         outputs, output_blockers = _preflight_outputs(unit, repository_root)
         output_blockers.extend(ownership.blockers[unit.node_id])
         grants = {} if output_blockers else ownership.grants[unit.node_id]
-        executor_observations, executor_blockers = _preflight_executor(unit, prerequisites.get(unit.node_id), repository_root, grants)
-        blockers.extend(executor_blockers)
+        executor = _preflight_executor(unit, prerequisites.get(unit.node_id), repository_root, grants)
+        blockers.extend(executor.blockers)
         if any(not item["accessible"] for item in cache_checks):
             blockers.append("declared executor cache is inaccessible; remedy it before dispatch")
         units.append(
@@ -12088,8 +12136,11 @@ def preflight_validation(document: dict[str, Any]) -> dict[str, Any]:
                 "status": "blocked" if blockers or output_blockers else "ready",
                 "expected_outputs": [artifact.path for artifact in unit.allowed_artifacts],
                 "output_observations": outputs,
-                "warnings": validation_warnings(unit, grants, prerequisites.get(unit.node_id), cache_paths) + shared.get(unit.node_id, []),
-                "executor_observations": executor_observations,
+                "warnings": executor.launch_warnings
+                + validation_warnings(unit, grants, prerequisites.get(unit.node_id), cache_paths)
+                + shared.get(unit.node_id, []),
+                "launch_blockers": executor.launch_blockers,
+                "executor_observations": executor.observations,
                 "executor_requirements": {"sandbox_permissions": executor_permissions(unit.features)},
                 "configuration_errors": output_blockers,
                 "execution_blockers": blockers,
@@ -12731,7 +12782,12 @@ def _delivery_doi_resolutions(submission: dict[str, Any] | None, records: dict[s
 
 
 def _delivery_validation_blockers(
-    validations: list[dict[str, Any]], evidence: Sequence[EvidenceRecord], document: dict[str, Any], snapshot: ReviewSourceSnapshot | None
+    validations: list[dict[str, Any]],
+    evidence: Sequence[EvidenceRecord],
+    document: dict[str, Any],
+    snapshot: ReviewSourceSnapshot | None,
+    *,
+    control: RunControlBinding | None = None,
 ) -> list[str]:
     """Keep the failed execution visible and change only its own readiness disposition."""
     local = {item["node_id"]: item for item in validations if item["execution"] == "local"}
@@ -12755,7 +12811,7 @@ def _delivery_validation_blockers(
     for identity, record in records.items():
         if record["status"] != "failed":
             continue
-        review = delivery_doi_review(record, resolutions.get(identity), records)
+        review = delivery_doi_review(record, resolutions.get(identity), records, control=control)
         if "error" in review:
             blockers.append(f"scholarly DOI resolution for {identity}: {review['error']}")
         if review["checks"]:
@@ -12785,9 +12841,8 @@ def _delivery_recovery_history(plan: GraphPlan, state: tuple[str, str, str], val
             }
 
 
-def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
-    """Report verified current evidence and outstanding work without certifying a proof."""
-    plan = _graph_plan(document["plan"])
+def _delivery_evidence(document: dict[str, Any], plan: GraphPlan) -> tuple[list[EvidenceRecord], list[str]]:
+    """Apply one source, dispatch and plan boundary to delivery and explicit follow-ups."""
     state = _state(document, "source_state")
     if _state(document, "current_source_state") != _current_metadata_state(document):
         msg = "delivery report requires the current reviewed capture"
@@ -12820,6 +12875,31 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
             rejected.append(evidence.evidence_id)
             continue
         evidence_records.append(record)
+    return evidence_records, rejected
+
+
+def _recheck_doi_transport(document: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Accept only a unique current validator discovered through the signed journal."""
+    if "sources" in document:
+        msg = "DOI transport recheck requires journal discovery without explicit sources"
+        raise ValueError(msg)
+    current = _finalize_document_from_files(document, args, for_delivery=True)
+    plan = _graph_plan(current["plan"])
+    _require_running_review(current, args.journal)
+    snapshot = _delivery_snapshot(current, [])
+    evidence, _rejected = _delivery_evidence(current, plan)
+    candidates = [item for item in evidence if isinstance(item, VerifiedValidationRecord) and item.record.evidence_id == args.evidence_id]
+    if snapshot is None or len(candidates) != 1 or args.evidence_id in current.get("stale_evidence_ids", []):
+        msg = "DOI transport recheck requires one current accepted validation and a full capture"
+        raise ValueError(msg)
+    return recheck_transport(candidates[0].to_document(), args.execution_index, snapshot, plan.review_lifecycle.run_control)
+
+
+def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
+    """Report verified current evidence and outstanding work without certifying a proof."""
+    plan = _graph_plan(document["plan"])
+    state = _state(document, "source_state")
+    evidence_records, rejected = _delivery_evidence(document, plan)
     blockers = [*plan.blockers, *plan.routing_completion_blockers, *_metadata_evidence_blockers(document, evidence_records)]
     records = [_record_document(record) for record in evidence_records]
     accepted = {record["node_id"]: record for record in records}
@@ -12847,7 +12927,7 @@ def report_delivery(document: dict[str, Any]) -> dict[str, Any]:
     current_snapshot = _delivery_snapshot(document, snapshots)
     validations = [_delivery_validation_coverage(item, accepted, current_snapshot) for item in validations]
     _delivery_recovery_history(plan, state, validations, accepted)
-    blockers.extend(_delivery_validation_blockers(validations, evidence_records, document, current_snapshot))
+    blockers.extend(_delivery_validation_blockers(validations, evidence_records, document, current_snapshot, control=plan.review_lifecycle.run_control))
     blockers.extend(f"rejected evidence: {identity}" for identity in rejected)
     handoffs = reconcile_handoffs(document)
     blockers.extend(handoffs["blockers"])
@@ -12923,7 +13003,8 @@ def finalize_proof(document: dict[str, Any]) -> dict[str, Any]:  # noqa: C901, P
     for item in loaded.values():
         if isinstance(item, LoadedReviewSource) and item.expectation.mode == "synthesis":
             try:
-                validate_synthesis(_canonical_worker_payload(item.artifact_bytes), item.expectation.predecessor_evidence_ids, synthesis_bundle)
+                payload = _canonical_worker_payload(item.artifact_bytes, expectation=item.expectation)
+                validate_synthesis(payload, item.expectation.predecessor_evidence_ids, synthesis_bundle)
             except ValueError as error:
                 preblockers.append(f"synthesis reconciliation failed for {item.evidence.evidence_id}: {error}")
     preblockers.extend(_metadata_evidence_blockers(document, [record for item in loaded.values() if (record := _loaded_record(item)) is not None]))
@@ -13268,7 +13349,12 @@ def _argument_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     fallback_parser.add_argument("--current-capture", type=Path, required=True)
     fallback_parser.add_argument("--output", type=Path, required=True)
     schedule_parser = _runtime_subparser(subparsers, "schedule-ready", "reserve an adaptive coordinator audit lane alongside available workers")
-    schedule_parser.add_argument("--input", type=Path, required=True)
+    schedule_parser.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help="initial bootstrap bundle or schedule_input_path after a repair or scheduling round. A bare lifecycle requires --artifact-store.",
+    )
     schedule_parser.add_argument("--journal", type=Path, required=True)
     schedule_parser.add_argument("--dispatches", type=Path, required=True)
     schedule_parser.add_argument("--current-capture", type=Path, required=True)
@@ -13318,8 +13404,12 @@ def _argument_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     for parser_with_history in (final_parser, delivery_parser):
         parser_with_history.add_argument("--finding-reconciliations", type=Path, help="coordinator dispositions for findings after fresh review")
     delivery_parser.add_argument("--scholarly-doi-resolutions", type=Path, help="reviewer evidence for failed DOI checks on the current captured source")
+    transport = _runtime_subparser(subparsers, "recheck-doi-transport", "retry only failed DOI transport observations once against the original source")
+    transport.add_argument("--evidence-id", required=True)
+    transport.add_argument("--execution-index", type=int, required=True)
     for flag in ("input", "output", "dispatches", "journal", "current-capture"):
         delivery_parser.add_argument("--" + flag, type=Path, required=True)
+        transport.add_argument("--" + flag, type=Path, required=True)
     return parser
 
 
@@ -14003,6 +14093,8 @@ def _json_operation_output(document: dict[str, Any], args: argparse.Namespace) -
         return operation(document, args)
     if args.operation == "next-ready":
         return _next_ready_from_files(document, args)
+    if args.operation == "recheck-doi-transport":
+        return _recheck_doi_transport(document, args)
     if args.operation == "report-delivery":
         delivery = _finalize_document_from_files(document, args, for_delivery=True)
         if args.scholarly_doi_resolutions is not None:

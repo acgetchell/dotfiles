@@ -62,6 +62,8 @@
       "required": ["executables", "native_available", "reason"],
       "properties": {
         "executables": {"$ref": "#/$defs/stringArray"},
+        "child_executables": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"}},
+        "cache_variables": {"type": "array", "items": {"enum": ["UV_CACHE_DIR", "XDG_CACHE_HOME"]}},
         "native_available": {"type": "boolean"},
         "sandbox_permissions": {"enum": ["use_default", "require_escalated"], "default": "use_default"},
         "reason": {"type": "string", "minLength": 1},

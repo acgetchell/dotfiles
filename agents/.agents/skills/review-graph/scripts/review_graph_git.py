@@ -5,7 +5,7 @@ import shlex
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from review_graph_artifact_read import ArtifactRead
+from review_graph_artifact_read import OPERATIONS, ArtifactRead
 from review_graph_discovery import changed_discovery
 from review_graph_handoffs import literal_command_words
 from review_graph_instruction_delta import effective_units
@@ -107,6 +107,30 @@ def _unknown_command(command: str, runtime_inputs: dict[str, str]) -> str | None
     return "The command has no verified source-only dependency classification."
 
 
+def _command_blocker(command: str, reason: str) -> dict[str, str]:
+    """Distinguish an attempted known inspection from an unknown command without granting reuse."""
+    try:
+        words = literal_command_words(command)
+    except ValueError:
+        words = []
+    if "--capture" in words:
+        start = words.index("--capture")
+        tail = words[start:]
+        if (
+            start
+            and PurePosixPath(words[start - 1]).name == "review_graph_artifact_read.py"
+            and len(tail) >= 6
+            and tail[2] == "--source-state"
+            and tail[4] in OPERATIONS
+        ):
+            return {
+                "reason_code": "unverified-artifact-read",
+                "command": command,
+                "reason": f"{tail[4]} failed or could not be verified. Inspect its diagnostic.",
+            }
+    return {"reason_code": "unclassified-command", "command": command, "reason": reason}
+
+
 def git_dependency_blockers(record: dict[str, Any]) -> list[dict[str, str]]:
     """Explain every metadata-sensitive judgment or unclassified executed command."""
     blockers: list[dict[str, str]] = []
@@ -119,7 +143,7 @@ def git_dependency_blockers(record: dict[str, Any]) -> list[dict[str, str]]:
     runtime_inputs = dict(record.get("runtime_inputs", ()))
     declared.update(record.get("protocol_commands", ()))
     blockers.extend(
-        {"reason_code": "unclassified-command", "command": command, "reason": reason}
+        _command_blocker(command, reason)
         for command in record.get("commands_executed", [])
         if command not in declared and (reason := _unknown_command(command, runtime_inputs)) is not None
     )

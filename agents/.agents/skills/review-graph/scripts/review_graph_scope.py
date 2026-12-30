@@ -24,23 +24,30 @@ def specialist_inspections(records: list[dict[str, Any]]) -> dict[str, set[str]]
 
 def capture_summary(capture: dict[str, Any], audits: dict[str, set[str]] | None = None) -> dict[str, Any]:
     """Count source files under src directories separately from manifests and validation runs."""
+    from capture_scope import selected_path_states  # noqa: PLC0415 - capture also loads the planner.
+
     selected = set(capture["captured_scope_paths"])
+    states = selected_path_states(capture)
     languages = {"Rust": {".rs"}, "Python": {".py", ".pyi"}, "C++": {".h", *CPP_SOURCE_SUFFIXES}}
     present = {path for path, identity in dict(capture["repository_path_fingerprints"]).items() if identity != "absent"}
     inventory = selected | present
-    counts = {}
+    counts: dict[str, dict[str, Any]] = {}
     for language, suffixes in languages.items():
         paths = {path for path in inventory if "src" in PurePosixPath(path).parts[:-1] and PurePosixPath(path).suffix in suffixes}
         if paths:
             counts[language] = {"selected": len(paths & selected), "outside_scope": len(paths - selected)}
+            counts[language]["selected_by_state"] = {key: len(paths & group) for key, group in states.items()}
             if audits is not None:
-                counts[language]["inspected_by_language_specialist"] = len(paths & selected & audits.get(language, set()))
+                inspected = paths & selected & audits.get(language, set())
+                counts[language]["inspected_by_language_specialist"] = len(inspected)
+                counts[language]["inspected_by_state"] = {key: len(inspected & group) for key, group in states.items()}
     return {
         "capture_mode": capture["capture_mode"],
         "base_ref": capture.get("base_ref"),
         "merge_base": capture.get("merge_base"),
         "requested_paths": capture["requested_paths"],
         "selected_path_count": len(selected),
+        "selected_by_state": {key: len(group) for key, group in states.items()},
         "src_directory_files": counts,
     }
 

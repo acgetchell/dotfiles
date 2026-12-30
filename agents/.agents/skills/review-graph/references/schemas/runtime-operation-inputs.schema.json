@@ -489,6 +489,14 @@
               "executables": {
                 "$ref": "#/$defs/stringArray"
               },
+              "child_executables": {
+                "type": "array",
+                "items": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"}
+              },
+              "cache_variables": {
+                "type": "array",
+                "items": {"enum": ["UV_CACHE_DIR", "XDG_CACHE_HOME"]}
+              },
               "sandbox_permissions": {
                 "enum": [
                   "use_default",
@@ -1203,6 +1211,9 @@
       "type": "object"
     },
     "report-delivery": {
+      "$ref": "#/$defs/finalize-proof"
+    },
+    "recheck-doi-transport": {
       "$ref": "#/$defs/finalize-proof"
     },
     "finalize-proof": {

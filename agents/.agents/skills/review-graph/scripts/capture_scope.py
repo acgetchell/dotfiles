@@ -9,6 +9,7 @@ __lazy_modules__ = (
     "research_repo_tools.git_inspect",
     "research_repo_tools.process",
     "review_graph_git_objects",
+    "review_graph_integrity",
     "review_graph_reuse",
     "review_graph_selection",
 )
@@ -37,7 +38,8 @@ from research_repo_tools.process import ExecutableNotFoundError, format_exceptio
 from review_graph_capture_timing import collect_timings, phase, timed_phase
 from review_graph_environment import check_helper_compatibility
 from review_graph_git_objects import CaptureMode, GitPathIdentity, git_object_id
-from review_graph_reuse import SNAPSHOT_FORMAT, snapshot_from_observations, source_snapshot
+from review_graph_integrity import GIT_OBJECT_ID_RE
+from review_graph_reuse import SNAPSHOT_FORMAT, StagedIndexSnapshot, snapshot_from_observations, source_snapshot
 from review_graph_selection import CaptureSelection
 
 if TYPE_CHECKING:
@@ -432,7 +434,7 @@ def _worktree_line_details(path: Path, expected: str, *, markdown: bool) -> tupl
         return newlines + int(bytes_read > 0 and last_byte != b"\n"), document is not None and _contains_python_fence(document)
 
 
-def _blob_entries(inventory: bytes, *, staged: bool) -> dict[str, tuple[bytes, bytes]]:
+def _blob_entries(inventory: bytes, *, staged: bool, require_resolved: set[str] | None = None) -> dict[str, tuple[bytes, bytes]]:
     """Read one tree/index inventory; unresolved index stages have no current blob."""
     entries = {}
     for record in inventory.split(b"\0"):
@@ -442,6 +444,9 @@ def _blob_entries(inventory: bytes, *, staged: bool) -> dict[str, tuple[bytes, b
         mode, second, third = metadata.split()
         if staged:
             if third != b"0":
+                if require_resolved is not None and os.fsdecode(relative) in require_resolved:
+                    msg = f"staged capture has an unresolved index entry for {os.fsdecode(relative)}"
+                    raise ValueError(msg)
                 continue
             object_id = second
         else:
@@ -548,7 +553,8 @@ def _captured_path_line_bounds(  # noqa: PLR0913 - the retained index and immuta
     # missing from both can only be inspected in the captured index.
     index_paths = [path for path in paths if scope_identities[path] == "absent" and path not in git_bounds[0]] if pure_baseline else paths
     if staged_index is not None and index_paths:
-        git_bounds.append(_git_blob_line_bounds(git, repo, _blob_entries(staged_index, staged=True), index_paths, python_examples))
+        entries = _blob_entries(staged_index, staged=True, require_resolved=set(index_paths) if mode == "staged" else None)
+        git_bounds.append(_git_blob_line_bounds(git, repo, entries, index_paths, python_examples))
     bounds: dict[str, int] = {}
     for relative in paths:
         current = None
@@ -835,6 +841,32 @@ def committed_path_identities(git: str, repo: Path, revision: str, paths: set[st
         if paths is None or path in paths:
             committed[path] = _committed_gitlink(git, repo, path, identity)[0] if identity.mode == "160000" else identity.serialize()
     return committed
+
+
+def selected_path_states(capture: dict[str, Any]) -> dict[str, set[str]]:
+    """Partition selected paths using the selected side and only the captured comparison commits."""
+    selected = set(capture["captured_scope_paths"])
+    if capture["capture_mode"] == "staged":
+        snapshot = source_snapshot(capture)
+        if not isinstance(snapshot, StagedIndexSnapshot):
+            msg = "staged scope requires a retained index"
+            raise ValueError(msg)
+        present = selected.intersection(_blob_entries(snapshot.retained_index, staged=True, require_resolved=selected))
+    else:
+        present = {path for path, identity in dict(capture["repository_path_fingerprints"]).items() if path in selected and identity != "absent"}
+    missing = selected - present
+    deleted: set[str] = set()
+    if missing:
+        git = shutil.which("git")
+        for revision in dict.fromkeys((capture.get("merge_base"), capture.get("head"))):
+            if not revision or deleted == missing:
+                continue
+            if git is None or not GIT_OBJECT_ID_RE.fullmatch(revision):
+                msg = "scope comparison requires Git and an immutable commit ID"
+                raise ValueError(msg)
+            tree = _run_git(git, Path(capture["repository_root"]), ("ls-tree", "-r", "-z", "--name-only", revision))
+            deleted.update(missing.intersection(_decode_zlist(tree)))
+    return {"present": present, "deleted": deleted, "other_absent": missing - deleted}
 
 
 def captured_head_changes(git: str, repo: Path, manifest: Mapping[str, Any]) -> tuple[str, ...]:

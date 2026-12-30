@@ -101,7 +101,9 @@ def review_scope_body(
     """Render exact inline provenance or a bounded, digest-backed metadata view."""
     if compact:
         lines = [
-            f"- Files: {len(payload['files_inspected'])} inspected paths; full list in bound worker payload",
+            "- Files: bundle-only synthesis"
+            if mode == "synthesis" and not payload["files_inspected"]
+            else f"- Files: {len(payload['files_inspected'])} inspected paths; full list in bound worker payload",
             f"- Nearby contract owners: {len(payload['nearby_contract_owners'])} context paths; full list in bound worker payload",
             f"- Worker payload reference: {canonical_json(worker_payload_reference(payload))}",
         ]

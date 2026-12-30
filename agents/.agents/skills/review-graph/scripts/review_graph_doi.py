@@ -28,6 +28,7 @@ from review_graph_citations import (
     require_fresh_doi_report,
     verify_report_result,
 )
+from review_graph_doi_transport import TransportExecution, TransportRecheck
 from review_graph_git_objects import GitPathIdentity
 from review_graph_integrity import digest_bytes
 from review_graph_results import EvaluationBoundaryError, parse_json_value
@@ -38,6 +39,7 @@ from review_graph_validation_outputs import declared_outputs
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Set as AbstractSet
 
+    from review_graph_lifecycle import RunControlBinding
     from review_graph_plan import ValidationRequirement, ValidationUnit
 
 
@@ -112,6 +114,17 @@ class _Report:
 
     plan: DoiPlan
     rows: _ReportRows
+    recheck: TransportRecheck | None = None
+    citation: bibliography.SoftwareCitation | None = None
+
+    def with_recheck(self, reference: dict[str, str], execution: TransportExecution) -> _Report:
+        """Substitute only independently verified matches. Never disposition a second failure."""
+        if self.recheck is None:
+            _reject("no eligible DOI transport failures")
+        results = self.recheck.replay(reference, self.rows, self.citation, execution)
+        if any(row.status is not AuditStatus.OK or not row.complete_lookup for row in results.values()):
+            _reject("DOI transport follow-up did not verify every failed occurrence")
+        return _Report(self.plan, MappingProxyType({**self.rows, **results}), self.recheck, self.citation)
 
 
 def _decode_captures(captures: dict[str, Any]) -> dict[str, bytes]:
@@ -154,12 +167,21 @@ def _report(record: dict[str, Any], execution: dict[str, Any], plan: DoiPlan, pa
 
 def _replay(record: dict[str, Any], plan: DoiPlan, artifact: dict[str, Any]) -> _ReportRows:
     """Bind a retained report to the inputs established at acceptance."""
-    rows, _ = _read_report(record, plan, artifact)
+    return _admit_report(record, plan, artifact).rows
+
+
+def _admit_report(record: dict[str, Any], plan: DoiPlan, artifact: dict[str, Any]) -> _Report:
+    """Verify the original before deriving any recovery options from its observations."""
+    rows, captures = _read_report(record, plan, artifact)
     if record.get("captured_doi_inputs", {}).get(plan.request.markdown) != plan.markdown_digest:
         _reject("compact report differs from captured Markdown source")
     if plan.request.citation_cff is not None and record.get("captured_software_inputs", {}).get(plan.request.citation_cff) != plan.citation_digest:
         _reject("canonical metadata digest does not match captured CFF bytes")
-    return rows
+    recheck = TransportRecheck.for_report(record, plan, artifact, rows)
+    citation = None
+    if recheck is not None and plan.request.citation_cff is not None and plan.citation_digest is not None:
+        citation = bibliography.SoftwareCitation(plan.request.citation_cff, captures[plan.citation_digest])
+    return _Report(plan, rows, recheck, citation)
 
 
 def replay_doi_lookup_complete(record: dict[str, Any], plan: DoiPlan) -> bool:
@@ -228,17 +250,49 @@ def _inventory(rows: list[dict[str, Any]], plan: DoiPlan, captures: dict[str, by
         _reject(f"invalid DOI result: {error}", error)
 
 
-def inspect_manual_doi_check(record: dict[str, Any], index: int, report_path: str) -> _Report:
-    """Establish eligibility for a new canonical check without declaring readiness."""
+def _failed_report(record: dict[str, Any], index: int, report_path: str | None = None) -> _Report:
     if record.get("record_type") != "validation" or record.get("status") != "failed":
         _reject("original evidence must remain a failed validator")
     execution = _execution(record, index, "failed")
     plan = _bound_plan(record, execution)
-    rows = _report(record, execution, plan, report_path)
-    statuses = {row.status for row in rows.values()}
-    if AuditStatus.FAIL in statuses or statuses == {AuditStatus.OK}:
+    artifact = _bound_report(record, execution, plan)
+    if artifact is None or (report_path is not None and artifact["path"] != report_path):
+        _reject("report does not match the bound report destination of the accepted execution")
+    return _admit_report(record, plan, artifact)
+
+
+def recheck_transport(record: dict[str, Any], index: int, snapshot: ReviewSourceSnapshot, control: RunControlBinding | None) -> dict[str, Any]:
+    """Record one explicit attempt against a current, journal-accepted failed check."""
+    report = _failed_report(record, index)
+    retry = report.recheck
+    if retry is None or retry.path.is_relative_to(snapshot.repository_root) or tuple(snapshot.source_state) != retry.source_state:
+        _reject("transport recheck requires the original source and an external report with eligible failures")
+    require_captured_doi_inputs([report.plan], snapshot)
+    execution = retry.execution(control, index)
+    reference = retry.execute(report.rows, execution)
+    observed = retry.replay(reference, report.rows, report.citation, execution)
+    return {
+        "status": "recorded",
+        "transport_recheck": reference,
+        "evidence_id": retry.evidence_id,
+        "execution_index": index,
+        "outcomes": [{"doi": row.doi, "line": row.line, "status": row.status.value} for row in observed.values()],
+    }
+
+
+def inspect_manual_doi_check(
+    record: dict[str, Any], index: int, report_path: str, *, transport: dict[str, str] | None = None, control: RunControlBinding | None = None
+) -> _Report:
+    """Establish eligibility for a new canonical check without declaring readiness."""
+    report = _failed_report(record, index, report_path)
+    if transport is not None:
+        if report.recheck is None:
+            _reject("no eligible DOI transport failures")
+        report = report.with_recheck(transport, report.recheck.execution(control, index))
+    statuses = {row.status for row in report.rows.values()}
+    if AuditStatus.FAIL in statuses or (statuses == {AuditStatus.OK} and transport is None):
         _reject("original report is not a completed DOI metadata check")
-    return _Report(plan, rows)
+    return report
 
 
 def inspect_canonical_recheck(record: dict[str, Any], request: dict[str, Any], plan: DoiPlan | None) -> None:
@@ -937,19 +991,24 @@ def _require_complete_executions(resolution: dict[str, Any], original: dict[str,
         _reject("unexecuted commands still block scholarly readiness")
 
 
-def validate_scholarly_doi_resolution(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]]) -> None:
+def validate_scholarly_doi_resolution(
+    resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]], *, control: RunControlBinding | None = None
+) -> None:
     """Resolve primary-supported scholarly discrepancies alongside optional software rows."""
-    reports = _require_scholarly_lookup(resolution, original)
+    reports = _require_scholarly_lookup(resolution, original, control)
     _verify_dispositions(resolution, original, records, reports)
 
 
-def _require_scholarly_lookup(resolution: dict[str, Any], original: dict[str, Any]) -> list[_Report]:
+def _require_scholarly_lookup(resolution: dict[str, Any], original: dict[str, Any], control: RunControlBinding | None) -> list[_Report]:
     """Apply the same sealed-report eligibility rules in delivery and final proof."""
     kind = original.get("failure_kind", "source")
     if kind not in {"source", "inconclusive"} or not resolution["reason"].strip():
         _reject("requires a completed source check and a reviewer rationale")
     _require_complete_executions(resolution, original)
-    return [inspect_manual_doi_check(original, check["execution_index"], check["original_report"]) for check in resolution["checks"]]
+    return [
+        inspect_manual_doi_check(original, check["execution_index"], check["original_report"], transport=check.get("transport_recheck"), control=control)
+        for check in resolution["checks"]
+    ]
 
 
 def _verify_dispositions(resolution: dict[str, Any], original: dict[str, Any], records: dict[str, dict[str, Any]], reports: list[_Report]) -> None:
@@ -958,7 +1017,7 @@ def _verify_dispositions(resolution: dict[str, Any], original: dict[str, Any], r
         rows = report.rows
         occurrences = _scholarly_occurrences(check, rows)
         scholarly = set(occurrences)
-        if not scholarly or any(key not in rows or rows[key].status is AuditStatus.OK for key in scholarly):
+        if (not scholarly and "transport_recheck" not in check) or any(key not in rows or rows[key].status is AuditStatus.OK for key in scholarly):
             _reject("supply scholarly DOI and line occurrences present in the original report")
         if any(row.mismatched_fields == ("year",) and key not in scholarly for key, row in rows.items()):
             _reject("missing a required year-only DOI occurrence from the original report")
@@ -1035,7 +1094,9 @@ def _delivery_error(error: Exception) -> str:
     return "The retained DOI evidence could not be verified."
 
 
-def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]], *, reconciled: bool) -> list[dict[str, Any]]:
+def _delivery_doi_checks(
+    original: dict[str, Any], checks: list[dict[str, Any]], control: RunControlBinding | None, *, reconciled: bool
+) -> list[dict[str, Any]]:
     """Discover failed DOI reports from the execution, independently of the submitted coverage."""
     results = []
     for index, execution in enumerate(original["executions"]):
@@ -1054,6 +1115,9 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
             result["report_digest"] = artifact["artifact_digest"]
             matches = [check for check in checks if check["execution_index"] == index]
             check = matches[0] if len(matches) == 1 and matches[0]["original_report"] == path else None
+            report = _admit_report(original, plan, artifact)
+            if control is not None and (retry := report.recheck):
+                result["transport_recheck"], report = _transport_status(retry, retry.execution(control, index), report, check)
             if reconciled:
                 if check is None:
                     msg = "scholarly resolution must name the executed DOI report"
@@ -1062,7 +1126,7 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
                 if "software_verification" in check:
                     result["software_verification"] = check["software_verification"]
             else:
-                result.update(_partial_dispositions(_replay(original, plan, artifact), check))
+                result.update(_partial_dispositions(report.rows, check))
         except (KeyError, OSError, TypeError, ValueError) as error:
             if reconciled:
                 raise
@@ -1071,7 +1135,22 @@ def _delivery_doi_checks(original: dict[str, Any], checks: list[dict[str, Any]],
     return results
 
 
-def delivery_doi_review(original: dict[str, Any], resolution: dict[str, Any] | None, records: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _transport_status(retry: TransportRecheck, execution: TransportExecution, report: _Report, check: dict[str, Any] | None) -> tuple[dict[str, Any], _Report]:
+    """Expose the single next action or retained attempt without triggering any lookup."""
+    result: dict[str, Any] = {"occurrences": retry.binding["occurrences"]}
+    if not any(path.exists(follow_symlinks=False) for path in (retry.path, execution.reservation, execution.completion)):
+        return {**result, "operation": "recheck-doi-transport", "status": "available"}, report
+    try:
+        reference = (check or {}).get("transport_recheck") or execution.recorded_reference()
+        verified = report.with_recheck(reference, execution)
+    except OSError, TypeError, ValueError:
+        return {**result, "status": "unresolved"}, report
+    return {**result, "status": "verified", "reference": reference}, verified
+
+
+def delivery_doi_review(
+    original: dict[str, Any], resolution: dict[str, Any] | None, records: dict[str, dict[str, Any]], *, control: RunControlBinding | None = None
+) -> dict[str, Any]:
     """Only the full synthesis verifier can discharge a failed local DOI check."""
     review = {"evidence_id": original["evidence_id"], "artifact_digest": original["artifact_digest"], "reconciled": False}
     checks = []
@@ -1079,13 +1158,15 @@ def delivery_doi_review(original: dict[str, Any], resolution: dict[str, Any] | N
         checks = resolution["checks"]
         review["reason"] = resolution["reason"]
         try:
-            reports = _require_scholarly_lookup(resolution, original)
+            reports = _require_scholarly_lookup(resolution, original, control)
             # Independent issuer evidence reconciles readiness without
             # reclassifying a genuinely incomplete resolver observation.
-            if original.get("failure_kind") == "inconclusive" and all(row.complete_lookup for report in reports for row in report.rows.values()):
+            if original.get("failure_kind") == "inconclusive" and all(
+                report.recheck is None and all(row.complete_lookup for row in report.rows.values()) for report in reports
+            ):
                 review["verified_failure_kind"] = "source"
             _verify_dispositions(resolution, original, records, reports)
-            return {**review, "reconciled": True, "checks": _delivery_doi_checks(original, checks, reconciled=True)}
+            return {**review, "reconciled": True, "checks": _delivery_doi_checks(original, checks, control, reconciled=True)}
         except (KeyError, OSError, TypeError, ValueError) as error:
             review["error"] = _delivery_error(error)
-    return {**review, "checks": _delivery_doi_checks(original, checks, reconciled=False)}
+    return {**review, "checks": _delivery_doi_checks(original, checks, control, reconciled=False)}
