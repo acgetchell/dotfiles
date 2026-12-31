@@ -94,6 +94,34 @@ consistency, or a later sync's success. Do not run uv, sync, download, or launch
 validation to obtain this prerequisite evidence. Native availability, command
 policy, cache observations, and hosted obligations remain separate checks.
 
+## Child Processes
+
+Keep the repository launcher, including `uv run --locked --no-sync` where
+the test recipe uses it. An absolute virtualenv Python can import packages
+while its children cannot find console scripts. An intentional standalone
+launch remains available. Preflight warns about the difference and leaves
+the command and previous validation results unchanged.
+
+For a literal launch add `"child_executables": ["python", "project-cli", "semgrep"]`
+and, when required, `"cache_variables": ["UV_CACHE_DIR", "XDG_CACHE_HOME"]`
+to the unit's `execution_prerequisites` entry. Declare only actual requirements.
+Each command must satisfy them. The read-only check accounts for literal
+`env` settings, the working directory, inherited search paths and the matching
+declared uv project. Project scripts cannot verify children of `uv tool run`,
+`uvx`, isolated runs (including `UV_ISOLATED=1`), or implicit scripts such as
+`uv run check.py` that can select inline dependencies. Preflight still checks
+literal output paths for these launches. Declare nested recipe tools in
+`uv_projects` when the launcher is inside a recipe. Inspect opaque wrappers
+separately.
+
+Missing children and inaccessible or unset required caches block launch.
+The compact receipt lists their names. The saved report records per-command
+`executor_observations.launches` without exporting the search path. Cache
+access describes host permissions. The executor's sandbox and output grants
+still apply.
+
+## Output And Cache Access
+
 The read-only report checks obligations, caches, and effect paths without
 executing commands or certifying sandbox write access. Missing permitted outputs
 are recorded as absent without creating them. `allowed_artifacts` grants output

@@ -15,6 +15,14 @@ an optional explicit override. The runtime extracts its own retained lifecycle
 and plan. Do not copy or edit plan identities. The same capacity flag works with
 subsequent `schedule_input_path` requests, preserving their reservations.
 
+After `advance-after-mutation`, use the new epoch's `next_operation_inputs`.
+Pass `schedule_input_path` to `schedule-ready --input` with fresh
+`--worker-capacity`, `dispatches_path`, `journal_path` and `capture_path`
+as `--current-capture`. The request already includes the external artifact
+store. Keep `lifecycle_input_path` for compilation, journal updates and delivery.
+With an older receipt that supplies only the lifecycle, add an explicit
+`--artifact-store` outside the repository for scheduling.
+
 Count completed workers whose slots remain occupied in `active_workers`;
 completion alone does not prove release. Use a current authoritative aggregate
 surface or exact host occupancy accounting, never task content or throwaway

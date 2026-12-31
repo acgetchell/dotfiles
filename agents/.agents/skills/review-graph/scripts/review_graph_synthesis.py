@@ -3,6 +3,7 @@
 from typing import Any
 
 from review_graph_doi import validate_scholarly_doi_resolution, validate_software_doi_resolution
+from review_graph_lifecycle import RunControlBinding
 
 
 def synthesis_binding_blockers(  # noqa: C901, PLR0912, PLR0915
@@ -77,7 +78,8 @@ def synthesis_binding_blockers(  # noqa: C901, PLR0912, PLR0915
                     blockers.append(str(error))
             if "scholarly_doi_resolution" in item:
                 try:
-                    validate_scholarly_doi_resolution(item["scholarly_doi_resolution"], record, records)
+                    control = RunControlBinding.from_document(context["doi_run_control"]) if "doi_run_control" in context else None
+                    validate_scholarly_doi_resolution(item["scholarly_doi_resolution"], record, records, control=control)
                 except (KeyError, OSError, TypeError, ValueError) as error:
                     blockers.append(f"scholarly DOI resolution: {error}")
             if "validation_environments" in context:

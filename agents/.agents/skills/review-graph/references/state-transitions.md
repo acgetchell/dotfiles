@@ -269,6 +269,9 @@ accepted `sources` for verified unchanged-input audit reuse; validators,
 independent reviews, syntheses, and unproven audits rerun. Follow returned
 `lifecycle_input_path`, `dispatches_path`, `journal_path`, and `capture_path`;
 old artifacts remain unchanged. `preserved_evidence` contains only proven reuse.
+For grouped or mixed execution, use the repair receipt's
+[`schedule_input_path` and fresh capacity](grouped-scheduling.md) for the next
+`schedule-ready` call. Keep the lifecycle input unchanged for journal and compiler use.
 For a verified reused audit, its original planned validation digest can bind to
 the replacement validator when its obligation is unchanged apart from source
 state, scheduling policy, or a proved relocation of external stdout logs.

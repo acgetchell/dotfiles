@@ -94,10 +94,14 @@ supported platform merely to make the matrix green.
 
 In routine delivery, summarize the final `review_scope`. Give the capture mode,
 comparison base when applicable, and selected path count. For each language in
-`src_directory_files`, report how many files were selected, how many of those
-have verified specialist inspection, and how many fell outside scope. An example
-is “Branch review against `origin/main` selected 20 paths. Under `src/`, the
-review selected 0 Rust files, inspected 0, and left 17 outside scope.”
+`src_directory_files`, use `selected_by_state` at bootstrap and
+`inspected_by_state` at delivery. Both split path counts into `present`,
+`deleted` (absent on the selected side and present in a captured comparison)
+and `other_absent`. A staged review uses the retained index. Resolve any
+unmerged entries in the selection before capturing it. Count only
+`present` as live files. Report removed paths and outside-scope files separately.
+The totals `selected` and `inspected_by_language_specialist` include historical
+paths. For example, a rename can select two Rust paths and one live file.
 Report manifest inspection and language test results separately. If the
 inventory is unavailable, describe that limit and leave the counts unknown.
 

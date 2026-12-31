@@ -3264,7 +3264,17 @@ def _scope_provenance_blockers(scope: str, expectation: ReviewEvidenceExpectatio
             if reference and _native_field_values(scope, "Audit input identity"):
                 blockers.append("native review provenance contains competing audit input identities")
         return tuple(blockers)
+    return _compact_scope_blockers(scope, expectation, payload)
+
+
+def _compact_scope_blockers(scope: str, expectation: ReviewEvidenceExpectation, payload: dict[str, Any]) -> tuple[str, ...]:
+    """Verify the exact summary and its mode-specific evidence against the retained payload."""
     inputs = expectation.audit_input_identity
+    if expectation.mode == "synthesis":
+        if inputs is not None or expectation.coverage_reuse is not None:
+            return ("synthesis provenance cannot claim audit inputs or coverage reuse",)
+        expected = review_scope_body(payload, mode="synthesis", audit_inputs=None, coverage_reuse=None, compact=True)
+        return () if scope == expected else ("native synthesis provenance reference or summary differs from its bound metadata",)
     if expectation.mode != "audit" or inputs is None:
         return ("compact review provenance requires an audit payload and bound input identity",)
     if payload.get("files_inspected") != list(inputs.inspected_paths) or payload.get("nearby_contract_owners") != list(inputs.nearby_contract_owners):

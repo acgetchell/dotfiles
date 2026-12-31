@@ -1246,6 +1246,64 @@ def test_validation_publication_and_compilation_require_explicit_arrays(tmp_path
     assert metadata["normalized_record"]["executions"] == payload["executions"]
 
 
+def test_large_syntheses_publish_and_replay_with_bound_provenance(tmp_path: Path) -> None:
+    findings = [
+        {
+            "severity": "P2",
+            "location": f"{STATE_FIXTURE}:1",
+            "summary": f"Missing transition {index}",
+            "evidence": "The transition loses its required state. " * 6,
+            "remediation": "Preserve the state invariant.",
+        }
+        for index in range(10)
+    ]
+    plan, sources = _compile_materialized_evidence(tmp_path, audit_findings=findings, reference_planned_validation=True)
+    state = ["scope", "worktree", "repository"]
+    lifecycle = {"plan": _json_plan(plan), "sources": sources, "source_state": state, "current_source_state": state}
+    for node in ("rust-synthesis", "repository-synthesis"):
+        entry = json.loads((tmp_path / f"{node}.worker-input.json").read_bytes())
+        dispatch = entry["dispatch"]
+        bundle = runtime._synthesis_publication_bundle(dispatch)
+        payload = _synthesis_payload(dispatch, bundle)
+        payload["cross_surface_risks"] = [f"Risk {i}. " + "Verify state transitions across all callers. " * 10 for i in range(122)]
+        needs = [need for record in bundle["records"] for need in record.get("validation_requirements", [])]
+        payload["validation_requirements"] = [needs[0]]
+        assert len(runtime.canonical_json(payload).encode()) > runtime.MAX_NATIVE_SECTION_BYTES
+        assert not payload["files_inspected"]
+        _publish(entry, payload)
+        content, metadata = runtime.compile_review(
+            {"dispatch": {**dispatch, "before_state": state, "after_state": state, "synthesis_bundle": bundle}, "payload": payload}
+        )
+        assert b"- Worker payload reference:" in content
+        assert metadata["expectation"]["canonical_worker_payload"] == payload
+        assert len(metadata["normalized_record"]["findings"]) == len(payload["findings"])
+        artifact, sidecar = Path(entry["artifact_path"]), Path(entry["metadata_path"])
+        artifact.write_bytes(content)
+        sidecar.write_text(json.dumps(metadata))
+        source = {"artifact_path": str(artifact), "metadata_path": str(sidecar)}
+        assert runtime._load_evidence_source(source, require_normalized=True).to_document() == metadata["normalized_record"]
+        for replacement in (None, {**payload, "cross_surface_risks": []}):
+            sidecar.write_text(json.dumps({**metadata, "expectation": {**metadata["expectation"], "canonical_worker_payload": replacement}}))
+            with pytest.raises(ValueError, match=r"reference|payload|provenance"):
+                runtime._load_evidence_source(source, require_normalized=True)
+        sidecar.write_text(json.dumps(metadata))
+        artifact.write_bytes(content + b"changed")
+        with pytest.raises(ValueError, match="digest"):
+            runtime._load_evidence_source(source, require_normalized=True)
+        artifact.write_bytes(content)
+    assert runtime.build_synthesis_bundle(lifecycle)["records"]
+    proof = runtime.finalize_proof(lifecycle)
+    assert proof["status"] == "complete", proof["blockers"]
+
+
+def test_oversized_synthesis_section_names_the_correction(tmp_path: Path) -> None:
+    entry, _, payload = _synthesis_fixture(tmp_path)
+    payload["limitations"] = ["x" * runtime.MAX_NATIVE_SECTION_BYTES]
+    with pytest.raises(runtime.EvaluationBoundaryError, match=r"## Limitations.*65536.*Shorten") as error:
+        _publish(entry, payload)
+    assert error.value.kind == runtime.RejectionKind.MALFORMED_INPUT
+
+
 def _synthesis_fixture(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Prepare a synthesis payload and its bundle from previously compiled evidence."""
     _plan, _sources = _compile_materialized_evidence(tmp_path / "proof", reference_planned_validation=True)

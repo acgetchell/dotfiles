@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
@@ -183,51 +184,204 @@ def _tool_name(executable: str) -> str:
     return PureWindowsPath(executable).name.casefold().removesuffix(".exe")
 
 
-def _launch_settings(words: list[str]) -> tuple[str, dict[str, str], str, list[str]]:
-    """Separate leading assignments, uv options and the literal child argv without executing it."""
-    settings: dict[str, str] = {}
+_CACHE_KEYS = {"UV_CACHE_DIR", "XDG_CACHE_HOME"}
+_UV_ISOLATION_KEYS = {"UV_ISOLATED", "UV_NO_PROJECT"}
+_LAUNCH_KEYS = _CACHE_KEYS | _UV_ISOLATION_KEYS | {"UV_WORKING_DIR", "UV_PROJECT", "UV_PROJECT_ENVIRONMENT", "UV_ENV_FILE", "UV_NO_ENV_FILE", "PATH"}
+_UV_FALSE = {"0", "false", "f", "no", "n", "off"}
+_UV_TRUE = {"1", "true", "t", "yes", "y", "on"}
+_UNVERIFIED_OPTIONS = {
+    "--active",
+    "--isolated",
+    "--no-project",
+    "--no_workspace",  # uv accepts this alias for --no-project.
+    "--script",
+    "-s",
+    "--gui-script",
+    "--with",
+    "-w",
+    "--with-editable",
+    "--with-requirements",
+}
+
+
+def _launch_prefix(words: list[str], *, inherit: bool) -> tuple[str, dict[str, str], list[str]]:
+    """Interpret literal env assignments and removals, keeping only launch-related settings."""
+    settings = {key: os.environ[key] for key in _LAUNCH_KEYS if inherit and key in os.environ}
     arguments = iter(words)
-    tool = ""
     for word in arguments:
         name, separator, value = word.partition("=")
         if word.startswith(("-u", "--unset=")):
             key = value if name == "--unset" else word[2:] or next(arguments, "")
             settings.pop(key, None)
         elif separator:
-            if name in {"UV_CACHE_DIR", "XDG_CACHE_HOME", "UV_WORKING_DIR"}:
+            if name in _LAUNCH_KEYS:
                 settings[name] = value
         elif word in {"-", "-i", "--ignore-environment"}:
             settings.clear()
         elif word == "--unset":
             settings.pop(next(arguments, ""), None)
-        elif word != "--" and (executable := _tool_name(word)) != "env":
-            tool = executable
-            break
-    working_dir = settings.pop("UV_WORKING_DIR", "")
+        elif word != "--" and _tool_name(word) != "env":
+            return word, settings, list(arguments)
+    return "", settings, []
+
+
+def _launch_settings(words: list[str]) -> tuple[str, dict[str, str], str, list[str]]:
+    """Separate leading assignments, uv options and the literal child argv without executing it."""
+    executable, settings, arguments = _launch_prefix(words, inherit=False)
+    tool = _tool_name(executable)
+    caches = {key: value for key, value in settings.items() if key in _CACHE_KEYS}
     if tool not in {"uv", "uvx"}:
-        return tool, settings, "", [tool, *arguments]
-    overrides, child = _uv_launch(tool, arguments)
-    if "--cache-dir" in overrides:
-        settings["UV_CACHE_DIR"] = overrides["--cache-dir"]
-    return tool, settings, overrides.get("--directory", working_dir), child
+        return tool, caches, "", [tool, *arguments]
+    launch = _uv_launch(tool, iter(arguments))
+    if "--cache-dir" in launch.options:
+        caches["UV_CACHE_DIR"] = launch.options["--cache-dir"]
+    return tool, caches, launch.options.get("--directory", settings.get("UV_WORKING_DIR", "")), launch.child
 
 
-def _uv_launch(tool: str, arguments: Iterator[str]) -> tuple[dict[str, str], list[str]]:
-    """Ignore cache options passed through to the child of uv run or uvx."""
-    launching = tool == "uvx"
-    overrides: dict[str, str] = {}
+@dataclass(frozen=True, slots=True)
+class _UvLaunch:
+    """Keep the literal child available for grant checks even when its environment is unknown."""
+
+    options: dict[str, str]
+    child: list[str]
+    project_run: bool
+
+    def uses_project(self, settings: dict[str, str]) -> bool:
+        """Implicit scripts may select inline dependencies independently of the project."""
+        if not self.project_run or not self.child:
+            return False
+        if any(settings.get(key, "false").casefold() not in _UV_FALSE for key in _UV_ISOLATION_KEYS):
+            return False
+        ignore_files = "--no-env-file" in self.options or settings.get("UV_NO_ENV_FILE", "").casefold() in _UV_TRUE
+        if not ignore_files and ("--env-file" in self.options or settings.get("UV_ENV_FILE", "")):
+            return False
+        executable = self.child[0].casefold()
+        return executable != "-" and not executable.endswith((".py", ".pyw")) and not executable.startswith(("http://", "https://"))
+
+
+def _uv_launch(tool: str, arguments: Iterator[str]) -> _UvLaunch:
+    """Parse uv run, uv tool run and uvx up to the first child argument."""
+    command = ["tool", "run"] if tool == "uvx" else []
+    options: dict[str, str] = {}
+    child: list[str] = []
+    unverified = False
     for arg in arguments:
+        launching = command in (["run"], ["tool", "run"])
         if arg == "--":
-            return overrides, list(arguments) if launching else []
-        if launching and not arg.startswith("-"):
-            return overrides, [arg, *arguments]
-        launching |= arg == "run"
+            child = list(arguments) if launching else []
+            break
+        if not arg.startswith("-") or arg == "-":
+            if launching:
+                child = [arg, *arguments]
+                break
+            command.append(arg)
+            continue
         name, separator, value = arg.partition("=")
-        if name in {"--cache-dir", "--directory"}:
-            overrides[name] = value if separator else next(arguments, "")
+        if name in _UNVERIFIED_OPTIONS:
+            unverified = True
+        if name == "--no-env-file":
+            options[name] = "true"
+        elif name in {"--cache-dir", "--directory", "--project", "--env-file"}:
+            options[name] = value if separator else next(arguments, "")
         elif not separator and name in _UV_VALUE_OPTIONS:
             next(arguments, None)
-    return overrides, []
+    return _UvLaunch(options, child, project_run=command == ["run"] and not unverified)
+
+
+def cache_observation(path: Path) -> dict[str, Any]:
+    """Observe traversal and host write access without creating a cache or claiming sandbox permission."""
+    ancestor = path
+    try:
+        while not ancestor.exists(follow_symlinks=False) and ancestor.parent != ancestor:
+            ancestor = ancestor.parent
+        with os.scandir(ancestor) as entries:
+            next(entries, None)
+        accessible = os.access(ancestor, os.R_OK | os.W_OK | os.X_OK)
+        reason = "read/traversal succeeded; write mode available" if accessible else "cache parent is not writable/traversable"
+    except OSError as error:
+        accessible, reason = False, str(error)
+    return {"path": str(path), "accessible": accessible, "evidence": reason}
+
+
+def _uv_scripts(directory: Path, settings: dict[str, str], options: dict[str, str], projects: list[dict[str, Any]]) -> Path | None:
+    """Use the nearest declared matching workspace, never an unrelated inspected environment."""
+    project = (directory / options.get("--project", settings.get("UV_PROJECT", "."))).resolve()
+    candidates = [Path(item["project_directory"]).resolve() for item in projects if project.is_relative_to(Path(item["project_directory"]).resolve())]
+    if not candidates:
+        return None
+    root = max(candidates, key=lambda path: len(path.parts))
+    environment = root / settings.get("UV_PROJECT_ENVIRONMENT", ".venv")
+    if any(Path(item["environment_path"]).resolve() == environment.resolve() and Path(item["project_directory"]).resolve() == root for item in projects):
+        return environment / ("Scripts" if os.name == "nt" else "bin")
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _ChildEnvironment:
+    """Local search state. Only the resulting names and permission checks belong in a receipt."""
+
+    directory: Path
+    settings: dict[str, str]
+    search: list[Path] | None
+    bare_virtualenv: bool
+
+
+def _child_environment(words: list[str], directory: Path, projects: list[dict[str, Any]]) -> _ChildEnvironment:
+    """Model direct Python and existing uv project launches without running inspected commands."""
+    executable, settings, args = _launch_prefix(words, inherit=True)
+    tool = _tool_name(executable)
+    scripts = None
+    supported = bool(executable) and not executable.startswith("-") and tool != "uvx"
+    if tool == "uv":
+        launch = _uv_launch(tool, iter(args))
+        directory /= launch.options.get("--directory", settings.get("UV_WORKING_DIR", ""))
+        if "--cache-dir" in launch.options:
+            settings["UV_CACHE_DIR"] = launch.options["--cache-dir"]
+        if launch.uses_project(settings):
+            scripts = _uv_scripts(directory, settings, launch.options, projects)
+        supported = scripts is not None
+    search = [directory / item for item in settings.get("PATH", os.defpath).split(os.pathsep)]
+    if scripts is not None:
+        search.insert(0, scripts)
+    bare = False
+    if Path(executable).is_absolute() and re.fullmatch(r"python(?:\d+(?:\.\d+)?)?t?", tool):
+        sibling = Path(executable).parent
+        bare = (sibling.parent / "pyvenv.cfg").is_file() and all(item.resolve() != sibling.resolve() for item in search)
+    return _ChildEnvironment(directory, settings, search if supported else None, bare)
+
+
+def inspect_launches(unit: ValidationUnit, prerequisite: dict[str, Any], projects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Check explicit child and cache requirements per command, never returning PATH or environment values."""
+    if not unit.commands:
+        # Structured DOI operations own a working directory but have no shell launcher.
+        return [], [], []
+    children = list(dict.fromkeys(prerequisite.get("child_executables", [])))
+    variables = list(dict.fromkeys(prerequisite.get("cache_variables", [])))
+    launches, blockers, warnings = [], [], []
+    for index, (command, cwd) in enumerate(zip(unit.commands, unit.working_directories, strict=True), 1):
+        words, _ = _launch_words(command)
+        if not (children or variables):
+            executable, _, _ = _launch_prefix(words, inherit=False)
+            if not Path(executable).is_absolute():
+                continue
+        launch = _child_environment(words, Path(cwd), projects)
+        if launch.bare_virtualenv:
+            warnings.append(
+                f"Command {index} uses an absolute virtualenv interpreter without its scripts directory on PATH. "
+                "Prefer the repository test launcher or verify intentional isolation and declare child_executables."
+            )
+        if not (children or variables):
+            continue
+        if launch.search is None:
+            blockers.append(f"Command {index} launch environment could not be verified. Inspect the launcher and declare its uv project if applicable.")
+            continue
+        missing = [name for name in children if not any(_environment_executable(name, path)["available"] for path in launch.search)]
+        if missing:
+            blockers.append(f"Command {index} missing child executables: {', '.join(missing)}")
+        caches = {key: bool(launch.settings.get(key) and cache_observation(launch.directory / launch.settings[key])["accessible"]) for key in variables}
+        blockers.extend(f"Command {index} cache {key} is unset or lacks read, traversal or write access" for key, ok in caches.items() if not ok)
+        launches.append({"command_index": index, "missing_children": missing, "cache_access": caches})
+    return launches, blockers, warnings
 
 
 def recipe_guidance(units: Iterable[ValidationUnit]) -> dict[str, str]:

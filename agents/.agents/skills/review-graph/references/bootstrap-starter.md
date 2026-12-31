@@ -72,6 +72,9 @@ Complete `operator.json` before bootstrap.
   and [build outputs](managed-storage.md). The example starts blocked and
   native availability is unconfirmed. See [preflight](validation-preflight.md)
   for uv environment paths.
+- Prefer the repository's existing test launcher. For custom Python commands
+  use general planning and [declare child commands and caches](validation-preflight.md#child-processes).
+  A successful diagnostic rerun leaves the original validation result intact.
 - Select `execution_prerequisites.sandbox_permissions`: `use_default` (also the
   omission default) or `require_escalated`. It must match the requirement's
   `executor-permissions=require_escalated` feature when present. This selects

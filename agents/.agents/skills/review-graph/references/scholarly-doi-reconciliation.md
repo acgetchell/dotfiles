@@ -7,8 +7,10 @@ local title and author. Missing issuer and year for a standard requires
 edition-specific evidence from the standards body.
 This is a reviewer judgment backed by retained evidence, not automatic publisher
 authentication. Inspect the primary URL, DOI, edition, title, authors, and date
-before recording the disposition. Network failures and identity mismatches
-remain blockers. Do not change correct dates merely to match resolver metadata.
+before recording the disposition. Unresolved network failures and identity
+mismatches remain blockers. For a timeout, check whether a
+[transport recheck](#one-transport-recheck) is available.
+Do not change correct dates merely to match resolver metadata.
 
 A completed exit-1 report with a print-year disagreement is a `source`
 failure. A failed lookup, such as a resolver connection error, is
@@ -23,7 +25,7 @@ For a standard missing both issuer and year, the lookup stays
 [`retain-local-issuer-year`](#checks-and-primary-records) for each affected DOI
 and line, including repeated citations. The verifier checks the issuer,
 publication date and exact edition for each occurrence. Missing just one
-field, conflicting dates, an unsupported edition or a transport error
+field, conflicting dates, an unsupported edition or an unresolved transport error
 still blocks delivery and final proof.
 The original failure, exit code, digests and journal remain unchanged.
 Each disagreement still needs its own verified disposition.
@@ -39,6 +41,44 @@ cannot be relabeled as a report.
 Keep the exit-1 validator and its original JSON artifact intact. Both delivery
 profiles use the same [resolution schema](schemas/synthesis-payload.schema.json)
 and the bibliography bytes bound to the original validation record.
+
+## One Transport Recheck
+
+Timeouts and connection failures qualify even when urllib wraps the cause.
+An HTTP status or invalid citation metadata does not qualify.
+For a journal-accepted failure with an external report, `report-delivery`
+lists eligible DOI and line pairs under
+`local_validation[].scholarly_doi.checks[].transport_recheck`. With
+`status: available` and permission to send those DOIs to the resolver,
+run the frozen runtime with the same lifecycle, current capture and journal.
+Use the validation evidence ID and the check's zero-based index.
+
+```sh
+"$REVIEW_PYTHON" -E -s "$RUNTIME" recheck-doi-transport \
+  --input "$STORE/lifecycle.json" --dispatches "$STORE/dispatches.json" \
+  --journal "$STORE/execution.jsonl" --current-capture "$STORE/capture.json" \
+  --evidence-id "$EVIDENCE_ID" --execution-index 0 \
+  --output "$STORE/transport-receipt.json"
+```
+
+The coordinator reserves one attempt in the review's control directory before
+the first request. It saves the responses beside the original report and records
+their digest against the evidence ID and execution index in that control directory.
+Preserve the reservation and completion record for delivery and proof replay.
+If response-file creation fails before lookup, restore write access and rerun
+the same command. The runtime rolls back that provisional reservation.
+The operation contacts the original resolver once per distinct failed DOI
+with the same timeout and verifies every affected line separately. Existing
+successful lookups and primary-record decisions stay intact. A second timeout,
+new mismatch, incomplete response or interrupted attempt remains unresolved.
+Preserve both reports and the original failed validation.
+
+Copy the receipt's `transport_recheck` object with its `path` and `digest` into
+the corresponding check in the scholarly resolution. Keep the original
+`occurrences` dispositions for other disagreements. Use an empty array only
+when the transport evidence resolves the entire check. Both delivery and
+certification replay the observations offline against the original source,
+policy, report digest and exact failed occurrence list.
 
 ## Routine Delivery
 
@@ -284,6 +324,11 @@ as venue and a separate `primary_record.registration` containing an absolute
 The complete registration must match the byline and journal coordinates.
 Only the existing single-word typo and missing final word cases qualify.
 Inspect the originals before attesting to any extracted pages.
+
+When neither the citation nor the deposit claims an edition, a single
+publisher catalog may omit the edition or confirm the first edition. All
+other book and imprint checks still apply. Explicit edition claims require
+matching evidence. Ambiguous or contradictory catalog fields block verification.
 
 ## Explicit Certification
 

@@ -32,6 +32,13 @@ def _executable(path: Path) -> None:
     path.chmod(0o755)
 
 
+@pytest.fixture(autouse=True)
+def _clear_uv_launch_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Select project and isolation settings only from the synthetic launch."""
+    for name in ("UV_WORKING_DIR", "UV_PROJECT_ENVIRONMENT", "UV_PROJECT", "UV_ENV_FILE", "UV_NO_ENV_FILE", "UV_ISOLATED", "UV_NO_PROJECT"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _uv_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Build a uv preflight request and install a guard against starting subprocesses."""
     request = _preflight_request(tmp_path)
@@ -60,6 +67,115 @@ def _uv_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
 
     monkeypatch.setattr(subprocess, "Popen", forbidden_launch)
     return request
+
+
+def test_cache_observation_distinguishes_missing_directories_and_dangling_links(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    assert preflight.cache_observation(cache / "child")["accessible"]
+    cache.symlink_to(tmp_path / "missing", target_is_directory=True)
+    assert not preflight.cache_observation(cache)["accessible"]
+    assert not preflight.cache_observation(cache / "child")["accessible"]
+
+
+@pytest.mark.parametrize(
+    ("launch", "isolated", "ready"),
+    [
+        ("uv tool run pytest", None, False),
+        ("uv run check.py", None, False),
+        ("uv run python", None, True),
+        ("uv run --no-project python", None, False),
+        ("uv run --no_workspace python", None, False),
+        ("uv run python check.py", None, True),
+        ("UV_ISOLATED=1 uv run python", None, False),
+        ("uv run python", "true", False),
+        ("uv run python", "0", True),
+        ("env -u UV_ISOLATED uv run python", "1", True),
+        ("UV_NO_PROJECT=1 uv run python", None, False),
+        ("UV_NO_PROJECT=off uv run python", None, True),
+        ("UV_NO_PROJECT=On uv run python", None, False),
+        ("uv run python", "NO", True),
+        ("uv run python", "yes", False),
+        ("uv run python", "f", True),
+        ("UV_PROJECT=.. uv run python", None, False),
+        ("UV_PROJECT=.. uv run --project . python", None, True),
+        ("UV_ENV_FILE=overrides.env uv run python", None, False),
+        ("UV_ENV_FILE=overrides.env uv run --no-env-file python", None, True),
+        ("UV_NO_ENV_FILE=On uv run --env-file overrides.env python", None, True),
+        ("UV_NO_ENV_FILE=off uv run --env-file overrides.env python", None, False),
+        ("uv run --env-file overrides.env --no-env-file python", None, True),
+        ("UV_ENV_FILE=overrides.env uv run python --no-env-file", None, False),
+        ("uv run -s check.py", None, False),
+        ("uv run python --isolated check.py", None, True),
+    ],
+)
+def test_only_project_launches_can_use_project_only_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch: str, isolated: str | None, *, ready: bool
+) -> None:
+    request = _uv_request(tmp_path, monkeypatch)
+    (tmp_path / "check.py").write_text("# /// script\n# dependencies = []\n# ///\n")
+    if isolated is not None:
+        monkeypatch.setenv("UV_ISOLATED", isolated)
+    command = f"env UV_PROJECT_ENVIRONMENT=configured-env {launch}"
+    request["plan"]["coalesced_validation_units"][0].update(commands=[command], working_directories=[str(tmp_path)])
+    request["command_policy"] = [{"command": command, "disposition": "allowed", "reason": "tool environment"}]
+    request["execution_prerequisites"][0]["child_executables"] = ["pytest"]
+    report = runtime.preflight_validation(request)
+    assert report["status"] == ("ready" if ready else "blocked")
+    assert not any(note.startswith(("UV_ISOLATED:", "UV_NO_PROJECT:", "UV_PROJECT:", "UV_ENV_FILE:")) for note in report["units"][0]["warnings"])
+    if not ready:
+        assert "launch environment could not be verified" in str(report["units"][0]["launch_blockers"])
+
+
+@pytest.mark.parametrize("launcher", ["bare", "standalone", "uv", "override", "missing-cache"])
+def test_children_use_launch_path_and_cache_without_starting_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launcher: str) -> None:
+    environment = tmp_path / "configured-env"
+    executable = environment / "bin/python"
+    package = environment / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages/fixture_package.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("AVAILABLE = True\n")
+    with monkeypatch.context() as patch:
+        request = _uv_request(tmp_path, patch)
+    subprocess.run([str(executable), "-I", "-B", "-c", "import fixture_package"], check=True)  # noqa: S603 - isolated synthetic package import
+    _executable(environment / "bin/fixture-tool")
+    monkeypatch.setenv("PATH", str(tmp_path / "host-bin"))
+    cache = tmp_path / "cache"
+    if launcher == "missing-cache":
+        cache.write_text("file")
+    command = ["env", f"UV_CACHE_DIR={cache}"]
+    prerequisite = request["execution_prerequisites"][0]
+    prerequisite.update(child_executables=["python", "fixture-tool"], cache_variables=["UV_CACHE_DIR"])
+    if launcher == "uv":
+        command.extend(["UV_PROJECT_ENVIRONMENT=configured-env", "uv", "run", "--locked", "--no-sync", "python"])
+        prerequisite["executables"] = ["env", "uv"]
+    else:
+        if launcher in {"override", "missing-cache"}:
+            command.append(f"PATH={environment / 'bin'}")
+        if launcher == "standalone":
+            del prerequisite["child_executables"]
+        command.append(str(executable))
+        prerequisite["executables"] = ["env", str(executable)]
+        del prerequisite["uv_projects"]
+    launch = shlex.join([*command, "-B", "-m", "pytest", "-p", "no:cacheprovider"])
+    unit = request["plan"]["coalesced_validation_units"][0]
+    unit.update(commands=[launch], working_directories=[str(tmp_path)])
+    request["command_policy"] = [{"command": launch, "disposition": "allowed", "reason": "isolated fixture"}]
+    before = deepcopy(request)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("launched during preflight"))
+    report = runtime.preflight_validation(request)
+    assert before == request
+    saved = tmp_path / "preflight.json"
+    saved.write_text(json.dumps(report))
+    receipt = stage_receipt("preflight-validation", saved, report)
+    assert str(tmp_path / "host-bin") not in json.dumps(receipt)
+    assert report["status"] == ("blocked" if launcher in {"bare", "missing-cache"} else "ready")
+    if launcher in {"bare", "standalone"}:
+        assert "virtualenv" in str(receipt["validation_warnings"])
+    if launcher == "bare":
+        assert "fixture-tool" in str(receipt["execution_blockers"])
+    elif launcher == "missing-cache":
+        assert "UV_CACHE_DIR" in str(receipt["execution_blockers"])
+    elif launcher in {"uv", "override"}:
+        assert report["units"][0]["executor_observations"]["launches"][0]["missing_children"] == []
 
 
 def _tree_snapshot(root: Path) -> dict[str, Any]:
@@ -349,6 +465,8 @@ def test_general_preflight_warns_before_confined_just_check(tmp_path: Path, monk
     ("command", "destination"),
     [
         ("env CARGO_TARGET_DIR=elsewhere uv run --locked --group dev research-repo-tools semgrep scan --include '*.py'", "target/security/semgrep"),
+        ("uv tool run research-repo-tools semgrep scan", "target/security/semgrep"),
+        ("uv tool run --from research-repo-tools -- research-repo-tools semgrep scan --output checks/out", "checks/out"),
         ("research-repo-tools semgrep scan --include '*.py' --output 'private tree/reports'", "private tree/reports"),
         ("uv --directory sub run -- research-repo-tools semgrep scan --output=out/current --include '*.py'", "sub/out/current"),
         ("research-repo-tools --root sub semgrep scan --include '*.py'", "sub/target/security/semgrep"),

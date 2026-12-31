@@ -88,9 +88,12 @@ ineligible for reuse.
 
 For a removed regular Git blob, the reader verifies the full object ID and
 displays up to 64 KiB of the original bytes. Larger objects produce a base64
-prefix with `truncated: true` and `total_bytes`. Record the display limit when
-it prevents a complete inspection. Compiler replay verifies the full object
-against its comparison commit and mode without rendering the prefix.
+prefix with `truncated: true` and `total_bytes`. While truncated, append
+`removed-blob --offset <next_offset> -- <path>` to the same bound command.
+Decode each base64 chunk and join the bytes in offset order before decoding
+UTF-8. Log each command. Each proof binds the offset and byte count to the
+same captured comparison and mode. The reader and compiler verify the whole
+blob on every request. Record any remaining gaps.
 
 Capture, bootstrap, and the helper probe check these APIs before setup or fanout;
 an incompatible helper reports the documented replacement pin. Create a new

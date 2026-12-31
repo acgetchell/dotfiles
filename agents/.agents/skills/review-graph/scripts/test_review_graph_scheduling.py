@@ -13,7 +13,7 @@ from review_graph_scheduling import select_execution_lanes
 from test_support_review_graph import SKILL_ROOT
 from test_support_review_graph_evidence import _compact_audit_payload, _publish_worker_bytes, _typed_synthesis_payload
 from test_support_review_graph_integrity import fixture_digest
-from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _mutation_request
+from test_support_review_graph_lifecycle import _compile_repair_fixture_entry, _mutation_request, _mutation_with_audit_source
 from test_support_review_graph_scheduling import _audits, _capacity, _fixture, _run_schedule
 
 
@@ -450,6 +450,83 @@ def test_creation_failure_waits_for_busy_coordinator_without_losing_reservation_
     assert resumed["coordinator_node_id"] == failed_id
     assert coordinator_id not in resumed["reserved_node_ids"]
     assert "creation_failure" not in json.loads(Path(resumed["schedule_input_path"]).read_text())
+
+
+def test_repair_receipt_schedules_epoch_directly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    request, _, _ = _mutation_with_audit_source(tmp_path, "cat tool.py")
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(request))
+    assert main(["advance-after-mutation", "--input", str(path), "--output", str(tmp_path / "result.json")]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    paths = receipt["next_operation_inputs"]
+    capacity = tmp_path / "fresh.json"
+    capacity.write_text(json.dumps(_capacity(0)))
+    lifecycle = json.loads(Path(paths["lifecycle_input_path"]).read_bytes())
+    assert "artifact_store" not in lifecycle
+    epoch = Path(paths["lifecycle_input_path"]).parent
+    schedule = json.loads(Path(paths["schedule_input_path"]).read_bytes())
+    assert schedule == {**lifecycle, "artifact_store": str(epoch)}
+    assert all(Path(paths[key]).parent == epoch for key in ("schedule_input_path", "dispatches_path", "capture_path", "journal_path"))
+    assert (
+        main(
+            [
+                "schedule-ready",
+                "--input",
+                paths["schedule_input_path"],
+                "--dispatches",
+                paths["dispatches_path"],
+                "--journal",
+                paths["journal_path"],
+                "--current-capture",
+                paths["capture_path"],
+                "--worker-capacity",
+                str(capacity),
+                "--output",
+                str(tmp_path / "scheduled.json"),
+            ]
+        )
+        == 0
+    )
+    launched = json.loads(capsys.readouterr().out)
+    assert launched["status"] == "scheduled"
+    continued = json.loads(Path(launched["next_operation_inputs"]["lifecycle_input_path"]).read_bytes())
+    assert continued == lifecycle
+    assert continued["plan"]["review_lifecycle"]["repairs_completed"] == 1
+    assert continued["plan"]["exact_reused_review_evidence"]
+
+
+@pytest.mark.parametrize("stage", ["repair", "schedule"])
+def test_repair_scheduling_requires_an_external_store(tmp_path: Path, stage: str, capsys: pytest.CaptureFixture[str]) -> None:
+    request = _mutation_request(tmp_path)
+    repository = Path(request["previous_capture"]["repository_root"])
+    unsafe = repository / "inside"
+    if stage == "repair":
+        with pytest.raises(ValueError, match="external proof store"):
+            advance_after_mutation({**request, "artifact_store": str(unsafe)})
+    else:
+        result = advance_after_mutation(request)
+        capacity = tmp_path / "capacity.json"
+        capacity.write_text(json.dumps(_capacity(0)))
+        args = [
+            "schedule-ready",
+            "--input",
+            result["schedule_input_path"],
+            "--dispatches",
+            result["dispatches_path"],
+            "--journal",
+            result["journal_path"],
+            "--current-capture",
+            result["capture_path"],
+            "--worker-capacity",
+            str(capacity),
+            "--artifact-store",
+            str(unsafe),
+            "--output",
+            str(tmp_path / "result.json"),
+        ]
+        assert main(args) == 2
+        assert "external proof store" in capsys.readouterr().err
+    assert not unsafe.exists()
 
 
 def test_repair_schedule_resumes_after_timing_preparation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

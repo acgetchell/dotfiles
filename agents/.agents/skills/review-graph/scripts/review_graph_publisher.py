@@ -224,7 +224,10 @@ class PrintBook:
             if part.scope != "li" or part.list_group != items[0].list_group:
                 break
             label, sep, value = part.text.partition(": ")
-            if not sep or label in fields or part.links - {record.doi.identity}:
+            if label in fields:
+                msg = "Duplicate catalog edition field." if label.casefold() in {"edition", "edition number"} else "Duplicate catalog field."
+                raise PublicationError(msg)
+            if not sep or part.links - {record.doi.identity}:
                 msg = "Competing catalog fields or identifiers."
                 raise PublicationError(msg)
             if label.casefold() in {"publication date", "print date", "publication year", "published"} and not _imprint_dates_match(
@@ -234,38 +237,59 @@ class PrintBook:
                 raise PublicationError(msg)
             fields[label] = value
         title = fields.get("Book title", "") + (": " + fields["Book subtitle"] if "Book subtitle" in fields else "")
-        if (
-            bib.title_identity(title) != bib.title_identity(record.identity.title)
-            or not record.identity.primary_byline_matches(fields.get("Authors", ""))
-            or bib.Doi.parse(fields.get("DOI", "")).identity != record.doi.identity
-            or fields.get("Edition number") != self.edition
-            or any(bib.edition_number(value) != self.edition for key, value in fields.items() if key.casefold() in {"edition", "edition number"})
-        ):
-            msg = "The catalog does not establish this book, byline, edition and DOI."
+        if bib.title_identity(title) != bib.title_identity(record.identity.title):
+            msg = "The catalog book title differs."
             raise PublicationError(msg)
+        if not record.identity.primary_byline_matches(fields.get("Authors", "")):
+            msg = "The catalog authors differ."
+            raise PublicationError(msg)
+        if not fields.get("DOI", "") or bib.Doi.parse(fields["DOI"]).identity != record.doi.identity:
+            msg = "The catalog DOI differs."
+            raise PublicationError(msg)
+        self._catalog_edition(fields, parts)
         self._catalog_imprint(fields, parts)
+
+    def _catalog_edition(self, fields: dict[str, str], parts: list[bib.PublicationPassage]) -> None:
+        """An unclaimed edition permits omission or a corroborating first edition only."""
+        labels = {"edition", "edition number"}
+        claims = [value for key, value in fields.items() if key.casefold() in labels]
+        if sum(part.text.partition(":")[0].casefold() in labels for part in parts) != len(claims):
+            msg = "The catalog lists an edition outside the book record."
+            raise PublicationError(msg)
+        editions = {bib.edition_number(value) for value in claims}
+        if self.edition is not None and not editions:
+            msg = "The catalog is missing the cited edition."
+            raise PublicationError(msg)
+        if editions and editions != {self.edition or "1"}:
+            msg = "The catalog edition conflicts with the cited book."
+            raise PublicationError(msg)
 
     def _catalog_imprint(self, fields: dict[str, str], parts: list[bib.PublicationPassage]) -> None:
         imprint = self.imprint
         brand = imprint.publisher.removesuffix("-Verlag")
         copyright_line = fields.get("Copyright information", "")
         isbns = {value.partition(" ")[0].replace("-", "").upper() for key, value in fields.items() if key.casefold() in CatalogIsbn}
-        if (
-            not fields.get("Publisher", "").startswith(brand + " ")
-            or not copyright_line.startswith(imprint.publisher + " ")
-            or not copyright_line.endswith(" " + imprint.year)
-            or (imprint.city is not None and imprint.city not in copyright_line.split(imprint.publisher, 1)[-1])
-            or (imprint.isbn is not None and imprint.isbn not in isbns)
-        ):
-            msg = "Publisher, print year or ISBN differs from the catalog."
+        if not fields.get("Publisher", "").startswith(brand + " ") or not copyright_line.startswith(imprint.publisher + " "):
+            msg = "The catalog publisher differs."
+            raise PublicationError(msg)
+        if not copyright_line.endswith(" " + imprint.year):
+            msg = "The catalog print year differs."
+            raise PublicationError(msg)
+        if imprint.city is not None and imprint.city not in copyright_line.removeprefix(imprint.publisher):
+            msg = "The catalog publication city differs."
+            raise PublicationError(msg)
+        if imprint.isbn is not None and imprint.isbn not in isbns:
+            msg = "The catalog ISBN differs."
             raise PublicationError(msg)
         if imprint.series is not None:
             series, _, volume = imprint.series.partition(", vol. ")
-            if fields.get("Series title") != series or (
-                volume
-                and not any(re.fullmatch(rf"Part of the book series: {re.escape(series)} \([^()]+, volume {re.escape(volume)}\)", part.text) for part in parts)
+            if fields.get("Series title") != series:
+                msg = "The catalog series title differs."
+                raise PublicationError(msg)
+            if volume and not any(
+                re.fullmatch(rf"Part of the book series: {re.escape(series)} \([^()]+, volume {re.escape(volume)}\)", part.text) for part in parts
             ):
-                msg = "The series and volume require publisher corroboration."
+                msg = "The catalog does not corroborate the series volume."
                 raise PublicationError(msg)
 
 

@@ -135,7 +135,11 @@ def _coverage_receipt(output: dict[str, Any]) -> dict[str, Any]:
 def _validation_receipt(operation: str, output: dict[str, Any]) -> dict[str, Any]:
     """Expose preflight warnings or source rebinding without copying full validation documents."""
     if operation == "preflight-validation":
-        return {"validation_warnings": {unit["node_id"]: unit["warnings"] for unit in output["units"] if unit["warnings"]}}
+        blockers = {unit["node_id"]: unit["launch_blockers"] for unit in output["units"] if unit.get("launch_blockers")}
+        return {
+            "validation_warnings": {unit["node_id"]: unit["warnings"] for unit in output["units"] if unit["warnings"]},
+            **({"execution_blockers": blockers} if blockers else {}),
+        }
     if reconciliation := output.get("validation_reconciliation"):
         return {
             "validation_reconciliation": {
@@ -205,6 +209,8 @@ def stage_receipt(operation: str, output_path: Path, output: dict[str, Any]) -> 
         "retained_blocked_node_ids",
         "delivery_profile",
         "review_scope",
+        "transport_recheck",
+        "outcomes",
         "restart_planning",
         "current_capture_path",
         "repairs_completed",

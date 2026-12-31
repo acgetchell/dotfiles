@@ -13,6 +13,8 @@ from urllib.parse import quote
 from bibliography_context import Doi, SoftwareCitation
 from validate_reference_dois import AuditStatus, DoiEntry, extract_entries, fetch_csl_json, json_report, validate_entries
 
+LOOKUP_TIMEOUT_SECONDS = 20.0
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -295,7 +297,7 @@ def execute_doi(plan: DoiPlan, *, fetcher: Callable[[Doi, float], object] = fetc
     require_fresh_doi_report(output)
     # Keep interrupted lookups and partial writes out of the immutable report slot.
     with tempfile.NamedTemporaryFile(dir=output.parent, delete_on_close=False) as stream:
-        results = validate_entries(parsed.entries, 20.0, fetcher, citation=parsed.citation)
+        results = validate_entries(parsed.entries, LOOKUP_TIMEOUT_SECONDS, fetcher, citation=parsed.citation)
         report = json_report(Path(plan.request.markdown), parsed.content, parsed.citation, results)
         content = json.dumps(report, sort_keys=True, allow_nan=False).encode() + b"\n"
         stream.write(content)
