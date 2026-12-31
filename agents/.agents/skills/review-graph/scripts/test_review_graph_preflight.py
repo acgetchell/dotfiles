@@ -82,6 +82,9 @@ def test_cache_observation_distinguishes_missing_directories_and_dangling_links(
     [
         ("uv tool run pytest", None, False),
         ("uv run check.py", None, False),
+        ("uv run python", None, True),
+        ("uv run --no-project python", None, False),
+        ("uv run --no_workspace python", None, False),
         ("uv run python check.py", None, True),
         ("UV_ISOLATED=1 uv run python", None, False),
         ("uv run python", "true", False),

@@ -189,7 +189,19 @@ _UV_ISOLATION_KEYS = {"UV_ISOLATED", "UV_NO_PROJECT"}
 _LAUNCH_KEYS = _CACHE_KEYS | _UV_ISOLATION_KEYS | {"UV_WORKING_DIR", "UV_PROJECT", "UV_PROJECT_ENVIRONMENT", "UV_ENV_FILE", "UV_NO_ENV_FILE", "PATH"}
 _UV_FALSE = {"0", "false", "f", "no", "n", "off"}
 _UV_TRUE = {"1", "true", "t", "yes", "y", "on"}
-_UNVERIFIED_OPTIONS = {"--active", "--isolated", "--no-project", "--script", "-s", "--gui-script", "--with", "-w", "--with-editable", "--with-requirements"}
+_UNVERIFIED_OPTIONS = {
+    "--active",
+    "--isolated",
+    "--no-project",
+    "--no_workspace",  # uv accepts this alias for --no-project.
+    "--script",
+    "-s",
+    "--gui-script",
+    "--with",
+    "-w",
+    "--with-editable",
+    "--with-requirements",
+}
 
 
 def _launch_prefix(words: list[str], *, inherit: bool) -> tuple[str, dict[str, str], list[str]]:
