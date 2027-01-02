@@ -60,6 +60,8 @@ Reserve panic tests for deliberate panic contracts. Assert typed recovery otherw
 
 ### 4. Make assertions independent and diagnostic
 
+Apply [DRY](../review-graph/references/dry.md) without coupling oracles.
+
 Prefer:
 
 - direct equality or structured field assertions
@@ -76,13 +78,11 @@ Avoid matching complete error prose, debug formatting, nondeterministic iteratio
 
 Record failing seeds and minimize counterexamples. Keep generators within the intended domain unless testing rejection. Preserve discovered failures as deterministic regressions.
 
-Property tests fail closed: reject only from raw facts independent of
-production. After admission, unexpected `Err` fails with replay context—never
-`prop_assume!`, `if let Ok`, or a successful
-early return. Require deterministic success or enforced acceptance counts; test
-unsupported domains as typed rejections. When affected property tests call fallible production code, read
-[`references/fail-closed-property-testing-fixture.md`](references/fail-closed-property-testing-fixture.md)
-for the required finding and repair.
+Admit inputs using independent raw facts. After admission, fail on unexpected
+`Err` with the original input and typed error. Flag discards via `prop_assume!`,
+`if let Ok` or early return and require a deterministic regression.
+Require deterministic success or enforce acceptance counts. Check unsupported
+domains for typed rejection.
 
 For scientific or numerical behavior, cover supported dimensions/features and adversarial regimes with an oracle independent of the production path. Defer mathematical validity to `rust-scientific-correctness` while ensuring the test harness preserves its evidence.
 

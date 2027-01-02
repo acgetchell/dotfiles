@@ -1,0 +1,12 @@
+[workspace]
+members = ["wire"]
+resolver = "3"
+
+[package]
+name = "chain-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+serde = []

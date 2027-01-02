@@ -11,17 +11,14 @@ Missing required Cargo features still block dispatch. Add accepted specialist
 requirements through `reconcile-validation-requirements` on the unchanged
 captured epoch; no source mutation is needed to create this continuation.
 
-This is a maintainer-facing planner specification. Ordinary review execution
-uses `runtime-contract.md` and the planner CLI; do not load this file unless
-changing planning behavior or diagnosing a rejected plan.
+Use this specification when changing planning behavior or diagnosing a
+rejected plan. Ordinary review execution follows the
+[runtime contract](runtime-contract.md) and the planner CLI.
 
-Use this contract to build the complete evidence graph for every execution
-profile. Adaptive grouped execution may place a node in a worker or the
-coordinator; isolated execution additionally partitions fresh-worker epochs.
-
-Read this contract before creating any worker. Use
-`scripts/review_graph_plan.py` as the deterministic authority for routing
-closure, path validation, coalescing, epochs, acceptance, resume, and completion.
+[The planner](../scripts/review_graph_plan.py) owns routing closure, path
+validation, coalescing, epochs, acceptance, resume and completion for all
+profiles. Adaptive grouped execution may place a node in a worker or the
+coordinator. Isolated execution additionally partitions fresh-worker epochs.
 
 ## Contents
 
@@ -31,6 +28,7 @@ closure, path validation, coalescing, epochs, acceptance, resume, and completion
 - [Node And Validation Identity](#node-and-validation-identity)
 - [Scheduling And Discovery](#scheduling-and-discovery)
 - [Failure And Resume](#failure-and-resume)
+- [Late Validation Expansion](#late-validation-expansion)
 - [Completion Gate](#completion-gate)
 - [Deterministic Dry Run](#deterministic-dry-run)
 
@@ -48,12 +46,23 @@ nested `planning_input` back through the documented bootstrap-to-plan sequence.
 Load `routing-catalog.json` under one or more approved skill roots. Validate for
 every catalog entry:
 
-- unique catalog ID, router ID, and rule ID
+- a unique catalog ID and nonblank router and rule IDs
 - known layer, target kind, and priority
 - one existing skill path inside an approved root
 - frontmatter `name` equal to the declared skill ID
 - existing required static references
 - at least one semantic trigger
+
+The [catalog](routing-catalog.json) defines shared glob lists in `path_groups`.
+Expand an entry's groups in order, append its `path_patterns` and drop duplicates.
+Combine `excluded_path_groups` and `excluded_path_patterns` the same way.
+Referencing an undefined or empty group fails planning. In an unrestricted
+baseline or release-readiness capture, nonempty `whole_repository_path_patterns`
+replace the inclusion patterns. Exclusions still apply to projection matches.
+
+[Direct specialists](../../repo-review/references/check-routing.md#surface-matrix)
+supply classifier signals under `review-graph` and feed repository synthesis
+without a separate language router. Assess each matching leaf explicitly.
 
 Accept sparse semantic `routing_overrides` from consulted routers. Expand them
 deterministically into one routing decision per owned catalog entry before

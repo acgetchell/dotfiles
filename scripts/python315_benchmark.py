@@ -94,7 +94,7 @@ def seeded_findings_identity(raw: object) -> str:
     return json.dumps(raw, sort_keys=True, allow_nan=False, separators=(",", ":"))
 
 
-@review_graph_imports()
+@review_graph_imports(include_replay=True)
 def worker(root: Path, output: Path, scale: int) -> dict[str, Any]:
     """Prepare outside timing, then measure cold and warm real domain operations."""
     if scale < 1:

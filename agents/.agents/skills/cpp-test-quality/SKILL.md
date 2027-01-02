@@ -31,7 +31,7 @@ Structure behavioral tests so the scenario states one user- or domain-visible co
 - `WHEN` performs the action under review
 - `THEN` and `AND_THEN` assert precise observable outcomes, including unchanged state or failure semantics
 
-Keep shared setup outside nested clauses only when doctest's subcase re-entry semantics remain correct and inexpensive.
+Apply [DRY](../review-graph/references/dry.md) to setup. Share it outside nested clauses only when doctest's subcase re-entry semantics remain correct and inexpensive.
 
 Use doctest `REQUIRE*` assertions only for prerequisites whose failure makes later evaluation unsafe or meaningless, such as invalid handles, missing fixtures, or failed construction. Use `CHECK*` for independent `THEN` postconditions so one mismatch does not hide the rest of the observable state.
 

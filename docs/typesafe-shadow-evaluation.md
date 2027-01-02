@@ -21,7 +21,7 @@ as described below.
 The [supporting records](evidence/typesafe-shadow-2026-10-03.json) retain source
 and request identities, original response judgments, labels and their reasons,
 fresh selector decisions, measurements, and limitations. The
-[evaluation fixture](../agents/.agents/skills/review-graph/scripts/fixtures/routing_evaluation.json)
+[evaluation fixture](../tests/skills/review-graph/fixtures/routing_evaluation.json)
 contains the two original real scopes and five supplemental synthetic scopes.
 No production routing, required coverage, or proof-acceptance behavior changes.
 
@@ -268,7 +268,7 @@ Prepare the seven source fixtures without authentication or network access:
 
 ```sh
 just review-routing-experiment \
-  --input agents/.agents/skills/review-graph/scripts/fixtures/routing_evaluation.json
+  --input tests/skills/review-graph/fixtures/routing_evaluation.json
 ```
 
 Extract the original and repeat replay pairs into a new temporary directory:

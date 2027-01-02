@@ -202,7 +202,7 @@ From dotfiles, run the focused fixture with metrics visible:
 
 ```sh
 UV_CACHE_DIR=.uv-cache uv run --locked pytest \
-  agents/.agents/skills/review-graph/scripts/test_review_graph_starter.py \
+  tests/skills/review-graph/test_review_graph_starter.py \
   -k test_starter_bootstrap_fixture -q -s
 ```
 

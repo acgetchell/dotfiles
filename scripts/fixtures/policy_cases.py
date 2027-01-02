@@ -21,6 +21,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 def test_regression(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the actual early gate with a failing budget."""
     monkeypatch.syspath_prepend(os.environ["GRAPH_SCRIPTS"])
+    monkeypatch.syspath_prepend(str(Path(os.environ["GRAPH_SCRIPTS"]).parents[4] / "tests/skills/review-graph"))
     contracts = import_module("test_review_graph_contracts")
     monkeypatch.setattr(contracts, "ORDINARY_PROMPT_WORD_BUDGET", 0)
     contracts.test_ordinary_validator_and_all_surface_prompt_budgets()

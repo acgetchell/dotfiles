@@ -61,7 +61,7 @@ from review_graph_user_instruction import frozen_user_instruction, verified_user
 from review_graph_validation_contracts import texts
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
     from review_graph_doi_gate import SoftwareDoiRecheck
     from review_graph_selection import CaptureSelection
@@ -290,6 +290,11 @@ class RoutingCatalogEntry:
     semantic_triggers: tuple[str, ...] = ()
     excluded_path_patterns: tuple[str, ...] = ()
     requires_whole_repository_coverage: bool = False
+
+    @property
+    def direct_specialist(self) -> bool:
+        """A surface reviewed by repository-level leaves without a separate router."""
+        return self.router_id == REPOSITORY_ROUTER_ID and self.layer == "surface" and self.target_kind == "leaf"
 
 
 @dataclass(frozen=True)
@@ -1365,6 +1370,18 @@ def _catalog_path_patterns(raw: Mapping[str, Any], key: str) -> tuple[str, ...]:
     return tuple(str(pattern) for pattern in patterns)
 
 
+def _catalog_patterns(raw: Mapping[str, Any], groups: Mapping[str, Any], *, excluded: bool = False) -> tuple[str, ...]:
+    """Expand shared globs before applying the existing per-scope routing rules."""
+    prefix = "excluded_" if excluded else ""
+    patterns: list[str] = []
+    for group in _catalog_path_patterns(raw, f"{prefix}path_groups"):
+        if not (shared := _catalog_path_patterns(groups, group)):
+            msg = f"unknown or empty routing path group: {group}"
+            raise ValueError(msg)
+        patterns.extend(shared)
+    return tuple(dict.fromkeys((*patterns, *_catalog_path_patterns(raw, f"{prefix}path_patterns"))))
+
+
 def _text_field(raw: Mapping[str, Any], key: str) -> str:
     """Read a required nonblank string without altering its whitespace."""
     value = raw.get(key)
@@ -1388,12 +1405,33 @@ def is_whole_repository(document: Mapping[str, Any]) -> bool:
     return document.get("capture_mode", document.get("scope_mode")) in {"baseline", "release-readiness"} and not document.get("requested_paths")
 
 
+def _guarded_patterns(raw: Mapping[str, Any]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Validate patterns conditional on an existing repository classifier."""
+    guards = raw.get("classifier_guarded_path_patterns", [])
+    if not isinstance(guards, list) or any(not isinstance(item, Mapping) for item in guards):
+        msg = "classifier_guarded_path_patterns must be an array of classifier-surface/path-pattern objects"
+        raise TypeError(msg)
+    result: list[tuple[str, tuple[str, ...]]] = []
+    for item in guards:
+        surface = item.get("classifier_surface")
+        patterns = _catalog_path_patterns(item, "path_patterns")
+        if not isinstance(surface, str) or surface not in _CLASSIFIER_SURFACES or not patterns:
+            msg = "classifier-guarded catalog patterns require a known classifier_surface and non-empty path_patterns"
+            raise ValueError(msg)
+        result.append((surface, patterns))
+    return tuple(result)
+
+
 def load_routing_catalog(path: Path, *, skill_roots: Sequence[Path] = (DEFAULT_SKILL_ROOT,), whole_repository: bool = False) -> tuple[RoutingCatalogEntry, ...]:
     """Load and validate the portable machine-readable routing catalog."""
     document = parse_json_value(path.read_bytes())
     if not isinstance(document, dict) or type(document.get("version")) is not int or document["version"] != 1 or not isinstance(document.get("entries"), list):
         msg = "routing catalog must be an object with version 1 and an entries list"
         raise ValueError(msg)
+    groups = document.get("path_groups", {})
+    if not isinstance(groups, dict):
+        msg = "routing path_groups must be an object"
+        raise TypeError(msg)
     entries: list[RoutingCatalogEntry] = []
     for raw in document["entries"]:
         if not isinstance(raw, Mapping):
@@ -1401,25 +1439,7 @@ def load_routing_catalog(path: Path, *, skill_roots: Sequence[Path] = (DEFAULT_S
             raise TypeError(msg)
         skill_id = _text_field(raw, "skill_id")
         skill_path = _resolve_checked_skill_path(_text_field(raw, "skill_path"), skill_id, skill_roots)
-        raw_guarded_patterns = raw.get("classifier_guarded_path_patterns", [])
-        if not isinstance(raw_guarded_patterns, list) or any(not isinstance(item, Mapping) for item in raw_guarded_patterns):
-            msg = "classifier_guarded_path_patterns must be an array of classifier-surface/path-pattern objects"
-            raise TypeError(msg)
-        guarded_patterns: list[tuple[str, tuple[str, ...]]] = []
-        for item in raw_guarded_patterns:
-            classifier_surface = item.get("classifier_surface")
-            path_patterns = item.get("path_patterns")
-            if (
-                not isinstance(classifier_surface, str)
-                or classifier_surface not in _CLASSIFIER_SURFACES
-                or not isinstance(path_patterns, list)
-                or not path_patterns
-                or any(not isinstance(pattern, str) or not pattern for pattern in path_patterns)
-            ):
-                msg = "classifier-guarded catalog patterns require a known classifier_surface and non-empty path_patterns"
-                raise ValueError(msg)
-            guarded_patterns.append((classifier_surface, tuple(path_patterns)))
-        patterns = _catalog_path_patterns(raw, "path_patterns")
+        patterns = _catalog_patterns(raw, groups)
         whole_repo_patterns = _catalog_path_patterns(raw, "whole_repository_path_patterns")
         entry = RoutingCatalogEntry(
             catalog_id=_text_field(raw, "catalog_id"),
@@ -1434,9 +1454,9 @@ def load_routing_catalog(path: Path, *, skill_roots: Sequence[Path] = (DEFAULT_S
             synthesis_dependency=(_text_field(raw, "synthesis_dependency") if raw.get("synthesis_dependency") is not None else None),
             required_static_references=tuple(str(_resolve_skill_root_path(item, skill_roots)) for item in _tuple_field(raw, "required_static_references")),
             path_patterns=whole_repo_patterns if whole_repository and whole_repo_patterns else patterns,
-            classifier_guarded_path_patterns=tuple(guarded_patterns),
+            classifier_guarded_path_patterns=_guarded_patterns(raw),
             semantic_triggers=required_routing_texts(raw, "semantic_triggers"),
-            excluded_path_patterns=_catalog_path_patterns(raw, "excluded_path_patterns"),
+            excluded_path_patterns=_catalog_patterns(raw, groups, excluded=True),
             requires_whole_repository_coverage=_boolean_field(raw, "requires_whole_repository_coverage", default=False),
         )
         if entry.layer not in ROUTING_LAYERS:
@@ -1686,91 +1706,103 @@ def _python_example_signals(paths: Sequence[str], examples: Sequence[str]) -> se
     return {(path, "captured Markdown contains a fenced Python example") for path in examples}
 
 
-def _repository_signals(paths: Sequence[str], *, release_readiness: bool, python_example_paths: Sequence[str]) -> dict[str, tuple[tuple[str, str], ...]]:  # noqa: C901
+def _file_signals(path: str, *, rust_input: bool) -> Iterator[tuple[str, str]]:
+    """Yield language, tooling and documentation signals local to one path."""
+    basename = PurePosixPath(path).name
+    if path.endswith(CPP_SOURCE_SUFFIXES):
+        yield "cpp", "C++ source or contract"
+    if rust_input or basename in {"rust-toolchain", "rust-toolchain.toml", "clippy.toml", ".clippy.toml", "rustfmt.toml"}:
+        yield "rust", "Rust source, package, or toolchain surface"
+    if path.endswith((".py", ".pyi", ".ipynb")) or basename in {"pyproject.toml", "uv.lock"}:
+        yield "python", "Python source, notebook, package, or lock surface"
+    if basename in {"CMakeLists.txt", "CMakePresets.json", "vcpkg.json", "vcpkg-configuration.json"} or path.startswith("cmake/"):
+        yield "cpp", "C++ build semantics"
+        yield "tooling", "shared build configuration"
+    if (
+        basename
+        in {
+            "Cargo.toml",
+            "Cargo.lock",
+            "pyproject.toml",
+            "uv.lock",
+            "clippy.toml",
+            ".clippy.toml",
+            "semgrep.yml",
+            "semgrep.yaml",
+            ".semgrep.yml",
+            ".semgrep.yaml",
+            ".semgrepignore",
+            ".python-version",
+            ".gitignore",
+            "dprint.json",
+            "dprint.jsonc",
+            "ty.toml",
+            "typos.toml",
+            "review-validation-contracts.json",
+        }
+        or (path.startswith("tooling/") and path.endswith(".toml"))
+        or path.startswith((".github/actions/", ".github/settings/"))
+        or path in {".github/dependabot.yml", ".github/dependabot.yaml", ".config/nextest.toml"}
+        or path.endswith(".just")
+        or any(part in {"semgrep", ".semgrep"} for part in PurePosixPath(path).parts[:-1])
+    ):
+        yield "tooling", "shared dependency, command, or static-analysis configuration and fixtures"
+    if path.endswith(".bib"):
+        yield "documentation", "bibliography source"
+    if (
+        basename
+        in {
+            "README.md",
+            "AGENTS.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "CODE_OF_CONDUCT.md",
+            "CITATION.cff",
+            "REFERENCES.md",
+            "BIBLIOGRAPHY.md",
+            "CITATIONS.md",
+        }
+        or path.startswith("docs/")
+        or any(_catalog_path_matches(path, pattern) for pattern in _SKILL_DOCUMENTATION_PATTERNS)
+    ):
+        yield "documentation", "active repository documentation"
+        yield "tooling", "documentation may describe commands or maintainer workflow"
+
+
+def _repository_signals(
+    paths: Sequence[str], *, catalog: Sequence[RoutingCatalogEntry], release_readiness: bool, python_example_paths: Sequence[str]
+) -> dict[str, tuple[tuple[str, str], ...]]:
     """Return conservative repository-surface signals, including shared owners."""
     normalized = tuple(str(PurePosixPath(path)) for path in paths)
     signals: dict[str, set[tuple[str, str]]] = {surface: set() for surface in _CLASSIFIER_SURFACES}
     signals["python"] = _python_example_signals(normalized, python_example_paths)
-
-    def add(surface: str, path: str, reason: str) -> None:
-        """Record a path and reason once per classified surface."""
-        signals[surface].add((path, reason))
+    for entry in catalog:
+        if entry.direct_specialist:
+            matches = _catalog_matched_paths(entry, normalized, {})
+            signals.setdefault(entry.surface, set()).update((path, "direct specialist candidate") for path in matches)
 
     has_cpp = any(path.endswith(CPP_SOURCE_SUFFIXES) for path in normalized)
     rust_inputs = {
         path
         for path in normalized
-        if path.endswith(".rs") or PurePosixPath(path).name in {"Cargo.toml", "Cargo.lock"} or path in {".cargo/config", ".cargo/config.toml"}
+        if path.endswith(".rs")
+        or PurePosixPath(path).name in {"Cargo.toml", "Cargo.lock"}
+        or (PurePosixPath(path).parent.name == ".cargo" and PurePosixPath(path).name in {"config", "config.toml"})
     }
     has_python = any(path.endswith((".py", ".pyi", ".ipynb")) or PurePosixPath(path).name in {"pyproject.toml", "uv.lock"} for path in normalized)
     for path in normalized:
-        basename = PurePosixPath(path).name
-        if path.endswith(CPP_SOURCE_SUFFIXES):
-            add("cpp", path, "C++ source or contract")
-        if path in rust_inputs or basename in {"rust-toolchain", "rust-toolchain.toml", "clippy.toml", ".clippy.toml", "rustfmt.toml"}:
-            add("rust", path, "Rust source, package, or toolchain surface")
-        if path.endswith((".py", ".pyi", ".ipynb")) or basename in {"pyproject.toml", "uv.lock"}:
-            add("python", path, "Python source, notebook, package, or lock surface")
-        if basename in {"CMakeLists.txt", "CMakePresets.json", "vcpkg.json", "vcpkg-configuration.json"} or path.startswith("cmake/"):
-            add("cpp", path, "C++ build semantics")
-            add("tooling", path, "shared build configuration")
-        if (
-            basename
-            in {
-                "Cargo.toml",
-                "Cargo.lock",
-                "pyproject.toml",
-                "uv.lock",
-                "clippy.toml",
-                ".clippy.toml",
-                "semgrep.yml",
-                "semgrep.yaml",
-                ".semgrep.yml",
-                ".semgrep.yaml",
-                ".semgrepignore",
-                ".python-version",
-                ".gitignore",
-                "dprint.json",
-                "dprint.jsonc",
-                "ty.toml",
-                "typos.toml",
-                "review-validation-contracts.json",
-            }
-            or (path.startswith("tooling/") and path.endswith(".toml"))
-            or path.startswith((".github/actions/", ".github/settings/"))
-            or path in {".github/dependabot.yml", ".github/dependabot.yaml", ".config/nextest.toml"}
-            or path.endswith(".just")
-            or any(part in {"semgrep", ".semgrep"} for part in PurePosixPath(path).parts[:-1])
-        ):
-            add("tooling", path, "shared dependency, command, or static-analysis configuration and fixtures")
-        if basename in {"justfile", "Makefile", "Brewfile"} or path.startswith(".github/workflows/"):
-            add("tooling", path, "repository command or CI surface")
+        for surface, reason in _file_signals(path, rust_input=path in rust_inputs):
+            signals[surface].add((path, reason))
+        if PurePosixPath(path).name in {"justfile", "Makefile", "Brewfile"} or path.startswith(".github/workflows/"):
+            signals["tooling"].add((path, "repository command or CI surface"))
             if has_cpp:
-                add("cpp", path, "shared workflow/recipe may alter C++ validation")
+                signals["cpp"].add((path, "shared workflow/recipe may alter C++ validation"))
             if rust_inputs:
-                add("rust", path, "shared workflow/recipe may alter Rust validation")
+                signals["rust"].add((path, "shared workflow/recipe may alter Rust validation"))
             if has_python:
-                add("python", path, "shared workflow/recipe may alter Python validation")
-        if (
-            basename
-            in {
-                "README.md",
-                "AGENTS.md",
-                "CONTRIBUTING.md",
-                "SECURITY.md",
-                "CODE_OF_CONDUCT.md",
-                "CITATION.cff",
-                "REFERENCES.md",
-                "BIBLIOGRAPHY.md",
-                "CITATIONS.md",
-            }
-            or path.startswith("docs/")
-            or any(_catalog_path_matches(path, pattern) for pattern in _SKILL_DOCUMENTATION_PATTERNS)
-        ):
-            add("documentation", path, "active repository documentation")
-            add("tooling", path, "documentation may describe commands or maintainer workflow")
+                signals["python"].add((path, "shared workflow/recipe may alter Python validation"))
     if release_readiness:
-        add("documentation", "<active-doc-inventory>", "release readiness requires the full active documentation suite")
+        signals["documentation"].add(("<active-doc-inventory>", "release readiness requires the full active documentation suite"))
     return {surface: tuple(sorted(values)) for surface, values in signals.items() if values}
 
 
@@ -1779,9 +1811,13 @@ def _signal_evidence(signals: Mapping[str, Sequence[tuple[str, str]]]) -> dict[s
     return {surface: tuple(sorted(f"{path}: {reason}" for path, reason in values)) for surface, values in signals.items()}
 
 
-def classify_repository_paths(paths: Sequence[str], *, release_readiness: bool = False, python_example_paths: Sequence[str] = ()) -> dict[str, tuple[str, ...]]:
+def classify_repository_paths(
+    paths: Sequence[str], *, release_readiness: bool = False, python_example_paths: Sequence[str] = (), catalog: Sequence[RoutingCatalogEntry] | None = None
+) -> dict[str, tuple[str, ...]]:
     """Report repository-surface evidence for the routing projection."""
-    return _signal_evidence(_repository_signals(paths, release_readiness=release_readiness, python_example_paths=python_example_paths))
+    if catalog is None:
+        catalog = load_routing_catalog(DEFAULT_ROUTING_CATALOG)
+    return _signal_evidence(_repository_signals(paths, catalog=catalog, release_readiness=release_readiness, python_example_paths=python_example_paths))
 
 
 _COMPACT_ROUTING_OVERRIDE_FIELDS = frozenset(
@@ -1823,7 +1859,7 @@ def expand_compact_routing(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = f"compact routing must consult {REPOSITORY_ROUTER_ID}"
         raise ValueError(msg)
     normalized_paths = tuple(str(PurePosixPath(path)) for path in captured_paths)
-    classified = _repository_signals(normalized_paths, release_readiness=release_readiness, python_example_paths=python_example_paths)
+    classified = _repository_signals(normalized_paths, catalog=catalog, release_readiness=release_readiness, python_example_paths=python_example_paths)
     signals = _signal_evidence(classified)
     override_ids = tuple(_text_field(item, "catalog_id") for item in overrides)
     _validate_unique_ids(override_ids, label="compact routing overrides")
@@ -1981,7 +2017,7 @@ def build_routing_projection(
         msg = "routing projection references unknown routers: " + ", ".join(unknown)
         raise ValueError(msg)
     normalized_paths = _normalized_repository_paths(captured_paths, label="routing projection captured_paths")
-    classifier_signals = classify_repository_paths(normalized_paths, python_example_paths=python_example_paths)
+    classifier_signals = classify_repository_paths(normalized_paths, catalog=catalog, python_example_paths=python_example_paths)
     entries: list[dict[str, Any]] = []
     for entry in catalog:
         if entry.router_id not in consulted:
@@ -2019,7 +2055,12 @@ def assess_repository_classifier_floor(
     for surface, evidence in signals.items():
         entry = repository_entry_by_surface.get(surface)
         if entry is None:
-            blockers.append(f"repository classifier signaled uncataloged surface {surface}")
+            # Direct specialists require semantic decisions, never automatic selection by extension.
+            direct = {item.catalog_id for item in catalog if item.direct_specialist and item.surface == surface}
+            if not direct:
+                blockers.append(f"repository classifier signaled uncataloged surface {surface}")
+            elif missing := direct.difference(decision_by_id):
+                blockers.append(f"repository classifier signal lacks decisions for {', '.join(sorted(missing))}")
             continue
         decision = decision_by_id.get(entry.catalog_id)
         if decision is None:
@@ -6545,7 +6586,7 @@ def plan_from_document(  # noqa: C901, PLR0912, PLR0913, PLR0915
         classifier = assess_repository_classifier_floor(
             routing_catalog,
             routing_decisions,
-            classify_repository_paths(captured_paths, release_readiness=release_readiness, python_example_paths=python_example_paths),
+            classify_repository_paths(captured_paths, catalog=routing_catalog, release_readiness=release_readiness, python_example_paths=python_example_paths),
         )
         if not classifier.feasible:
             routing_metadata_blockers.extend(classifier.blockers)

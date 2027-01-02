@@ -78,8 +78,7 @@ For a directory change alone, prefer `with contextlib.chdir(project.root):`
 on Python 3.11+. In a portable regression, compare `Path.cwd()` with the
 original directory immediately after the operation and before fixture
 teardown. Catch an expected exception **outside** the directory scope so the
-check also exercises unwinding. Run the [pytest examples](../scripts/test_windows_boundaries.py)
-on native Windows as well to verify cleanup.
+check also exercises unwinding. Run the same pytest cases on native Windows to verify cleanup.
 
 ## Paths In Generated Command Files
 
@@ -92,9 +91,8 @@ or serializer. Shell quoting takes effect only after the file parses.
 For example, Just reads backslash escapes in double-quoted strings. Its
 single-quoted literal preserves the backslashes in this fixed test path. For
 arbitrary paths that can contain the quote delimiter, pass the value as data.
-The [runnable pytest example](../scripts/test_windows_boundaries.py) generates
-a Justfile with `target='C:\apps with spaces\python.exe'` and runs it with
-`just` and the environment's `python` on `PATH`. The child reports its argument
+In pytest, generate a Justfile with `target='C:\apps with spaces\python.exe'` and run it with
+`just` and the environment's `python` on `PATH`. Have the child report its argument
 list as JSON so the test can check the exact path on both success and exit 37.
 Exercise the real path on native Windows as well when the consumer must find
 or launch that executable.

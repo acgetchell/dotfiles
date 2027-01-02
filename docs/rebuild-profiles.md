@@ -74,7 +74,8 @@ reviews that already reference it.
 
 ## Skills without desktop setup
 
-Prepare the versioned helper and choose a discovery directory:
+From the dotfiles checkout, prepare the versioned helper and choose a
+discovery directory.
 
 ```sh
 just skills-helper-setup
@@ -85,8 +86,13 @@ just skills-check "$HOME/.agents/skills"
 For isolation, replace the destination with an empty directory intended for
 that agent's discovery configuration. An arbitrary directory is not discovered
 automatically. Whole-directory links retain scripts, references, assets, and
-relative paths. Missing helpers, wrong helper origins, existing files,
-conflicting directory links, and stale managed links fail with diagnostics.
+relative paths. Both `skills-install` and `skills-check` run the
+[skill validator](validation-adoption.md#skill-tests-and-opt-in-harnesses).
+If it flags a test or fixture, move it to `tests/skills/<skill-id>/` in the
+checkout and rerun the command.
+
+Missing helpers, wrong helper origins, existing files, conflicting directory
+links and stale managed links fail with diagnostics.
 You can pass an explicit helper directory as the last argument to each recipe.
 Setup verifies an existing directory against the current pin before reuse.
 Unrelated skills are preserved.

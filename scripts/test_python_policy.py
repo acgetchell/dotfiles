@@ -17,7 +17,7 @@ from test_support_git import isolated_git
 from test_support_tools import FIXTURES, executable
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-CONTRACT_TESTS = "agents/.agents/skills/review-graph/scripts/test_review_graph_contracts.py"
+CONTRACT_TESTS = "tests/skills/review-graph/test_review_graph_contracts.py"
 
 
 def test_fixture_launcher_preserves_spaced_virtualenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -267,7 +267,10 @@ def test_python_fix_and_fixture_lint_use_disjoint_rrt_inventories(tmp_path: Path
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", sys.prefix)
     monkeypatch.setenv("UV_OFFLINE", "1")
     monkeypatch.setenv("UV_NO_SYNC", "1")
-    inputs = [tmp_path / name for name in ("conftest.py", "agents/.agents/skills/a skill/scripts/sample.py", "scripts/nested/test_example.py")]
+    inputs = [
+        tmp_path / name
+        for name in ("conftest.py", "agents/.agents/skills/a skill/scripts/sample.py", "scripts/nested/test_example.py", "tests/skills/example/test_example.py")
+    ]
     for path in inputs:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('"""Example."""\n\nimport os\n\nvalue=1\n', encoding="utf-8")
@@ -381,9 +384,7 @@ def test_capture_fixture_ignores_inherited_index_and_commit_signing(tmp_path: Pa
     external_index = tmp_path / "external.index"
     config = tmp_path / "gitconfig"
     config.write_text("[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = missing-test-signing-program\n", encoding="utf-8")
-    capture_test = (
-        "agents/.agents/skills/review-graph/scripts/test_capture_scope.py::test_selection_capture_preserves_union_across_staging_and_detects_ignore_changes"
-    )
+    capture_test = "tests/skills/review-graph/test_capture_scope.py::test_selection_capture_preserves_union_across_staging_and_detects_ignore_changes"
     result = subprocess.run(  # noqa: S603 - exercise an existing disposable Git fixture with controlled external config.
         [sys.executable, "-m", "pytest", "-q", "--color=no", "--basetemp", str(tmp_path / "pytest"), "-p", "no:cacheprovider", capture_test],
         cwd=REPOSITORY_ROOT,

@@ -213,6 +213,57 @@ def test_uncommitted_selection_survives_staging_and_commit(consumer: ReviewConsu
     assert tracked.name in deletion.stderr
 
 
+@pytest.mark.parametrize("edit", [b"", b"edit\n"])
+def test_reviewed_rename_binds_both_paths_across_commit(consumer: ReviewConsumer, edit: bytes) -> None:
+    old = "tracked.txt"
+    new = "moved file ü.txt"
+    consumer.change("mv", old, new)
+    path = consumer.root / new
+    path.write_bytes(path.read_bytes() + edit)
+    consumer.change("add", new)
+    assert consumer.run("review", files=(new,), reused=True).returncode != 0
+    reviewed = consumer.run("review", files=(new,))
+    assert reviewed.returncode == 0, reviewed.stderr
+    consumer.change("commit", "-qm", "Relocate the reviewed file")
+    assert consumer.run("review-coverage").returncode == 0
+
+    consumer.change("mv", new, "elsewhere.txt")
+    moved = consumer.run("review-coverage")
+    assert moved.returncode != 0
+    assert old in moved.stderr
+
+
+def test_rename_cannot_lend_coverage_to_an_unrelated_deletion(consumer: ReviewConsumer) -> None:
+    consumer.change("mv", "tracked.txt", "moved.txt")
+    consumer.change("rm", ".python-version")
+    result = consumer.run("review-uncommitted", files=("moved.txt",))
+    assert result.returncode != 0
+    assert ".python-version" in result.stderr
+    assert "tracked.txt" not in result.stderr
+    assert consumer.run("review", files=(".python-version",)).returncode == 0
+
+
+def test_duplicate_destinations_need_explicit_source_review(consumer: ReviewConsumer) -> None:
+    consumer.change("mv", "tracked.txt", "first.txt")
+    shutil.copyfile(consumer.root / "first.txt", consumer.root / "second.txt")
+    consumer.change("add", "second.txt")
+    result = consumer.run("review", files=("first.txt", "second.txt"))
+    assert result.returncode != 0
+    assert "tracked.txt" in result.stderr
+
+
+def test_partial_rename_cannot_cover_different_bytes_or_mode(consumer: ReviewConsumer) -> None:
+    consumer.change("mv", "tracked.txt", "moved.txt")
+    (consumer.root / "moved.txt").write_bytes(b"original\nedit\n")
+    partial = consumer.run("review", files=("moved.txt",))
+    assert partial.returncode != 0
+    assert "tracked.txt" in partial.stderr
+    consumer.change("add", "moved.txt")
+    assert consumer.run("review", files=("moved.txt",)).returncode == 0
+    consumer.change("update-index", "--chmod=+x", "moved.txt")
+    assert consumer.run("review-coverage").returncode != 0
+
+
 def test_partial_staging_and_base_tip_are_bound(consumer: ReviewConsumer) -> None:
     path = consumer.root / "tracked.txt"
     path.write_bytes(b"index\n")

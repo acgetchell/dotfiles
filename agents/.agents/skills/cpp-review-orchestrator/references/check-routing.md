@@ -33,6 +33,10 @@ For staged-only requests, add `--cached` to the diff commands. Classify:
 
 ## Skill Group Selection
 
+Check [DRY](../../review-graph/references/dry.md) within each affected
+contract. Route repeated transformations to Functional Style and reconcile
+cross-module ownership in production synthesis.
+
 Use this table to select optional specialist groups 1–11. Always run Final Synthesis after the selected specialists, so it is not conditional on a table entry.
 
 | Changed surface | Select these groups |

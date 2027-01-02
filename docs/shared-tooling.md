@@ -108,8 +108,9 @@ lint, and strict ty checks with the first failing batch stopping the command.
 `python-typecheck` uses the same shared owner. RRT's `python fix` rewrites
 every Python input, including negative Semgrep fixtures. `just python-fix`
 therefore uses RRT's `files run` to apply Ruff fixes and formatting to
-`scripts/`, the skills tree and `conftest.py`. `just python-fixture-lint`
-uses the same inventory mechanism with fixes disabled.
+`scripts/`, `agents/.agents/skills/`, `tests/skills/` and the root `conftest.py`.
+`just python-fixture-lint` checks Python files under `tests/semgrep/` with
+fixes disabled.
 
 Both the tooling and dev groups use RRT's `python-tools` extra. With
 `inherit-python-tools = true`, RRT supplies the exact Ruff, ty and pytest
@@ -206,11 +207,13 @@ just files run --include '*.rs' --include '*.py' -- \
   python -I agents/.agents/skills/rust-production-review/scripts/embedded_rust.py --
 ```
 
-The [header fixture](../agents/.agents/skills/rust-style-hygiene/scripts/fixtures/new_module.rs)
-omits the first line in a temporary copy, then restores the complete module.
-The [warmup driver](../agents/.agents/skills/rust-review-orchestrator/scripts/review_fixture.py)
+The [header test](../tests/skills/rust-style-hygiene/file_conventions_fixture.py)
+omits the first line of a [module](../tests/skills/rust-style-hygiene/fixtures/new_module.rs)
+in a temporary copy, then restores the complete module.
+The [warmup driver](../tests/skills/rust-review-orchestrator/review_fixture.py)
 compiles the original counterexample and a copy with a separate corrected
-module. Run `just rust-review-fixture` for that comparison. Review graph
+module. See [opt-in harnesses](validation-adoption.md#skill-tests-and-opt-in-harnesses)
+for both commands and their prerequisites. Review graph
 diffs, parser inputs, scanner regression samples and the smoke fixture's
 source digest use Rust text as data. Trace any new compiler consumer before
 retaining those exceptions.
@@ -226,9 +229,17 @@ The [coverage adapter](../agents/.agents/skills/local-validation/scripts/review_
 calls RRT once per `just review` or `just review-uncommitted`. It uses RRT's Git
 diff and native path APIs to fingerprint each selected name, mode and content,
 including deletions, symlink targets, partial staging and non-ignored new files.
-Only paths explicitly reported by a completed, non-skipped, non-reused review
-gain coverage. An incremental review can carry forward matches for unchanged
-files. Missing paths produce an incomplete result and a nonzero exit.
+Only a completed, non-skipped, non-reused review adds coverage. An incremental
+review can carry forward matches for unchanged files. Missing paths produce
+an incomplete result and a nonzero exit.
+
+CodeRabbit can report just the destination of a move. For a fresh destination
+review, the adapter checks Git's rename pairs from the merge base to the index.
+It binds both paths, modes and blob IDs to the reviewed contents, including
+moves with edits. Changing either side invalidates the pair. The checker
+reports paired sources separately. Standalone deletions, duplicate source or
+destination blobs, symlinks and moves with unstaged edits still need explicit
+coverage of each path.
 
 RRT publishes digest and finding-count evidence under
 `${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles/review-coverage/` outside the worktree.

@@ -1,5 +1,14 @@
 {
   "version": 1,
+  "path_groups": {
+    "csharp": ["**/*.cs", "**/*.csx"],
+    "javascript": ["**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+    "typescript": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts"],
+    "rust-source": ["**/src/**/*.rs"],
+    "rust-targets": ["**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs"],
+    "lockfiles": ["**/*.lock", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/pnpm-lock.yaml"],
+    "bibliographies": ["**/REFERENCES.md", "**/BIBLIOGRAPHY.md", "**/CITATIONS.md", "**/*.bib"]
+  },
   "entries": [
     {
       "catalog_id": "repo.tooling",
@@ -9,6 +18,7 @@
       "surface": "tooling",
       "skill_id": "project-tooling-review",
       "skill_path": "$SKILLS_ROOT/project-tooling-review/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "repository-synthesis",
@@ -40,7 +50,7 @@
       "target_kind": "router",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": null,
-      "path_patterns": ["**/*.rs", "**/Cargo.toml", "**/Cargo.lock", ".cargo/**", "rust-toolchain*"],
+      "path_patterns": ["**/*.rs", "**/Cargo.toml", "**/Cargo.lock", "**/.cargo/**", "**/rust-toolchain*"],
       "semantic_triggers": ["Rust behavior, API, tests, package metadata, examples, benchmarks, validation coverage or Rust generation in another language are in scope."]
     },
     {
@@ -68,8 +78,115 @@
       "target_kind": "router",
       "default_priority": "required-routing-synthesis",
       "synthesis_dependency": null,
-      "path_patterns": ["**/README.md", "**/AGENTS.md", "**/CONTRIBUTING.md", "**/SECURITY.md", "**/CODE_OF_CONDUCT.md", "CITATION.cff", "REFERENCES.md", "BIBLIOGRAPHY.md", "CITATIONS.md", "docs/**", "**/skills/*/SKILL.md", "**/skills/*/references/**/*.md"],
+      "path_groups": ["bibliographies"],
+      "path_patterns": ["**/README.md", "**/AGENTS.md", "**/CONTRIBUTING.md", "**/SECURITY.md", "**/CODE_OF_CONDUCT.md", "CITATION.cff", "docs/**", "**/skills/*/SKILL.md", "**/skills/*/references/**/*.md"],
       "semantic_triggers": ["Active documentation, API docs, scientific claims, citations, publication material, or release-readiness coverage are in scope."]
+    },
+    {
+      "catalog_id": "csharp.parse",
+      "router_id": "review-graph",
+      "rule_id": "csharp-parse-dont-validate",
+      "layer": "surface",
+      "surface": "csharp",
+      "skill_id": "csharp-parse-dont-validate",
+      "skill_path": "$SKILLS_ROOT/csharp-parse-dont-validate/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "target_kind": "leaf",
+      "default_priority": "correctness-invariants",
+      "synthesis_dependency": "repository-synthesis",
+      "path_groups": ["csharp"],
+      "semantic_triggers": ["Parsing, serialization or domain invariants."]
+    },
+    {
+      "catalog_id": "csharp.service",
+      "router_id": "review-graph",
+      "rule_id": "csharp-service-boundaries",
+      "layer": "surface",
+      "surface": "csharp",
+      "skill_id": "csharp-service-boundaries",
+      "skill_path": "$SKILLS_ROOT/csharp-service-boundaries/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "target_kind": "leaf",
+      "default_priority": "correctness-invariants",
+      "synthesis_dependency": "repository-synthesis",
+      "path_groups": ["csharp"],
+      "semantic_triggers": ["ASP.NET identity, service calls, persistence, paging or cancellation."]
+    },
+    {
+      "catalog_id": "csharp.tests",
+      "router_id": "review-graph",
+      "rule_id": "csharp-test-quality",
+      "layer": "surface",
+      "surface": "csharp",
+      "skill_id": "csharp-test-quality",
+      "skill_path": "$SKILLS_ROOT/csharp-test-quality/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "target_kind": "leaf",
+      "default_priority": "supporting-quality",
+      "synthesis_dependency": "repository-synthesis",
+      "path_groups": ["csharp"],
+      "semantic_triggers": ["C# tests, fixtures or regression evidence."]
+    },
+    {
+      "catalog_id": "javascript.parse",
+      "router_id": "review-graph",
+      "rule_id": "javascript-parse-dont-validate",
+      "layer": "surface",
+      "surface": "javascript",
+      "skill_id": "javascript-parse-dont-validate",
+      "skill_path": "$SKILLS_ROOT/javascript-parse-dont-validate/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "target_kind": "leaf",
+      "default_priority": "correctness-invariants",
+      "synthesis_dependency": "repository-synthesis",
+      "path_groups": ["javascript", "typescript"],
+      "semantic_triggers": ["JavaScript or TypeScript runtime validation and domain boundaries."]
+    },
+    {
+      "catalog_id": "javascript.tests",
+      "router_id": "review-graph",
+      "rule_id": "javascript-test-quality",
+      "layer": "surface",
+      "surface": "javascript",
+      "skill_id": "javascript-test-quality",
+      "skill_path": "$SKILLS_ROOT/javascript-test-quality/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "target_kind": "leaf",
+      "default_priority": "supporting-quality",
+      "synthesis_dependency": "repository-synthesis",
+      "path_groups": ["javascript", "typescript"],
+      "semantic_triggers": ["JS/TS tests, fixtures or regression evidence."]
+    },
+    {
+      "catalog_id": "typescript.async-ui",
+      "router_id": "review-graph",
+      "rule_id": "typescript-async-ui",
+      "layer": "surface",
+      "surface": "typescript",
+      "skill_id": "typescript-async-ui",
+      "skill_path": "$SKILLS_ROOT/typescript-async-ui/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "target_kind": "leaf",
+      "default_priority": "correctness-invariants",
+      "synthesis_dependency": "repository-synthesis",
+      "path_groups": ["typescript"],
+      "semantic_triggers": ["Async UI, query identity, stale responses or cancellation."]
+    },
+    {
+      "catalog_id": "scientific.benchmarking",
+      "router_id": "review-graph",
+      "rule_id": "scientific-benchmarking",
+      "layer": "surface",
+      "surface": "benchmark",
+      "skill_id": "scientific-benchmarking",
+      "skill_path": "$SKILLS_ROOT/scientific-benchmarking/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "target_kind": "leaf",
+      "default_priority": "correctness-invariants",
+      "synthesis_dependency": "repository-synthesis",
+      "path_patterns": ["**/benches/**", "**/benchmarks/**", "**/benchmark/**", "**/benchmark*.py", "**/bench_*.py", "**/*_bench.*"],
+      "excluded_path_groups": ["lockfiles"],
+      "semantic_triggers": ["Workload ownership, duplicate runs, retirement or measurement evidence."]
     },
     {
       "catalog_id": "repo.independent",
@@ -210,7 +327,8 @@
       "default_priority": "optional-hygiene",
       "synthesis_dependency": "cpp-synthesis",
       "path_patterns": ["**/*.cc", "**/*.cpp", "**/*.hh", "**/*.hpp"],
-      "semantic_triggers": ["Ranges, algorithms, pipelines, higher-order functions, lambda captures, or substantial loop/data-flow refactors are material."]
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "semantic_triggers": ["DRY across transformations, ranges, algorithms, pipelines, higher-order functions, lambda captures or substantial loop/data-flow refactors."]
     },
     {
       "catalog_id": "cpp.scientific",
@@ -248,6 +366,7 @@
       "surface": "cpp",
       "skill_id": "cpp-test-quality",
       "skill_path": "$SKILLS_ROOT/cpp-test-quality/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "cpp-synthesis",
@@ -262,6 +381,7 @@
       "surface": "cpp",
       "skill_id": "cpp-production-review",
       "skill_path": "$SKILLS_ROOT/cpp-production-review/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "synthesis",
       "default_priority": "required-routing-synthesis",
       "synthesis_dependency": null,
@@ -280,7 +400,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["**/Cargo.toml", "**/Cargo.lock", ".cargo/**", "build.rs", "rust-toolchain*", "**/*.rs"],
+      "path_patterns": ["**/Cargo.toml", "**/Cargo.lock", "**/.cargo/**", "**/build.rs", "**/rust-toolchain*", "**/*.rs"],
       "semantic_triggers": ["Features in source, cfg, MSRV, targets, build scripts, generated code, FFI, no_std, WASM, or consumers are material."]
     },
     {
@@ -308,7 +428,8 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs", "Cargo.toml"],
+      "path_groups": ["rust-source"],
+      "path_patterns": ["**/Cargo.toml"],
       "semantic_triggers": ["Public modules, types, traits, functions, constructors, adapters, wrappers, canonical workflows, cross-crate concept ownership, or compatibility are material."]
     },
     {
@@ -322,7 +443,8 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs", "README.md", "docs/**"],
+      "path_groups": ["rust-source"],
+      "path_patterns": ["**/README.md", "**/docs/**"],
       "semantic_triggers": ["Public Rust documentation, Errors/Panics/Safety/Examples sections, links, or docs.rs rendering are material."]
     },
     {
@@ -336,7 +458,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_groups": ["rust-source"],
       "semantic_triggers": ["Preludes, public re-exports, visibility, feature-gated exports, or downstream imports are material."]
     },
     {
@@ -350,7 +472,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_groups": ["rust-source"],
       "semantic_triggers": ["Builders, transactions, guards, staged workflows, chaining, or duplicate fluent surfaces are material."]
     },
     {
@@ -364,7 +486,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_groups": ["rust-source"],
       "semantic_triggers": ["Generic constraints, associated types, HRTBs, callable traits, impl Trait, or diagnostics are material."]
     },
     {
@@ -378,7 +500,7 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/bin/**", "examples/**", "Cargo.toml"],
+      "path_patterns": ["**/src/bin/**", "**/examples/**", "**/Cargo.toml"],
       "semantic_triggers": ["CLI packaging, arguments, process output, exit behavior, or CLI documentation are material."]
     },
     {
@@ -392,7 +514,7 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_groups": ["rust-source"],
       "semantic_triggers": ["Coordinated mutation, state machines, caches, indexes, rollback, topology edits, or inverse operations are material."]
     },
     {
@@ -406,7 +528,7 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_groups": ["rust-source"],
       "semantic_triggers": ["Smart constructors, raw DTOs, parsers, refined types, deserialization, setters, or invalid stored states are material."]
     },
     {
@@ -420,7 +542,8 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["**/src/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs"],
+      "path_groups": ["rust-source"],
+      "path_patterns": ["**/benches/**/*.rs", "**/examples/**/*.rs"],
       "semantic_triggers": ["Error variants, conversions, Result propagation, or caller-visible error context are material."]
     },
     {
@@ -434,7 +557,8 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["**/src/**/*.rs", "**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs", "**/build.rs", "**/Cargo.toml"],
+      "path_groups": ["rust-source", "rust-targets"],
+      "path_patterns": ["**/build.rs", "**/Cargo.toml"],
       "semantic_triggers": ["Tracing, logging, diagnostic controls, failure reports or telemetry affect visibility, isolation, cost or behavior."]
     },
     {
@@ -448,7 +572,7 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_groups": ["rust-source"],
       "semantic_triggers": ["Snapshots, clones, caches, canonical owners, handle provenance, or lifetime-bound views are material."]
     },
     {
@@ -462,8 +586,9 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["**/src/**/*.rs", "**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs", "benches/**", "examples/**"],
-      "excluded_path_patterns": ["**/*.lock", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/pnpm-lock.yaml"],
+      "path_groups": ["rust-source", "rust-targets"],
+      "path_patterns": ["**/benches/**", "**/examples/**"],
+      "excluded_path_groups": ["lockfiles"],
       "semantic_triggers": ["Formulae, numerical, geometric, topological, stochastic, tolerance, exactness, independent test oracles, or scientific claims are material."]
     },
     {
@@ -477,7 +602,7 @@
       "target_kind": "leaf",
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs"],
+      "path_groups": ["rust-source"],
       "semantic_triggers": ["Async, threads, locks, channels, atomics, Send/Sync, blocking, scheduling, or cancellation are material."]
     },
     {
@@ -494,8 +619,8 @@
       "path_patterns": ["**/*.rs"],
       "whole_repository_path_patterns": ["**/*.rs"],
       "requires_whole_repository_coverage": true,
-      "required_static_references": ["$SKILLS_ROOT/rust-production-review/references/embedded-rust.md", "$SKILLS_ROOT/rust-production-review/scripts/embedded_rust.py"],
-      "semantic_triggers": ["All scoped Rust source, build scripts, examples and fixture-only changes, including non-Rust generators. Check embedded Rust, per-file conventions, naming, imports and paths."]
+      "required_static_references": ["$SKILLS_ROOT/rust-production-review/references/embedded-rust.md", "$SKILLS_ROOT/rust-production-review/scripts/embedded_rust.py", "$SKILLS_ROOT/review-graph/references/dry.md"],
+      "semantic_triggers": ["All Rust source, build scripts, examples, fixture-only changes and non-Rust generators. Check embedded Rust, file conventions, naming, imports, paths and module layout, including private, child-only and target-root changes."]
     },
     {
       "catalog_id": "rust.iter-control",
@@ -505,10 +630,11 @@
       "surface": "rust",
       "skill_id": "rust-iter-control-flow",
       "skill_path": "$SKILLS_ROOT/rust-iter-control-flow/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["**/src/**/*.rs", "**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs"],
+      "path_groups": ["rust-source", "rust-targets"],
       "requires_whole_repository_coverage": true,
       "semantic_triggers": ["Iterators, loops, closures, patterns, exhaustiveness, or control-flow allocation are material."]
     },
@@ -523,8 +649,9 @@
       "target_kind": "leaf",
       "default_priority": "optional-hygiene",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["**/src/**/*.rs", "**/tests/**/*.rs", "**/benches/**/*.rs", "**/examples/**/*.rs"],
-      "semantic_triggers": ["Deletion, deduplication, redundant helpers/tests/APIs, or accidental complexity are material."]
+      "path_groups": ["rust-source", "rust-targets"],
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "semantic_triggers": ["DRY across modules, repeated behavior, overlapping helpers/tests/APIs, deletion or accidental complexity."]
     },
     {
       "catalog_id": "rust.performance",
@@ -537,7 +664,8 @@
       "target_kind": "leaf",
       "default_priority": "optional-hygiene",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["src/**/*.rs", "benches/**"],
+      "path_groups": ["rust-source"],
+      "path_patterns": ["**/benches/**"],
       "semantic_triggers": ["Hot paths, allocation, data movement, complexity, or benchmarked optimization are material."]
     },
     {
@@ -548,10 +676,12 @@
       "surface": "rust",
       "skill_id": "rust-test-quality",
       "skill_path": "$SKILLS_ROOT/rust-test-quality/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
-      "path_patterns": ["tests/**", "src/**/*.rs", "benches/**", "examples/**", "fuzz/**"],
+      "path_groups": ["rust-source"],
+      "path_patterns": ["**/tests/**", "**/benches/**", "**/examples/**", "**/fuzz/**"],
       "semantic_triggers": ["Tests, doctests, properties, fuzzing, compile-fail, concurrency evidence, or regressions are material."]
     },
     {
@@ -562,6 +692,7 @@
       "surface": "rust",
       "skill_id": "rust-production-review",
       "skill_path": "$SKILLS_ROOT/rust-production-review/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "synthesis",
       "default_priority": "required-routing-synthesis",
       "synthesis_dependency": null,
@@ -609,7 +740,7 @@
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
       "path_patterns": ["**/*.py", "**/*.pyi"],
-      "required_static_references": ["$SKILLS_ROOT/python-production-review/references/embedded-python.md", "$SKILLS_ROOT/python-production-review/scripts/embedded_python.py"],
+      "required_static_references": ["$SKILLS_ROOT/python-production-review/references/embedded-python.md", "$SKILLS_ROOT/python-production-review/scripts/embedded_python.py", "$SKILLS_ROOT/review-graph/references/dry.md"],
       "semantic_triggers": ["Python code or examples, including fixture-only changes. Check embedded Python, docstrings, naming and imports regardless of lint results."]
     },
     {
@@ -620,6 +751,7 @@
       "surface": "python",
       "skill_id": "jupyter-notebook-review",
       "skill_path": "$SKILLS_ROOT/jupyter-notebook-review/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
@@ -691,6 +823,7 @@
       "surface": "python",
       "skill_id": "python-support-scripts",
       "skill_path": "$SKILLS_ROOT/python-support-scripts/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
@@ -705,6 +838,7 @@
       "surface": "python",
       "skill_id": "python-test-quality",
       "skill_path": "$SKILLS_ROOT/python-test-quality/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "python-synthesis",
@@ -723,7 +857,23 @@
       "default_priority": "optional-hygiene",
       "synthesis_dependency": "python-synthesis",
       "path_patterns": ["**/*.py", "**/*.pyi"],
-      "semantic_triggers": ["Pruning or suite reduction is requested, or redundant code, tests, fixtures, wrappers, compatibility paths, or accidental complexity are material."]
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "semantic_triggers": ["DRY across modules and scripts, overlapping helpers, requested pruning or suite reduction, redundant tests, fixtures, wrappers, compatibility paths or accidental complexity."]
+    },
+    {
+      "catalog_id": "python.runtime",
+      "router_id": "python-review-orchestrator",
+      "rule_id": "python-runtime",
+      "layer": "surface",
+      "surface": "python",
+      "skill_id": "python-production-review",
+      "skill_path": "$SKILLS_ROOT/python-production-review/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
+      "target_kind": "leaf",
+      "default_priority": "correctness-invariants",
+      "synthesis_dependency": "python-synthesis",
+      "path_patterns": ["**/*.py"],
+      "semantic_triggers": ["Audit runtime behavior lacking a narrower source owner, including private helpers."]
     },
     {
       "catalog_id": "python.synthesis",
@@ -733,11 +883,12 @@
       "surface": "python",
       "skill_id": "python-production-review",
       "skill_path": "$SKILLS_ROOT/python-production-review/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "synthesis",
       "default_priority": "required-routing-synthesis",
       "synthesis_dependency": null,
       "path_patterns": [],
-      "semantic_triggers": ["Every selected Python surface requires final Python production synthesis and ordinary reusable-module coverage."]
+      "semantic_triggers": ["Reconcile accepted Python audits and block missing runtime evidence."]
     },
 
     {
@@ -748,6 +899,7 @@
       "surface": "documentation",
       "skill_id": "repository-docs-review",
       "skill_path": "$SKILLS_ROOT/repository-docs-review/SKILL.md",
+      "required_static_references": ["$SKILLS_ROOT/review-graph/references/dry.md"],
       "target_kind": "leaf",
       "default_priority": "required-routing-synthesis",
       "synthesis_dependency": "repository-synthesis",
@@ -766,7 +918,7 @@
       "default_priority": "correctness-invariants",
       "synthesis_dependency": "repository-synthesis",
       "path_patterns": ["README.md", "docs/**", "examples/**", "benches/**"],
-      "excluded_path_patterns": ["**/*.lock", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/pnpm-lock.yaml"],
+      "excluded_path_groups": ["lockfiles"],
       "semantic_triggers": ["Scientific claims, algorithms, numerical limitations, validation, benchmarks, reproducibility, data, figures, or research artifacts are material."]
     },
     {
@@ -814,7 +966,8 @@
       "target_kind": "leaf",
       "default_priority": "supporting-quality",
       "synthesis_dependency": "repository-synthesis",
-      "path_patterns": ["src/**/*.rs", "README.md", "docs/**"],
+      "path_groups": ["rust-source"],
+      "path_patterns": ["**/README.md", "**/docs/**"],
       "semantic_triggers": ["Rust public docs, structured sections, intra-doc links, coverage, doctests, or docs.rs behavior are material."]
     },
     {
@@ -828,7 +981,8 @@
       "target_kind": "leaf",
       "default_priority": "required-routing-synthesis",
       "synthesis_dependency": "repository-synthesis",
-      "path_patterns": ["README.md", "CITATION.cff", "REFERENCES.md", "BIBLIOGRAPHY.md", "CITATIONS.md", "**/*.bib", "docs/**", "papers/**"],
+      "path_groups": ["bibliographies"],
+      "path_patterns": ["README.md", "CITATION.cff", "docs/**", "papers/**"],
       "semantic_triggers": ["DOIs, source identity, bibliography, public README citation guidance, algorithm provenance, scientific credit, or citation claims are material."]
     },
     {

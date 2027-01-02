@@ -9,6 +9,8 @@ Review Python implementations and examples for readable contracts and idiomatic 
 
 ## Scope and evidence
 
+Apply [DRY](../review-graph/references/dry.md) to scoped helpers and their callers.
+
 Run the production review [embedded Python check](../python-production-review/references/embedded-python.md)
 for all scoped Python code, including fixture-only changes. Return the scope,
 source-to-execution trace, dispositions, affected tests and limitations for

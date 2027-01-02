@@ -58,8 +58,8 @@ information.
 - identify repository instructions and the canonical docs build/check commands
 - identify the navigation source of truth and confirm active pages are reachable
 - find generated-file markers, source datasets, fixtures, templates, and generators
-- note which commands, APIs, configuration, inventories, or external systems own the
-  claims repeated in documentation
+- apply [DRY](../review-graph/references/dry.md) to claims owned by commands, APIs,
+  configuration, inventories or external systems
 
 ### 2. Map Changes to Documentation
 

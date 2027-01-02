@@ -73,6 +73,14 @@ loading it does not authorize Git mutations, unrelated changes, or a new CI
 matrix. If the skill cannot be loaded, report that limitation instead of silently
 substituting a generic review or claiming that portability was checked.
 
+## DRY in All Code
+
+Apply [DRY (Don't Repeat Yourself)](skills/review-graph/references/dry.md)
+when implementing, reviewing or fixing code in **every language**, including
+projects without a dedicated skill. Give each behavior one authoritative
+implementation wherever the contracts agree. Apply the same rule to tests,
+examples, benchmarks, scripts, configuration, tooling and documentation.
+
 ## Development Validation
 
 - Shell scripts are not acceptable tests. Keep test logic and assertions in

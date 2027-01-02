@@ -1,5 +1,8 @@
 # Dispatch Overhead Measurement
 
+Run the pytest and Just examples below from the dotfiles checkout. The
+regression suites live in `tests/skills/` outside the installed skills.
+
 ## Source Capture Phases (#253)
 
 Append `--timings` to a public `capture_scope.py` command, including its frozen
@@ -59,7 +62,7 @@ binary/literal-path blob bounds, staged/base sides, and failed diagnostics:
 
 ```sh
 just test-python \
-  agents/.agents/skills/review-graph/scripts/test_review_graph_capture_timing.py
+  tests/skills/review-graph/test_review_graph_capture_timing.py
 ```
 
 ## Capability Contract Partitions (#147)
@@ -74,7 +77,7 @@ Reproduce the paired measurement:
 
 ```sh
 UV_CACHE_DIR=.uv-cache uv run --locked pytest -q -s \
-  agents/.agents/skills/review-graph/scripts/test_review_graph_contract_partitions.py \
+  tests/skills/review-graph/test_review_graph_contract_partitions.py \
   -k broad_vs_capability
 ```
 
@@ -136,11 +139,11 @@ Only the test changes; configuration coverage is reused. Two seeded findings,
 unit dependencies, validation requirements, and a routing handoff survive
 publication, compilation, and evidence verification.
 
-Reproduce the byte measurement from the checkout:
+Reproduce the byte measurement from the dotfiles checkout.
 
 ```sh
 UV_CACHE_DIR=.uv-cache uv run --locked pytest -q -s \
-  agents/.agents/skills/review-graph/scripts/test_review_graph_coverage_proofs.py \
+  tests/skills/review-graph/test_review_graph_coverage_proofs.py \
   -k fixed_partial_recheck_dispatch_bytes
 ```
 
@@ -218,14 +221,16 @@ The source manifest digest, before adding this measurement note, was
 | Validator Python launches | 66 | 1 |
 | Median wall time, seconds | 8.463 | 0.196 |
 
-`just ci` now orders the 17 prompt/routing guards before static checks, batched
-skill checks, and the remaining Python tests. Just's dependency deduplication
-runs the guard recipe once; complementary pytest markers keep the two execution
-sets disjoint and exhaustive. `just test-python` uses the same two phases.
-Collection tests verify their union, and a temporary launcher injects an actual
-budget assertion failure to prove the original diagnostic stops phase two.
-Fixtures live outside the reviewed checkout; batch tests also verify unchanged
-Git status/index entries and ignored, deleted, untracked, and nested scope.
+The measured revision ran 17 prompt and routing guards before the static
+checks, skill validation and remaining Python tests. It split the two pytest
+phases by marker. The launcher injected a budget assertion failure to verify
+that the original diagnostic stopped phase two.
+
+The current `just ci` and `just test-python` select the contract module
+explicitly, then pass it to pytest's `--ignore` for the remaining suite.
+Just runs the shared guard recipe once per invocation. The batch validator
+tests use a disposable Git repository to verify inventory selection and
+preservation of the index and working tree.
 
 Keep these elapsed boundaries separate:
 

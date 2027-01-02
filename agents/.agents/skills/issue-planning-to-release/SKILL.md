@@ -225,7 +225,3 @@ changes through `github-issue-planning` and re-query the resulting state.
 Conclude with the next executable item (or the exact decision blocking it), its
 owner and issues, and which verified published release unlocks which consumer
 issue. Distinguish planned states from achieved states and name missing evidence.
-
-For maintenance and behavioral assessment of this skill, use
-[behavioral evaluation](references/behavioral-evaluation.md); ordinary planning
-does not need that reference.

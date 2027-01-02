@@ -9,8 +9,8 @@ semgrep_bin := semgrep_environment / (if os() == "windows" { "Scripts" } else { 
 export PATH := semgrep_bin + (if os() == "windows" { ";" } else { ":" }) + env_var("PATH")
 
 # RRT python fix includes negative scanner fixtures. Only fix production and test sources here.
-python_fix_inputs := "--include 'agents/.agents/skills/*.py' --include 'agents/.agents/skills/*.pyi' --include 'scripts/*.py' --include 'scripts/*.pyi' --include conftest.py"
-review_contract_tests := "agents/.agents/skills/review-graph/scripts/test_review_graph_contracts.py"
+python_fix_inputs := "--include 'agents/.agents/skills/*.py' --include 'agents/.agents/skills/*.pyi' --include 'scripts/*.py' --include 'scripts/*.pyi' --include 'tests/skills/*.py' --include 'tests/skills/*.pyi' --include conftest.py"
+review_contract_tests := "tests/skills/review-graph/test_review_graph_contracts.py"
 # Match Dependabot's workflow-only inventory; no local composite actions exist.
 actions_inputs := quote(".github/workflows")
 # Named PyPI supplier in dependency-sources.toml.
@@ -203,7 +203,7 @@ review-coverage base="origin/main": _ensure-uv
 
 # Sequential Rust review instruction accounting and deterministic callback evidence.
 rust-review-fixture: _ensure-uv
-    uv run --locked python agents/.agents/skills/rust-review-orchestrator/scripts/review_fixture.py
+    uv run --locked python tests/skills/rust-review-orchestrator/review_fixture.py
 
 # Include every production path matched by semgrep.yaml and the shared workflow rules.
 semgrep: _ensure-uv _ensure-semgrep
@@ -309,7 +309,7 @@ typesafe-check: _ensure-uv
 # Shadow routing pilot; --live sends the explicit scope to TypeSafe, otherwise offline.
 [positional-arguments]
 review-routing-experiment *args: _ensure-uv
-    uv run --locked python agents/.agents/skills/review-graph/scripts/review_graph_routing_experiment.py "$@"
+    uv run --locked python tests/skills/review-graph/review_graph_routing_experiment.py "$@"
 
 # Per-stage request accounting, including partial or interrupted runs.
 [positional-arguments]
@@ -593,7 +593,7 @@ test-python *args: test-review-contracts python-sync
 
 # Native timing tests use the locked pytest group. Linux requires Landlock ABI 3 and libseccomp.
 test-validation-timing: _ensure-uv
-    uv run --locked --only-group test --inexact --no-python-downloads pytest -v agents/.agents/skills/review-validator/scripts/test_run_timed.py
+    uv run --locked --only-group test --inexact --no-python-downloads pytest -v tests/skills/review-validator/test_run_timed.py
 
 toml-check: _ensure-uv
     uv run --locked --group dev research-repo-tools files run --include '*.toml' -- python -I scripts/check_toml.py

@@ -43,7 +43,7 @@ Read applicable `AGENTS.md`, required reviewer guidance, and scientific assumpti
 
 When no reference matches, apply the portable workflow below and derive concrete invariants from the target repository. Keep API names, supported dimensions, model identities, fixture expectations, and repository commands in crate guidance rather than generalizing them here.
 
-Select background without narrowing the checklist or independent-evidence requirements. Trace shared helpers, callers, and changed assumptions; broaden reads when contract boundaries are unclear and record why. Use the [fixture procedure](references/context-selection-fixtures.md) only when testing background-selection instructions.
+Select background without narrowing the checklist or independent-evidence requirements. Trace shared helpers, callers, and changed assumptions; broaden reads when contract boundaries are unclear and record why.
 
 ## Scope And Review Mode
 

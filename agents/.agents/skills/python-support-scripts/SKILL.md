@@ -21,7 +21,7 @@ Use changed-code mode by default. Use whole-repository mode only when requested.
 ## Review Workflow
 
 1. Identify inputs, consumers, generated artifacts, external commands, and release consequences.
-2. Trace parse, transform, render, and publish stages separately.
+2. Trace parsing, transformation, rendering and publication. Apply [DRY](../review-graph/references/dry.md) across scripts.
 3. Exercise malformed and empty tool output before reviewing CLI polish.
 4. Check repeatability across machines and reruns.
 5. Verify failures preserve prior valid artifacts and enough diagnostics for release pressure.

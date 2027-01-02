@@ -11,6 +11,9 @@ but preserve JavaScript projects rather than forcing a migration.
 
 ## Boundary contract
 
+Apply [DRY](../review-graph/references/dry.md) across parsers and schemas
+that admit the same values. Preserve checks at each trust boundary.
+
 Treat fetch JSON, JSON.parse, storage values, postMessage data, URL parameters,
 and environment variables as unknown. A TypeScript interface, generic fetch type,
 as-cast, non-null assertion, or satisfies expression cannot validate runtime data.

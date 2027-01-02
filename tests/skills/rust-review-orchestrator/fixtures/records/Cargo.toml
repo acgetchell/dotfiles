@@ -1,0 +1,11 @@
+[package]
+name = "records-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/index.rs"
+
+[features]
+preview = []

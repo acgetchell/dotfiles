@@ -6,6 +6,9 @@ description: "Design or audit scientific benchmarks, retire obsolete or duplicat
 # Scientific Benchmarking
 
 Start with the requested workload and claim. Keep a focused review within scope.
+In a `scientific.benchmarking` graph audit, inspect the assigned contracts,
+hand validation requests to the coordinator and publish the dispatched
+[`ReviewPayload`](../review-graph/references/runtime-contract.md#review-workers).
 
 ## Execution boundary
 
@@ -18,6 +21,9 @@ prohibited, use static inspection or bounded mocks and identify the missing
 measured evidence. Do not infer performance from those checks.
 
 ## Retiring benchmarks after simplification
+
+Apply [DRY](../review-graph/references/dry.md) to harnesses and setup while
+preserving independent measurements.
 
 When removing redundant code, retire any benchmark whose distinct purpose
 disappears with it. Identify the question each affected case answers. Keep or
@@ -83,8 +89,7 @@ before reusing measurements.
 
 Read [verified repository examples](references/repository-examples.md) only for
 Delaunay, la-stack, or a cross-repository design comparison. Recheck their source
-revisions before applying them. When maintaining this skill, use the
-[validation scenarios](references/validation-scenarios.md).
+revisions before applying them.
 
 ## Coordination and implementation ownership
 

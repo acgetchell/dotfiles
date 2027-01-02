@@ -211,23 +211,33 @@ as directories under `~/.agents/skills/`. Use `just stow-restow agents` to
 refresh an older file-level layout, or follow the
 [skills-only setup](docs/rebuild-profiles.md#skills-without-desktop-setup).
 
-To add a skill, create its `SKILL.md` with `name` and `description` frontmatter.
-Add `agents/openai.yaml` in the skill directory with its display name, short
-description, and a default prompt that mentions the skill. Then validate and
-link it.
+Keep only runtime resources in each linked directory. Put regression tests,
+sample inputs and evaluation drivers in [`tests/skills/<skill-id>/`](tests/skills/).
+See [skill tests and opt-in harnesses](docs/validation-adoption.md#skill-tests-and-opt-in-harnesses)
+for focused pytest runs, standalone commands and manual trials.
+
+To add a skill, put `name` and `description` in the YAML frontmatter of
+`SKILL.md`. The name must match the directory. In the skill's
+`agents/openai.yaml`, set `display_name`, `short_description` and `default_prompt`
+under `interface`. For a skill named `my-skill`, the prompt must include
+`$my-skill`. Replace `my-skill` with your directory name in the macOS
+example below. Apply the Stow links only after both checks pass.
 
 ```sh
-just skill-check agents/.agents/skills/SKILL-ID
-just stow-check agents
-just stow-apply agents
-just stow-verify
+just skill-check agents/.agents/skills/my-skill &&
+  just stow-check agents &&
+  just stow-apply agents &&
+  just stow-verify
 ```
 
-Run `just check-skills` to validate the full skill inventory. The
-[TypeSafe routing experiment guide](agents/.agents/skills/review-graph/references/routing-experiment.md)
-covers the optional evaluation and its historical results. Separate evaluations
-describe the [issue planning](docs/issue-planning-to-release-evaluation.md) and
-[scientific benchmarking](docs/scientific-benchmarking-evaluation.md) skills.
+Run `just check-skills` to check metadata and regression file placement across
+the checkout. For a skills-only installation, `just skills-check` also verifies
+the installed links and isolated helper.
+
+See the [TypeSafe routing experiment guide](agents/.agents/skills/review-graph/references/routing-experiment.md)
+for the optional evaluation and its historical results. Separate evaluations
+cover [issue planning](docs/issue-planning-to-release-evaluation.md) and
+[scientific benchmarking](docs/scientific-benchmarking-evaluation.md).
 
 ### Global agent instructions
 
@@ -263,10 +273,11 @@ dotfiles/
 ├── profiles/
 │   └── cloud.toml          # cloud provisioning inventory
 ├── scripts/
-│   ├── skill_validate.py   # agent skill metadata checks
+│   ├── skill_validate.py   # skill metadata and regression file placement
 │   └── stow_verify.py      # Stow symlink integrity check
 ├── tests/
-│   └── semgrep/            # Semgrep rule fixtures
+│   ├── semgrep/            # Semgrep rule fixtures
+│   └── skills/             # skill regression tests, fixtures, and evaluation harnesses
 ├── bash/
 │   ├── .bash_profile       # Bash startup on linux-cloud
 │   └── .bashrc

@@ -94,5 +94,5 @@ scientific evidence.
 Inspect required gates first; run only uncovered selections. Do not replay
 named/package/workspace/CI tiers without a recorded policy, configuration change,
 or deliberate repetition. Keep explicit skips, source references, and evidence
-limitations through synthesis. [Fixture measurements](fixture.md) separate first
-loads from rereads; bytes establish neither tokens, latency, nor review quality.
+limitations through synthesis. Measure first loads separately from rereads.
+Byte counts alone cannot establish token use, latency or review quality.

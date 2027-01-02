@@ -180,7 +180,8 @@ def prepare_release(capture: dict[str, Any], artifact_root: Path) -> tuple[dict[
     choices = json.loads(RELEASE_EXAMPLE.read_bytes())
     choices["artifact_root"] = str(artifact_root.resolve())
     python_examples = capture.get("captured_python_example_paths", [])
-    surfaces = classify_repository_paths(capture["captured_scope_paths"], release_readiness=True, python_example_paths=python_examples)
+    catalog = load_routing_catalog(DEFAULT_ROUTING_CATALOG, skill_roots=(DEFAULT_SKILL_ROOT,), whole_repository=is_whole_repository(capture))
+    surfaces = classify_repository_paths(capture["captured_scope_paths"], catalog=catalog, release_readiness=True, python_example_paths=python_examples)
     routers = {
         "cpp": "cpp-review-orchestrator",
         "rust": "rust-review-orchestrator",
@@ -196,7 +197,6 @@ def prepare_release(capture: dict[str, Any], artifact_root: Path) -> tuple[dict[
         for parent in Path(path).parents
         if (repository / parent / "AGENTS.md").is_file()
     }
-    catalog = load_routing_catalog(DEFAULT_ROUTING_CATALOG, skill_roots=(DEFAULT_SKILL_ROOT,), whole_repository=is_whole_repository(capture))
     return choices, {
         "instruction_paths": sorted(discovered),
         "instruction_policy": (

@@ -10,8 +10,8 @@ implementations or releases.
 The [retained evaluation record](evidence/issue-planning-to-release-2026-10-24.json)
 contains the requests, complete emitted plans, evaluated skill-file hashes,
 source context, observed decisions, assessment, and limitations. The
-[evaluation procedure](../agents/.agents/skills/issue-planning-to-release/references/behavioral-evaluation.md)
-and [fictional input cases](../agents/.agents/skills/issue-planning-to-release/references/fixtures/planning-cases.md)
+[evaluation procedure](../tests/skills/issue-planning-to-release/behavioral-evaluation.md)
+and [fictional input cases](../tests/skills/issue-planning-to-release/fixtures/planning-cases.md)
 support future assessment without treating these answers as permanent policy.
 
 ## Method and boundaries

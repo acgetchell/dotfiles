@@ -25,6 +25,10 @@ equivalence. Reuse existing specialist evidence rather than repeating reviews.
 Before changing Python code, tests, or fixtures, apply
 `python-build-portability`, including its Windows reference when supported.
 
+Apply the [shared DRY guide](../review-graph/references/dry.md) across
+modules, scripts and fixtures, including new helpers that repeat existing
+behavior under different names.
+
 ## Establish What Must Survive
 
 Read repository instructions, support policy, public interfaces, test selection,

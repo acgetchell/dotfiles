@@ -113,6 +113,26 @@ def test_validate_skill_accepts_minimal_frontmatter(tmp_path: Path) -> None:
     assert message == "Skill is valid!"
 
 
+@pytest.mark.parametrize(
+    "relative", ["scripts/test_reader.py", "reader_test.py", "scripts/reader_fixture.py", "conftest.py", "references/fixtures", "scripts/tests"]
+)
+def test_validate_skill_rejects_regression_material(tmp_path: Path, relative: str) -> None:
+    skill = tmp_path / "example-skill"
+    write_skill(skill, "name: example-skill\ndescription: Example.")
+    path = skill / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix:
+        path.touch()
+    else:
+        path.mkdir()
+
+    valid, message = skill_validate.validate_skill(skill)
+
+    assert not valid
+    assert relative in message
+    assert "tests/skills/example-skill/" in message
+
+
 def test_validate_skill_rejects_missing_skill_file(tmp_path: Path) -> None:
     """A skill directory must contain SKILL.md."""
     valid, message = skill_validate.validate_skill(tmp_path / "missing-skill")
@@ -167,9 +187,15 @@ def test_repository_batch_preserves_inventory_and_git_state(tmp_path: Path, caps
     run_git("add", ".")
     (root / "removed/SKILL.md").unlink()
     (tmp_path / ".gitignore").write_text("ignored/\n", encoding="utf-8")
-    for name in ("untracked", "ignored", "malformed", "missing-metadata"):
+    for name in ("untracked", "ignored", "malformed", "missing-metadata", "misplaced"):
         write_skill(root / name, f"name: {name}\ndescription: Fixture.", include_openai_metadata=name != "missing-metadata")
     (root / "malformed/SKILL.md").write_text("No frontmatter", encoding="utf-8")
+    (root / "misplaced/test_parser.py").touch()
+    (root / "tracked/references").mkdir()
+    (root / "tracked/references/testing.md").touch()
+    external = tmp_path / "tests/skills/tracked"
+    external.mkdir(parents=True)
+    (external / "test_parser.py").touch()
     write_skill(root / "tracked/nested", "name: nested\ndescription: Fixture.")
     before = (run_git("status", "--porcelain=v1", "-z"), run_git("ls-files", "--stage", "-z"))
     assert skill_validate.main(["--repository", str(tmp_path)]) == 1
@@ -177,6 +203,9 @@ def test_repository_batch_preserves_inventory_and_git_state(tmp_path: Path, caps
     assert output.out.count("Skill is valid!") == 2
     assert f"{root / 'malformed'}: No YAML frontmatter found" in output.err
     assert f"{root / 'missing-metadata'}: agents/openai.yaml not found" in output.err
+    assert f"{root / 'misplaced'}:" in output.err
+    assert "test_parser.py" in output.err
+    assert "tests/skills/misplaced/" in output.err
     assert all(name not in output.out + output.err for name in ("removed", "ignored", "nested"))
     assert before == (run_git("status", "--porcelain=v1", "-z"), run_git("ls-files", "--stage", "-z"))
 

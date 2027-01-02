@@ -12,8 +12,12 @@ production synthesis.
 
 Route every Python code scope, including fixture-only changes, through
 `python-style-hygiene` for the [embedded Python check](../python-production-review/references/embedded-python.md).
-Require source evidence before production synthesis. For changed subprocess
+Assign ordinary behavior without a narrower source owner to the
+[runtime audit](../python-production-review/SKILL.md#review-graph-source-audit)
+before graph synthesis. Require source evidence before production synthesis. For changed subprocess
 arguments, include unchanged test doubles in the caller trace.
+Route potential [DRY](../review-graph/references/dry.md) violations across
+modules and scripts to `python-simplification-review`.
 
 ## Ground Rules
 

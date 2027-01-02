@@ -83,6 +83,8 @@ Check complexity, hot-path allocation and synchronization, accidental copies, da
 
 ### 3. Simplify or delete safely
 
+Apply [DRY](../review-graph/references/dry.md) across headers, translation units and their callers.
+
 Identify duplicate helpers and tests, unused declarations or dependencies, unreachable or unbuilt sources, stale compatibility branches, committed debug artifacts, and custom machinery replaced cleanly by supported C++23 facilities.
 
 Before replacement or deletion, verify supported compiler/library availability, semantic and performance differences, downstream use, and whether the existing dependency supplies behavior not covered by the replacement. Prefer a proved deletion over a parallel compatibility path.

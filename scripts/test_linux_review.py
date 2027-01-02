@@ -46,7 +46,7 @@ def isolate_cli_environment() -> Generator[None]:
 
 
 def test_timing_launcher_binds_exact_bytes_and_preserves_exit(tmp_path: Path) -> None:
-    argv = [sys.executable, str(REPOSITORY / "agents/.agents/skills/review-validator/scripts/timing_child.py"), "exit", "17", "a path with spaces", "λ"]
+    argv = [sys.executable, str(REPOSITORY / "tests/skills/review-validator/timing_child.py"), "exit", "17", "a path with spaces", "λ"]
     assert linux_review.run_timed(argv, tmp_path) == 17
     launch = tmp_path / "launch.json"
     before = launch.read_bytes()
@@ -230,7 +230,7 @@ def test_formatter_timeout_stops_descendants_before_returning(monkeypatch: pytes
 def test_formatter_timeout_closes_real_descendant_pipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if os.name != "posix":
         pytest.skip("requires a POSIX process group")
-    installer = Path(__file__).resolve().parents[1] / "agents/.agents/skills/review-validator/scripts/timing_child.py"
+    installer = Path(__file__).resolve().parents[1] / "tests/skills/review-validator/timing_child.py"
     communicate = subprocess.Popen.communicate
     with selectors.DefaultSelector() as selector:
         reader: int | None = None

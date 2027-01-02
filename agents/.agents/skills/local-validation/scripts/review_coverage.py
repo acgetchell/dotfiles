@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,7 +44,30 @@ def _index(root: Path) -> dict[bytes, bytes]:
     return entries
 
 
-def _identities(root: Path, anchor: str) -> tuple[dict[str, str], frozenset[str]]:
+def _rename_pairs(root: Path, anchor: str) -> dict[bytes, tuple[bytes, bytes]]:
+    """Ask Git for one-to-one moves. Duplicate blobs can make Git pick an arbitrary partner."""
+    data = _git(
+        root, "diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "--diff-filter=ADR", anchor, "--"
+    )
+    fields = iter(data.split(b"\0"))
+    sources: Counter[bytes] = Counter()
+    targets: Counter[bytes] = Counter()
+    candidates = []
+    while header := next(fields, b""):
+        old_mode, new_mode, before, after, status = header.removeprefix(b":").split()
+        name = next(fields, b"")
+        destination = next(fields, b"") if status.startswith(b"R") else name
+        if not name or not destination:
+            msg = "Incomplete Git rename inventory"
+            raise ValueError(msg)
+        sources[before] += 1
+        targets[after] += 1
+        if status.startswith(b"R") and old_mode.startswith(b"100") and new_mode.startswith(b"100"):
+            candidates.append((name, destination, before, after, header))
+    return {old: (new, header) for old, new, before, after, header in candidates if sources[before] == targets[after] == 1}
+
+
+def _identities(root: Path, anchor: str) -> tuple[dict[str, str], frozenset[str], dict[str, str]]:
     """Fingerprint the pending snapshot and identify outgoing changes hidden by it."""
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
     # The anchor-to-index diff alone loses committed paths restored to the
@@ -76,7 +100,20 @@ def _identities(root: Path, anchor: str) -> tuple[dict[str, str], frozenset[str]
         elif isinstance(item.value, RegularFile):
             extra = b"100755" if item.value.executable else b"100644"
         identities[os.fsdecode(name)] = sha256(fingerprint.encode("ascii") + extra)
-    return identities, frozenset(map(os.fsdecode, masked))
+    renames = {}
+    if deleted:
+        unstable = local | masked
+        for old, (new_path, header) in _rename_pairs(root, anchor).items():
+            if old not in deleted or new_path not in outgoing or {old, new_path} & unstable:
+                continue
+            source, target = os.fsdecode(old), os.fsdecode(new_path)
+            # Bind both path fingerprints, both modes and both Git blob IDs. A previous
+            # destination-only receipt cannot establish a newly discovered move.
+            pair = header + identities[source].encode("ascii") + identities[target].encode("ascii")
+            identities[source] = sha256(b"from\0" + pair)
+            identities[target] = sha256(b"to\0" + pair)
+            renames[source] = target
+    return identities, frozenset(map(os.fsdecode, masked)), renames
 
 
 def _decode(payload: bytes) -> dict[str, int]:
@@ -100,6 +137,7 @@ class Selection:
     source: Provenance
     files: dict[str, str]
     masked: frozenset[str]
+    renames: dict[str, str]
     directory: Path
 
     def retained(self) -> dict[str, int]:
@@ -137,8 +175,8 @@ def _selection(root: Path, base: str | None) -> Selection:
         raise ValueError(msg)
     policy = fingerprint_paths(observe_paths(root, INSTRUCTIONS))
     source = Provenance(tip, harness_sha256=policy, context=(("checkout", checkout), ("merge-base", anchor)))
-    files, masked = _identities(root, anchor)
-    return Selection(source, files, masked, directory)
+    files, masked, renames = _identities(root, anchor)
+    return Selection(source, files, masked, renames, directory)
 
 
 def _incomplete(missing: dict[str, str], findings: int) -> IncompleteReview:
@@ -156,12 +194,13 @@ def _verify(selection: Selection, result: CompletedReview | None) -> FailedRevie
         return FailedReview(1, "No outgoing changes selected. Check the review base and scope.")
     retained = selection.retained()
     current = selection.files.keys() & result.reviewed_files if result and not result.reused else set()
+    paired = {old for old, new in selection.renames.items() if new in current and old not in current}
     covered = {}
     # A fresh review can cover a pending correction before it is committed.
     # Never let retained worktree evidence vouch for a different pushed HEAD.
     missing = dict.fromkeys(selection.masked - current, "masked_committed_change")
     for path, identity in selection.files.items():
-        if result and path in current:
+        if result and (path in current or path in paired):
             covered[identity] = result.findings
         elif identity in retained:
             covered[identity] = retained[identity]
@@ -175,7 +214,11 @@ def _verify(selection: Selection, result: CompletedReview | None) -> FailedRevie
         return _incomplete(missing, result.findings if result else 0)
     if selection.masked:
         print("Pending changes cover committed paths. Recheck coverage after committing and before pushing.", file=sys.stderr)
-    print(f"Verified coverage at base {selection.source.revision} ({len(current)} newly reviewed, {len(covered) - len(current)} retained).", file=sys.stderr)
+    reused = len(covered) - len(current) - len(paired)
+    print(
+        f"Verified coverage at base {selection.source.revision} ({len(current)} newly reviewed, {len(paired)} rename sources, {reused} retained).",
+        file=sys.stderr,
+    )
     return None
 
 

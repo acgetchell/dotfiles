@@ -45,49 +45,35 @@ instructions/references, and lazy schema/provenance access. Coordinator executio
 
 ## Route Compactly And Exhaustively
 
-Use `references/routing-catalog.json` through `scripts/review_graph_plan.py`,
-which owns catalog/router/rule IDs, skill paths, priorities, and synthesis dependencies.
+1. Classify paths and run `review_graph_runtime.py routing-projection` with
+   capture mode, requested/captured paths, consulted routers and
+   `captured_python_example_paths`. For shell fences executing Python, consult
+   `python-review-orchestrator` and select `python.style` even if capture missed them.
+2. Inspect contracts against matches and semantic triggers. Use the surface's
+   `references/check-routing.md` or [repository matrix](../repo-review/references/check-routing.md)
+   for direct specialists. Leave orchestrator bodies unloaded.
+3. Submit `routing_overrides` for every matched specialist and semantic addition.
+   Select, justify inapplicability, reuse exact evidence, exclude or report a blocker.
+   [Routing handoff](references/routing-handoff.md) covers late discoveries.
+   Resolve them before dependent work. Every applicable leaf remains required.
 
-1. Classify captured paths. For Markdown shell fences feeding Python, consult
-   `python-review-orchestrator` and select `python.style` even when capture misses them.
-2. Run `review_graph_runtime.py routing-projection` with capture mode, requested/captured paths,
-   consulted routers and `captured_python_example_paths`. Inspect candidates, matches and
-   semantic triggers. Resolve ownership and applicability using the surface's
-   `references/check-routing.md`. Leave orchestrator bodies unloaded.
-3. Inspect the affected contracts and return `routing_overrides` for each matched
-   specialist: select it, justify `not-applicable`, reuse exact evidence, or record
-   an exclusion/blocker. Include semantic additions even without path matches.
-   Omit catalog-owned identity fields. File extensions alone cannot select a language suite.
-4. The planner rejects unassessed path-matched specialists. It retains mandatory
-   classifier surfaces, independent review, and syntheses, expands unmatched
-   omissions to `not-applicable`, and verifies exhaustive closure.
-
-Every applicable leaf remains required; resolve late handoffs before dependent work.
+Apply [DRY](references/dry.md) across languages, tooling and docs.
 
 Run the dormant [TypeSafe experiment](references/routing-experiment.md) only when
 requested. Freeze ordinary routing first; preserve its decisions and proof gates.
 
 ## Execute Review Nodes
 
-Dispatch leaves with their frozen `dispatch.skill_path` and owned paths. Workers publish
-`ReviewPayload` audits or `SynthesisPayload` syntheses through dispatch-bound
-commands. The runtime validates, binds approval retries, and atomically persists
-their bytes. Return publication receipts; `compile-node` reads persisted payloads.
-Workers never author fingerprints, digests, evidence IDs, execution metadata,
-canonical Markdown, or machine-evidence JSON. Use
-`review_graph_runtime.py materialize-dispatches` for planner-owned dispatches.
+Run `materialize-dispatches` and follow the [worker contract](references/runtime-contract.md#review-workers)
+with frozen `dispatch.skill_path` and owned paths. Honor command policy.
+Workers publish compact payloads and return receipts. The compiler owns
+fingerprints, digests, evidence IDs, execution metadata and native output.
+Coalesce identical skill/source/scope reviews,
+retaining every requirement's ownership.
 
-The materialized command policy is authoritative. Review nodes attest to every
-command and do not execute validator-owned commands without an exact duplicate
-authorization; authorized results remain explicit reusable evidence.
-Audits reference dispatched planned-validation IDs/digests instead of restating
-execution identities.
-Identical skill/source/scope leaves execute once; each catalog requirement
-retains ownership of the coalesced judgment and evidence.
-
-Capture before/after execution. Run `compile-node` with node ID, signed
-dispatches, captures and journal. Accept only compiler-verified sealed evidence.
-Recovery: [replacement](references/state-transitions.md#replace-an-invalidated-audit) or [continuation/exclusions](references/partial-audits.md).
+Capture before and after execution. Accept only `compile-node` verified evidence.
+Recovery uses [replacement](references/state-transitions.md#replace-an-invalidated-audit)
+or [continuation/exclusions](references/partial-audits.md).
 
 For a concrete change target, run `repository-independent-review` once on the
 finished change, fresh and conclusion-blind; repeat only when subsequent changes
@@ -133,12 +119,10 @@ raw artifacts in the proof store.
 
 ## Complete And Report
 
-Journal verified lifecycle events with `journal-append`. With a current capture,
-use `schedule-ready` for grouped/mixed lanes or `next-ready` for isolated dispatches;
-follow returned continuations. `next-ready --output-dir` creates immutable generations.
-Reconcile accepted handoffs before expansion; only new triggers reroute. Use
-`advance-after-mutation` after authorized repairs to recapture, invalidate stale
-nodes, and materialize the replacement graph.
+Journal verified events with `journal-append`. Follow the scheduler's
+continuations on a current capture. Use `advance-after-mutation` after
+authorized repairs to recapture, invalidate stale nodes, and materialize the
+replacement graph.
 For unchanged-content Git edits, use `resume-after-external-metadata`.
 Interleaved repair/staging: [attributed continuation](references/state-transitions.md#interleaved-repairs-and-staging).
 External edits: [resume-after-external-source](references/state-transitions.md#external-source-edits).
@@ -148,15 +132,11 @@ Declare semantic `git_dependencies` to preserve source-discovery audits; follow
 its continuation and [state transitions](references/state-transitions.md).
 Retain both Git captures and the user's index.
 Authorized commits: [commit/CI handoff](references/state-transitions.md#authorized-commit-and-native-ci-handoff).
-For routine delivery, run `report-delivery` and disclose affected verification
-and outstanding CI; its report remains uncertified. For explicit certification,
-run `finalize-proof` with the signed dispatch set and journal after every
-applicable review and validation requirement has accepted non-stale evidence.
-It derives the mappings, manifest, and `RepositoryReviewProof`; report complete
-only when its verifier returns `complete` and the platform/CI gate is reconciled.
-Proof completeness does not establish CI inspection. Report repository readiness from
-the routine verified delivery report, or typed synthesis for certification,
-separately from proof completeness and validation success.
+Follow the [delivery contract](references/runtime-contract.md#mutation-handoffs-and-proof).
+Use `report-delivery` for routine work and `finalize-proof` for explicit
+certification. Report affected verification and pending CI. Claim certification
+only when the proof verifier returns `complete` and the platform/CI gate is
+reconciled. Proof alone cannot establish CI inspection.
 
 On user stop, interrupt workers immediately and persist `review-control action: stop`.
 Separate delivered fixes, verification, CI, and proof; unfinished stopped/bounded

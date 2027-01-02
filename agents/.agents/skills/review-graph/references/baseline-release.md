@@ -52,8 +52,11 @@ budget, applicable output policy, and executor prerequisites. The generated file
 starts `review-only`, with blocked command policy and unconfirmed native tools.
 Set `review-and-fix` when fixes are authorized. Supply semantic
 `routing_overrides` for matched candidates and applicable contracts beyond path
-matches, following [routing](planning-contract.md). All applicable leaves remain
-required. Inspect `just ci` and nested recipes before allowing the exact command.
+matches, following the [runtime contract](runtime-contract.md#bootstrap-and-route).
+Include [direct specialists](../../repo-review/references/check-routing.md#surface-matrix)
+under `review-graph` even when discovery lists no separate language router.
+All applicable leaves remain required. Inspect `just ci` and nested recipes
+before allowing the exact command.
 
 ```sh
 "$REVIEW_PYTHON" -E -s "$GRAPH_SCRIPTS/review_graph_bootstrap.py" \
@@ -201,8 +204,10 @@ inside the same batch. Expanded work or another follow-up uses the ordinary budg
 
 ## Fixture And Accounting
 
+Run the regression from the dotfiles checkout.
+
 ```sh
-just test-python agents/.agents/skills/review-graph/scripts/test_review_graph_baseline_release.py -q -s
+just test-python tests/skills/review-graph/test_review_graph_baseline_release.py -q -s
 ```
 
 The fixture prepares a real unrestricted baseline capture, performs bootstrap and
