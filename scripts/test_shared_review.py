@@ -269,6 +269,24 @@ def test_equally_similar_edits_need_explicit_source_review(consumer: ReviewConsu
     assert consumer.run("review-uncommitted", files=sources).returncode == 0
 
 
+@pytest.mark.parametrize("other", [b"unrelated\n", b"original\nbbbb\n"])
+def test_edited_move_under_original_name_checks_only_competitors(consumer: ReviewConsumer, other: bytes) -> None:
+    old = "tracked.txt"
+    new = f"{old}/file"
+    consumer.change("rm", old)
+    (consumer.root / old).mkdir()
+    (consumer.root / new).write_bytes(b"original\naaaa\n")
+    (consumer.root / "other").write_bytes(other)
+    consumer.change("add", new, "other")
+
+    result = consumer.run("review-uncommitted", files=(new, "other"))
+    if other == b"unrelated\n":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert old in result.stderr
+
+
 def test_partial_rename_cannot_cover_different_bytes_or_mode(consumer: ReviewConsumer) -> None:
     consumer.change("mv", "tracked.txt", "moved.txt")
     (consumer.root / "moved.txt").write_bytes(b"original\nedit\n")
