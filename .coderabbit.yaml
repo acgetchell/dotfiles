@@ -61,7 +61,7 @@ reviews:
         subprocess discipline, fixture-backed tests, and compatibility with the
         repository Ruff and ty configuration.
         For changes under `agents/.agents/skills/review-graph/**/*.py`, also run
-        `uv run --locked pytest agents/.agents/skills/review-graph/scripts/test_review_graph_plan.py`.
+        `uv run --locked pytest tests/skills/review-graph/test_review_graph_plan.py`.
     - path: "bin/*.sh"
       instructions: |
         These scripts bootstrap and verify a personal macOS dotfiles

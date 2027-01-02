@@ -11,6 +11,9 @@ to rename primitives.
 
 ## Raw and trusted representations
 
+Apply [DRY](../review-graph/references/dry.md) across factories, converters
+and update paths that establish the same invariant.
+
 Use DTOs for transport shapes and explicit parsers/factories for domain values.
 Keep invalid raw states representable in a DTO if needed to produce useful errors,
 then reject them before side effects. Prefer a private constructor with a named

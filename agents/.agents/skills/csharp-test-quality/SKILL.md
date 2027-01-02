@@ -45,6 +45,9 @@ access out of ordinary test fixtures.
 
 ## Assertions that earn their cost
 
+Apply [DRY](../review-graph/references/dry.md) to builders and setup without
+sharing the production decision under test.
+
 Use existing assertions (xUnit Assert or the installed assertion library).
 Check results and relevant absence of side effects. For identity boundaries,
 exercise a valid control case plus bad issuer/audience/signature/expiry/scope,

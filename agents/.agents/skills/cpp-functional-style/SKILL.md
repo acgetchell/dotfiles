@@ -26,6 +26,9 @@ loops, local mutation, and value-oriented classes when those are clearer or fast
 
 ### State the transformation
 
+Apply [DRY](../review-graph/references/dry.md) across loops, algorithms and
+range pipelines that select or transform the same data.
+
 Describe the code as inputs, outputs, invariants, and effects before selecting
 syntax. Identify:
 

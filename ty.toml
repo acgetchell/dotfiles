@@ -1,7 +1,13 @@
-# Shared imports across the graph, process validator and citation skills.
+# Standalone skill scripts imported by repository checks and regression tests.
 [environment]
 extra-paths = [
+  "agents/.agents/skills/local-validation/scripts",
+  "agents/.agents/skills/python-production-review/scripts",
+  "agents/.agents/skills/python-test-quality/scripts",
   "agents/.agents/skills/review-graph/scripts",
   "agents/.agents/skills/review-validator/scripts",
+  "agents/.agents/skills/rust-production-review/scripts",
+  "agents/.agents/skills/rust-review-orchestrator/scripts",
   "agents/.agents/skills/scientific-citation-audit/scripts",
+  "tests/skills/review-graph",
 ]

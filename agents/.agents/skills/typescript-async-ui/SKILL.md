@@ -7,6 +7,8 @@ description: "Implement or fix TypeScript React async UI behavior involving load
 
 Start with the API's state contract and the visible user decisions. Preserve the
 project's router, query client, fetch helper, component patterns, and styling.
+Apply [DRY](../review-graph/references/dry.md) to shared query keys, request
+logic and state transitions across hooks and components.
 
 ## Represent observable states
 

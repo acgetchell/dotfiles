@@ -5,9 +5,10 @@ description: "Verify scientific citations, DOI metadata, algorithm provenance, a
 
 # Scientific Citation Audit
 
-`REFERENCES.md` is the canonical repository bibliography. Check that each
-claim credits the right work. A DOI that resolves to the wrong paper is a
-finding even when the link works.
+Identify the authoritative bibliography for each claim from project guidance,
+build inputs, citation keys and generator sources. It may be a BibTeX database,
+a Markdown bibliography or references maintained in the document itself.
+Treat generated lists as outputs. A working DOI can still credit the wrong paper.
 
 ## Before External Lookups
 
@@ -22,14 +23,14 @@ and report any unresolved checks.
 
 1. Read agent, documentation, paper and release guidance. For a focused
    request, inspect the named citations, their claims and relevant bibliography
-   entries. For a repository audit, include `REFERENCES.md`, `CITATION.cff`,
+   entries. For a repository audit, include bibliography sources, `CITATION.cff`,
    manuscripts, README, active documentation and public API docs. Include
    archives only when requested.
 2. Trace each in-scope method from code or docs to its nearest provenance
-   pointer and the specific source in `REFERENCES.md`. Prefer primary sources
-   for algorithmic credit. Keep secondary sources for background or implementation
-   context. Report a missing bibliography or missing entries even when a
-   manuscript has its own bibliography.
+   pointer and the cited entry. Prefer primary sources for algorithmic credit.
+   Flag missing credit or a missing required bibliography. If the project
+   requires a shared list such as `REFERENCES.md`, check it even when the
+   manuscript also lists references. Report conflicting ownership evidence.
 3. Verify links, title, authors, venue, year and whether the cited work supports
    the claim. Distinguish missing credit, misplaced pointers and incorrect or
    dead citations. Call a reference orphaned only after checking all relevant

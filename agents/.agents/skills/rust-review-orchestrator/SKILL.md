@@ -8,7 +8,9 @@ description: "Coordinate Rust reviews spanning multiple contracts; use a focused
 Coordinate focused Rust review skills without copying their content. Select skills individually, run them in logical groups, validate each affected contract, and finish with lean production synthesis.
 
 Select `rust-style-hygiene` for all Rust code, examples, build scripts and
-fixture-only changes, including generators in other languages. Require
+fixture-only changes, including generators in other languages. Include private
+module layout changes. Route repeated behavior across modules to
+`rust-simplification-review` under the [shared DRY rule](../review-graph/references/dry.md). Require
 [embedded Rust evidence](../rust-production-review/references/embedded-rust.md)
 before production synthesis. Graph routing records this selection without execution.
 

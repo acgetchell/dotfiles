@@ -8,6 +8,8 @@ description: "Implement or review ASP.NET service integrations involving identit
 Trace one request from transport authentication through authorization, domain code,
 persistence, and downstream calls. Preserve the repository's target framework,
 dependency-injection conventions, and existing client libraries.
+Apply [DRY](../review-graph/references/dry.md) across clients, paging loops
+and failure mappings while preserving service-specific policies.
 
 Apply the sections below only to contracts involved in the requested boundary.
 Do not expand a persistence-only change into a full identity or paging audit.

@@ -1,6 +1,6 @@
 ---
 name: rust-simplification-review
-description: "Find justified Rust deletions and simplifications while preserving behavior, invariants, compatibility, and regression value."
+description: "Review Rust for DRY violations across modules, safe deletions and simplifications that preserve behavior, performance and regression value."
 ---
 
 # rust-simplification-review
@@ -14,7 +14,7 @@ Favor deletion and consolidation only when the remaining code still says the sam
 Default mode:
 
 - Review newly added or modified Rust code, tests, examples, benches, doctests, public exports, and nearby helpers needed to judge the change.
-- Ignore unrelated unchanged code unless it defines an invariant, API contract, or performance path the change relies on.
+- Follow unchanged callers and other implementations of the affected rule. Ignore unrelated code.
 
 Whole-repo baseline mode:
 
@@ -61,6 +61,10 @@ Do not recommend deletion of code, comments, or tests that protect a distinct:
 When apparent duplication protects different invariants, classify it as `Keep`.
 
 ## Workflow
+
+Apply the [shared DRY guide](../review-graph/references/dry.md) in both modes.
+Compare the behavior of new helpers, loops and iterator pipelines with existing
+owners across modules, even when no deletion was requested.
 
 Use the supplied scope or inspect the requested diff. For each concrete candidate,
 classify it as `Delete`, `Simplify`, `Keep`, or `Split` and explain the invariant,

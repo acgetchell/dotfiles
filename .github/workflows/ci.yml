@@ -179,4 +179,4 @@ jobs:
 
       - name: Exercise Windows portability fixtures natively
         if: runner.os == 'Windows'
-        run: uv run --locked --group dev pytest agents/.agents/skills/python-build-portability/scripts/test_windows_boundaries.py
+        run: uv run --locked --group dev pytest tests/skills/python-build-portability/test_windows_boundaries.py

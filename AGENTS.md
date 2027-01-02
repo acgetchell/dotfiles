@@ -18,20 +18,27 @@ machine-portable, and scoped to reproducible defaults.
 
 ## Python And Skill Validation
 
+- Keep skill tests, regression fixtures and evaluation harnesses in
+  `tests/skills/<skill-id>/`. The [installer](README.md#shared-agent-skills)
+  links the entire skill directory, so keep only runtime resources under
+  `agents/.agents/skills/<skill-id>/`.
 - Prefer `uv run` over bare `python3` for Python tooling in this repository.
 - Do not install packages into system or Homebrew Python just to run a repo
   check.
-- For Codex skill validation, prefer the repository recipes:
+- For Codex skill validation, use the repository recipes. Substitute the
+  desired skill directory for `review-graph` to check another skill.
 
 ```sh
-just skill-check agents/.agents/skills/<skill-id>
+just skill-check agents/.agents/skills/review-graph
 just check-skills
 ```
 
-- If `just` is unavailable, run the underlying validator directly:
+- If `just` is unavailable, use the locked validator for one skill or the
+  full checkout.
 
 ```sh
-uv run python scripts/skill_validate.py <skill-dir>
+uv run --locked python scripts/skill_validate.py agents/.agents/skills/review-graph
+uv run --locked python scripts/skill_validate.py --repository .
 ```
 
 - Use `uv run --with <package> ...` for one-off Python helper dependencies that

@@ -62,9 +62,8 @@ HTTP 500/502/503/504, with bounded exponential waits. Every attempt has its own
 result and ledger entry. The final result never erases failed attempts. Protocol
 errors, malformed/partial answers, or a changed model are not retried.
 
-The portable skill entrypoint is
-`uv run python "$SKILLS_ROOT/review-graph/scripts/review_graph_routing_experiment.py"`.
-Use the graph's [Python environment](python-environment.md) and sibling modules.
+The experiment runs from the dotfiles checkout. Its driver and synthetic cases
+live in `tests/skills/review-graph/`. Use the checkout's locked environment.
 
 The default model is pinned to `jev-1.13.0`. The dated rate card estimates input
 cost from provider-reported usage; output is currently free. A different returned
@@ -73,8 +72,8 @@ before updating the model and rate card together.
 
 ## Compare A Real Scope
 
-Use `--input <case.json>` with the shape in
-[`routing_pilot.json`](../scripts/fixtures/routing_pilot.json). Supply the actual
+From the dotfiles checkout, use `--input <case.json>` with the shape in
+`tests/skills/review-graph/fixtures/routing_pilot.json`. Supply the actual
 review request, source text, relevant dependency context, and explicit completeness
 flags. Record the current selector's decisions before examining Jev's answers.
 The same frozen scope should be available to both methods; document extra context

@@ -4,7 +4,7 @@ On 2026-10-26, the new
 [scientific-benchmarking skill](../agents/.agents/skills/scientific-benchmarking/SKILL.md)
 was evaluated through an independent, offline scenario pass. The evaluator
 received the skill, its evidence contract, and the
-[fictional cases](../agents/.agents/skills/scientific-benchmarking/references/fixtures/benchmark-cases.md).
+[fictional cases](../tests/skills/scientific-benchmarking/fixtures/benchmark-cases.md).
 It did not receive the assessment rubric, repository examples, or prior
 conclusions. This was behavioral validation of instructions, not benchmark
 execution or a performance measurement.
@@ -25,7 +25,7 @@ contract. The fixture was clarified to identify private stress diagnostics and
 a separate public allocation correctness test. A focused reassessment moved all
 profiling to an opt-in job while retaining the public test in routine PR checks.
 No skill instruction changes were required by the observed decisions. All eight
-cases met the final [behavioral criteria](../agents/.agents/skills/scientific-benchmarking/references/validation-scenarios.md).
+cases met the final [behavioral criteria](../tests/skills/scientific-benchmarking/validation-scenarios.md).
 
 The evaluator used three read-only file reads initially and one read of revised
 Case A. It made no edits, external requests, Git mutations, release operations,

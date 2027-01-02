@@ -32,7 +32,7 @@ coordinator:
   authorized fix node
 - execute only the validation assigned to the node; report additional needs as
   catalog handoffs instead of broadening the dispatch
-- return the exact Review Node Result required by the graph's node contract
+- publish [`ReviewPayload`](../review-graph/references/runtime-contract.md#review-workers) using the dispatched schema and return its receipt
 
 For direct invocation without a parent scope and result contract, read
 [`references/standalone-workflow.md`](references/standalone-workflow.md)
@@ -51,7 +51,8 @@ Use the requested surface and scope to load only the references that apply:
   ownership.
 
 For benchmark ownership, duplicate measurements, or scientific evidence design,
-coordinate with [scientific-benchmarking](../scientific-benchmarking/SKILL.md).
+use [scientific-benchmarking](../scientific-benchmarking/SKILL.md) directly or
+hand off to `scientific.benchmarking` in graph mode.
 Keep command/CI wiring here; this is not a required campaign for tooling edits.
 
 If multiple surfaces changed, review them in this order:
@@ -66,7 +67,7 @@ If multiple surfaces changed, review them in this order:
 
 ### 1. Command Surface Coherence
 
-The repository should expose a small, memorable command layer. Prefer canonical `just` recipes such as `check`, `fix`, `ci`, `test-*`, `lint-*`, `coverage`, `docs`, and release/performance recipes over duplicated command strings scattered through docs and workflows.
+Apply [DRY](../review-graph/references/dry.md) to command definitions, defaults and pins. Prefer canonical `just` recipes such as `check`, `fix`, `ci`, `test-*`, `lint-*`, `coverage`, `docs`, and release/performance recipes across docs and workflows.
 
 Flag drift between:
 

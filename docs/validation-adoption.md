@@ -18,11 +18,13 @@ With RRT 0.3.8, the macOS and timing jobs use the locked `rust-just`. The
 macOS job installs the four pinned binaries with `just tools-sync-binaries`
 and selects Cargo separately for fixture builds. Linux setup selects dprint
 and rumdl. The graph and measurements below record the v0.2.7 configuration.
+For current commands, see [validator owners](#validator-owners) and
+[skill tests and opt-in harnesses](#skill-tests-and-opt-in-harnesses).
 
 ## Command and dependency graph
 
-The local graph below is in execution order. Indentation denotes dependencies;
-the two children of `_check-execution` run concurrently. Just coalesces the
+The v0.2.7 local graph is in execution order. Indentation denotes dependencies.
+The two children of `_check-execution` run concurrently. Just coalesces the
 `test-review-contracts` dependency, so it runs once before either execution lane.
 
 ```text
@@ -60,7 +62,7 @@ uses four workers by default. `just --jobs 1 ci` serializes the two recipe lanes
 `DOTFILES_TEST_WORKERS=0 just --jobs 1 ci` also serializes pytest. Neither fallback
 changes the selected validator/test inventory.
 
-Hosted command dependencies are:
+The corresponding hosted jobs used these commands.
 
 ```text
 verify (macOS)
@@ -110,7 +112,7 @@ the selected source inventory, policy and consumer assertions.
 | Actions syntax | `action-lint`, shared inventory and actionlint | CI policy lane |
 | External Actions allowlist | `workflow-allowlist-check`, shared Actions checker with committed policy | CI policy lane |
 | Offline workflow security | `zizmor`, shared scanner with explicit offline mode | CI policy lane |
-| Skill metadata/references | `check-skills`, `scripts/skill_validate.py` | CI policy lane |
+| Skill metadata and regression file placement | `check-skills`, `scripts/skill_validate.py` | CI policy lane |
 | Python baseline, formatting, lint and types | `python-check`, shared pipeline with complete repository Ruff/Ty policy | CI policy lane |
 | Prompt/routing contracts | `test-review-contracts`, dedicated pytest module | CI early serial gate |
 | Source policy scan | `semgrep`, root locked engine and `semgrep.yaml` | CI scanner lane |
@@ -120,25 +122,62 @@ the selected source inventory, policy and consumer assertions.
 | Secrets | `security-secrets`, shared Gitleaks history/current-files scan | macOS `verify` and explicit local `security` |
 | Online workflow security and SARIF | `zizmor-check`, shared scanner | `GitHub Actions Security Analysis`; findings gate remains distinct from report production |
 | Linux installation, repeatability and installed environment | `bin/linux-review.sh`, `scripts/linux_review.py` | `Linux portable review`, before CI |
-| Native executor shells/timing | `test-validation-timing`, `review-validator/scripts/test_run_timed.py` | Linux and Windows timing jobs; also covered by the platform-applicable CI tests |
+| Native executor shells/timing | `test-validation-timing`, `tests/skills/review-validator/test_run_timed.py` | Linux and Windows timing jobs; also covered by the platform-applicable CI tests |
 | Native Windows scanner | RRT `semgrep check-fixtures`, root dev lock | Windows timing job checks packaged and local findings and rejects scanner errors |
-| Native Windows portability | `agents/.agents/skills/python-build-portability/scripts/test_windows_boundaries.py` | Windows timing job, after the scanner fixtures |
-| Graph publication/final proof | `review-graph/scripts/review_graph_smoke.py` | Linux smoke after CI; `review-environment-smoke` is the local entry point |
+| Native Windows portability | `tests/skills/python-build-portability/test_windows_boundaries.py` | Windows timing job, after the scanner fixtures |
+| Graph publication/final proof | `tests/skills/review-graph/review_graph_smoke.py` | Linux smoke after CI; `review-environment-smoke` is the local entry point |
 
 `python-ci` runs Python checks and tests. `python-baseline-check`, `python-typecheck`,
 `python-fixture-lint` and `skill-check` expose subsets already covered by CI.
 `tools-check` verifies installed tools. Provisioning also verifies the installed
 selections.
 
-Additional opt-in checks retain separate ownership: `release-dependency-builds`
-prepares authenticated native Python builds after `python-sync`, then
-`release-dependencies` verifies registry provenance. `brew-check`, `stow-check`
-and `stow-verify` inspect the selected workstation; their implementation fixtures
-run in CI without requiring changes to the user's home. `typesafe-check` /
-`linux-probe`, CodeRabbit reviews, Rust review fixtures, routing experiments and
-the Python JIT benchmark remain explicitly requested evaluations rather than
-new CI gates. Formatter/update/setup commands are mutation surfaces, not extra
-validators silently omitted from CI.
+For release checks, `release-dependency-builds` prepares authenticated native
+Python builds after `python-sync`, then `release-dependencies` verifies registry
+provenance. `brew-check`, `stow-check` and `stow-verify` inspect the selected
+workstation. CI exercises their fixtures without changing the user's home.
+`typesafe-check`, `linux-probe` and CodeRabbit reviews require an explicit
+request. Formatting, update and setup commands change files or the environment.
+
+## Skill tests and opt-in harnesses
+
+Keep each skill's tests, fixtures and evaluation drivers under
+[`tests/skills/<skill-id>/`](../tests/skills/). The installer links the whole
+skill directory. `just check-skills` selects tracked and non-ignored untracked
+`agents/.agents/skills/*/SKILL.md` files. For each selected skill, the
+[validator](../scripts/skill_validate.py) checks metadata and flags common test
+and fixture names even in ignored paths. Check custom harness names manually.
+
+`just test-python` runs the [review contracts](../tests/skills/review-graph/test_review_graph_contracts.py)
+serially, then excludes that module from the remaining pytest suite.
+[Pytest discovery](../pyproject.toml) selects `test_*.py` and
+`*_test.py` under `tests/skills/` and `scripts/`. To focus the second step
+on a skill with collected tests, run a command such as
+`just test-python tests/skills/project-tooling-review`. A directory containing
+only manual cases or opt-in fixtures collects no tests and pytest exits with
+status 5. Use the specific command or guide below for those directories.
+
+Run these opt-in evaluations separately from the repository root.
+
+| Command | What it exercises | Requirements |
+| --- | --- | --- |
+| `uv run --locked pytest tests/skills/rust-style-hygiene/file_conventions_fixture.py` | [Rust header policy](shared-tooling.md#embedded-rust-in-dotfiles) with a missing and restored module header | Git and Cargo with Clippy |
+| `just rust-review-fixture` | [Rust review instructions and warmup callback](../tests/skills/rust-review-orchestrator/fixture.md) | Rust toolchain selected by the checkout |
+| `just review-routing-experiment` | [TypeSafe routing pilot](../agents/.agents/skills/review-graph/references/routing-experiment.md) on synthetic inputs | Offline by default. Live requests require explicit authorization. |
+| `just python315-benchmark` | [Graph planning and replay](python315-adoption.md#language-and-tooling-changes) with the JIT off and on | JIT-capable Python 3.15 |
+
+Linux CI runs two more checks outside pytest discovery. Use
+`just review-environment-smoke` locally or `just linux-smoke` in the provisioned
+Linux environment for graph publication and final proof. Use
+[`just docker-rebuild`](rebuild-profiles.md#disposable-linux-rebuild) for the
+connected and offline pytest cases that need a disposable container.
+
+Manual review trials cover
+[module ownership and DRY](../tests/skills/rust-review-orchestrator/fixture.md#module-ownership-and-dry),
+[scientific context](../tests/skills/rust-scientific-correctness/context-selection-fixtures.md),
+[property testing](../tests/skills/rust-test-quality/fail-closed-property-testing-fixture.md),
+[issue planning](../tests/skills/issue-planning-to-release/behavioral-evaluation.md)
+and [benchmarking](../tests/skills/scientific-benchmarking/validation-scenarios.md).
 
 ## Native CI measurements
 

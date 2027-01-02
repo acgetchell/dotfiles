@@ -53,6 +53,12 @@ compares the local base and final files with retained review evidence. It
 cannot establish a completed review, resolve findings or clear a consent stop.
 Hold the push for any uncovered paths, even after a zero-finding reuse.
 
+For moves, rely on the repository's coverage checker. A fresh destination
+review can cover a verified one-to-one Git rename when the checker binds both
+paths, modes and contents. Never infer coverage from a matching filename or
+manually credit a missing source. Require explicit evidence for unpaired
+deletions and ambiguous moves.
+
 If an included review returns stale reuse, verify the intended upstream tip
 and outgoing diff again. For `origin/main`, use `just review main` only if
 local `main` resolves to that same fresh commit and the selected changes

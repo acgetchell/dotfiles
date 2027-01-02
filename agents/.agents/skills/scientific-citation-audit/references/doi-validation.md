@@ -20,6 +20,10 @@ blocked until authorized. Recheck the inventory if inputs change.
 
 ## Review-graph requests
 
+Use `doi_check` only for Markdown inputs. Substitute the project's actual
+path for the example `REFERENCES.md`. For BibTeX or other formats inspect
+the cited records directly and request the project's applicable checks.
+
 Complete the [lookup preflight](#before-external-lookups) first.
 For initial `review_graph_bootstrap.py --input`, use these fields in a
 `validation_requirements` entry alongside its normal planning policy.

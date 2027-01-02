@@ -5,7 +5,7 @@ description: "Review or fix notebook reproducibility, cell identity, outputs, en
 
 # Jupyter Notebook Review
 
-Review notebooks as reproducible computational artifacts rather than scratchpads. Keep production logic in importable modules, CLIs, or examples; let notebooks orchestrate those APIs and interpret artifacts.
+Apply [DRY](../review-graph/references/dry.md) across cells and notebooks. Keep production logic in importable modules, CLIs, or examples. Let notebooks orchestrate those APIs and interpret artifacts reproducibly.
 
 ## Workflow
 

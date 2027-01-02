@@ -6,6 +6,7 @@ Read this reference only when citation fixes are explicitly authorized.
 - Prefer DOI links only after verifying the metadata matches the cited work.
 - Use angle links or percent-encoded URLs when DOI strings contain parentheses
   or other Markdown-sensitive characters.
-- Keep `REFERENCES.md` as the bibliography owner, but add local source or
-  documentation pointers near the algorithm that uses the citation.
+- Edit the [authoritative source](../SKILL.md#scientific-citation-audit).
+  Preserve citation keys and add pointers near the algorithm where useful.
+  Regenerate derived lists through the project workflow when authorized.
 - Do not update generated changelogs by hand.

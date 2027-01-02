@@ -7,6 +7,7 @@ description: "Design or review JavaScript and TypeScript tests for observable be
 
 Choose the smallest test that can fail for the real user-visible defect. Inspect
 the package manifest, runner config, environment, and existing helpers first.
+Apply [DRY](../review-graph/references/dry.md) to fixture builders and setup.
 Preserve Jest, Vitest, or node:test when already chosen; do not migrate frameworks
 or add browser tooling without a demonstrated need.
 

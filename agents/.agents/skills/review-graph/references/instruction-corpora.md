@@ -99,8 +99,12 @@ the read. The runtime deduplicates storage, not required model delivery.
 
 ## Matched Evidence
 
-Run `just test-python
-agents/.agents/skills/review-graph/scripts/test_review_graph_instructions.py`.
+Run the regression from the dotfiles checkout.
+
+```sh
+just test-python tests/skills/review-graph/test_review_graph_instructions.py
+```
+
 The fixture compares 44-node graphs with roughly 200 KB of full guidance and an
 owner-authorized execution document. It retains historical originals verbatim,
 checks all six rule/constraint dimensions, reads every bounded chunk, measures

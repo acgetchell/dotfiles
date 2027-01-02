@@ -36,6 +36,9 @@ Whole-repo baseline mode:
 
 ## Review goals
 
+Apply [DRY](../review-graph/references/dry.md) across loops and iterator
+chains, including consumers in other modules.
+
 Choose a loop or iterator pipeline by how clearly it expresses the operation.
 Preserve traversal order, short-circuiting, side effects, ownership, and drop
 behavior when transforming one into the other. Stateful coordinated updates and

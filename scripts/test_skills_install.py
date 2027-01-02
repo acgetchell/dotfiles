@@ -10,6 +10,13 @@ import skills_install
 from test_support_tools import link_snapshot
 
 
+def test_installed_skills_exclude_regression_suites() -> None:
+    """Whole-directory links expose every file under a skill to installed consumers."""
+    for skill in skills_install.skill_sources(skills_install.SKILLS):
+        valid, diagnostic = skills_install.validate_skill(skill)
+        assert valid, f"{skill.name}: {diagnostic}"
+
+
 def test_locked_versions_resolves_equivalent_names_and_rejects_conflicting_pins(tmp_path: Path) -> None:
     lock = tmp_path / "uv.lock"
     lock.write_text('[[package]]\nname = "example-project"\nversion = "1.0"\n')

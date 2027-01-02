@@ -92,6 +92,7 @@ and coverage. Report missing evidence as blocked without rerunning the check.
 ### 3. Review residual performance and simplification
 
 Reuse `rust-invariant-performance` and `rust-simplification-review` evidence.
+Apply [DRY](../review-graph/references/dry.md) to cross-module behavior.
 Check residual complexity, hot-path copies and allocations, stale caches,
 redundant APIs, helpers, tests and superseded custom machinery.
 

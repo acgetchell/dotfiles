@@ -1,16 +1,14 @@
 ---
 name: rust-style-hygiene
-description: "Review Rust naming and imports as a standard Rust review pass or for focused style and readability work."
+description: "Review Rust module layout, file ownership, naming, imports and paths in focused or orchestrated reviews, including private code."
 ---
 
 # rust-style-hygiene
 
-Enforce idiomatic Rust naming, import usage, and path clarity.
-
-Use this lens in every orchestrated Rust review that contains Rust code or
-examples, as well as for focused style/readability work. Apply repository import
-and naming conventions to private implementation changes too. Keep optional
-preferences distinct from correctness or production-readiness blockers.
+Use this pass directly or in every orchestrated Rust code or example review.
+Apply repository conventions to private implementations too. Flag cross-module
+[DRY](../review-graph/references/dry.md) candidates for `rust-simplification-review`.
+Distinguish optional preferences from correctness and release blockers.
 
 ## Scope
 
@@ -19,28 +17,25 @@ on scoped code and its generators, including fixture-only changes. Trace
 literals, interpolation and patches to their compiler inputs. Return source
 and consumer locations, risks, dispositions, coverage and limits for synthesis.
 
-Focus on:
-
-- newly added or modified Rust code
-- function definitions
-- import usage and placement
-
-Ignore unrelated, unchanged files.
-
 ### Scope Modes
 
 Default mode:
 
 - Audit naming, imports, and path clarity in newly added or modified Rust code,
   including private implementation changes and code examples.
-- Ignore unrelated unchanged files.
+- Check [module layout](#module-layout-and-file-ownership) on both sides of
+  additions, edits, deletions, moves and renames. For a child-only change,
+  inspect its unchanged parent and crate root outside the diff as context.
+  Ignore unrelated files.
 
 Whole-repo baseline mode:
 
 - Use when the user explicitly says "whole repo", "entire repo", "baseline audit", or similar.
 - Audit naming, import placement, import grouping, redundant prefixes, and path clarity across every captured `.rs` file,
   including nested workspace members, build scripts, and fixtures.
-- Check [repository file conventions](#repository-file-conventions) against that same inventory.
+- Check [file conventions](#repository-file-conventions) and
+  [module layout](#module-layout-and-file-ownership) in each applicable crate
+  and target in the captured inventory.
 - Prioritize findings that affect public API names, repeated import/path friction, generated warnings, or readability in core modules.
 - Do not require fixing every historical style issue in one pass; group low-risk cleanup separately.
 
@@ -57,10 +52,40 @@ path.
 Cargo and crate-root lints establish effective compiler policy. Require a
 per-file declaration such as `#![forbid(unsafe_code)]` only where the repository
 specifies it. Repeated headers in nearby files can guide discovery of a local
-rule. To replay the [file-conventions fixture](scripts/file_conventions_fixture.py)
-with Git and Clippy installed, run
-`uv run --locked pytest agents/.agents/skills/rust-style-hygiene/scripts/file_conventions_fixture.py`
-from the dotfiles root.
+rule.
+
+### Module Layout and File Ownership
+
+Start at Cargo target roots, including explicit manifest paths, binaries,
+examples and integration tests. Follow actual `mod` declarations, visibility,
+`#[path]`, `cfg` and `cfg_attr` through each relevant configuration. Trace
+generated sources to their owner. Confirm ownership before flagging matching
+file and directory names. For example, `tests/chain.rs` can be a separate crate root
+using helpers in `tests/chain/`.
+
+Follow explicit project conventions. Rust permits both `foo.rs` with
+`foo/` children and `foo/mod.rs`. Prefer the Delaunay layout where it fits.
+Keep single-file modules as leaves. When a module gains children, declare the
+group inline in the crate root or owning parent and keep implementations
+together in purpose-named files. Avoid empty forwarding modules.
+
+For example, private `src/chain.rs`
+owns the model and step types and declares `src/chain/step_serde.rs`.
+Move the types to `src/chain/model.rs` and `src/chain/step.rs`. In
+`src/lib.rs`,
+replace `mod chain;` with a private `mod chain { ... }` declaring those leaves
+and the `#[cfg(feature = "serde")]` sibling. Re-export the types inside
+the group so `pub use chain::{Chain, Step};` still works at the crate root.
+
+Check sibling access, relative paths and restricted visibility after a move.
+Preserve privacy, re-exports, feature gates, test coverage and doc links.
+Update the owning file map. Route public import questions to
+`rust-prelude-exports` and build combinations to `rust-build-portability`.
+
+Cite the target, declaration and affected paths. Show the smallest safe
+change and how to verify it. Cite a binding local rule for a violation.
+Otherwise label a concrete navigation improvement optional. Keep intentional
+exceptions and report unresolved ownership when evidence is incomplete.
 
 ---
 

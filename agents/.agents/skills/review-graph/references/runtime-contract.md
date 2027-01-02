@@ -31,13 +31,12 @@ on disk. Use `--full-output` for diagnosis; see [transport](runtime-safety.md#co
 Every graph requires `baseline: true` repository validation; branch `just ci`
 retains `requested_scope: branch`.
 
-Supply `consulted_routers`, validation requirements, and sparse schema-defined
-`routing_overrides`, including applicable instructions, references, and reuse
-`evidence_id`. The planner derives catalog identities, classifies surfaces,
-requires explicit semantic decisions for matched specialists, marks only
-unmatched omissions `not-applicable`, and selects independent review for concrete
-changes plus surface/repository syntheses. `routing-projection` lists candidates
-and signals; path matches alone are not applicability evidence.
+Supply `consulted_routers`, validation requirements and sparse `routing_overrides`
+with instructions, references and reuse `evidence_id` as applicable.
+`review_graph_plan.py` derives identities from `references/routing-catalog.json`,
+requires explicit decisions for matched specialists and preserves mandatory
+surfaces, independent review and syntheses. Only unmatched omissions become
+`not-applicable`. Path matches alone cannot establish applicability.
 
 ## Materialize And Schedule
 
@@ -97,21 +96,16 @@ needed to get compact stdout.
 ## Review Workers
 
 Use `fork_turns: "none"` with only worker input, skill, references, and
-instructions; exclude coordinator conclusions, routing, and journals. Reviews
-attest to commands; validator-command duplicates require explicit authorization
-and reusable evidence.
+instructions; exclude coordinator conclusions, routing, and journals. Attest to commands.
+Duplicating validator commands requires explicit authorization and reusable evidence.
 
-Stream serialized `ReviewPayload` (audit) or `SynthesisPayload` bytes once to
-`dispatch.worker_payload_persistence.publish_command`. It validates, reviews,
-and atomically publishes identical bytes. Return its compact receipt;
+Stream `ReviewPayload` (audit) or `SynthesisPayload` bytes once to
+`dispatch.worker_payload_persistence.publish_command`. Return its receipt.
 `artifact_write_review_reference` and `--full-output` expose complete evidence.
-Python `publish_worker_payload_bytes` retains the inline review.
-Approval binds contract and payload; separate review/persist commands support
-approved retries. Use materialized schemas and dispatched validation IDs/digests.
-
-Audits receive shared planned-validation references and short execution summaries.
-Use dispatched requirement IDs/digests; the compiler verifies full immutable
-identities, including captured paths. Read sidecars only when needed.
+`publish_worker_payload_bytes` retains inline review. Approval binds contract
+and bytes across separate review/persist retries. Use materialized schemas
+and dispatched validation IDs/digests. The compiler checks immutable identities
+and captured paths. Consult sidecars only when needed.
 
 `compile-node` seals accepted bytes in a read-only content-addressed sibling,
 recorded in evidence metadata. The dispatch-bound path remains staging;

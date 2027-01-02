@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 REPOSITORY = Path(__file__).resolve().parents[1]
 SKILLS = REPOSITORY / "agents/.agents/skills"
 TIMING = SKILLS / "review-validator/scripts/run_timed.py"
-SMOKE = SKILLS / "review-graph/scripts/review_graph_smoke.py"
+SMOKE = REPOSITORY / "tests/skills/review-graph/review_graph_smoke.py"
 FORMATTERS = ("dprint", "rumdl")
 RATE_LIMIT = "GitHub release rate limit"
 INSTALL_FAILURE = "installation failed"

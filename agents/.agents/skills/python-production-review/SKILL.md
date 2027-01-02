@@ -9,27 +9,29 @@ description: "Perform a broad Python production audit, or reconcile specialist e
 
 ### Orchestrated Mode
 
-Use the handoff from the invoking coordinator.
+Follow the parent dispatch. Skip the standalone checklist and avoid
+repeating specialist work.
 
-- Do not load the standalone checklist in orchestrated mode.
-- Treat specialist findings and validation as established evidence.
-- Inspect cross-cutting integration and concerns that remain genuinely unowned.
-- Do not repeat API design, parsing, error handling, CLI, scientific, notebook, support-tooling, packaging, or test checklists.
+#### Review graph source audit
+
+For `python.runtime`, inspect assigned modules and callers read-only.
+Apply [residual review](#residual-review) to behavior without a narrower owner.
+Trace observable results and state through success and failure. Cite source,
+coverage and validation needs in the dispatched `ReviewPayload`. Stop before
+synthesis.
 
 #### Direct Python coordinator
 
-When `python-review-orchestrator` runs directly, use its per-specialist review
-trace and shared validation ledger as the synthesis handoff. Reconcile the
-recorded findings, fixes, and remaining integration risks. Follow the parent's
-validation workflow for any uncovered integration path.
+Use the direct coordinator's per-specialist review trace and shared validation ledger.
+Inspect uncovered runtime behavior, reconcile findings and fixes, and follow
+the parent's validation workflow for integration gaps.
 
 #### Review graph synthesis node
 
-When `review-graph` dispatches this node, consume the compiler-produced compact
-`SynthesisBundle` and only the accepted evidence it supplies. Remain read-only.
-Return missing integration evidence or stale validation as an exact blocker for
-the coordinator. Do not request full predecessor artifacts, inspect fresh source,
-edit, run validators, route work, load another review skill, or create subagents.
+For `python.synthesis`, consume only accepted `SynthesisBundle` evidence.
+Block missing runtime or integration evidence and stale validation.
+Never request full reports, inspect source, edit, run validators, route work,
+load other skills or create subagents.
 
 ### Standalone Mode
 
@@ -59,8 +61,8 @@ Retain final responsibility for integration among those surfaces and for ordinar
 
 ## Residual Review
 
-For standalone and non-graph orchestration, inspect the relevant contracts below.
-Graph synthesis evaluates only accepted evidence for those concerns.
+Source reviewers inspect applicable contracts below. Graph synthesis uses
+only accepted evidence.
 
 ### Public And Cross-Module Contracts
 
@@ -118,7 +120,8 @@ and coverage. Report missing evidence as blocked without rerunning the check.
 
 Reconcile contracts across modules, installed entry points, generated artifacts, documentation examples, and external consumers. Look for duplicated adapters, obsolete compatibility layers, redundant wrappers, or abstractions that make invariants harder to see. Recommend deletion only when callers and validation evidence support it.
 
-Use `python-simplification-review` for material deletion or consolidation work.
+Apply [DRY](../review-graph/references/dry.md) across consumers. Use
+`python-simplification-review` for material deletion or consolidation work.
 Reuse its evidence when selected; do not repeat the pruning pass during synthesis.
 
 ## Final Validation
@@ -149,7 +152,9 @@ and current native evidence is reconciled.
 
 ## Output
 
-In orchestrated mode, synthesize specialist outcomes, remove duplicate findings, identify cross-cutting blockers, and name residual risk. In standalone mode, lead with findings ordered by severity and list focused skills or checklist sections used. Always report validation performed, reused ledger evidence, and meaningful limitations.
+Audits publish the assigned payload. Synthesis reconciles findings, blockers
+and residual risk. Standalone reports lead with findings by severity and name
+the checks used. Include validation, reuse and limitations.
 
 In a `review-graph` synthesis node, use the dispatched
 [SynthesisPayload schema](../review-graph/references/schemas/synthesis-payload.schema.json).

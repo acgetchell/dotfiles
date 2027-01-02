@@ -46,9 +46,9 @@ the review surface. Production synthesis must flag missing source evidence.
 | Snapshot, clone/cache, canonical owner, handle provenance, lifetime-bound view or transaction shape | `rust-borrowed-view-audit` |
 | Formula, numerical/geometry/topology behavior, tolerance, exactness, stochastic semantics, scientific claim | `rust-scientific-correctness` |
 | Async, threads, locks, channels, atomics, Send/Sync, blocking, scheduling, cancellation | `rust-concurrency-async` |
-| All Rust code, examples, build scripts and fixture-only changes, including non-Rust generators. Check [embedded Rust](../../rust-production-review/references/embedded-rust.md), naming, imports, paths and repository file conventions. | `rust-style-hygiene` |
+| All Rust code, examples, build scripts and fixture-only changes, including non-Rust generators. Check [embedded Rust](../../rust-production-review/references/embedded-rust.md), naming, imports, file conventions and [module layout](../../rust-style-hygiene/SKILL.md#module-layout-and-file-ownership), including private, child-only and target-root changes. | `rust-style-hygiene` |
 | Iterator/loop/closure/pattern/exhaustiveness or control-flow allocation | `rust-iter-control-flow` |
-| Deletion, deduplication, redundant helper/test/API, accidental complexity | `rust-simplification-review` |
+| [DRY](../../review-graph/references/dry.md) across modules, repeated behavior or new helpers overlapping existing code, deletion, redundant tests/APIs, accidental complexity | `rust-simplification-review` |
 | Hot path, allocation, data movement, complexity, benchmarked optimization | `rust-invariant-performance` |
 | Behavioral tests, doctests as evidence, property/fuzz/compile-fail/concurrency tests, regressions | `rust-test-quality` |
 

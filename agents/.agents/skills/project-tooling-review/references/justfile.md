@@ -46,12 +46,9 @@ generated stubs, keep that generation before lint. Expensive integration tests
 that produce no lint input are an avoidable predecessor. Do not move a check
 ahead of setup it needs or drop execution checks to make feedback faster.
 
-The executable examples in
-[`scripts/fixtures/late-static.just`](../scripts/fixtures/late-static.just) and
-[`scripts/fixtures/early-static.just`](../scripts/fixtures/early-static.just)
-use harmless markers and an injectable lint failure. Their tests verify early
-failure, one shared lint execution, and the required export-before-lint order,
-including success and failure of the standalone notebook gate.
+Verify early failure, one shared lint execution, and the required
+export-before-lint order. Exercise both success and failure of a standalone
+notebook gate.
 
 Change the repository's canonical recipe rather than adding a review-only
 precheck. Report an ordering need to the validator owner when dispatch commands

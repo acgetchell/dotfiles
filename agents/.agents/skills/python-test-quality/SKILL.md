@@ -67,6 +67,8 @@ Use `tmp_path` for writes. Patch dependencies [where the caller looks them up](r
 
 ## Evidence Cost
 
+Apply [DRY](../review-graph/references/dry.md) to setup while keeping oracles independent.
+
 Require a distinct coverage gap before adding a case. For repairs, fix the
 implementation and rerun the original case unchanged. A repeat failure
 requires a revised diagnosis. Preserve integration coverage. Route pruning to

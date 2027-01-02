@@ -10,11 +10,15 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def review_graph_imports() -> Generator[None]:
+def review_graph_imports(*, include_replay: bool = False) -> Generator[None]:
     """Give the standalone scripts import precedence for the duration of a call."""
-    scripts = str(Path(__file__).resolve().parents[1] / "agents/.agents/skills/review-graph/scripts")
-    sys.path.insert(0, scripts)
+    root = Path(__file__).resolve().parents[1]
+    paths = [str(root / "agents/.agents/skills/review-graph/scripts")]
+    if include_replay:
+        paths.append(str(root / "tests/skills/review-graph"))
+    sys.path[:0] = paths
     try:
         yield
     finally:
-        sys.path.remove(scripts)
+        for path in paths:
+            sys.path.remove(path)

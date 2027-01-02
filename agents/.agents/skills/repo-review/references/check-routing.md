@@ -55,13 +55,27 @@ For baseline checkpoints, inventory the current checkout, including pending dele
 - Combine `git ls-files --cached --others --exclude-standard` with `git ls-tree -r --name-only HEAD` to retain staged deletions. Use `-z` for machine-readable paths and deduplicate the inventory.
 - Apply requested exclusions and repository conventions for generated, dependency, cache, and build-output paths.
 - For every captured path excluded from a leaf's `review_surface`, record a reasoned `captured_path_dispositions` entry if no other leaf owns it. Check the bootstrap inventory for unassessed paths before dispatch.
-- Include a concise inventory count by surface: C++, Rust, Python, project tooling, docs/examples, notebooks, generated/fixtures when relevant.
+- Count paths by applicable language, tooling, documentation and artifact type.
 - Select orchestrators from repository surfaces that are present, not from changed files.
 - Hand each selected orchestrator its subset of the complete inventory and state that this is whole-repo baseline mode.
 - If the repository is clean, say so, but do not treat a clean worktree as "nothing to review."
 - If the worktree is not clean and the user asked for a clean-repo checkpoint, report the dirty state and ask whether to review the current working tree or wait for a clean checkout.
 
 ## Surface Matrix
+
+Assess these specialists directly through `review-graph`. They feed repository
+synthesis without another router. Use the actual contracts to narrow each
+review surface. Preserve shared ownership across languages and apply
+[DRY](../../review-graph/references/dry.md) across their boundaries.
+
+| Contract | Catalog decisions |
+| --- | --- |
+| C# input, service and regression behavior | `csharp.parse` for domain construction, `csharp.service` for service boundaries, `csharp.tests` for test evidence |
+| JavaScript and TypeScript | `javascript.parse` for runtime input, `javascript.tests` for regression coverage, `typescript.async-ui` for async UI and identity changes |
+| Scientific benchmark design | `scientific.benchmarking` for workloads, measurement ownership and evidence, including changes confined to recipes or CI |
+
+Include semantic additions even when filenames give no hint. A benchmark
+audit alone grants no permission to collect measurements.
 
 Select `cpp-review-orchestrator` for:
 
@@ -127,7 +141,7 @@ Use the smallest order that preserves validation integrity:
 1. Project tooling first when tool versions, recipes, workflows, or command docs may affect validators.
 2. C++ next when C++-owned behavior, headers, modules, tests, or build metadata changed.
 3. Rust next when Rust-owned behavior or crate metadata changed.
-4. Python next when Python-owned behavior, notebooks, or Python config changed.
+4. Python and applicable direct specialists for their assigned contracts.
 5. Documentation after source-owning passes establish the behavior and claims the docs must reflect.
 6. Project tooling again only when language or documentation passes changed commands, workflow files, lockfiles, or command docs.
 7. Final synthesis after all selected validators pass or known blockers are documented.

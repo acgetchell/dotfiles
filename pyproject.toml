@@ -177,10 +177,11 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"**/scripts/test_*.py" = ["S101", "SLF001", "D101", "D102", "D103"]
+"scripts/test_*.py" = ["S101", "SLF001", "D101", "D102", "D103"]
+"tests/skills/*/test_*.py" = ["S101", "SLF001", "D101", "D102", "D103"]
 # These pytest modules require an explicit Docker or Clippy invocation.
 "scripts/docker_rebuild_fixture.py" = ["S101"]
-"agents/.agents/skills/rust-style-hygiene/scripts/file_conventions_fixture.py" = ["S101"]
+"tests/skills/rust-style-hygiene/file_conventions_fixture.py" = ["S101"]
 "tests/semgrep/review_graph/runtime_patterns.py" = [
   # Semgrep needs the literal raise and intermediate return assignments as
   # deliberate negative and positive compiler-boundary fixtures.
@@ -235,7 +236,7 @@ disable = [
 [tool.pytest.ini_options]
 minversion = "8.0"
 addopts = ["-ra", "--strict-markers", "--strict-config", "--color=yes"]
-testpaths = ["agents/.agents/skills", "scripts"]
+testpaths = ["tests/skills", "scripts"]
 # Release passing cases immediately. The private session root removes failures at teardown.
 tmp_path_retention_policy = "failed"
 python_files = ["test_*.py", "*_test.py"]

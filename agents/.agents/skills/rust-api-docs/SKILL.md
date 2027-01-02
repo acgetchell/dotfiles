@@ -142,6 +142,11 @@ Check:
 
 ### 7. Examples reflect the public API
 
+Keep item doctests inline under `# Examples` in `///` comments. Show setup,
+calls and assertions together. Allow brief repeated setup. Flag `include_str!`
+fragments used solely to deduplicate examples. Keep crate walkthroughs in
+`//!`. Allow included README quickstarts and [check rendered links](references/published-navigation.md).
+
 Check:
 
 - examples use the recommended public import path (often a prelude)
@@ -149,6 +154,6 @@ Check:
 - examples avoid hidden lines that mask required setup callers cannot reproduce
 - examples cover at least one realistic use, not just a trivial constructor
 
-If doctest *test quality* is the primary concern, defer to `rust-test-quality`. This skill cares whether the example exists, demonstrates the API contract, and uses the right import surface.
+When evaluating doctests primarily as tests, defer to `rust-test-quality`.
 
 Review outcomes: [typed contract](../review-graph/references/typed-results.md); read on rejection. Missing evidence stays blocked.

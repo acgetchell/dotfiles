@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate Codex skill metadata stored in this repository."""
+"""Validate Codex skill metadata and the contents of installed skill directories."""
 
 __lazy_modules__ = ("argparse", "subprocess", "research_repo_tools.process", "research_repo_tools.selection")
 
@@ -28,6 +28,7 @@ MIN_SHORT_DESCRIPTION_LENGTH = 25
 MAX_SHORT_DESCRIPTION_LENGTH = 64
 ALLOWED_FRONTMATTER_KEYS = frozenset({"name", "description", "license", "allowed-tools", "metadata"})
 SKILL_NAME_RE = re.compile(r"^[a-z0-9-]+$")
+REGRESSION_PATTERNS = ("test_*.py", "*_test.py", "*_fixture.py", "conftest.py", "fixtures", "tests")
 
 
 parse_frontmatter = frontmatter_yaml.parse_frontmatter
@@ -79,8 +80,13 @@ def validate_frontmatter(frontmatter: dict[str, object]) -> tuple[bool, str]:
     return True, "Skill is valid!"
 
 
+def _regression_paths(skill_dir: Path) -> list[str]:
+    """Inspect the linked directory itself, including untracked and ignored files."""
+    return sorted(path.relative_to(skill_dir).as_posix() for path in skill_dir.rglob("*") if any(path.match(pattern) for pattern in REGRESSION_PATTERNS))
+
+
 def validate_skill(skill_path: Path | str) -> tuple[bool, str]:
-    """Check SKILL.md and agents/openai.yaml, returning success or the first diagnostic.
+    """Check metadata and exclude regression material from the linked directory.
 
     The boolean indicates validity. The message is suitable for display in either case.
     Invalid UTF-8 in agents/openai.yaml returns a diagnostic. Decoding failures
@@ -102,7 +108,10 @@ def validate_skill(skill_path: Path | str) -> tuple[bool, str]:
     if openai_metadata is None:
         return False, metadata_message
 
-    return validate_openai_metadata(openai_metadata, skill_dir.name)
+    valid, message = validate_openai_metadata(openai_metadata, skill_dir.name)
+    if valid and (misplaced := _regression_paths(skill_dir)):
+        return False, f"Move {', '.join(misplaced)} to tests/skills/{skill_dir.name}/"
+    return valid, message
 
 
 def load_openai_metadata(skill_path: Path | str) -> tuple[dict[str, object] | None, str]:

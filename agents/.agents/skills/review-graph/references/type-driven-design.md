@@ -10,8 +10,8 @@ Before choosing fields or implementing behavior:
 
 1. List legal cases, facts required in each case, independent choices, and
    representative forbidden combinations.
-2. Name each invariant and its canonical owner. Reuse an existing domain model
-   rather than creating competing wrappers or sources of truth.
+2. Name each invariant and its canonical owner. Apply [DRY](dry.md) across
+   constructors, parsers and mutation paths that must establish it.
 3. Distinguish structural restrictions, value/cross-field predicates, and facts
    about an owner or changing external world.
 4. Sketch operation inputs and outputs: what evidence is required, and what
