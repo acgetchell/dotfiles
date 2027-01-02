@@ -57,7 +57,7 @@ quality under `rust-test-quality`.
 - Use `rust-prelude-exports` only for preludes, `pub use`, visibility, feature-gated re-exports, or downstream import ergonomics.
 - Use `rust-fluent-api-design` only for staged workflows, builders, proposals, transactions, guards, chaining, or duplicate fluent/non-fluent surfaces.
 - Use `rust-trait-bounds` only for generic constraints, associated types, HRTBs, `impl Trait`, callable bounds, or downstream generic diagnostics.
-- Use `rust-cli-design` only for CLI packaging, argument parsing, process behavior, command examples, or optional CLI features.
+- Use `rust-cli-design` for CLI packaging, arguments, process behavior or optional CLI features. For [library examples](../../rust-cli-design/SKILL.md#library-examples), assess intent and side effects per example before selecting the pass.
 
 A public item does not automatically select every skill in this group. Choose the specific contract affected.
 

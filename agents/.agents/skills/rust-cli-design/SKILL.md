@@ -1,16 +1,35 @@
 ---
 name: rust-cli-design
-description: "Design or review Rust CLI behavior and library/CLI packaging, with validated arguments and deliberate dependency isolation."
+description: "Review Rust library examples and design or audit intentional CLIs, including argument handling, process behavior and dependency isolation."
 ---
 
 # Rust CLI Design
 
-Use this skill to design or audit Rust CLIs that sit beside reusable libraries. Prefer small, idiomatic binaries that parse raw arguments at the edge, convert them into validated command/config types, and keep CLI-only dependencies out of normal library builds.
+## Library examples
+
+Decide what each example promises before applying CLI guidance, even in a
+whole-repository review or a request to fix every optional finding. Check
+documented usage, existing options and actual callers, including notebooks.
+
+- **API demonstration.** Keep fixed parameters and a direct `main`. Being
+  runnable through Cargo alone warrants no parser, help flags, shared CLI
+  module, feature gate or dependency. [Share behavior](../review-graph/references/dry.md)
+  only where the examples have the same contract.
+- **Risk of accidental writes.** Use the smallest local guard. For example,
+  an exporter can reject unexpected arguments before expensive work or file
+  writes. Handle supported help requests there too. An unsupported `--help`
+  can follow the same rejection path as any other argument. Preserve useful I/O
+  errors and regression tests. In a disposable output directory, check that
+  help and invalid arguments leave existing files unchanged and that the
+  normal run still regenerates the expected notebook inputs.
+- **Intentional CLI.** Apply the guidance below when the example offers a
+  command-line interface or the user explicitly requests one. Preserve
+  existing commands and feature requirements across all examples.
 
 ## Core Decision
 
-Inspect the workspace, package manifests and actual callers before choosing
-how to isolate CLI dependencies.
+Keep CLI-only dependencies out of normal library builds. Inspect the
+workspace, package manifests and actual callers before choosing how.
 
 - For a binary in a reusable library package, keep CLI-only dependencies
   optional and gate the binary with `required-features`. Use the established
@@ -87,6 +106,7 @@ Keep the main README Quickstart aligned with the crate's primary audience.
 After changing CLI packaging or parse boundaries, choose the smallest
 non-overlapping set of checks that covers the affected contracts. These examples
 assume a library with an optional `cli` feature. Substitute the actual feature.
+Use `--example <name>` for a CLI example. Run the help check only if supported.
 For a separate workspace binary, select it with `-p <binary-package>` in
 the check and run commands. Omit `--features cli` when that package provides
 the binary by default. Check the library's default features separately.
@@ -98,7 +118,9 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo run --features cli --bin <name> -- --help
 ```
 
-Also smoke-test at least one successful command and one rejected invalid argument path. For notebook-backed CLIs, execute or lint the notebook through the repository's notebook validator.
+Smoke-test successful use and supported rejection paths. Never invent a flag
+to satisfy a check. For notebook-backed CLIs, execute or lint the notebook
+through the repository's notebook validator.
 
 Avoid a ladder of overlapping test tiers solely for reassurance. Run focused
 red/green checks when useful during a fix, then any required final aggregate gate
