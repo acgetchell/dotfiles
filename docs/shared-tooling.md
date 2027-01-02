@@ -236,10 +236,11 @@ an incomplete result and a nonzero exit.
 CodeRabbit can report just the destination of a move. For a fresh destination
 review, the adapter checks Git's rename pairs from the merge base to the index.
 It binds both paths, modes and blob IDs to the reviewed contents, including
-moves with edits. Changing either side invalidates the pair. The checker
-reports paired sources separately. Standalone deletions, duplicate source or
-destination blobs, symlinks and moves with unstaged edits still need explicit
-coverage of each path.
+moves with edits. For edited moves, the adapter asks Git whether either side
+has another match at the same reported similarity or higher. Changing either
+side invalidates the pair. The checker reports paired sources separately.
+Standalone deletions, competing matches, duplicate source or destination blobs,
+symlinks and moves with unstaged edits still need explicit coverage of each path.
 
 RRT publishes digest and finding-count evidence under
 `${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles/review-coverage/` outside the worktree.

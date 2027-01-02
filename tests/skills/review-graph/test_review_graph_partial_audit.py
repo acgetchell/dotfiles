@@ -209,6 +209,40 @@ def test_focused_rust_dispatch_respects_semantic_decisions(tmp_path: Path, path:
         assert owned[dict(plan.requirement_to_node)[specialist]] == [path]
 
 
+@pytest.mark.parametrize("focus", ["sampler", "ising", "simulate", None], ids=["demo", "export", "command", "whole-library"])
+def test_rust_cli_dispatch_keeps_library_example_boundaries(tmp_path: Path, focus: str | None) -> None:
+    """Carry the semantic decisions from rust-cli-design/library-examples.md through dispatch."""
+    git, repository, template, _ = _baseline_planning_inputs(tmp_path)
+    demo, exporter, command = "examples/sampler.rs", "examples/ising.rs", "examples/simulate.rs"
+    examples = {demo, exporter, command}
+    (repository / "examples").mkdir()
+    for path in examples:
+        (repository / path).touch()
+    requested = () if focus is None else (f"examples/{focus}.rs",)
+    capture = _scope_data(git, repository, "worktree" if requested else "baseline", None, requested)
+    if requested:
+        template.update(scope_mode="changed-file-only", consulted_routers=["review-graph", "rust-review-orchestrator"])
+    template["routing_overrides"] = []
+    _complete_structural_fixture_routing(template, cast("list[str]", capture["captured_scope_paths"]))
+    cli = next(item for item in template["routing_overrides"] if item["catalog_id"] == "rust.cli")
+    candidates = set(requested) or examples
+    assert set(cli["review_surface"]) == candidates
+    reasons = {exporter: "Unexpected arguments overwrite notebook inputs", command: "Documented step count accepts zero"}
+    selected = sorted(candidates & reasons.keys())
+    if selected:
+        cli.update(reason="Check only the affected process contracts", review_surface=selected, applicability_evidence=[reasons[path] for path in selected])
+    else:
+        cli.update(disposition="not-applicable", reason="Fixed sampler only prints a summary")
+
+    plan = plan_from_document(bootstrap_document(capture, template), repository_root=repository)
+    assert plan.dispatch_allowed, plan.blockers
+    _, entries, _ = _materialize(tmp_path, capture, plan)
+    dispatches = [item["dispatch"] for item in entries["dispatches"] if item["dispatch"]["skill_id"] == "rust-cli-design"]
+    assert [sorted(dispatch["owned_paths"]) for dispatch in dispatches] == ([selected] if selected else [])
+    for dispatch in dispatches:
+        assert Path(dispatch["skill_path"]) == SKILL_ROOT / "rust-cli-design/SKILL.md"
+
+
 @pytest.mark.parametrize("mode", ["baseline", "release-readiness"])
 def test_rust_iterator_coverage_is_independent_of_style_and_build(tmp_path: Path, mode: str) -> None:
     git, repository, template, _capture = _baseline_planning_inputs(tmp_path, instructions=True)

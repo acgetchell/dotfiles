@@ -501,7 +501,9 @@
       "default_priority": "supporting-quality",
       "synthesis_dependency": "rust-synthesis",
       "path_patterns": ["**/src/bin/**", "**/examples/**", "**/Cargo.toml"],
-      "semantic_triggers": ["CLI packaging, arguments, process output, exit behavior, or CLI documentation are material."]
+      "semantic_triggers": [
+        "CLI packaging, arguments, process output, exit behavior or CLI documentation are material. For library examples, scope this pass to intended commands and concrete risks such as accidental overwrites. A fixed API demo alone needs no CLI review."
+      ]
     },
     {
       "catalog_id": "rust.invariants",

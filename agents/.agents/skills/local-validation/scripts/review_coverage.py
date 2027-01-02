@@ -8,6 +8,8 @@ import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from functools import partial
+from itertools import batched
 from pathlib import Path
 
 from research_repo_tools import review
@@ -44,14 +46,36 @@ def _index(root: Path) -> dict[bytes, bytes]:
     return entries
 
 
+def _rename_diff(root: Path, anchor: str, score: int, *paths: str) -> bytes:
+    """List all candidates, or just matches among the given literal paths."""
+    options = ["--cached", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv", f"--find-renames={score}%"]
+    filters = ["--diff-filter=R", "-l0"] if paths else ["--diff-filter=ADR"]
+    return _git(root, "--no-literal-pathspecs", "diff", *options, *filters, anchor, "--", *paths)
+
+
+def _competes(query: partial[bytes], fixed: bytes, alternatives: set[bytes], inventory: set[bytes]) -> bool:
+    """Let Git test one side against the remaining partners at the reported score or better."""
+    for group in batched(sorted(alternatives), 64, strict=False):
+        # Even a literal file path selects children on the other side of a
+        # file/directory replacement. Exclude them before Git chooses a winner
+        # so the original partner cannot mask an equally good alternative.
+        selected = {fixed, *group}
+        prefixes = tuple(path + b"/" for path in selected)
+        extra = sorted(path for path in inventory - selected if path.startswith(prefixes))
+        specs = [f":(literal){os.fsdecode(path)}" for path in sorted(selected)]
+        specs.extend(f":(exclude,literal){os.fsdecode(path)}" for path in extra)
+        records = query(*specs).split(b"\0")[:-1]
+        for _, source, target in batched(records, 3, strict=True):
+            if (source == fixed and target in group) or (target == fixed and source in group):
+                return True
+    return False
+
+
 def _rename_pairs(root: Path, anchor: str) -> dict[bytes, tuple[bytes, bytes]]:
-    """Ask Git for one-to-one moves. Duplicate blobs can make Git pick an arbitrary partner."""
-    data = _git(
-        root, "diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "--diff-filter=ADR", anchor, "--"
-    )
-    fields = iter(data.split(b"\0"))
-    sources: Counter[bytes] = Counter()
-    targets: Counter[bytes] = Counter()
+    """Credit only moves with a unique partner in both directions."""
+    fields = iter(_rename_diff(root, anchor, 50).split(b"\0"))
+    sources = {}
+    targets = {}
     candidates = []
     while header := next(fields, b""):
         old_mode, new_mode, before, after, status = header.removeprefix(b":").split()
@@ -60,11 +84,27 @@ def _rename_pairs(root: Path, anchor: str) -> dict[bytes, tuple[bytes, bytes]]:
         if not name or not destination:
             msg = "Incomplete Git rename inventory"
             raise ValueError(msg)
-        sources[before] += 1
-        targets[after] += 1
+        if status != b"A":
+            sources[name] = before
+        if status != b"D":
+            targets[destination] = after
         if status.startswith(b"R") and old_mode.startswith(b"100") and new_mode.startswith(b"100"):
-            candidates.append((name, destination, before, after, header))
-    return {old: (new, header) for old, new, before, after, header in candidates if sources[before] == targets[after] == 1}
+            candidates.append((name, destination, int(status[1:]), header))
+    source_counts = Counter(sources.values())
+    target_counts = Counter(targets.values())
+    inventory = sources.keys() | targets.keys()
+    pairs = {}
+    for old, new, score, header in candidates:
+        if source_counts[sources[old]] != 1 or target_counts[targets[new]] != 1:
+            continue
+        # Git's 100% threshold only checks blob equality. Do not infer an
+        # exact match from the displayed percentage for different blobs.
+        if sources[old] != targets[new]:
+            query = partial(_rename_diff, root, anchor, score)
+            if score == 100 or _competes(query, old, targets.keys() - {new}, inventory) or _competes(query, new, sources.keys() - {old}, inventory):
+                continue
+        pairs[old] = new, header
+    return pairs
 
 
 def _identities(root: Path, anchor: str) -> tuple[dict[str, str], frozenset[str], dict[str, str]]:

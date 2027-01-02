@@ -38,7 +38,7 @@ the review surface. Production synthesis must flag missing source evidence.
 | Prelude, `pub use`, visibility, feature-gated exports, downstream imports | `rust-prelude-exports` |
 | Builder, proposal, transaction, guard, staged workflow, chaining, duplicate fluent surface | `rust-fluent-api-design` |
 | Generic bounds, associated types, HRTBs, callable traits, `impl Trait`, generic diagnostics | `rust-trait-bounds` |
-| CLI packaging, clap/argument boundary, process output/exit behavior, CLI docs | `rust-cli-design` |
+| CLI packaging, arguments, process output or exit behavior, CLI docs, [library examples](../../rust-cli-design/SKILL.md#library-examples) with command behavior or risky side effects | `rust-cli-design` |
 | Coordinated mutation, state machine, cache/index update, rollback, topology edit, failure atomicity, inverse sequence | `rust-invariant-state-transitions` |
 | Smart constructor, raw DTO, parser, deserialization, refined type, setter, invalid stored state | `rust-parse-dont-validate` |
 | Error enum/category, conversion, `Result` propagation, caller-visible error context | `rust-error-variants` |
