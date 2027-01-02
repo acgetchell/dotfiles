@@ -252,6 +252,23 @@ def test_duplicate_destinations_need_explicit_source_review(consumer: ReviewCons
     assert "tracked.txt" in result.stderr
 
 
+@pytest.mark.parametrize(("sources", "destinations"), [(("a", "b"), ("c",)), (("a",), ("c", "d")), (("a", "b"), ("c", "d"))])
+def test_equally_similar_edits_need_explicit_source_review(consumer: ReviewConsumer, sources: tuple[str, ...], destinations: tuple[str, ...]) -> None:
+    """Each blob is distinct, but every source matches every destination equally well."""
+    for name in (*sources, *destinations):
+        (consumer.root / name).write_bytes(b"shared content\n" + name.encode() + b"\n")
+    consumer.change("add", *sources)
+    consumer.change("commit", "-qm", "Base for edited moves")
+    consumer.change("rm", *sources)
+    consumer.change("add", *destinations)
+
+    result = consumer.run("review-uncommitted", files=destinations)
+    assert result.returncode != 0
+    terminal = json.loads(result.stdout.splitlines()[-1])
+    assert {entry["path"] for entry in terminal["unreviewed_files"]} == set(sources)
+    assert consumer.run("review-uncommitted", files=sources).returncode == 0
+
+
 def test_partial_rename_cannot_cover_different_bytes_or_mode(consumer: ReviewConsumer) -> None:
     consumer.change("mv", "tracked.txt", "moved.txt")
     (consumer.root / "moved.txt").write_bytes(b"original\nedit\n")
